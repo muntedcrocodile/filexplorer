@@ -46,6 +46,7 @@ import org.junit.Test
 import java.io.ByteArrayOutputStream
 import java.io.OutputStream
 import java.nio.file.Files
+import java.nio.file.Path
 
 class BackendTransferTest {
     private val root = TestEnv.init()
@@ -209,6 +210,8 @@ class BackendTransferTest {
         var excluded: Location? = null
         var failWriteAt: Int? = null
         var failStatAfterCreate = false
+        var failCreate = false
+        var indexedLookup = false
         private val unobservable = mutableSetOf<Location>()
         val bytes = mutableMapOf<Location, ByteArray>()
         /** Nested folders below the root, addressed as folder/sub. */
@@ -226,12 +229,14 @@ class BackendTransferTest {
             return Listing((folders + bytes.keys).filter { it != excluded && parent(it) == dir }.map { stat(it) },
                 complete = complete)
         }
-        override fun child(dir: Location, name: String): Location = error("Unindexed provider lookup")
+        override fun child(dir: Location, name: String): Location =
+            if (indexedLookup && dir == this@BackendTransferTest.dir) doc(name) else error("Unindexed provider lookup")
         override fun stat(location: Location): Entry {
             // A deleted ID can fail the provider's isChildDocument check.
             if (location == forbiddenLookup) throw FsException(FsError.ACCESS_DENIED, "not in tree")
             if (location == dir) return Entry(dir, "folder", EntryType.DIRECTORY)
-            if (location in unobservable) throw FsException(FsError.IO, "Provider process died")
+            // Only the first observation after creation fails.
+            if (unobservable.remove(location)) throw FsException(FsError.IO, "Provider process died")
             val name = names[location] ?: location.name
             if (location == movedAway) return Entry(location, name, EntryType.FILE, 1)
             if (location in folders) return Entry(location, name, EntryType.DIRECTORY)
@@ -242,6 +247,7 @@ class BackendTransferTest {
         override fun createFile(dir: Location, name: String): Location {
             val location = doc(name)
             if (location in bytes) throw FsException(FsError.EXISTS, "conflict")
+            if (failCreate) throw FsException(FsError.IO, "Provider process died")
             bytes[location] = byteArrayOf()
             if (failStatAfterCreate) unobservable.add(location)
             return location
@@ -414,20 +420,31 @@ class BackendTransferTest {
     }
 
     @Test fun stageCreatedButNeverObservedIsNamed() {
-        val provider = Provider()
-        provider.failStatAfterCreate = true
-        FileSystems.register(provider)
-        val source = Files.writeString(root.resolve("file"), "verified")
-        val spec = JSONObject().put("sources", JSONArray().put(source.loc().toJson())).put("dest", dir.toJson())
-            .put("move", true)
-        val job = FakeJobContext()
-        runBlocking { TransferJob.run(spec, job) }
-        val stage = provider.bytes.keys.single()
-        assertTrue(stage.name.startsWith(".fx-stage-"))
-        val result = job.results.single()
-        assertEquals(ItemOutcome.FAILED, result.outcome)
-        assertTrue(result.message!!, result.message!!.contains(stage.name))
-        assertEquals("verified", Files.readString(source))
+        // The lookup after a failed create or stat fails, finds the stage, or finds nothing.
+        for (lookup in listOf("unavailable", "found", "absent")) {
+            val provider = Provider()
+            if (lookup == "absent") provider.failCreate = true else provider.failStatAfterCreate = true
+            provider.indexedLookup = lookup != "unavailable"
+            FileSystems.register(provider)
+            val source = Files.writeString(root.resolve("file"), "verified")
+            val spec = JSONObject().put("sources", JSONArray().put(source.loc().toJson())).put("dest", dir.toJson())
+                .put("move", true)
+            val job = FakeJobContext()
+            runBlocking { TransferJob.run(spec, job) }
+            val result = job.results.single()
+            assertEquals(lookup, ItemOutcome.FAILED, result.outcome)
+            if (lookup == "absent") {
+                assertTrue(provider.bytes.isEmpty())
+                assertFalse(result.message!!, result.message!!.contains(".fx-stage-"))
+            } else {
+                // Never observed, so never proven ours: kept and named.
+                val stage = provider.bytes.keys.single()
+                assertTrue(stage.name.startsWith(".fx-stage-"))
+                assertTrue(result.message!!, result.message!!.contains(stage.name))
+            }
+            assertEquals("verified", Files.readString(source))
+            Files.delete(source)
+        }
     }
 
     @Test fun deniedLookupOfADeletedSafSourceCountsAsGone() {
@@ -468,7 +485,11 @@ class BackendTransferTest {
         }
     }
 
-    @Test fun missingSafFolderRestoresItsChildsBackupAndReportsEveryDescendant() {
+    /** A child is mid-replace under a SAF folder that the user deletes while the job is paused. */
+    private fun midReplaceUnderDeletedSafFolder(
+        resumeFs: () -> TransferTestFs,
+        pauses: Boolean = false,
+    ): Pair<FakeJobContext, Path> {
         val provider = Provider()
         val sub = doc("sub")
         val replaced = sub.copy(documentId = "folder/sub/c")
@@ -502,10 +523,59 @@ class BackendTransferTest {
         provider.folders.remove(sub)
         provider.bytes.remove(replaced)
         provider.bytes.remove(untouched)
-        FileSystems.register(TransferTestFs(root))
+        FileSystems.register(resumeFs())
         val next = FakeJobContext(recovered = true, state = first.state) { _, _ -> error("Repeated conflict") }
         next.results.addAll(first.results)
-        runBlocking { TransferJob.run(spec, next) }
+        if (pauses) {
+            val failure = assertThrows(FsException::class.java) { runBlocking { TransferJob.run(spec, next) } }
+            assertTrue(failure.cause is dev.muntedcrocodile.filexplorer.jobs.InvalidCheckpoint)
+        } else runBlocking { TransferJob.run(spec, next) }
+        assertEquals(0, provider.folderDeletes)
+        return next to target
+    }
+
+    @Test fun failedRecoveryOfAMissingSafSourceStillNamesTheBackupAndStage() {
+        for (failure in listOf("lookup", "restore", "folder")) {
+            val sub = root.resolve("out/folder/sub")
+            // An unverifiable saved destination folder pauses the job instead of failing items.
+            val (next, target) = midReplaceUnderDeletedSafFolder(pauses = failure == "folder", resumeFs = {
+                object : TransferTestFs(root) {
+                    override fun stat(location: Location): Entry {
+                        val path = Path.of((location as Location.Local).path)
+                        if (failure == "lookup" && path.fileName.toString().startsWith(".fx-backup-") ||
+                            // After the live-folder check, while recovering the missing folder.
+                            failure == "folder" && path == sub &&
+                            Thread.currentThread().stackTrace.any { it.methodName.startsWith("recoverMissing") })
+                            throw FsException(FsError.IO, "Provider process died")
+                        return super.stat(location)
+                    }
+                    override fun restoreBackupExclusive(backup: Entry, name: String) {
+                        if (failure == "restore") throw FsException(FsError.IO, "Provider process died")
+                        super.restoreBackupExclusive(backup, name)
+                    }
+                }
+            })
+            val names = Files.list(sub).use { it.toList() }.map { it.fileName.toString() }
+            val stage = names.single { it.startsWith(".fx-stage-") }
+            val backup = names.single { it.startsWith(".fx-backup-") }
+            assertFalse(Files.exists(target))
+            assertEquals("old", Files.readString(sub.resolve(backup)))
+            val byName = next.results.associateBy { it.name }
+            if (failure == "folder") {
+                assertFalse(byName.keys.any { it.startsWith("folder/sub") })
+            } else {
+                for (name in listOf("folder/sub", "folder/sub/c", "folder/sub/d"))
+                    assertEquals("$failure $name", ItemOutcome.FAILED, byName.getValue(name).outcome)
+                val message = byName.getValue("folder/sub/c").message!!
+                assertTrue("$failure: $message", message.contains(stage) && message.contains(backup) &&
+                    message.contains("Source no longer exists"))
+            }
+            root.resolve("out").toFile().deleteRecursively()
+        }
+    }
+
+    @Test fun missingSafFolderRestoresItsChildsBackupAndReportsEveryDescendant() {
+        val (next, target) = midReplaceUnderDeletedSafFolder({ TransferTestFs(root) })
         assertEquals("old", Files.readString(target))
         val left = Files.list(target.parent).use { it.toList() }.map { it.fileName.toString() }.sorted()
         assertEquals(2, left.size)
@@ -521,7 +591,6 @@ class BackendTransferTest {
             byName.getValue("folder/sub/c").message)
         assertTrue(byName.getValue("folder/sub").message!!.startsWith("Source no longer exists"))
         assertEquals("Source no longer exists", byName.getValue("folder/sub/d").message)
-        assertEquals(0, provider.folderDeletes)
     }
 
     @Test fun safSourceStillResolvingOutsideItsParentStillPauses() {

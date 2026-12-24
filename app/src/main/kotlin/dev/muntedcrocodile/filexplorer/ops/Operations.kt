@@ -1020,16 +1020,21 @@ private class TransferRun(
 
     /** Names an earlier attempt may have left, so the user can reconcile them. */
     private fun Item.goneMessage(): String {
-        val receipt = state.optJSONObject("item$key") ?: return SOURCE_GONE
+        val names = recordedNames()
+        return if (names.isEmpty()) SOURCE_GONE else "$SOURCE_GONE. Check ${names.joinToString()}"
+    }
+
+    /** The destination names this item's receipt records as possibly present. */
+    private fun Item.recordedNames(): List<String> {
+        val receipt = state.optJSONObject("item$key") ?: return emptyList()
         val phase = receipt.optString("phase")
         // A stage exists only until publication consumes it.
         val staged = phase in setOf("writing", "copied", "verified", "publishing", "restoring")
-        val names = listOfNotNull(
-            (receipt.opt("name") as? String)?.takeIf { phase in setOf("creating", "publishing", "restoring") },
+        return listOfNotNull(
+            (receipt.opt("name") as? String)?.takeIf { phase in setOf("creating", "publishing", "restoring", "published") },
             (receipt.opt("stageName") as? String)?.takeIf { staged },
             (receipt.opt("backup") as? String)?.takeIf { staged },
         )
-        return if (names.isEmpty()) SOURCE_GONE else "$SOURCE_GONE. Check ${names.joinToString()}"
     }
 
     /**
@@ -1039,6 +1044,25 @@ private class TransferRun(
      * descendants can reconcile their own names, then reported as possibly incomplete.
      */
     private suspend fun recoverMissing(item: Item) {
+        // restoreBackup's own INVALID messages already name the original, backup and stage.
+        var restoring = false
+        try {
+            recoverMissing(item) { restoring = true }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (e is FsException && e.cause is InvalidCheckpoint) throw e
+            val message = (if (e is FsException) e.userMessage else e.message)?.takeIf { it.isNotEmpty() }
+            if (restoring && e is FsException && e.error == FsError.INVALID && message != null)
+                return item.record(Outcome.FAILED, message)
+            val reason = message?.trimEnd('.')
+            val names = item.recordedNames()
+            item.record(Outcome.FAILED, listOfNotNull(reason ?: "Recovery failed", SOURCE_GONE,
+                names.takeIf { it.isNotEmpty() }?.let { "Check ${it.joinToString()}" }).joinToString(". "))
+        }
+    }
+
+    private suspend fun recoverMissing(item: Item, beforeRestore: () -> Unit) {
         val receipt = state.optJSONObject("item${item.key}")
         val phase = receipt?.optString("phase").orEmpty()
         val parentKnown = item.parent == null || item.parent in directories
@@ -1051,7 +1075,8 @@ private class TransferRun(
                 val backup = receipt.optString("backup").takeIf { it.isNotEmpty() }?.let { child(fs, dir, it) }
                 if (replace != null && backup != null && child(fs, dir, name) == null) {
                     // The stage may hold the only copy of the deleted source, so it is kept and named.
-                    val stage = receipt.optString("stageName").takeIf { it.isNotEmpty() && child(fs, dir, it) != null }
+                    val stage = receipt.optString("stageName").takeIf { it.isNotEmpty() }
+                    beforeRestore()
                     restoreBackup(item, replace, backup, listOfNotNull(SOURCE_GONE, stage?.let { "Check $it" }).joinToString(". "))
                 }
             }
@@ -1346,7 +1371,7 @@ private class TransferRun(
             fs.restoreBackupExclusive(backup, expected.name)
         } catch (e: FsException) {
             if (e.cause is InvalidCheckpoint) throw e
-            invalid("Restore unconfirmed. Check ${expected.name} and $savedName. ${e.userMessage}")
+            invalid("Restore unconfirmed. Check ${expected.name} and $savedName. ${e.userMessage.trimEnd('.')}. $source.")
         }
         invalid("Restored ${expected.name} after interrupted publication. $source.")
     }
