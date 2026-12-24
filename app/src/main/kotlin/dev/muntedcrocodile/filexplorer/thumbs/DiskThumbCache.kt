@@ -28,25 +28,36 @@ class DiskThumbCache(
     /** Allocation unit: the cap counts whole blocks, so small files cost what they take on disk. */
     private val blockBytes: Long = BLOCK_BYTES,
 ) {
-    /** Relative path ("scopeHash/keyHash.ext") -> size, in access order (eldest first). */
-    private val index = LinkedHashMap<String, Long>(256, 0.75f, true)
+    /** One indexed file: its counted size and the write that produced it. */
+    private class Stored(val size: Long, val stamp: Long)
+
+    /** Relative path ("scopeHash/keyHash.ext") -> file, in access order (eldest first). */
+    private val index = LinkedHashMap<String, Stored>(256, 0.75f, true)
     private var total = 0L
+    /** Bumped for every file indexed, so a reader can tell whether a path still holds the file it read. */
+    private var stamps = 0L
     private var loaded = false
     private val tempCounter = AtomicLong()
 
     fun get(key: ThumbKey): Bitmap? {
-        val (rel, ext) = synchronized(this) {
+        val (rel, ext, stamp) = synchronized(this) {
             ensureLoaded()
-            codec.extensions.firstNotNullOfOrNull { ext -> relPath(key, ext).takeIf { index.containsKey(it) }?.let { it to ext } }
+            codec.extensions.firstNotNullOfOrNull { ext ->
+                val rel = relPath(key, ext)
+                index[rel]?.let { Triple(rel, ext, it.stamp) }
+            }
         } ?: return null
         val file = File(root, rel)
         val bitmap = runCatching { codec.decode(file, ext) }.getOrNull()
         synchronized(this) {
+            // The cache is this directory's only writer, so an unchanged stamp means the path
+            // still holds the file that was read. A file replaced meanwhile is left alone.
+            val current = index[rel]
             if (bitmap == null) {
-                drop(rel)
+                if (current?.stamp == stamp) drop(rel)
                 return null
             }
-            if (index[rel] == null) return null // cleared while decoding
+            if (current == null) return null // cleared while decoding
             file.setLastModified(now())
         }
         return bitmap
@@ -77,7 +88,7 @@ class DiskThumbCache(
                 if (!dir.isDirectory) return false // scope cleared while encoding
                 if (!moveIntoPlace(temp, target)) return false
                 target.setLastModified(now())
-                index[rel] = size
+                index[rel] = Stored(size, ++stamps)
                 total += size
                 evict()
                 return true
@@ -107,7 +118,7 @@ class DiskThumbCache(
     @Synchronized fun clearScope(scope: String) {
         ensureLoaded()
         val prefix = sha256(scope) + "/"
-        index.keys.filter { it.startsWith(prefix) }.forEach { total -= index.remove(it) ?: 0 }
+        index.keys.filter { it.startsWith(prefix) }.forEach { total -= index.remove(it)?.size ?: 0 }
         File(root, sha256(scope)).deleteRecursively()
     }
 
@@ -120,7 +131,7 @@ class DiskThumbCache(
     private fun allocated(length: Long): Long = (length + blockBytes - 1) / blockBytes * blockBytes
 
     private fun drop(rel: String) {
-        total -= index.remove(rel) ?: 0
+        total -= index.remove(rel)?.size ?: 0
         File(root, rel).delete()
     }
 
@@ -129,7 +140,7 @@ class DiskThumbCache(
         while (total > capBytes && it.hasNext()) {
             val eldest = it.next()
             it.remove()
-            total -= eldest.value
+            total -= eldest.value.size
             File(root, eldest.key).delete()
         }
     }
@@ -156,7 +167,7 @@ class DiskThumbCache(
             }
         }
         found.sortWith(compareBy<Triple<String, Long, Long>> { it.third }.thenBy { it.first })
-        found.forEach { (rel, size, _) -> index[rel] = size; total += size }
+        found.forEach { (rel, size, _) -> index[rel] = Stored(size, ++stamps); total += size }
         evict()
     }
 

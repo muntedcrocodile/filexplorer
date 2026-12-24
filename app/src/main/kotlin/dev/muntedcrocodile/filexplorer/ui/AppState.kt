@@ -2,6 +2,7 @@
 package dev.muntedcrocodile.filexplorer.ui
 
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -98,9 +99,18 @@ object AppState {
         positions[location] = state.firstVisibleItemIndex to state.firstVisibleItemScrollOffset
         if (positions.size > 50) positions.remove(positions.keys.first())
     }
+    // Grid positions are kept apart from list ones: a grid index starts a row of four.
+    private val gridScroll = dev.muntedcrocodile.filexplorer.ui.grid.ScrollMemory()
+    fun restoreGridScroll(id: String, location: Location): LazyGridState =
+        gridScroll.get(id, location).let { LazyGridState(it?.first ?: 0, it?.second ?: 0) }
+    fun saveGridScroll(id: String, location: Location, state: LazyGridState) {
+        if (Workspace.state.value.tab(id) == null) return
+        gridScroll.put(id, location, state.firstVisibleItemIndex, state.firstVisibleItemScrollOffset)
+    }
     fun closed(id: String) {
         clearSelection(id)
         scroll.remove(id)
+        gridScroll.forget(id)
     }
 
     fun selected(tabId: String): Set<Location> = selection[tabId] ?: emptySet()
