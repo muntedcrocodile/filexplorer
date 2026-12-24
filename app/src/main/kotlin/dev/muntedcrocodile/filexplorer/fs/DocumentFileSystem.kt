@@ -7,6 +7,7 @@ import android.net.Uri
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
 import android.webkit.MimeTypeMap
+import dev.muntedcrocodile.filexplorer.remote.RemoteCancellation
 import java.io.FileNotFoundException
 import java.io.InputStream
 import java.io.OutputStream
@@ -283,7 +284,8 @@ internal fun documentCapabilities(e: Entry?): Capabilities {
  * consuming the staged document. A provider cannot guarantee an atomic replacement.
  */
 internal fun FileSystem.publishDocument(
-    dir: Location, staged: Location, name: String, check: () -> Unit = {}, onCreated: (Entry) -> Unit = {},
+    dir: Location, staged: Location, name: String,
+    check: () -> Unit = { RemoteCancellation.current?.checkStopRequested() }, onCreated: (Entry) -> Unit = {},
 ): Location {
     validateName(name)
     val source = stat(staged)
@@ -336,7 +338,8 @@ internal fun FileSystem.publishDocument(
         delete(staged)
         return target
     } catch (cancelled: kotlinx.coroutines.CancellationException) {
-        // The caller already journalled both names. Leave them for reconciliation.
+        // The caller already journalled both names. Leave them for reconciliation. After a
+        // user's Cancel the queue reports them from that journal (ADR-0025).
         throw cancelled
     } catch (failure: Exception) {
         // SAF has no conditional delete. Even matching size and mtime cannot prove
