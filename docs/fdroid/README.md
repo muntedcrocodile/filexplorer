@@ -73,6 +73,7 @@ service. F-Droid lists permissions to users, and reviewers may ask about them:
   another app. The reason is declared in the
   [manifest](../../app/src/main/AndroidManifest.xml).
 - `FOREGROUND_SERVICE_DATA_SYNC`: file jobs.
+- `WAKE_LOCK`: requested but not used yet.
 
 ### Anti-features
 
@@ -83,7 +84,7 @@ None appears to apply. F-Droid decides. See its [list](https://f-droid.org/docs/
 | Ads, Tracking | No advertising, analytics, crash reporting or update check |
 | NonFreeNet, TetheredNet | Connects only to SFTP, SMB and WebDAV servers the user adds; all three are open to any server |
 | NonFreeDep, NonFreeAdd | Needs no other app and promotes none |
-| NonFreeAssets | The icon is part of this project; no other artwork |
+| NonFreeAssets | The app icon is part of this project. The other icons are Material icons under Apache-2.0 |
 | DisabledAlgorithm | RSA-4096 key, APK signature schemes v2 and v3 |
 | KnownVuln | None known. F-Droid's APK scan was not run here |
 
