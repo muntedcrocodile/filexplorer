@@ -31,12 +31,14 @@ object Fx {
     val mono = FontFamily.Monospace
 }
 
-private val scheme = darkColorScheme(
+internal val fxColorScheme = darkColorScheme(
     primary = Fx.accent, onPrimary = Color.White, secondary = Fx.focus, onSecondary = Fx.accentFg,
     background = Fx.bg, onBackground = Fx.fg, surface = Fx.panel, onSurface = Fx.fg,
-    surfaceVariant = Fx.panel2, onSurfaceVariant = Fx.muted, outline = Fx.border, error = Fx.danger,
+    surfaceVariant = Fx.panel2, onSurfaceVariant = Fx.muted,
+    outline = Fx.border,
     surfaceContainer = Fx.panel, surfaceContainerHigh = Fx.panel2, surfaceContainerHighest = Fx.panel2,
     surfaceContainerLow = Fx.panel, surfaceContainerLowest = Fx.bg,
+    error = Fx.danger,
 )
 
 private val typography = Typography().let { t ->
@@ -52,7 +54,7 @@ private val typography = Typography().let { t ->
 
 @Composable
 fun FxTheme(content: @Composable () -> Unit) {
-    MaterialTheme(colorScheme = scheme, typography = typography) {
+    MaterialTheme(colorScheme = fxColorScheme, typography = typography) {
         CompositionLocalProvider(
             LocalTextSelectionColors provides TextSelectionColors(Fx.focus, Fx.selection),
             androidx.compose.material3.LocalContentColor provides Fx.fg,
