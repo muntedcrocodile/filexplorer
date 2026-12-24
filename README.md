@@ -119,8 +119,11 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
   yet. Eject a USB drive or SD card before you unplug it.
 - A file that changes while it is being added to a ZIP can be stored incomplete, without an
   error.
-- On some SFTP servers, a file that another program creates at the destination in the same
-  moment can be overwritten.
+- On some SFTP servers, including rclone's, copying, moving, saving or renaming a file can
+  overwrite an existing file with the same name, even one that FileXplorer didn't show. Check
+  the destination folder in another program first, and keep a backup of important files. On
+  other servers, such as SFTPGo, renaming a file can overwrite one that another program
+  creates at the same moment.
 - Hard-linked files in TAR archives are not extracted to shared storage, folder-picker folders or
   servers. The job can still say **Completed**. Open its results and look for skipped items
   before you delete the archive.
