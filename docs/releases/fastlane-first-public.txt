@@ -1,0 +1,12 @@
+First public version.
+
+• List with full file details, or a grid with thumbnails
+• Shared storage, SFTP, SMB 3 and WebDAV
+• Browse, extract and create archives
+• Copy, move and delete as jobs you can pause and inspect
+• zsh terminal, SSH terminal and text editor
+• No telemetry
+
+Early version: keep backups. There is no trash.
+
+Updating from a collaborator build: finish running jobs first. Remote tabs and bookmarks ask you to confirm the server address once.
