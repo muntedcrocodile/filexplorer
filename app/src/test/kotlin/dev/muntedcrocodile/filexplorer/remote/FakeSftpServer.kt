@@ -51,6 +51,9 @@ internal class FakeSftpServer(
     @Volatile var listings = 0
         private set
     val openListings: Int get() = scans.size
+    /** How many replies carried names. */
+    @Volatile var listingReplies = 0
+        private set
 
     private val folders = setOf("/", "/dest")
     private val scans = ConcurrentHashMap<String, Iterator<List<Member>>>()
@@ -227,6 +230,7 @@ internal class FakeSftpServer(
                 val scan = scans[request.readString()] ?: return status(StatusCode.FAILURE)
                 if (!scan.hasNext()) return status(StatusCode.EOF)
                 val found = scan.next()
+                listingReplies++
                 val reply = packet(PacketType.NAME).putUInt32(id).putUInt32(found.size.toLong())
                 for (member in found) reply.putString(member.name).putString("")
                     .putRawBytes(if (member.link) linkAttributes else fileAttributes)

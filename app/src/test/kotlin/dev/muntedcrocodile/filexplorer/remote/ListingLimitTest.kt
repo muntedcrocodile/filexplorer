@@ -104,6 +104,16 @@ class ListingLimitTest {
         assertTooLarge(server)
     }
 
+    @Test fun deletingAFolderStopsReadingAtItsFirstEntry() {
+        val server = server(files(1_000))
+        SftpSession(conn, server.client()).use { session ->
+            val failure = assertThrows(FsException::class.java) { session.delete("/dest") }
+            assertEquals(FsError.NOT_EMPTY, failure.error)
+        }
+        assertEquals(1, server.listingReplies)
+        assertEquals(0, server.openListings)
+    }
+
     /** A partial listing would be shown, searched and copied as the whole folder. */
     @Test fun tooLargeFolderFailsTheTabWithoutAskingTheServerAgain() {
         val server = longNames()
