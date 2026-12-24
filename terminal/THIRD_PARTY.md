@@ -19,8 +19,9 @@ https://github.com/termux/termux-app/tree/6e2689f55295fa444be8ac8592c527c2c5ef32
   - Scroll up (SU) is capped at the height of the scroll region, as in xterm.
     Repeat (REP) is capped at one screen of characters. xterm has only its
     argument cap there. REP ignores zero width characters, as in xterm.
-    With left and right margins it is capped at one line plus the cells between
-    the margins.
+  - With left and right margins, REP has no such cap: it works out how many
+    lines scroll, scrolls once and writes only the lines that stay. Without
+    autowrap it stops once the cursor no longer moves.
   - Scroll up between left and right margins copies each row once.
   - Copying part of a row takes one pass over the row, with the same result as
     copying character by character.
@@ -38,7 +39,9 @@ https://github.com/termux/termux-app/tree/6e2689f55295fa444be8ac8592c527c2c5ef32
 - `src/main/java/com/termux/view/TerminalRenderer.java`: byte-identical Canvas
   renderer from `terminal-view/src/main/java` at the same revision.
 - `src/test/java/com/termux/terminal`: upstream emulator regression tests, plus
-  the original FileXplorer `MalformedOutput*` tests.
+  the original FileXplorer `MalformedOutput*` tests and `TerminalRowCopyTest`.
+  The latter contains upstream's `TerminalRow.copyInterval` nearly verbatim, to
+  compare the changed version with.
 - The upstream repository's `LICENSE.md` grants an Apache-2.0 exception to the
   terminal-emulator / terminal-view code derived from Terminal Emulator for
   Android. The rest of Termux is not included. No upstream process/session, JNI,

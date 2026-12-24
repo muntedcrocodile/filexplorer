@@ -1629,18 +1629,8 @@ public final class TerminalEmulator {
                 setCursorColRespectingOriginMode(getArg0(1) - 1);
                 break;
             case 'b': // Repeat the preceding graphic character Ps times (REP).
-                if (mLastEmittedCodePoint == -1) break;
-                // FileXplorer: at most one screen, to bound the work of one sequence.
-                int maxRepeat = mColumns * mRows;
-                if (mLeftMargin != 0 || mRightMargin != mColumns) {
-                    // Each line scrolled between margins copies the region. One line to reach the right margin from any
-                    // column, then every row between the margins, fills or clears all that can be reached. There is no
-                    // scrollback here. A larger count may only end in another column of the last row than uncapped.
-                    maxRepeat = mColumns + mRows * (mRightMargin - mLeftMargin);
-                }
-                final int numRepeat = Math.min(getArg0(1), maxRepeat);
-                // Zero width characters are not repeated. xterm repeats only if CharWidth(lastchar) > 0.
-                for (int i = 0; i < numRepeat && mLastEmittedWidth > 0; i++) emitCodePoint(mLastEmittedCodePoint);
+                // FileXplorer: zero width characters are not repeated. xterm repeats only if CharWidth(lastchar) > 0.
+                if (mLastEmittedCodePoint != -1 && mLastEmittedWidth > 0) repeatLastCodePoint(getArg0(1));
                 break;
             case 'c': // Primary Device Attributes (http://www.vt100.net/docs/vt510-rm/DA1) if argument is missing or zero.
                 // The important part that may still be used by some (tmux stores this value but does not currently use it)
@@ -2118,6 +2108,75 @@ public final class TerminalEmulator {
         mScreen.blockCopy(mLeftMargin, mTopMargin + lines, mRightMargin - mLeftMargin, mBottomMargin - mTopMargin - lines, mLeftMargin, mTopMargin);
         // .. and blank bottom rows between margins:
         mScreen.blockSet(mLeftMargin, mBottomMargin - lines, mRightMargin - mLeftMargin, lines, ' ', mEffect);
+    }
+
+    /** FileXplorer: repeat the last character (REP) without scrolling or writing a line more often than needed. */
+    private void repeatLastCodePoint(int count) {
+        final boolean autoWrap = isDecsetInternalBitSet(DECSET_BIT_AUTOWRAP);
+        final boolean margins = mLeftMargin != 0 || mRightMargin != mColumns;
+        // At most one screen, to bound the work of one sequence. Between margins, what would scroll away is skipped below.
+        if (!margins) count = Math.min(count, mColumns * mRows);
+        do {
+            final int column = mCursorCol;
+            emitCodePoint(mLastEmittedCodePoint);
+            count--;
+            // The character set may have changed since the character was sent.
+            if (mLastEmittedWidth <= 0) return;
+            // Without autowrap, the rest would only write the last cell again.
+            if (!autoWrap && mCursorCol == column) return;
+        } while (count > 0 && !(margins && autoWrap && mCursorCol == mRightMargin - 1 && (mAboutToAutoWrap || mLastEmittedWidth == 2)));
+        if (count == 0) return;
+
+        // The next character wraps to the left margin, and from there on all lines are the same.
+        final int width = mRightMargin - mLeftMargin, height = mBottomMargin - mTopMargin, startRow = mCursorRow;
+        final boolean belowRegion = startRow >= mBottomMargin;
+        final int perLine = Math.max(1, width / mLastEmittedWidth);
+        final int lines = (count + perLine - 1) / perLine, lastLine = count - (lines - 1) * perLine;
+        // The cursor first moves down to the last row of the region. Then every line scrolls the region.
+        final int linesDown = belowRegion ? 0 : Math.min(lines, mBottomMargin - 1 - startRow), linesToScroll = lines - linesDown;
+
+        if (width < mLastEmittedWidth) {
+            // A wide character in one column also covers the column beyond the margin.
+            for (int i = 0; i < Math.min(lines, linesDown + 1); i++) emitCodePoint(mLastEmittedCodePoint);
+            if (linesToScroll > 1) {
+                mScrollCounter += linesToScroll - 1;
+                // Scrolling does not copy such a character, so inside the region the rows that have one no longer change.
+                if (belowRegion) scrollUpBetweenMargins(Math.min(linesToScroll - 1, height));
+            }
+            return;
+        }
+
+        // Rows above the region do not scroll. The others are only worth writing if they do not scroll away.
+        final int linesToKeep = linesToScroll < height ? linesDown : Math.max(0, Math.min(linesDown, mTopMargin - 1 - startRow));
+        repeatLines(startRow + 1, linesToKeep, linesToScroll == 0 ? lastLine : perLine, perLine);
+        if (linesToScroll > 0) {
+            final int linesShown = Math.min(linesToScroll, height);
+            mScrollCounter += linesToScroll;
+            scrollUpBetweenMargins(linesShown);
+            if (belowRegion) {
+                // The cursor stays in its row. A full line covers the row, and the last one may be shorter.
+                if (linesToScroll > 1) repeatLines(startRow, 1, perLine, perLine);
+                repeatLines(startRow, 1, lastLine, perLine);
+            } else {
+                repeatLines(mBottomMargin - linesShown, linesShown, lastLine, perLine);
+            }
+        }
+        for (int i = 0; i < linesDown + (linesToScroll > 0 ? 1 : 0); i++) mScreen.setLineWrap(startRow + i);
+    }
+
+    /** Writes the last character perLine times from the left margin in each row, and lastLine times in the last row. */
+    private void repeatLines(int row, int lines, int lastLine, int perLine) {
+        final int used = perLine * mLastEmittedWidth, unused = mRightMargin - mLeftMargin - used;
+        for (int i = 0; i < lines; i++, row++) {
+            if (i > 0 && i < lines - 1) {
+                // The same as the line above. In insert mode, what was in the row moves right into the columns left over.
+                if (mInsertMode) mScreen.blockCopy(mLeftMargin, row, unused, 1, mLeftMargin + used, row);
+                mScreen.blockCopy(mLeftMargin, row - 1, used, 1, mLeftMargin, row);
+            } else {
+                setCursorRowCol(row, mLeftMargin);
+                for (int n = i == lines - 1 ? lastLine : perLine; n > 0; n--) emitCodePoint(mLastEmittedCodePoint);
+            }
+        }
     }
 
     private void scrollDownOneLine() {
