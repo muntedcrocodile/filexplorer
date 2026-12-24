@@ -5,6 +5,8 @@
   line numbers, input and undo/redo. The app compiles the unmodified editor
   into the APK. About includes the [Rosemoe attribution and source](src/main/assets/notices/sora-editor-NOTICE.txt)
   and [LGPL-2.1 licence](src/main/assets/notices/sora-editor-LGPL-2.1.txt).
+  Two of its files (`AndroidEmoji.java`, `TextUtilsP.java`) come from the Android
+  Open Source Project under Apache-2.0.
   See [ADR-0017](../docs/adr/0017-distribute-sora-editor-with-corresponding-source.md)
   for distribution, corresponding source and rebuilding with a modified editor.
   Its transitive dependencies are AndroidX Annotation/Collection (Apache-2.0) and the

@@ -3,3 +3,10 @@ Copyright (C) 2020-2024  Rosemoe
 
 Source for version 0.23.6
 https://github.com/Rosemoe/sora-editor/tree/b1777d0d465b42515739ffe529b4ec1634ac2175
+
+Licensed under the GNU Lesser General Public License, version 2.1 or (at your
+option) any later version.
+
+AndroidEmoji.java and TextUtilsP.java in the editor are
+Copyright (C) 2006 The Android Open Source Project
+and licensed under the Apache License, Version 2.0.

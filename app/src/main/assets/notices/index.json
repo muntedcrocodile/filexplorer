@@ -293,7 +293,8 @@
     "summary": "LGPL 2.1 • unmodified",
     "files": [
       "notices/sora-editor-NOTICE.txt",
-      "notices/sora-editor-LGPL-2.1.txt"
+      "notices/sora-editor-LGPL-2.1.txt",
+      "terminal-notices/Apache-2.0.txt"
     ],
     "modules": [
       "io.github.Rosemoe.sora-editor:editor"
@@ -301,9 +302,10 @@
   },
   {
     "name": "SSHJ",
-    "summary": "Apache 2.0",
+    "summary": "Apache 2.0 • jBCrypt (ISC)",
     "files": [
       "notices/sshj-NOTICE.txt",
+      "notices/sshj-BCrypt-LICENSE.txt",
       "terminal-notices/Apache-2.0.txt"
     ],
     "modules": [
