@@ -73,36 +73,42 @@ establish ARM64 device or GrapheneOS acceptance.
 
 PRs and manual dispatches build a debug APK, including dispatches on
 `main`. Only PRs upload that APK as an optional one-day Actions artifact.
-Unit and emulator test reports are also optional one-day uploads on PRs and
-pushes to `main`. An upload quota failure on those runs cannot mask a failed
-test or block an otherwise successful release. Manual runs use the repository
+Unit and emulator test reports are also optional one-day uploads on PRs,
+pushes to `main` and [draft test build](#draft-test-builds) runs. An upload
+quota failure on those runs cannot mask a failed test or block an otherwise
+successful release or test build. Other manual runs use the repository
 retention default for test reports and fail if a report upload fails.
 
-Only a push to `main` can start the signed release job, after all three
-checks pass, and only while the [release hold](#release-hold) is lifted.
-That job builds, verifies and publishes the ARM64 APK on one runner. The
+Only a push to `main` can publish a release, and only while the
+[release hold](#release-hold) is lifted. The signed job, `publish`, also runs
+for a manual run on `main` with `draft_test_build=true`, whether or not
+releases are held. That run only uploads a
+[draft test build](#draft-test-builds). In both cases all three checks must
+pass first. The job builds, signs and verifies the ARM64 APK, then publishes
+the release or uploads the draft, all on one runner. The
 keystore and credentials come from encrypted repository secrets during
 preparation and signing. A private local backup is recorded in
 `distribution-signing.json`. CI verifies the package ID, version code,
 certificate fingerprint, ABI, shell and notice assets, ZIP alignment and
 each native library's 16 KiB ELF load segments.
 
-The release job compares the candidate version code
-(`100000 + run_number × 100 + run_attempt`) with published versions. It
-skips publication for an older or equal version. For a newer version the
-job uploads `filexplorer-arm64-v8a.apk`, `SHA256SUMS` and verification reports
+For a push, the job compares the candidate version code
+(`100000 + run_number × 100 + run_attempt`) with published versions and
+every test build. It skips publication for an older or equal version. For a
+newer version it uploads `filexplorer-arm64-v8a.apk`, `SHA256SUMS` and verification reports
 directly from its local `distribution/` directory to the GitHub release
 `main-<versionCode>`. The signed APK never uses Actions artifact storage.
 See [Install](../README.md#install) for private-repository access.
 
 ### Release hold
 
-Releases are held until the repository is public. The signed release job
-also requires the repository variable `PUBLISH_RELEASES` to be `true`. The
-variable is unset, so pushes to `main` still run all three checks but skip
-the release job. Existing releases stay available to collaborators; the
+Releases are held until the repository is public. Publishing requires the
+repository variable `PUBLISH_RELEASES` to be `true`. The variable is unset,
+so pushes to `main` still run all three checks but skip the signed job. The
+hold does not stop draft test builds, which use the release key whatever the
+variable is. Existing releases stay available to collaborators; the
 latest is `main-103801`. Test APKs are shared privately with collaborators
-in the meantime.
+in the meantime, as [draft test builds](#draft-test-builds).
 
 Only the owner sets the variable, after making the repository public. Under
 **Settings → Secrets and variables → Actions → Variables**, add a repository
@@ -111,6 +117,45 @@ variable named `PUBLISH_RELEASES` with the value `true`, or run
 The next push to `main` then publishes. Delete the variable to hold releases
 again. The version code comes from the run number, so releases published
 after the hold still have a higher version code.
+
+### Draft test builds
+
+A draft test build is a release-signed ARM64 APK that is never published.
+It has the same package ID and signature as the releases, so it installs
+over any release or test build with a lower version code, including
+`main-103801`, and keeps app data. Start one on
+`main`:
+
+```bash
+gh workflow run main-apk.yml --ref main -f draft_test_build=true
+```
+
+The run does the usual three checks. Then the signed job builds, signs and
+verifies the APK as for a release, and uploads `distribution/` to a draft
+GitHub release `test-<versionCode>`. It never creates a published, latest or
+pre-release. Drafts are visible only to accounts with write access, so
+Obtainium and read-only tokens do not see them. Download the assets with:
+
+```bash
+gh release download test-<versionCode> --repo muntedcrocodile/filexplorer
+```
+
+The job summary shows the exact tag. Install `filexplorer-arm64-v8a.apk`
+and check it against `SHA256SUMS`.
+
+Test builds and releases share the run-number version code. A test build
+must be newer than every published release and every existing test build,
+or the job fails before uploading. To build again, start a new run rather
+than re-running an older one. A release must be newer than every test
+build, so the next Obtainium update installs over a test build. A pending
+release from an older push is skipped instead, as for any older release.
+The job keeps the two test drafts with the highest version codes and
+deletes older ones. The kept drafts include the highest code, so this
+order still holds. Don't delete or publish test drafts by hand.
+
+The `test-` tag prefix is reserved for this workflow. Any other release or
+draft with that prefix, such as `test-latest`, stops both releases and test
+builds until it is removed. The guard names the tag in the job log.
 
 ### Gradle dependency verification
 

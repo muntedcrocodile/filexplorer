@@ -43,6 +43,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -893,24 +894,35 @@ fun ConflictHost() {
     val q = conflictToShow(jobs, deferred) ?: return
     val all = answerAll === q
     val merge = mergesFolders(q)
+    val answers = remember { ConflictAnswers(android.os.SystemClock::uptimeMillis) }
+    LaunchedEffect(q) {
+        withFrameNanos { } // The next frame starts after this question was drawn, and after taps that waited for it.
+        answers.shown(q)
+    }
     val s = Workspace.state.collectAsState().value.defaults
     fun describe(e: Entry?) = if (e == null) "unknown" else
         "${if (e.isDirectory) "folder" else Format.size(e.size, s.sizeFormat)} · modified ${Strftime.format(e.modified, s.timeFormat, s.utc)}"
-    fun answer(choice: ConflictChoice) { q.answer.complete(ConflictDecision(choice, all && choice != ConflictChoice.CANCEL)) }
+    fun answer(choice: ConflictChoice) { answers.answer(q, ConflictDecision(choice, all && choice != ConflictChoice.CANCEL)) }
     val later = {
-        // Answered questions are dropped here, so the set holds only jobs that still wait.
-        deferred = deferred.intersect(jobs.mapNotNull { it.question }.toSet()) + q
-        AppState.show("The job is waiting. Tap Jobs to answer.")
+        // Also for Back: the second half of a double tap must not put off a question nobody saw.
+        if (answers.readable(q)) {
+            // Answered questions are dropped here, so the set holds only jobs that still wait.
+            deferred = deferred.intersect(jobs.mapNotNull { it.question }.toSet()) + q
+            AppState.show("The job is waiting. Tap Jobs to answer.")
+        }
     }
     AlertDialog(onDismissRequest = later, properties = DialogProperties(dismissOnClickOutside = false),
         title = { Text("\"${visibleName(q.incomingName)}\" already exists", fontSize = 14.sp) },
         text = {
-            DialogBody {
-                Text("Existing: ${describe(q.existing)}", fontSize = 11.sp)
-                Text("Incoming: ${describe(q.incoming)}", fontSize = 11.sp)
-                Text(q.existing.location.display, fontSize = 10.sp, color = Fx.muted)
-                CheckRow("Do this for all conflicts in this job", all) { answerAll = if (it) q else null }
-                if (merge && all) Text("Merge also replaces every file in this job that already exists.", fontSize = 11.sp, color = Fx.danger)
+            // A new body for each question, or the next one would keep the scroll position.
+            key(q) {
+                DialogBody {
+                    Text("Existing: ${describe(q.existing)}", fontSize = 11.sp)
+                    Text("Incoming: ${describe(q.incoming)}", fontSize = 11.sp)
+                    Text(q.existing.location.display, fontSize = 10.sp, color = Fx.muted)
+                    CheckRow("Do this for all conflicts in this job", all) { answerAll = if (it) q else null }
+                    if (merge && all) Text("Merge also replaces every file in this job that already exists.", fontSize = 11.sp, color = Fx.danger)
+                }
             }
         },
         confirmButton = {
