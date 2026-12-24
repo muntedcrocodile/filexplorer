@@ -69,6 +69,7 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -82,6 +83,7 @@ import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.fs.visibleName
+import dev.muntedcrocodile.filexplorer.ops.Operations
 import dev.muntedcrocodile.filexplorer.workspace.DirState
 import dev.muntedcrocodile.filexplorer.thumbs.Thumbnails
 import dev.muntedcrocodile.filexplorer.thumbs.rememberThumbnail
@@ -375,7 +377,7 @@ private fun PathBar(tabId: String, location: Location, bookmarked: Boolean, canB
                 tint = if (bookmarked) Fx.warn else Fx.muted) {
                 if (bookmarked) Workspace.removeBookmark(location) else AppState.dialog = DialogRequest.Bookmark(location)
             }
-            ToolIcon(Icons.Default.Add, "New file or folder") { AppState.dialog = DialogRequest.Create(location, tabId) }
+            ToolIcon(Icons.Default.Add, "New file or folder", unavailable = ARCHIVE_READ_ONLY.takeIf { location is Location.Archive }) { AppState.dialog = DialogRequest.Create(location, tabId) }
             Box {
                 ToolIcon(Icons.Default.MoreVert, "More") { menu = true }
                 DropdownMenu(menu, onDismissRequest = { menu = false }) {
@@ -417,9 +419,14 @@ private fun PathBar(tabId: String, location: Location, bookmarked: Boolean, canB
 }
 
 @Composable
-private fun ToolIcon(icon: ImageVector, description: String, enabled: Boolean = true, tint: Color = Fx.muted, onClick: () -> Unit) {
-    Box(Modifier.size(30.dp).clickable(enabled = enabled, onClick = onClick).semantics { contentDescription = description }, contentAlignment = Alignment.Center) {
-        Icon(icon, null, tint = if (enabled) tint else Fx.border, modifier = Modifier.size(18.dp))
+private fun ToolIcon(icon: ImageVector, description: String, enabled: Boolean = true, tint: Color = Fx.muted, unavailable: String? = null, onClick: () -> Unit) {
+    // With a reason in [unavailable] the button looks disabled, and a tap gives the reason.
+    val press = if (unavailable == null) onClick else ({ AppState.show(unavailable) })
+    Box(Modifier.size(30.dp).clickable(enabled = enabled, onClick = press).semantics {
+        contentDescription = if (unavailable == null) description else "$description, unavailable: $unavailable"
+        if (unavailable != null) disabled()
+    }, contentAlignment = Alignment.Center) {
+        Icon(icon, null, tint = if (enabled && unavailable == null) tint else Fx.border, modifier = Modifier.size(18.dp))
     }
 }
 
@@ -565,6 +572,19 @@ private fun EntryRow(tabId: String, e: Entry, s: ViewSettings, selected: Boolean
 private fun SelectionBar(tabId: String, items: List<Entry>, dir: Location, containerParent: Location?, selectAll: () -> Unit) {
     val context = LocalContext.current
     var more by remember { mutableStateOf(false) }
+    fun run(action: DetailAction) {
+        when (action) {
+            DetailAction.RENAME -> AppState.dialog = DialogRequest.Rename(items[0], tabId)
+            DetailAction.SHA256 -> startFileJob("Checksum job") { Operations.checksum(items.map { it.location }, "SHA-256") }
+            DetailAction.SHA512 -> startFileJob("Checksum job") { Operations.checksum(items.map { it.location }, "SHA-512") }
+            DetailAction.CHMOD -> AppState.dialog = DialogRequest.Chmod(items, tabId)
+            DetailAction.CHOWN -> AppState.dialog = DialogRequest.Chown(items, tabId)
+            DetailAction.SYMLINK -> AppState.dialog = DialogRequest.Link(items[0], false, tabId)
+            DetailAction.HARD_LINK -> AppState.dialog = DialogRequest.Link(items[0], true, tabId)
+            DetailAction.SHARE -> Integration.share(context, items, tabId)
+            else -> Unit // Not in [moreActions].
+        }
+    }
     Row(Modifier.fillMaxWidth().background(Fx.panel2).padding(horizontal = 6.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
         // At a larger font the count keeps its line and the buttons wrap. At the normal size nothing moves.
         val large = LocalDensity.current.fontScale > 1f
@@ -587,15 +607,11 @@ private fun SelectionBar(tabId: String, items: List<Entry>, dir: Location, conta
                 BarButton("More") { more = true }
                 DropdownMenu(more, onDismissRequest = { more = false }) {
                     fun item(label: String, action: () -> Unit) = @Composable { DropdownMenuItem(text = { Text(label) }, onClick = { more = false; action() }) }
-                    if (items.size == 1) item("Rename") { AppState.dialog = DialogRequest.Rename(items[0], tabId) }()
-                    item("SHA-256") { startFileJob("Checksum job") { dev.muntedcrocodile.filexplorer.ops.Operations.checksum(items.map { it.location }, "SHA-256") } }()
-                    item("SHA-512") { startFileJob("Checksum job") { dev.muntedcrocodile.filexplorer.ops.Operations.checksum(items.map { it.location }, "SHA-512") } }()
-                    item("Permissions (chmod)…") { AppState.dialog = DialogRequest.Chmod(items, tabId) }()
-                    item("Owner (chown)…") { AppState.dialog = DialogRequest.Chown(items, tabId) }()
-                    if (items.size == 1) item("Create symbolic link to this…") { AppState.dialog = DialogRequest.Link(items[0], false, tabId) }()
-                    if (items.size == 1 && !items[0].isDirectory) item("Create hard link to this…") { AppState.dialog = DialogRequest.Link(items[0], true, tabId) }()
-                    item("Compress…") { AppState.dialog = DialogRequest.Compress(items, dir, tabId); AppState.clearSelection(tabId) }()
-                    item("Share…") { Integration.share(context, items, tabId) }()
+                    moreActions(dir, items).forEach { action ->
+                        if (action == DetailAction.SHARE && dir !is Location.Archive)
+                            item("Compress…") { AppState.dialog = DialogRequest.Compress(items, dir, tabId); AppState.clearSelection(tabId) }()
+                        item(action.label) { run(action) }()
+                    }
                     item("Select all", selectAll)()
                 }
             }
