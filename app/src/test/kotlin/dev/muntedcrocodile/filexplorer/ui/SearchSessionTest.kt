@@ -2,6 +2,8 @@
 package dev.muntedcrocodile.filexplorer.ui
 
 import dev.muntedcrocodile.filexplorer.archive.JavaIoFileSystem
+import dev.muntedcrocodile.filexplorer.fs.Entry
+import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.search.MatchMode
@@ -129,6 +131,14 @@ class SearchSessionTest {
         }
         for (remote in listOf(true, false)) assertTrue(contentHint(remote).endsWith("Only the first 8 MiB of each file is searched."))
         assertEquals(8L * 1024 * 1024, Search.CONTENT_LIMIT)
+    }
+
+    @Test fun matchesPastTheLimitAreCountedInTheStatus() {
+        fun match(i: Int) = Location.Local("/data/$i").let { SearchEvent.Match(Entry(it, it.name, EntryType.FILE), it.name, Location.Local("/data")) }
+        ended(match(1), match(2), SearchEvent.Finished(2, 2, 0)) { assertEquals("Finished: 2 checked, 2 found", it.status) }
+        ended(match(1), match(2), SearchEvent.Finished(900, 700, 0)) {
+            assertEquals("Finished: 900 checked, 700 found (showing first 2)", it.status)
+        }
     }
 
     @Test fun placesThatCouldNotBeSearchedAreKeptWithTheirReason() {

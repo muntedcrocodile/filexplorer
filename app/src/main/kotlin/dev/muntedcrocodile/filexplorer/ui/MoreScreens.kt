@@ -106,6 +106,8 @@ internal class SearchSession(
     var running by mutableStateOf(false)
         private set
     private var cutShort = 0
+    /** Matches so far. Past [Search.MAX_MATCHES] they are counted, not listed. */
+    private var found = 0
     private var job: Job? = null
     private var generation = 0L
     /** The first [MAX_PROBLEMS] places that were not searched, or not completely. */
@@ -120,7 +122,11 @@ internal class SearchSession(
     }
 
     private fun broken(e: Throwable, root: Location) =
-        "Search stopped after a problem: ${Search.problemText(e, root)} ${results.size} found so far; the rest was not searched."
+        "Search stopped after a problem: ${Search.problemText(e, root)} ${foundSoFar()} found so far; the rest was not searched" + firstOnly() + "."
+
+    /** Past the limit the last count is a little old. */
+    private fun foundSoFar() = if (found > results.size) "at least $found" else "$found"
+    private fun firstOnly() = if (found > results.size) " (showing first ${results.size})" else ""
 
     fun close() { scope.cancel() }
 
@@ -128,7 +134,7 @@ internal class SearchSession(
         generation++
         job?.cancel()
         running = false
-        status = "Stopped: ${results.size} found so far" + cutShortText(cutShort) + "; the rest was not searched"
+        status = "Stopped: ${foundSoFar()} found so far" + cutShortText(cutShort) + "; the rest was not searched" + firstOnly()
     }
 
     fun start(q: SearchQuery, s: dev.muntedcrocodile.filexplorer.workspace.ViewSettings) {
@@ -138,6 +144,7 @@ internal class SearchSession(
         problems.clear()
         problemCount = 0
         cutShort = 0
+        found = 0
         failed = false
         running = true
         status = "Searching…"
@@ -147,14 +154,15 @@ internal class SearchSession(
                     events(q).flowOn(Dispatchers.IO).collect { ev ->
                         if (generation != current) return@collect
                         when (ev) {
-                            is SearchEvent.Match -> if (results.size < 5000) results.add(ev)
-                            is SearchEvent.Progress -> status = "Searching… ${ev.visited} checked · ${ev.current}"
+                            is SearchEvent.Match -> { results.add(ev); found = maxOf(found, results.size) }
+                            is SearchEvent.Progress -> { found = ev.matches; status = "Searching… ${ev.visited} checked · ${ev.current}" }
                             is SearchEvent.Problem -> {
                                 problemCount++
                                 if (problems.size < MAX_PROBLEMS) problems.add(ev)
                             }
                             is SearchEvent.CutShort -> cutShort++
                             is SearchEvent.Finished -> {
+                                found = ev.matches
                                 val rootProblem = nothingSearched(q.root, ev, problems)
                                 if (rootProblem != null) {
                                     problems.clear() // The status says it all.
@@ -163,7 +171,7 @@ internal class SearchSession(
                                 } else status = "Finished: ${ev.visited} checked, ${ev.matches} found" +
                                     (if (ev.bytesRead > 0) ", ${Format.size(ev.bytesRead, s.sizeFormat)} of content read" else "") +
                                     cutShortText(cutShort) +
-                                    (if (results.size >= 5000) " (showing first 5000)" else "")
+                                    firstOnly()
                             }
                         }
                     }

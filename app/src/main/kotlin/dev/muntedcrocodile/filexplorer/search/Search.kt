@@ -46,7 +46,8 @@ data class SearchQuery(
 
 sealed interface SearchEvent {
     data class Match(val entry: Entry, val relative: String, val parent: Location, val line: String? = null) : SearchEvent
-    data class Progress(val visited: Int, val current: String) : SearchEvent
+    /** [matches] so far, including those past the limit, which are only counted. */
+    data class Progress(val visited: Int, val current: String, val matches: Int) : SearchEvent
     data class Problem(val location: Location, val message: String) : SearchEvent
     /** Nothing was found in the part of [location] that was read, and there is more of it. */
     data class CutShort(val location: Location) : SearchEvent
@@ -84,6 +85,9 @@ object Search {
         }
     }
 
+    /** The most matches a search sends. It counts the rest, so its total is exact. */
+    const val MAX_MATCHES = 5_000
+
     /** Streams results; cancel by cancelling the collecting coroutine. Symlinks and archives are not followed. */
     fun run(
         q: SearchQuery, regexBudgetNanos: Long = REGEX_BUDGET_NANOS, nameBudgetNanos: Long = NAME_BUDGET_NANOS,
@@ -110,7 +114,7 @@ object Search {
             for (e in listing.entries.sortedBy { it.name }) {
                 currentCoroutineContext().ensureActive()
                 visited++
-                if (visited % 200 == 0) emit(SearchEvent.Progress(visited, dir.display))
+                if (visited % 200 == 0) emit(SearchEvent.Progress(visited, dir.display, matches))
                 if (!q.includeHidden && e.isHidden) continue
                 val childRel = if (rel.isEmpty()) e.name else "$rel/${e.name}"
                 if (e.type == EntryType.DIRECTORY && depth + 1 < q.maxDepth) queue.add(Triple(e.location, childRel, depth + 1))
@@ -137,11 +141,9 @@ object Search {
                     if (result.timedOut) emit(SearchEvent.Problem(e.location, TIMED_OUT))
                     if (result.truncated) emit(SearchEvent.CutShort(e.location))
                     val hit = result.hit ?: continue
-                    matches++
-                    emit(SearchEvent.Match(e, childRel, dir, hit))
+                    if (++matches <= MAX_MATCHES) emit(SearchEvent.Match(e, childRel, dir, hit))
                 } else {
-                    matches++
-                    emit(SearchEvent.Match(e, childRel, dir))
+                    if (++matches <= MAX_MATCHES) emit(SearchEvent.Match(e, childRel, dir))
                 }
             }
         }
