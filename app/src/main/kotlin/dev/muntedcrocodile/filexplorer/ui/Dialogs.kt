@@ -6,6 +6,7 @@ import android.content.ClipboardManager
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -30,6 +31,7 @@ import androidx.compose.runtime.Stable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -38,8 +40,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -51,6 +55,7 @@ import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.FsException
+import dev.muntedcrocodile.filexplorer.fs.Listing
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.fs.validateName
 import dev.muntedcrocodile.filexplorer.fs.visibleName
@@ -60,11 +65,15 @@ import dev.muntedcrocodile.filexplorer.jobs.ConflictQuestion
 import dev.muntedcrocodile.filexplorer.jobs.JobManager
 import dev.muntedcrocodile.filexplorer.jobs.JobSnapshot
 import dev.muntedcrocodile.filexplorer.ops.Operations
+import dev.muntedcrocodile.filexplorer.remote.Protocol
+import dev.muntedcrocodile.filexplorer.remote.Remote
 import dev.muntedcrocodile.filexplorer.workspace.Format
 import dev.muntedcrocodile.filexplorer.workspace.SizeFormat
 import dev.muntedcrocodile.filexplorer.workspace.Strftime
 import dev.muntedcrocodile.filexplorer.workspace.Workspace
 import dev.muntedcrocodile.filexplorer.workspace.WorkspaceState
+import dev.muntedcrocodile.filexplorer.workspace.remoteOrigin
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -151,8 +160,9 @@ internal fun nameProblem(name: String): String? = try {
 }
 
 @Composable
-private fun DialogError(text: String) {
+private fun DialogError(text: String, onRetry: (() -> Unit)? = null) {
     Text(text, fontSize = 11.sp, color = Fx.danger, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+    if (onRetry != null) Box(Modifier.padding(vertical = 4.dp)) { BarButton("Retry", onClick = onRetry) }
 }
 
 @Composable
@@ -319,12 +329,26 @@ private fun RenameDialog(req: DialogRequest.Rename, close: () -> Unit) {
         dismissButton = { LeaveButton(action, close) })
 }
 
+/**
+ * Document providers and WebDAV delete a directory with whatever it holds at that moment. The other
+ * backends refuse one that is not empty. A server whose kind is unknown counts as the first sort.
+ */
+internal fun deleteMayExceedList(items: List<Entry>, protocol: (String) -> Protocol?): Boolean = items.any { item ->
+    item.type == EntryType.DIRECTORY && when (val at = item.location) {
+        is Location.Document -> true
+        is Location.Remote -> protocol(at.connectionId) !in setOf(Protocol.SFTP, Protocol.SMB)
+        is Location.Local, is Location.Archive -> false
+    }
+}
+
 @Composable
 private fun DeleteDialog(req: DialogRequest.Delete, close: () -> Unit) {
     var plan by remember(req) { mutableStateOf<org.json.JSONObject?>(null) }
     var paths by remember(req) { mutableStateOf(emptyList<String>()) }
     var error by remember(req) { mutableStateOf<String?>(null) }
-    LaunchedEffect(req) {
+    var attempt by remember(req) { mutableIntStateOf(0) }
+    LaunchedEffect(req, attempt) {
+        error = null
         try {
             val (confirmed, names) = fileIo {
                 val confirmed = Operations.prepareDelete(req.items)
@@ -332,20 +356,22 @@ private fun DeleteDialog(req: DialogRequest.Delete, close: () -> Unit) {
             }
             paths = names
             plan = confirmed
-        } catch (e: FsException) {
-            error = e.userMessage
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            error = "Nothing was deleted. ${failureText(e)}"
         }
     }
-    val dirs = req.items.count { it.isDirectory && it.type == EntryType.DIRECTORY }
+    val mayExceedList = deleteMayExceedList(req.items) { Remote.store.get(it)?.protocol }
     AlertDialog(onDismissRequest = close,
         title = { Text("Permanently delete ${Operations.describe(req.items.map { it.location })}?", fontSize = 14.sp) },
         text = {
             Column {
                 Text("This cannot be undone: there is no trash." +
-                    (if (dirs > 0) " SAF and WebDAV folder deletion can also remove hidden or newly added children." else "") +
+                    (if (mayExceedList) " Deleting a folder here can also remove hidden or newly added items that are not in this list." else "") +
                     " Symbolic links are removed, not followed.", fontSize = 12.sp)
-                Text(error ?: plan?.let { "Checked ${it.getJSONArray("plan").length()} item(s)" }
-                    ?: "Checking items…", fontSize = 11.sp, color = if (error != null) Fx.danger else Fx.muted)
+                error?.let { DialogError(it) { attempt++ } }
+                    ?: Text(plan?.let { "Checked ${it.getJSONArray("plan").length()} item(s)" } ?: "Checking items…", fontSize = 11.sp, color = Fx.muted)
                 LazyColumn(Modifier.heightIn(max = 240.dp)) {
                     items(paths) { Text("• " + visibleName(it), fontSize = 11.sp, color = Fx.muted) }
                 }
@@ -388,38 +414,57 @@ private val locationSaver = Saver<Location, String>(
     restore = { Location.fromJson(org.json.JSONObject(it)) },
 )
 
+/** The first destination that can be used, or [source], which asks the user to choose one. */
+internal fun defaultDestination(candidates: List<Pair<String, Location>>, source: Location?, available: (Location) -> Boolean): Location? =
+    candidates.firstOrNull { available(it.second) }?.second ?: source
+
+/** Whether a transfer can go to the chosen destination. */
+internal sealed interface DestinationCheck {
+    /** The items are already there: nothing was chosen yet, which is not an error. */
+    data object Choose : DestinationCheck
+    data object Unavailable : DestinationCheck
+    data object Checking : DestinationCheck
+    data class Ready(val keepsTime: Boolean) : DestinationCheck
+    data class Failed(val reason: String) : DestinationCheck
+}
+
+/** [result] is null until the check of [dest] has finished. */
+internal fun destinationCheck(dest: Location, source: Location?, unavailable: Boolean, result: DestinationCheck?): DestinationCheck = when {
+    dest == source -> DestinationCheck.Choose
+    unavailable -> DestinationCheck.Unavailable
+    else -> result ?: DestinationCheck.Checking
+}
+
 @Composable
 private fun TransferDialog(req: DialogRequest.Transfer, close: () -> Unit) {
     val ws by Workspace.state.collectAsState()
     val source = ws.tab(req.tabId)?.location
     val candidates = remember(ws, req.tabId) { transferDestinations(ws, req.tabId) }
     var dest by rememberSaveable(stateSaver = locationSaver) {
-        mutableStateOf(candidates.firstOrNull()?.second ?: source ?: Workspace.home)
+        mutableStateOf(defaultDestination(candidates, source) { it.remoteOrigin()?.let(Remote.store::matches) ?: true } ?: Workspace.home)
     }
     var picking by rememberSaveable { mutableStateOf(false) }
     var verify by rememberSaveable { mutableStateOf(false) }
     var keepTime by rememberSaveable { mutableStateOf(true) }
     var keepMode by rememberSaveable { mutableStateOf(true) }
-    var checked by remember(req, dest) { mutableStateOf(false) }
-    var error by remember(req, dest) { mutableStateOf<String?>(null) }
-    var supportsTime by remember(req, dest) { mutableStateOf(false) }
+    var result by remember(req, dest) { mutableStateOf<DestinationCheck?>(null) }
+    var attempt by remember(req, dest) { mutableIntStateOf(0) }
     val stale = unavailable(dest)
-    LaunchedEffect(req, dest, stale) {
-        checked = false
-        error = null
-        if (stale) {
-            error = "Remote location unavailable. Rebind the tab or bookmark before transferring."
-            return@LaunchedEffect
-        }
+    val check = destinationCheck(dest, source, stale, result)
+    val supportsTime = (check as? DestinationCheck.Ready)?.keepsTime == true
+    LaunchedEffect(req, dest, source, stale, attempt) {
+        result = null
+        if (dest == source || stale) return@LaunchedEffect
         val target = dest
-        try {
-            supportsTime = fileIo {
+        result = try {
+            DestinationCheck.Ready(fileIo {
                 Operations.checkDestination(req.items, target)
                 FileSystems.of(target).capabilities(target).setModified
-            }
-            checked = true
-        } catch (e: FsException) {
-            error = e.userMessage
+            })
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            DestinationCheck.Failed(failureText(e))
         }
     }
     if (picking) {
@@ -431,6 +476,7 @@ private fun TransferDialog(req: DialogRequest.Transfer, close: () -> Unit) {
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 Text("Destination", color = Fx.muted, fontSize = 10.sp)
+                val browsed = dest != source && candidates.none { it.second == dest }
                 candidates.forEach { (label, loc) ->
                     val available = !unavailable(loc)
                     Row(Modifier.fillMaxWidth().clickable(enabled = available) { dest = loc }, verticalAlignment = Alignment.CenterVertically) {
@@ -442,13 +488,19 @@ private fun TransferDialog(req: DialogRequest.Transfer, close: () -> Unit) {
                     }
                 }
                 Row(Modifier.fillMaxWidth().clickable { picking = true }, verticalAlignment = Alignment.CenterVertically) {
-                    RadioButton(candidates.none { it.second == dest }, { picking = true })
-                    Column { Text("Browse…", fontSize = 11.sp, color = Fx.accent); if (candidates.none { it.second == dest }) Text(dest.display, fontSize = 11.sp) }
+                    RadioButton(browsed, { picking = true })
+                    Column { Text("Browse…", fontSize = 11.sp, color = Fx.accent); if (browsed) Text(dest.display, fontSize = 11.sp) }
                 }
-                error?.let { Text(it, fontSize = 11.sp, color = Fx.danger) }
+                when (check) {
+                    DestinationCheck.Choose -> Text("Choose a destination.", fontSize = 11.sp, color = Fx.muted)
+                    DestinationCheck.Unavailable -> DialogError("Remote location unavailable. Rebind the tab or bookmark before transferring.")
+                    DestinationCheck.Checking -> Text("Checking destination…", fontSize = 11.sp, color = Fx.muted)
+                    is DestinationCheck.Failed -> DialogError(check.reason) { attempt++ }
+                    is DestinationCheck.Ready -> {}
+                }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(keepTime && supportsTime, { keepTime = it }, enabled = supportsTime)
-                    Text(if (checked && !supportsTime) "This destination cannot preserve modification times"
+                    Text(if (check is DestinationCheck.Ready && !supportsTime) "This destination cannot preserve modification times"
                         else "Keep modification times where supported", fontSize = 11.sp)
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(keepMode, { keepMode = it }); Text("Keep permissions where possible", fontSize = 11.sp) }
@@ -466,21 +518,38 @@ private fun TransferDialog(req: DialogRequest.Transfer, close: () -> Unit) {
                     val sources = req.items.map { it.location }
                     if (req.move) Operations.move(sources, d, o) else Operations.copy(sources, d, o)
                 }
-            }, enabled = checked && !stale && dest != source) { Text(if (req.move) "Move" else "Copy") }
+            }, enabled = check is DestinationCheck.Ready) { Text(if (req.move) "Move" else "Copy") }
         },
         dismissButton = { TextButton(close) { Text("Cancel") } })
 }
+
+/** What the folder browser shows for the directory it is in. */
+internal sealed interface PickerState {
+    data object Loading : PickerState
+    data class Listed(val folders: List<Entry>, val note: String?) : PickerState
+    data class Failed(val reason: String) : PickerState
+}
+
+/** The directories of [listing]. An incomplete listing always says so. */
+internal fun pickerState(listing: Listing) = PickerState.Listed(
+    listing.entries.filter { it.isDirectory }.sortedBy { it.name.lowercase() },
+    if (listing.complete) null else listing.note ?: "Some items could not be read, so folders may be missing.",
+)
 
 /** Minimal folder browser used to pick destinations. */
 @Composable
 fun FolderPicker(start: Location, onPick: (Location) -> Unit, onCancel: () -> Unit) {
     var current by rememberSaveable(stateSaver = locationSaver) { mutableStateOf(start) }
+    var attempt by remember { mutableIntStateOf(0) }
     val folder = current
-    val listing by key(folder) {
-        produceState<Pair<List<Entry>, String?>>(emptyList<Entry>() to null, folder) {
-            value = fileIo {
-                try { FileSystems.of(folder).list(folder).entries.filter { it.isDirectory }.sortedBy { it.name.lowercase() } to null }
-                catch (e: FsException) { emptyList<Entry>() to e.userMessage }
+    val state by key(folder, attempt) {
+        produceState<PickerState>(PickerState.Loading) {
+            value = try {
+                fileIo { pickerState(FileSystems.of(folder).list(folder)) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                PickerState.Failed(failureText(e))
             }
         }
     }
@@ -490,16 +559,31 @@ fun FolderPicker(start: Location, onPick: (Location) -> Unit, onCancel: () -> Un
             Column {
                 Text(current.display, fontSize = 11.sp, color = Fx.accent)
                 LazyColumn(Modifier.heightIn(max = 380.dp)) {
-                    if (parent != null) item { Text("../", color = Fx.accent, fontSize = 12.sp, modifier = Modifier.fillMaxWidth().clickable { current = parent }.padding(6.dp)) }
-                    listing.second?.let { item { Text(it, color = Fx.danger, fontSize = 11.sp) } }
-                    items(listing.first) { e ->
-                        Text(visibleName(e.name) + "/", fontSize = 12.sp, modifier = Modifier.fillMaxWidth().clickable { current = e.location }.padding(6.dp))
+                    if (parent != null) item { PickerRow("../", Fx.accent) { current = parent } }
+                    when (val shown = state) {
+                        PickerState.Loading -> item { Text("Loading…", color = Fx.muted, fontSize = 11.sp) }
+                        is PickerState.Failed -> item { Column { DialogError(shown.reason) { attempt++ } } }
+                        is PickerState.Listed -> {
+                            shown.note?.let { item { Text(it, color = Fx.warn, fontSize = 11.sp) } }
+                            if (shown.folders.isEmpty()) item { Text("No folders here", color = Fx.muted, fontSize = 11.sp) }
+                            items(shown.folders) { e -> PickerRow(visibleName(e.name) + "/", Fx.fg) { current = e.location } }
+                        }
+                    }
+                    item {
+                        Text("To use another storage or connection, open it in a tab or bookmark it first.",
+                            color = Fx.muted, fontSize = 10.sp, modifier = Modifier.padding(top = 6.dp))
                     }
                 }
             }
         },
-        confirmButton = { TextButton({ onPick(current) }) { Text("Use this folder") } },
+        confirmButton = { TextButton({ onPick(folder) }, enabled = state is PickerState.Listed) { Text("Use this folder") } },
         dismissButton = { TextButton(onCancel) { Text("Cancel") } })
+}
+
+@Composable
+private fun PickerRow(label: String, color: Color, onClick: () -> Unit) {
+    Box(Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(role = Role.Button, onClick = onClick).padding(6.dp),
+        contentAlignment = Alignment.CenterStart) { Text(label, color = color, fontSize = 12.sp) }
 }
 
 @Composable
