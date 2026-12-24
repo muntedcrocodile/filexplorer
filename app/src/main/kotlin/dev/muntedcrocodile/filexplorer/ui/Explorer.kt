@@ -106,7 +106,7 @@ import kotlinx.coroutines.withContext
 fun kindLabel(location: Location): String = when (location) {
     is Location.Local -> "Local path"
     is Location.Document -> "Document URI"
-    is Location.Archive -> "Archive member"
+    is Location.Archive -> "Archive"
     is Location.Remote -> "Remote"
 }
 
@@ -125,7 +125,7 @@ fun ExplorerPane(tabId: String, modifier: Modifier = Modifier, compactHeader: Bo
             Text(tab.location.display, color = Fx.muted, fontSize = 11.sp)
             RebindLocation(tab.location) { Workspace.rebind(tabId, tab.location, it) }
             if (tab.back.isNotEmpty()) BarButton("Back") { Workspace.back(tabId) }
-            BarButton("Locations…") { AppState.push(Overlay.Locations(tabId)) }
+            BarButton("Locations & access…") { AppState.push(Overlay.Locations(tabId)) }
         }
         return
     }
@@ -381,7 +381,7 @@ private fun PathBar(tabId: String, location: Location, bookmarked: Boolean, canB
             Box {
                 ToolIcon(Icons.Default.MoreVert, "More") { menu = true }
                 DropdownMenu(menu, onDismissRequest = { menu = false }) {
-                    DropdownMenuItem(text = { Text("Go to path…") }, onClick = { menu = false; AppState.dialog = DialogRequest.GoToPath(tabId) })
+                    DropdownMenuItem(text = { Text("Go to local path…") }, onClick = { menu = false; AppState.dialog = DialogRequest.GoToPath(tabId) })
                     DropdownMenuItem(text = { Text("Locations & access…") }, onClick = { menu = false; AppState.push(Overlay.Locations(tabId)) })
                     DropdownMenuItem(text = { Text("Open in new tab") }, onClick = { menu = false; Workspace.openTab(location) })
                     DropdownMenuItem(text = { Text("Copy address") }, onClick = {
