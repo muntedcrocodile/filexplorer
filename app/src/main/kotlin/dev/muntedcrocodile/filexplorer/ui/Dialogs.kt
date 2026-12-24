@@ -54,9 +54,11 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogProperties
+import dev.muntedcrocodile.filexplorer.fs.Capabilities
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
+import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Listing
 import dev.muntedcrocodile.filexplorer.fs.Location
@@ -151,8 +153,42 @@ private fun actionOf(req: DialogRequest): DialogAction =
         ?: DialogAction({ AppState.dialog === req }).also { latestAction = req to it }
 
 /** Runs [change] on IO, then refreshes the tabs showing [dir] (all tabs when null), also after a failure. */
-private suspend fun changeIn(dir: Location?, change: () -> Unit): String? =
-    try { fileIo { change() }; null } finally { Workspace.refreshShowing(dir) }
+private suspend fun <T> changeIn(dir: Location?, change: () -> T): T =
+    try { fileIo { change() } } finally { Workspace.refreshShowing(dir) }
+
+/**
+ * Tries [change] on every item and returns null, or how many [what] ("Permissions") were changed and
+ * why the others were not. Without a connection or a sign-in the rest would fail too, each after
+ * another wait, prompt or refused sign-in, so those are not tried and the text says so.
+ */
+internal fun changeEach(items: List<Entry>, what: String, change: (Entry) -> Unit): String? {
+    if (items.size == 1) {
+        change(items[0])
+        return null
+    }
+    val failures = mutableListOf<String>()
+    var tried = 0
+    for (item in items) {
+        tried++
+        try { change(item) } catch (e: Exception) {
+            failures += "${visibleName(item.name)}: ${failureText(e)}"
+            if (e is CancellationException || (e as? FsException)?.error in setOf(FsError.AUTH, FsError.DISCONNECTED, FsError.CANCELLED)) break
+        }
+    }
+    if (failures.isEmpty()) return null
+    return buildList {
+        add("$what changed for ${tried - failures.size} of ${items.size} items.")
+        addAll(failures.take(3))
+        if (failures.size > 3) add("${failures.size - 3} more could not be changed.")
+        if (tried < items.size) add("Not tried: ${items.size - tried}.")
+    }.joinToString("\n")
+}
+
+/** The mode typed as [text], or null when it is not an octal mode. */
+internal fun octalMode(text: String): Int? = text.toIntOrNull(8)?.takeIf { it in 0..0xfff }
+
+/** Whether [text] can be applied as a numeric id. Blank keeps the present one. */
+internal fun validId(text: String): Boolean = text.isEmpty() || text.toIntOrNull() != null
 
 /** Why [name] cannot be used, or null while it is empty or usable. */
 internal fun nameProblem(name: String): String? = try {
@@ -302,6 +338,7 @@ private fun CreateDialog(req: DialogRequest.Create, close: () -> Unit) {
                         val fs = FileSystems.of(req.dir)
                         if (asFolder) fs.createDirectory(req.dir, newName) else fs.createFile(req.dir, newName)
                     }
+                    null
                 }
             }, enabled = name.isNotEmpty() && nameProblem(name) == null && !action.running) { Text("Create") }
         },
@@ -327,6 +364,7 @@ private fun RenameDialog(req: DialogRequest.Rename, close: () -> Unit) {
                 action.run("Renamed to \"$newName\"", "Could not rename \"${visibleName(req.entry.name)}\"",
                     { close(); AppState.clearSelection(req.tabId) }) {
                     changeIn(parent) { FileSystems.of(req.entry.location).rename(req.entry.location, newName) }
+                    null
                 }
             }, enabled = name.isNotEmpty() && name != req.entry.name && nameProblem(name) == null && !action.running) { Text("Rename") }
         },
@@ -602,9 +640,9 @@ private fun ModeBox(label: String, spoken: String, checked: Boolean, enabled: Bo
 private fun ChmodDialog(req: DialogRequest.Chmod, close: () -> Unit) {
     val action = remember(req) { actionOf(req) }
     val first = req.items.first()
-    var mode by rememberSaveable { mutableStateOf(first.mode ?: 0) }
-    var text by rememberSaveable { mutableStateOf(Format.octal(first.mode).takeIf { it != "?" } ?: "0644") }
-    val caps by produceState<dev.muntedcrocodile.filexplorer.fs.Capabilities?>(null) {
+    var mode by rememberSaveable { mutableStateOf(first.mode ?: 0x1a4) } // 0644
+    var text by rememberSaveable { mutableStateOf(Format.octal(mode)) }
+    val caps by produceState<Capabilities?>(null) {
         value = fileIo { runCatching { FileSystems.of(first.location).capabilities(first.location) }.getOrNull() }
     }
     val bits = listOf("Owner" to listOf(0x100, 0x80, 0x40), "Group" to listOf(0x20, 0x10, 0x8), "Others" to listOf(0x4, 0x2, 0x1))
@@ -612,6 +650,9 @@ private fun ChmodDialog(req: DialogRequest.Chmod, close: () -> Unit) {
         text = {
             Column {
                 if (caps?.chmod == false) Text("This location does not support changing permissions. ${caps?.note ?: ""}", color = Fx.warn, fontSize = 11.sp)
+                if (req.items.size > 1) Text("Starting from the mode of \"${visibleName(first.name)}\". All ${req.items.size} items get the mode below.",
+                    fontSize = 11.sp, color = Fx.muted)
+                if (first.mode == null) Text("The present mode was not reported, so this starts from ${Format.octal(0x1a4)}.", fontSize = 11.sp, color = Fx.muted)
                 fun set(bit: Int, on: Boolean) { mode = if (on) mode or bit else mode and bit.inv(); text = Format.octal(mode); action.edited() }
                 bits.forEach { (who, b) ->
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -626,9 +667,10 @@ private fun ChmodDialog(req: DialogRequest.Chmod, close: () -> Unit) {
                         ModeBox(label, spoken, mode and b != 0, !action.running) { set(b, it) }
                     }
                 }
-                OutlinedTextField(text, { t -> text = t; t.toIntOrNull(8)?.takeIf { it in 0..0xfff }?.let { mode = it }; action.edited() }, singleLine = true, readOnly = action.running,
+                OutlinedTextField(text, { t -> text = t; octalMode(t)?.let { mode = it }; action.edited() }, singleLine = true, readOnly = action.running,
                     label = { Text("Octal") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
-                Text(Format.mode(first.type, mode), fontSize = 12.sp, color = Fx.accent)
+                if (octalMode(text) != null) Text(Format.mode(first.type, mode), fontSize = 12.sp, color = Fx.accent)
+                else if (text.isNotEmpty()) DialogError("Enter an octal mode from 0000 to 7777.")
                 ActionStatus(action)
             }
         },
@@ -636,9 +678,9 @@ private fun ChmodDialog(req: DialogRequest.Chmod, close: () -> Unit) {
             TextButton(onClick = {
                 val newMode = mode
                 action.run("Permissions changed", "Could not change permissions", close) {
-                    changeIn(null) { req.items.forEach { FileSystems.of(it.location).setMode(it.location, newMode) } }
+                    changeIn(null) { changeEach(req.items, "Permissions") { FileSystems.of(it.location).setMode(it.location, newMode) } }
                 }
-            }, enabled = caps?.chmod != false && !action.running) { Text("Apply") }
+            }, enabled = caps?.chmod != false && octalMode(text) != null && !action.running) { Text("Apply") }
         },
         dismissButton = { LeaveButton(action, close) })
 }
@@ -649,16 +691,23 @@ private fun ChownDialog(req: DialogRequest.Chown, close: () -> Unit) {
     val first = req.items.first()
     var uid by rememberSaveable { mutableStateOf(first.uid?.toString() ?: "") }
     var gid by rememberSaveable { mutableStateOf(first.gid?.toString() ?: "") }
-    val caps by produceState<dev.muntedcrocodile.filexplorer.fs.Capabilities?>(null) {
-        value = fileIo { runCatching { FileSystems.of(first.location).capabilities(first.location) }.getOrNull() }
+    val caps by produceState<Capabilities?>(null) {
+        value = fileIo { runCatching { FileSystems.of(first.location).capabilities(first.location) } }
+            .getOrElse { Capabilities(note = failureText(it)) }
     }
     AlertDialog(onDismissRequest = close, title = { Text("Owner and group", fontSize = 14.sp) },
         text = {
             Column {
-                if (caps?.chown != true) Text("Changing ownership is not available here. ${caps?.note ?: ""}", color = Fx.warn, fontSize = 11.sp)
+                caps.let {
+                    if (it == null) Text("Checking what this location allows…", color = Fx.muted, fontSize = 11.sp)
+                    else if (!it.chown) Text("Changing ownership is not available here. ${it.note ?: ""}", color = Fx.warn, fontSize = 11.sp)
+                }
+                if (req.items.size > 1) Text("Starting from the owner and group of \"${visibleName(first.name)}\". All ${req.items.size} items get the ids below.",
+                    fontSize = 11.sp, color = Fx.muted)
                 Text("Numeric ids; leave blank to keep.", fontSize = 10.sp, color = Fx.muted)
                 OutlinedTextField(uid, { uid = it.filter(Char::isDigit); action.edited() }, singleLine = true, readOnly = action.running, label = { Text("Owner uid") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
                 OutlinedTextField(gid, { gid = it.filter(Char::isDigit); action.edited() }, singleLine = true, readOnly = action.running, label = { Text("Group gid") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
+                if (!validId(uid) || !validId(gid)) DialogError("An id cannot be larger than ${Int.MAX_VALUE}.")
                 ActionStatus(action)
             }
         },
@@ -666,9 +715,9 @@ private fun ChownDialog(req: DialogRequest.Chown, close: () -> Unit) {
             TextButton(onClick = {
                 val (newUid, newGid) = uid.toIntOrNull() to gid.toIntOrNull()
                 action.run("Ownership changed", "Could not change ownership", close) {
-                    changeIn(null) { req.items.forEach { FileSystems.of(it.location).setOwner(it.location, newUid, newGid) } }
+                    changeIn(null) { changeEach(req.items, "Ownership") { FileSystems.of(it.location).setOwner(it.location, newUid, newGid) } }
                 }
-            }, enabled = caps?.chown == true && !action.running) { Text("Apply") }
+            }, enabled = caps?.chown == true && (uid + gid).isNotEmpty() && validId(uid) && validId(gid) && !action.running) { Text("Apply") }
         },
         dismissButton = { LeaveButton(action, close) })
 }
@@ -685,7 +734,7 @@ private fun LinkDialog(req: DialogRequest.Link, close: () -> Unit) {
     }
     var name by rememberSaveable { mutableStateOf(req.target.name + if (req.hard) ".link" else ".symlink") }
     var target by rememberSaveable { mutableStateOf((req.target.location as? Location.Local)?.path ?: req.target.name) }
-    val caps by produceState<dev.muntedcrocodile.filexplorer.fs.Capabilities?>(null) {
+    val caps by produceState<Capabilities?>(null) {
         value = fileIo { runCatching { FileSystems.of(dir).capabilities(dir) }.getOrNull() }
     }
     val supported = caps?.let { if (req.hard) it.hardlink else it.symlink } != false
@@ -708,6 +757,7 @@ private fun LinkDialog(req: DialogRequest.Link, close: () -> Unit) {
                         val fs = FileSystems.of(dir)
                         if (req.hard) fs.createHardLink(dir, newName, req.target.location) else fs.createSymlink(dir, newName, linkTarget)
                     }
+                    null
                 }
             }, enabled = name.isNotEmpty() && nameProblem(name) == null && supported && !action.running) { Text("Create") }
         },

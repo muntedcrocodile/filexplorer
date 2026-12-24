@@ -149,4 +149,36 @@ class DialogsTest {
         assertEquals("2 unread", pickerState(Listing(entries, complete = false, note = "2 unread")).note)
         assertNotNull(pickerState(Listing(emptyList(), complete = false)).note)
     }
+
+    private fun files(n: Int) = (1..n).map { Entry(Location.Local("/f$it"), "f$it", EntryType.FILE) }
+
+    @Test fun changingSeveralItemsTriesEachAndNamesTheOnesThatFailed() {
+        val changed = mutableListOf<String>()
+        val text = changeEach(files(4), "Permissions") {
+            if (it.name == "f2") throw FsException(FsError.ACCESS_DENIED, "Permission denied")
+            changed += it.name
+        }
+        assertEquals(listOf("f1", "f3", "f4"), changed)
+        assertEquals("Permissions changed for 3 of 4 items.\nf2: Permission denied", text)
+        assertNull(changeEach(files(4), "Permissions") {})
+        val all = changeEach(files(5), "Ownership") { throw FsException(FsError.ACCESS_DENIED, "no") }!!
+        assertTrue(all, all.startsWith("Ownership changed for 0 of 5 items.") && all.endsWith("2 more could not be changed."))
+    }
+
+    @Test fun aLostConnectionOrSignInIsNotRepeatedForEveryItem() {
+        for (error in listOf(FsError.AUTH, FsError.DISCONNECTED, FsError.CANCELLED)) {
+            var tried = 0
+            val text = changeEach(files(5), "Permissions") { if (++tried == 2) throw FsException(error, "gone") }
+            assertEquals(2, tried)
+            assertEquals("Permissions changed for 1 of 5 items.\nf2: gone\nNot tried: 3.", text)
+        }
+    }
+
+    @Test fun onlyWhatIsShownCanBeApplied() {
+        assertEquals(0x1a4, octalMode("0644"))
+        assertEquals(0xfff, octalMode("7777"))
+        for (bad in listOf("", "8", "10000", "-1", "rw")) assertNull(bad, octalMode(bad))
+        assertTrue(validId("") && validId("0") && validId("10166"))
+        assertFalse(validId("99999999999"))
+    }
 }
