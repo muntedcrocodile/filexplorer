@@ -1,3 +1,4 @@
+// Modified by FileXplorer from termux-app v0.118.0 (Apache-2.0): bracketed paste is one write; added normalScreenForRestart().
 package com.termux.terminal;
 
 import android.util.Base64;
