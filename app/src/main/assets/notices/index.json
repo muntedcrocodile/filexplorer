@@ -1,5 +1,13 @@
 [
   {
+    "name": "FileXplorer",
+    "summary": "AGPL 3.0 or later",
+    "files": [
+      "notices/AGPL-3.0.txt"
+    ],
+    "modules": []
+  },
+  {
     "name": "AndroidX",
     "summary": "Apache 2.0",
     "files": [

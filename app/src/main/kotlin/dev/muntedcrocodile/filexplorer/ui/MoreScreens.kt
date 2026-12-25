@@ -324,6 +324,8 @@ fun AboutScreen(onClose: () -> Unit) {
             Text("FileXplorer $version", fontSize = 13.sp, fontWeight = FontWeight.Bold)
             Text("Free software under the GNU Affero General Public License v3.0 or later. Source: https://github.com/muntedcrocodile/filexplorer",
                 fontSize = 11.sp, color = Fx.muted)
+            Text(COPYRIGHT, fontSize = 11.sp, color = Fx.muted, modifier = Modifier.padding(top = 4.dp))
+            Text("There is no warranty, to the extent permitted by law.", fontSize = 11.sp, color = Fx.muted, modifier = Modifier.padding(top = 4.dp))
             Text("No telemetry. FileXplorer only connects to servers you configure.", fontSize = 11.sp, color = Fx.muted, modifier = Modifier.padding(top = 4.dp))
             SectionTitle("Open-source licences")
             if (licences == null) {
