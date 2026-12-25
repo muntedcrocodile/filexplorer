@@ -103,8 +103,8 @@ Three things reach the network outside those connections:
 - Text you copy goes to Android's clipboard. Programs in the terminal can write to it. The
   terminal ignores requests to read it, so programs on an SSH server cannot. Commands you
   run on the phone have the app's own access, which may include the clipboard.
-- The job notification shows the job's title, which can include a file name. Android's
-  settings decide whether it appears on the lock screen.
+- Job notifications show job titles, and can show file names and error messages. Android's
+  settings decide whether they appear on the lock screen.
 
 No other app can start file operations in FileXplorer or read its private storage.
 

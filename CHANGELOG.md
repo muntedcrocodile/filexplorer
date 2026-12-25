@@ -65,8 +65,9 @@ devices. It needs no root.
   servers. The job can still say **Completed**. Open its results and look for skipped items
   before you delete the archive.
 - If replacing a file is cancelled or interrupted, the original can be left under a hidden
-  name starting with `.fx-backup-`, or a copy under `.fx-stage-`. The job's failed items name
-  them. Check them before you delete anything, because one may be the only copy.
+  name starting with `.fx-backup-`, or a copy under `.fx-stage-` or `.fxpart-`. Once the job
+  has ended, its failed items name them. Check them before you delete anything, because one
+  may be the only copy.
 - If storage runs out while a file is being replaced, the original can be left under a hidden
   name starting with `.fx-backup-`, and the job does not tell you.
 - Android doesn't always report read errors from a failing SD card or USB drive. A copy
@@ -74,8 +75,8 @@ devices. It needs no root.
   erase the card.
 - If a server or storage app returns an old version of a file, a move can delete a newer
   version. Copy instead of moving when something else may be changing the files.
-- After a move to a server or a document folder, the copy may not be fully written to the drive
-  yet. Eject a USB drive or SD card before you unplug it.
+- After a move to a WebDAV server, or to some SFTP servers and document folders, the copy may
+  not be fully written to the drive yet. Eject a USB drive or SD card before you unplug it.
 - A file that changes while it is being added to a ZIP can be stored incomplete, without an
   error.
 - On some SFTP servers, including rclone's, copying, moving, saving or renaming a file can
@@ -83,9 +84,8 @@ devices. It needs no root.
   the destination folder in another program first, and keep a backup of important files. On
   other servers, such as SFTPGo, renaming a file can overwrite one that another program
   creates at the same moment.
-- A job that waits for your answer, for example about an existing name, may show no
-  notification. Open **Jobs** to answer it.
-- An unusual Regex or Glob file-name pattern can hang a search until the app is closed.
+- In the text editor, **Find** can hang on a regular expression with a very wide character
+  range, such as `[À-힣]`, unless **Match case** is on.
 - Screen readers cannot read the text in the terminal.
 
 ### Known limits

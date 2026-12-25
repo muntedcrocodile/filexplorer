@@ -87,7 +87,7 @@ The package name is `dev.muntedcrocodile.filexplorer`.
 | Permission | Why, and when | Without it |
 |---|---|---|
 | All files access | To list and change shared storage. You grant it in Android's settings, which open only when you tap **Grant** in a shared folder or in **Locations & access**. | Shared storage may look empty or incomplete. Folders from the folder picker, servers and the app's own folder still work. |
-| Notifications | To show running jobs and terminals. Android asks once, the first time you open **Jobs** or a local terminal. | Jobs and terminals still run. Follow jobs in the app instead. |
+| Notifications | To show running jobs and terminals, and jobs that need your choice or had problems. Android asks once, the first time you open **Jobs** or a local terminal. | Jobs and terminals still run. Follow jobs in the app instead. |
 | Network | To reach the servers you add. Granted at install. Some systems, such as GrapheneOS, let you turn it off. | Servers, and terminal commands that use the network, do not work. Everything on the phone does. |
 | Foreground service, keep awake | To keep jobs and local terminals running while you use other apps. Granted at install. The app does not use keep awake at present. | You cannot turn these off. |
 
@@ -106,8 +106,9 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
 **Problems that can lose files**
 
 - If replacing a file is cancelled or interrupted, the original can be left under a hidden
-  name starting with `.fx-backup-`, or a copy under `.fx-stage-`. The job's failed items name
-  them. Check them before you delete anything, because one may be the only copy.
+  name starting with `.fx-backup-`, or a copy under `.fx-stage-` or `.fxpart-`. Once the job
+  has ended, its failed items name them. Check them before you delete anything, because one
+  may be the only copy.
 - If storage runs out while a file is being replaced, the original can be left under a hidden
   name starting with `.fx-backup-`, and the job does not tell you.
 - Android doesn't always report read errors from a failing SD card or USB drive. A copy
@@ -115,8 +116,8 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
   erase the card.
 - If a server or storage app returns an old version of a file, a move can delete a newer
   version. Copy instead of moving when something else may be changing the files.
-- After a move to a server or a folder-picker folder, the copy may not be fully written to the drive
-  yet. Eject a USB drive or SD card before you unplug it.
+- After a move to a WebDAV server, or to some SFTP servers and folder-picker folders, the copy
+  may not be fully written to the drive yet. Eject a USB drive or SD card before you unplug it.
 - A file that changes while it is being added to a ZIP can be stored incomplete, without an
   error.
 - On some SFTP servers, including rclone's, copying, moving, saving or renaming a file can
@@ -144,7 +145,8 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
 - Android limits how long background transfers may run. A long job can pause until you
   open the app and resume it.
 - Without root, the app cannot see other apps' private data or change a local file's owner.
-- An unusual Regex or Glob file-name pattern can hang a search until the app is closed.
+- In the text editor, **Find** can hang on a regular expression with a very wide character
+  range, such as `[À-힣]`, unless **Match case** is on.
 - Other apps cannot open a file in FileXplorer through "Open with" or "Share".
 
 **Servers**
