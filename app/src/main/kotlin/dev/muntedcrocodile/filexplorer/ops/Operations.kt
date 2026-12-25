@@ -1119,7 +1119,13 @@ private class TransferRun(
         val note = if (outcome == Outcome.FAILED && destination.location is Location.Remote &&
             saved?.optString("phase") == "writing") {
             "Remote write unresolved. Check ${saved.getString("stageName")}. Source kept."
-        } else message
+        } else {
+            // A hidden backup may be the only copy of the original. Say where it is.
+            val backup = saved?.optString("backup").orEmpty()
+            val dir = if (parent == null) destination else directories[parent]
+            if (dir == null || backup.isEmpty() || message?.contains(backup) != true) message
+            else "$message Folder: ${dir.location.display}"
+        }
         outcomes.put(key, outcome.name)
         job.commit(ItemResult(rel, outcome.result, note), listOf("outcomes", key), listOf("item$key"))
     }

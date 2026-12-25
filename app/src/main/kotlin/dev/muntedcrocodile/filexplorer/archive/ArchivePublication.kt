@@ -108,7 +108,8 @@ internal class ArchivePublication(
         val temp = intent.getString("temp")
         val artifact = intent.optString("stageName", temp)
         val result = ItemResult(artifact, ItemOutcome.FAILED,
-            "Check stage " + artifact + " and destination " + intent.getString("name") + ". " + cause.message.orEmpty())
+            "Check stage " + artifact + " and destination " + intent.getString("name") +
+                intent.optJSONObject("directory")?.let { " in " + Location.fromJson(it).display }.orEmpty() + ". " + cause.message.orEmpty())
         if (result !in ctx.previousResults) ctx.result(result)
     }
 

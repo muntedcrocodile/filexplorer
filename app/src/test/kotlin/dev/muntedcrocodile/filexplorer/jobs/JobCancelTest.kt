@@ -500,7 +500,7 @@ class JobCancelTest {
             assertEquals("new contents", source.text("a.txt"))
             assertEquals("Looked up the source again after Cancel", before, lookups.get())
             assertEquals(listOf(ItemResult("a.txt", ItemOutcome.FAILED,
-                "Cancelled before it finished. Check stage $stage. The original is back in place.")), job.results.toList())
+                "Stopped before it finished. Check stage $stage in ${server.dir.display}. The original is back in place.")), job.results.toList())
         }
     }
 
@@ -586,14 +586,14 @@ class JobCancelTest {
         fun find(results: List<ItemResult> = emptyList(), lookup: Leftovers.Lookup = Leftovers.UNKNOWN) =
             Leftovers.find(JSONObject(), state, results, lookup)
         // Before publication only the partial file can exist.
-        assertEquals("Cancelled before it finished. Check stage .fxpart-1.", find().single().message)
+        assertEquals("Stopped before it finished. Check stage .fxpart-1 in /folder.", find().single().message)
         assertEquals(emptyList<ItemResult>(), find(lookup = { _, _ -> false }))
         pending.put("sealed", JSONObject())
         val named = find().single()
         for (name in listOf("photos.zip", ".fxpart-1", ".fx-backup-1")) assertTrue(name in named.message!!)
         assertEquals("Names are not repeated", emptyList<ItemResult>(), find(results = listOf(named)))
         // The original is back under its own name, so only the stage is left.
-        assertEquals("Cancelled before it finished. Check stage .fxpart-1.",
+        assertEquals("Stopped before it finished. Check stage .fxpart-1 in /folder.",
             find(lookup = { _, name -> name != ".fx-backup-1" }).single().message)
     }
 

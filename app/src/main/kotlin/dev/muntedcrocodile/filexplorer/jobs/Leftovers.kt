@@ -9,7 +9,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * Names the files a cancelled job may have left behind (ADR-0025). It reads only the names
+ * Names the files a cancelled job, or one that could not be saved, may have left behind (ADR-0025). It reads only the names
  * that workers journal before they touch storage: transfer receipts ("item<n>"), a delete's
  * WebDAV isolation name and an archive's "pending" publication. It never changes storage.
  * It lives here because the queue must also do this after a crash or while the worker is
@@ -78,7 +78,7 @@ internal object Leftovers {
             if (!publishing) {
                 // An aborted remote write can still become visible after a lookup misses it (ADR-0013).
                 if (stage == null || (exists(stage, lookup) == false && dir !is Location.Remote)) return null
-                return result("Check stage $stage.")
+                return result("Check stage $stage$place.")
             }
             val staged = exists(stage, lookup)
             val saved = exists(backup, lookup)
@@ -95,10 +95,13 @@ internal object Leftovers {
                 restoring && final == true -> " The original is back in place."
                 else -> ""
             }
-            return result("Check ${names.joinToString()}.$original")
+            return result("Check ${names.joinToString()}$place.$original")
         }
 
-        private fun result(message: String) = ItemResult(label, ItemOutcome.FAILED, "Cancelled before it finished. $message")
+        /** The names are hidden files, which say nothing about where to look for them. */
+        private val place = if (dir == null) "" else " in ${dir.display}"
+
+        private fun result(message: String) = ItemResult(label, ItemOutcome.FAILED, "Stopped before it finished. $message")
     }
 
     private fun JSONObject.string(key: String) = (opt(key) as? String)?.takeIf { it.isNotEmpty() }
@@ -159,6 +162,6 @@ internal object Leftovers {
         val dir = original.copy(path = original.path.trimEnd('/').substringBeforeLast('/').ifEmpty { "/" })
         if (lookup.exists(dir, hidden) == false) return null
         return ItemResult(label(plan, index), ItemOutcome.FAILED,
-            "Cancelled during deletion. Check ${original.path} and $hidden.")
+            "Stopped during deletion. Check ${original.display} and $hidden.")
     }
 }
