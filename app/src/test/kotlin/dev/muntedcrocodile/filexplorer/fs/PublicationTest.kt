@@ -459,6 +459,12 @@ class PublicationTest {
         assertFalse(Documents().capabilities(dir).emptyOnlyDelete)
     }
 
+    @Test fun capabilitiesSayWhereAFinishedWriteMayNotBeOnDisk() {
+        for (caps in listOf(local, sftp, smb, documentCapabilities(null))) assertFalse(caps.unflushedWrites)
+        for (caps in listOf(dav, sftpCapabilities(true, true, fsync = false), documentCapabilities(null, unflushed = true)))
+            assertTrue(caps.unflushedWrites)
+    }
+
     @Test fun documentStatAndReceiptFailuresPreserveCreatedIdentity() {
         val error = assertThrows(FsException::class.java) {
             verifyCreatedDocument("requested", "provider-id") { error("cursor unavailable") }

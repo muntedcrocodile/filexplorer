@@ -11,7 +11,8 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
 
 /**
- * D-1 wipe, durable across process death. Watches the saved connections:
+ * Wipes a connection's thumbnails when it is deleted or its endpoint changes, also after the
+ * process has died. Watches the saved connections:
  *
  * - At start, reconciles [scopes] (what may be cached, per identity) against the first list:
  *   a connection that is gone, or whose fingerprint is not the one its thumbnails were made

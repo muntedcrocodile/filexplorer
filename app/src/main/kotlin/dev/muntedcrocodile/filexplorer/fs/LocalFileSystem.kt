@@ -5,6 +5,7 @@ import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
 import android.system.StructStat
+import dev.muntedcrocodile.filexplorer.jobs.SignOfLife
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -30,16 +31,7 @@ object LocalFileSystem : FileSystem {
         val st = lstatOrThrow(p)
         val isDir = OsConstants.S_ISDIR(st.st_mode) || (OsConstants.S_ISLNK(st.st_mode) && runCatching { OsConstants.S_ISDIR(Os.stat(p).st_mode) }.getOrDefault(false))
         if (!isDir) throw FsException(FsError.NOT_DIRECTORY, "Not a directory: $p")
-        val names = File(p).list()
-            ?: throw if (runCatching { Os.access(p, OsConstants.R_OK) }.getOrDefault(false))
-                FsException(FsError.IO, "Cannot read directory $p")
-                else FsException(FsError.ACCESS_DENIED, "Android does not allow this app to list $p")
-        var failures = 0
-        val entries = names.mapNotNull { name ->
-            try { entry(Location.Local(joinPath(p, name)), name) } catch (e: FsException) { failures++; null }
-        }
-        return Listing(entries, complete = failures == 0,
-            note = if (failures > 0) "$failures entr${if (failures == 1) "y" else "ies"} could not be read" else null)
+        return listDirectory(p, { NativeDirectoryReader(p) }) { name -> entry(Location.Local(joinPath(p, name)), name) }
     }
 
     override fun stat(location: Location): Entry = entry(location, location.name)
@@ -132,33 +124,33 @@ object LocalFileSystem : FileSystem {
         return try {
             FileInputStream(f).also { if (offset > 0) it.channel.position(offset) }
         } catch (e: java.io.FileNotFoundException) {
-            throw errorFor(p, e)
+            throw openError(p, e, creating = false)
         }
     }
 
     override fun openOutput(location: Location): OutputStream = try {
         FileOutputStream(path(location))
     } catch (e: java.io.FileNotFoundException) {
-        throw errorFor(path(location), e)
+        throw openError(path(location), e, creating = true)
     }
 
     override fun openAppend(location: Location): OutputStream = try {
         FileOutputStream(path(location), true)
     } catch (e: java.io.FileNotFoundException) {
-        throw errorFor(path(location), e)
+        throw openError(path(location), e, creating = true)
     }
 
     override fun createDirectory(dir: Location, name: String): Location {
         validateName(name)
         val p = joinPath(path(dir), name)
-        errno(p) { Os.mkdir(p, 0x1ff) } // 0777 & ~umask
+        errno(p, creating = true) { Os.mkdir(p, 0x1ff) } // 0777 & ~umask
         return Location.Local(p)
     }
 
     override fun createFile(dir: Location, name: String): Location {
         validateName(name)
         val p = joinPath(path(dir), name)
-        errno(p) {
+        errno(p, creating = true) {
             val fd = Os.open(p, OsConstants.O_CREAT or OsConstants.O_EXCL or OsConstants.O_WRONLY or OsConstants.O_CLOEXEC, 0x1b6)
             Os.close(fd)
         }
@@ -224,17 +216,17 @@ object LocalFileSystem : FileSystem {
             0
         } catch (e: ErrnoException) { e.errno }
 
-        override fun fail(path: String, code: Int): Nothing = throw map(path, ErrnoException("exclusive move", code))
+        override fun fail(path: String, code: Int): Nothing = throw map(path, ErrnoException("exclusive move", code), creating = true)
 
         override fun reserve(name: String, directory: Boolean): Reservation {
             if (!directory) return createExclusive(name) { identity, _ -> identity }
-            errno(name) { Os.mkdir(name, 0x1c0) }
+            errno(name, creating = true) { Os.mkdir(name, 0x1c0) }
             val st = try { Os.lstat(name) } catch (e: ErrnoException) { throw ambiguous(name, e) }
             return Reservation(st.st_dev, st.st_ino, true)
         }
 
         private fun <T> createExclusive(name: String, block: (Reservation, java.io.FileDescriptor) -> T): T {
-            val fd = errno(name) { Os.open(name, OsConstants.O_CREAT or OsConstants.O_EXCL or OsConstants.O_NOFOLLOW or
+            val fd = errno(name, creating = true) { Os.open(name, OsConstants.O_CREAT or OsConstants.O_EXCL or OsConstants.O_NOFOLLOW or
                 OsConstants.O_CLOEXEC or OsConstants.O_WRONLY, 0x180) }
             return try {
                 try {
@@ -282,11 +274,11 @@ object LocalFileSystem : FileSystem {
             }
         }
 
-        override fun rename(from: String, to: String) = errno(to) { Os.rename(from, to) }
+        override fun rename(from: String, to: String) = errno(to, creating = true) { Os.rename(from, to) }
 
         override fun unlink(name: String, directory: Boolean) {
             val code = LocalRename.unlink(name.encodeToByteArray(throwOnInvalidSequence = true), directory)
-            if (code != 0) fail(name, code)
+            if (code != 0) throw map(name, ErrnoException("unlink", code))
         }
     }
 
@@ -307,14 +299,14 @@ object LocalFileSystem : FileSystem {
     override fun createSymlink(dir: Location, name: String, target: String): Location {
         validateName(name)
         val p = joinPath(path(dir), name)
-        errno(p) { Os.symlink(target, p) }
+        errno(p, creating = true) { Os.symlink(target, p) }
         return Location.Local(p)
     }
 
     override fun createHardLink(dir: Location, name: String, existing: Location): Location {
         validateName(name)
         val p = joinPath(path(dir), name)
-        errno(p) { Os.link(path(existing), p) }
+        errno(p, creating = true) { Os.link(path(existing), p) }
         return Location.Local(p)
     }
 
@@ -334,7 +326,7 @@ object LocalFileSystem : FileSystem {
             return true
         } catch (e: Throwable) {
             runCatching { Os.remove(tmp) }
-            throw if (e is FsException) e else FsException(FsError.IO, "Save failed: ${e.message}", e)
+            throw asFsException(e, location.name)
         }
     }
 
@@ -344,36 +336,18 @@ object LocalFileSystem : FileSystem {
 
     private fun lstatOrThrow(p: String): StructStat = try { Os.lstat(p) } catch (e: ErrnoException) { throw map(p, e) }
 
-    private inline fun <T> errno(p: String, block: () -> T): T = try { block() } catch (e: ErrnoException) { throw map(p, e) }
+    private inline fun <T> errno(p: String, creating: Boolean = false, block: () -> T): T =
+        try { block() } catch (e: ErrnoException) { throw map(p, e, creating) }
 
-    fun map(p: String, e: ErrnoException): FsException {
-        val kind = when (e.errno) {
-            OsConstants.ENOENT -> FsError.NOT_FOUND
-            OsConstants.EACCES, OsConstants.EPERM, OsConstants.EROFS -> FsError.ACCESS_DENIED
-            OsConstants.EEXIST -> FsError.EXISTS
-            OsConstants.ENOTEMPTY -> FsError.NOT_EMPTY
-            OsConstants.ENOTDIR -> FsError.NOT_DIRECTORY
-            OsConstants.EISDIR -> FsError.IS_DIRECTORY
-            OsConstants.EINVAL, OsConstants.ENAMETOOLONG -> FsError.INVALID
-            OsConstants.ENOSYS, OsConstants.EOPNOTSUPP, OsConstants.EXDEV -> FsError.UNSUPPORTED
-            else -> FsError.IO
-        }
-        val reason = when (kind) {
-            FsError.ACCESS_DENIED -> if (e.errno == OsConstants.EROFS) "Read-only filesystem" else "Permission denied"
-            FsError.NOT_FOUND -> "Not found"
-            FsError.EXISTS -> "Already exists"
-            FsError.NOT_EMPTY -> "Folder is not empty"
-            FsError.NOT_DIRECTORY -> "Not a folder"
-            FsError.IS_DIRECTORY -> "Is a folder"
-            FsError.UNSUPPORTED -> "Not supported here"
-            else -> runCatching { android.system.Os.strerror(e.errno) }.getOrDefault(e.message ?: "error")
-        }
-        return FsException(kind, "$reason: $p", e)
+    /** [creating] when [p] is the new name: a missing entry is then the source or the parent, not [p]. */
+    fun map(p: String, e: ErrnoException, creating: Boolean = false): FsException {
+        val failure = errnoFailure(e.errno) ?: Failure.OTHER
+        return FsException(if (creating && failure == Failure.GONE) Failure.PLACE_GONE else failure, Location.Local(p).name, e)
     }
 
-    private fun errorFor(p: String, e: Exception): FsException = when {
-        !File(p).exists() && !exists(p) -> FsException(FsError.NOT_FOUND, "Not found: $p", e)
-        else -> FsException(FsError.ACCESS_DENIED, e.message ?: "Cannot open $p", e)
+    private fun openError(p: String, e: java.io.FileNotFoundException, creating: Boolean): FsException {
+        val errno = generateSequence<Throwable>(e) { it.cause }.firstNotNullOfOrNull(::errnoOf)
+        return FsException(openFailure(errno, exists(p), creating), Location.Local(p).name, e)
     }
 
     fun typeOf(mode: Int): EntryType = when {
@@ -473,19 +447,12 @@ internal interface LocalMoveOps {
     fun unlink(name: String, directory: Boolean)
 }
 
-// Linux arm64 syscall errno values. Android's OsConstants are zero in host unit tests.
-private const val EPERM = 1
-private const val EXDEV = 18
-private const val EINVAL = 22
-private const val ENOSYS = 38
-private const val EOPNOTSUPP = 95
-
 private fun ambiguous(name: String, cause: Throwable) =
     FsException(FsError.IO, "Ambiguous destination. Check $name", cause)
 
 private fun LocalMoveOps.tryRename(from: String, to: String): Boolean = when (val code = noReplace(from, to)) {
     0 -> true
-    ENOSYS, EINVAL -> false
+    Errno.ENOSYS, Errno.EINVAL -> false
     else -> fail(to, code)
 }
 
@@ -569,7 +536,7 @@ internal fun LocalMoveOps.installExclusive(
                 checkLinked(from, to, stage, ::stat)
                 unlink(from, false)
             }
-            EPERM, ENOSYS, EXDEV, EOPNOTSUPP -> {
+            Errno.EPERM, Errno.ENOSYS, Errno.EXDEV, Errno.EOPNOTSUPP -> {
                 val restore = rollback?.let {
                     val modified = stage.modified ?: throw FsException(FsError.IO, "Missing backup modification time")
                     val mode = if (it.chmod) stage.mode ?: throw FsException(FsError.IO, "Missing backup mode") else null
@@ -607,7 +574,7 @@ private fun LocalMoveOps.copyExclusive(
         created = stat(to)
         if (!identity.matches(created)) throw FsException(FsError.IO, "Destination changed: $to")
         onCreated?.invoke(created)
-        val count = DigestInputStream(open(from, stage), digest).use { it.copyTo(out) }
+        val count = DigestInputStream(SignOfLife.reading(open(from, stage)), digest).use { it.copyTo(out) }
         if (count != stage.size) throw FsException(FsError.IO, "Stage length changed: $from")
     }
     // Keep both names on any failure. Never delete an unverified public file.
@@ -621,7 +588,7 @@ private fun LocalMoveOps.copyExclusive(
         throw FsException(FsError.IO, "Restored metadata could not be verified: $to")
     }
     val expected = digest.digest()
-    open(to, written).use { input ->
+    SignOfLife.reading(open(to, written)).use { input ->
         val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
         while (true) {
             val n = input.read(buffer)

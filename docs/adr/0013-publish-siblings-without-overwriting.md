@@ -1,5 +1,7 @@
 # 13. Publish staged siblings without overwriting unapproved entries
 
+Status: accepted.
+
 Date: 2026-12-20
 
 ## Context
@@ -136,8 +138,9 @@ If that session cannot confirm the result, reconcile both names.
 
 ## Consequences
 
-These operations do not establish durability. A crash can leave a backup or a
-staged entry. A crash after moving a WebDAV collection can leave it under its
+Publication does not make a name durable. [Transfer and deletion
+recovery](#transfer-and-deletion-recovery) says what is flushed. A crash can
+leave a backup or a staged entry. A crash after moving a WebDAV collection can leave it under its
 hidden sibling name before the client can attempt recovery or report that name.
 A metadata recheck on a remote path cannot exclude every change
 between requests. Use unique random names owned by the job for staging and backup.
@@ -210,17 +213,27 @@ just before, because a renamed document can keep its ID. Otherwise the original
 goes back. Both files are kept, and the message names the other one.
 
 Two rules limit these lookups when many files share a name. The worker skips a
-source whose folder can't be the destination folder, because the folders have
-different identities or the folder names below the selected folder differ. Once
-a lookup shows that two folders are separate, it isn't repeated for them.
+source whose folder can't be the destination folder, because the names of the
+folders or of their parents differ, up to and including the selected folder, or
+because the two local folders have different identities now. The top of a
+connection or document tree is not compared, since its name need not be the
+folder's own. Once a lookup shows that two folders are separate, it isn't
+repeated for them.
 
 These cases remain open:
 
 - A server or provider gives an old answer, and also reports another size or
   time for the same file. The old answer then counts for the whole folder.
+- An old answer has the same size and time, and the old contents are the same
+  as the new copy. The contents check then passes, although the file is newer.
 - A second route reports a different name for the same file.
-- A server shows one folder under two names inside the selected folder, and the
-  file was edited after planning or its size or time differs between routes.
+- A source on a server or behind a document provider is renamed after planning
+  to the name of the file being replaced. Only a document ID can still show it.
+- The selected folder, or a folder below it, is really the destination folder
+  or one of its parents, but has another name there. Examples are a link that
+  the server follows, a bind mount and a provider that shows its own folder
+  names. The file is missed if it was also edited after planning, or if its
+  size or time differs between routes.
 
 A move without Replace publishes to a name that was free when the worker
 looked. If the backend also guaranteed that the name was still free, the move
@@ -240,7 +253,7 @@ so contents protect it. An empty source folder is removed only if an identity
 proves the two folders differ or the destination has entries. When both are
 empty the source folder is kept and reported, along with its source parents.
 
-B-16 covers the remaining local pathname race. Before descending, listing,
+A local pathname race remains. Before descending, listing,
 publishing or removing an item, the job checks the relevant directory
 ancestors and the current item against its saved observations. Those checks
 do not pin every ancestor by descriptor. A writer can substitute a symlink
@@ -321,7 +334,9 @@ version:
   replaces the file, or that doesn't work at all, is not used.
 - The files are removed whatever the result. Cancel closes an SFTP connection
   only once such a check has ended, or after 3 seconds. The same applies to the
-  placeholder below. Without this, cancelling could leave a file behind.
+  placeholder below. Without this, cancelling could leave a file behind. While a
+  file is being published, Cancel leaves the connection open
+  ([ADR 0025](0025-let-a-cancelled-worker-roll-back.md)).
 - If a file may remain, because the server refused its removal or the connection
   was lost, the user is told its name. If the check failed, its error names the
   file, and the pool passes that error on even after Cancel.
@@ -389,11 +404,44 @@ the saved plan before removal. On local destinations, including moves across
 volumes, the worker also syncs the file and its containing directory. It
 syncs the parent of each newly created directory in order from the existing
 destination down, before processing children. Recovery repeats that check.
-A sync failure keeps the affected sources. On SAF and remote destinations the provider or
-server acknowledgement is the available evidence. It does not guarantee that
-the other device has flushed its storage. WebDAV file deletion carries the
-verified source ETag through to the conditional request. A later observation
-cannot authorize removal of a newer version.
+A sync failure keeps the affected sources. An archive job that replaces a
+local file syncs the stage before publication, and a failure keeps the
+original. WebDAV file deletion carries the verified source ETag through to
+the conditional request. A later observation cannot authorize removal of a
+newer version.
+
+A read-back can come from a cache, so it does not show that the bytes are on
+disk. SMB and SFTP therefore flush each written file before its stream closes,
+so before the stage is published. SAF publishes by copying the stage, and
+flushes that copy. Both happen before the source, backup or SAF stage is
+deleted.
+
+- SMB sends FLUSH on the open handle.
+- SFTP sends `fsync@openssh.com` on the open handle when the server offers it.
+  It waits up to ten minutes for the reply. OP_UNSUPPORTED, BAD_MESSAGE and
+  PERMISSION_DENIED mean the server cannot flush, although it offered to. The
+  session then stops asking. Any other refusal is an error.
+- SAF calls fsync on the provider's descriptor for the published copy. The
+  stage is not flushed, because it is deleted only after that. EBADF, EINVAL,
+  ENOSYS and EOPNOTSUPP mean the provider cannot flush, for example because it
+  returned a pipe. Any other error is a failure.
+
+A failed flush fails the item and keeps both copies. WebDAV has no flush
+request. There, and on SFTP servers and SAF providers that cannot flush, the
+acknowledgement is the only evidence. The job still proceeds, and
+`Capabilities.unflushedWrites` marks the destination.
+
+A flush covers a file's contents, not its name. SFTP defines no folder flush
+and SAF gives no descriptor for a folder, so a power loss can still undo a
+recent creation or rename. Symbolic links cannot be flushed either. A
+successful reply says only that the server or provider accepted the flush. It
+may not have passed it on, and a drive can hold data in its own cache.
+
+The backends cannot tell a move from a copy, so plain copies are flushed too.
+This costs one disk commit per file, plus one round trip on SFTP. After a
+power loss a SAF stage can be incomplete. The resumed job then fails that item
+and keeps the source. A stage written by a version without these flushes is
+not flushed when its job resumes.
 
 Each transfer records a fresh stage name before creation or conditional PUT,
 and the backup name before replacement. Recovery checks all three names.

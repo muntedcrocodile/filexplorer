@@ -1,17 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.search
 
+import com.google.re2j.Pattern
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
+import java.io.IOException
 import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.CharBuffer
 import java.nio.charset.CodingErrorAction
 import java.util.concurrent.CancellationException
-import java.util.regex.Pattern
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.ensureActive
@@ -50,41 +51,35 @@ sealed interface SearchEvent {
 object Search {
     /** Compiles the name matcher; throws IllegalArgumentException for an invalid pattern. */
     fun nameMatcher(q: SearchQuery): (String) -> Boolean {
-        if (q.pattern.isEmpty()) return { true }
-        val opts = if (q.caseSensitive) emptySet() else setOf(RegexOption.IGNORE_CASE)
-        return when (q.mode) {
-            MatchMode.LITERAL -> { name -> name.contains(q.pattern, ignoreCase = !q.caseSensitive) }
-            MatchMode.GLOB -> { val r = Regex(globToRegex(q.pattern), opts); { name -> r.matches(name) } }
-            MatchMode.REGEX -> { val r = Regex(q.pattern, opts); { name -> r.containsMatchIn(name) } }
-        }
+        val match = nameMatch(q)
+        return { name -> match.matches(name, Guard()) }
     }
 
-    fun globToRegex(glob: String): String {
-        val sb = StringBuilder("^")
-        var i = 0
-        while (i < glob.length) {
-            when (val c = glob[i]) {
-                '*' -> sb.append(".*")
-                '?' -> sb.append('.')
-                '[' -> {
-                    val end = glob.indexOf(']', i + 1)
-                    if (end > i + 1) {
-                        var cls = glob.substring(i + 1, end)
-                        if (cls.startsWith("!")) cls = "^" + cls.substring(1)
-                        sb.append('[').append(cls.replace("\\", "\\\\")).append(']')
-                        i = end
-                    } else sb.append("\\[")
-                }
-                else -> sb.append(Regex.escape(c.toString()))
+    /** Matches one name. Glob and regex matching run under [guard], so Stop and the time budget
+     * end it ([Guard.Timeout] when the budget runs out). */
+    internal fun interface NameMatch { fun matches(name: String, guard: Guard): Boolean }
+
+    /** Like [nameMatcher], with content search's Stop checks and time budget. */
+    internal fun nameMatch(q: SearchQuery): NameMatch {
+        if (q.pattern.isEmpty()) return NameMatch { _, _ -> true }
+        return when (q.mode) {
+            MatchMode.LITERAL -> NameMatch { name, _ -> name.contains(q.pattern, ignoreCase = !q.caseSensitive) }
+            MatchMode.GLOB -> {
+                val glob = Patterns.compileGlob(q.pattern, q.caseSensitive)
+                NameMatch { name, guard -> guard.timed { glob.matcher(Checked(name, guard)).matches() } }
             }
-            i++
+            MatchMode.REGEX -> {
+                val regex = Patterns.compile(q.pattern, q.caseSensitive)
+                NameMatch { name, guard -> guard.timed { regex.matcher(Checked(name, guard)).find() } }
+            }
         }
-        return sb.append('$').toString()
     }
 
     /** Streams results; cancel by cancelling the collecting coroutine. Symlinks and archives are not followed. */
-    fun run(q: SearchQuery, regexBudgetNanos: Long = REGEX_BUDGET_NANOS): Flow<SearchEvent> = flow {
-        val match = nameMatcher(q)
+    fun run(
+        q: SearchQuery, regexBudgetNanos: Long = REGEX_BUDGET_NANOS, nameBudgetNanos: Long = NAME_BUDGET_NANOS,
+    ): Flow<SearchEvent> = flow {
+        val match = nameMatch(q)
         val contentMatcher: ContentMatch? = q.content?.takeIf { it.isNotEmpty() }?.let { ContentMatch.of(it, q.contentRegex, q.caseSensitive) }
         val coroutine = currentCoroutineContext()
         val fs = FileSystems.of(q.root)
@@ -106,13 +101,23 @@ object Search {
                 if (!q.includeHidden && e.isHidden) continue
                 val childRel = if (rel.isEmpty()) e.name else "$rel/${e.name}"
                 if (e.type == EntryType.DIRECTORY && depth + 1 < q.maxDepth) queue.add(Triple(e.location, childRel, depth + 1))
-                if (!match(e.name) || !passesFilters(e, q)) continue
+                // Metadata first: it is cheap, and an excluded entry must not count as skipped.
+                if (!passesFilters(e, q)) continue
+                val named = try { match.matches(e.name, Guard({ coroutine.isActive }, nameBudgetNanos)) } catch (_: Guard.Timeout) {
+                    // Skipped, never "no match": the summary counts it.
+                    emit(SearchEvent.Problem(e.location, TIMED_OUT)); continue
+                }
+                if (!named) continue
                 if (contentMatcher != null) {
                     if (e.type != EntryType.FILE) continue
                     val result = try {
                         grep(fs.openInput(e.location), contentMatcher, q.contentByteLimit, Guard({ coroutine.isActive }, regexBudgetNanos))
                     } catch (x: FsException) {
                         emit(SearchEvent.Problem(e.location, x.userMessage)); continue
+                    } catch (x: IOException) {
+                        // Failed while being read: this file only. Stop can also surface as an IOException.
+                        currentCoroutineContext().ensureActive()
+                        emit(SearchEvent.Problem(e.location, x.message ?: "Could not read the file")); continue
                     }
                     bytesRead += result.read
                     // Skipped, never "no match": the summary counts it.
@@ -152,12 +157,23 @@ object Search {
     /** [SearchEvent.Problem] message for a file skipped because its regex ran out of time. */
     const val TIMED_OUT = "search timed out"
 
-    /** Regex time per file before it is skipped as timed out. */
-    internal const val REGEX_BUDGET_NANOS = 2_000_000_000L
+    /**
+     * Regex time per file before it is skipped as timed out, a backstop behind Stop. RE2/J's time is
+     * linear, about 0.1 to 0.2 µs per char for ordinary patterns on a desktop and twice that on long
+     * lines, so at most 3 s for the 8 MB read per file. This leaves a slow phone 20 times as long.
+     */
+    internal const val REGEX_BUDGET_NANOS = 60_000_000_000L
+
+    /**
+     * Name pattern time per entry before it is skipped as timed out. Names have at most 255 chars:
+     * well under 1 ms for ordinary patterns and 20 ms for the largest one accepted. The first match
+     * also loads and interprets RE2/J, measured at 0.2 s on a busy desktop.
+     */
+    internal const val NAME_BUDGET_NANOS = 5_000_000_000L
 
     internal data class Grep(val hit: String?, val read: Long, val timedOut: Boolean = false)
 
-    /** Per-file stop and time limits, checked inside regex matching. */
+    /** Stop and time limits for one file or name, checked before and, through [Checked], inside each match. */
     internal class Guard(val isActive: () -> Boolean = { true }, val budgetNanos: Long = REGEX_BUDGET_NANOS) {
         private var spent = 0L
         private var deadline = Long.MAX_VALUE
@@ -166,21 +182,37 @@ object Search {
             val start = System.nanoTime()
             val remaining = budgetNanos - spent
             deadline = if (remaining > Long.MAX_VALUE - start) Long.MAX_VALUE else start + remaining
-            try { return block() } finally { spent += System.nanoTime() - start; deadline = Long.MAX_VALUE }
+            try { check(); return Patterns.bounded(block) } finally { spent += System.nanoTime() - start; deadline = Long.MAX_VALUE }
         }
 
         fun check() {
             if (!isActive()) throw CancellationException("Search stopped")
-            if (System.nanoTime() > deadline) throw Timeout()
+            if (System.nanoTime() >= deadline) throw Timeout()
         }
 
         class Timeout : RuntimeException("Regex timed out")
     }
 
+    /** Lets Stop and the time budget interrupt a match. RE2/J may take [Patterns.MAX_PROGRAM] steps per read. */
+    internal class Checked(private val s: String, private val guard: Guard) : CharSequence {
+        private var reads = 0
+        override val length get() = s.length
+        override fun get(index: Int): Char {
+            if (++reads and 63 == 0) guard.check()
+            return s[index]
+        }
+        override fun subSequence(startIndex: Int, endIndex: Int): CharSequence = s.substring(startIndex, endIndex)
+        override fun toString() = s
+    }
+
+    /** Text kept before the first match start a window tests, for `^`, `\b` and the snippet. */
+    private const val BEFORE = 64
+
     /**
-     * Returns the first match as a snippet of at most 200 chars around it. Long lines are tested in
-     * [LINE_CAP] windows that share more than [ContentMatch.maxMatch] chars, so any match up to that
-     * length is found once; `^` and `$` only match at real line edges.
+     * Returns the first match as a snippet of at most 200 chars around it. Lines up to [LINE_CAP]
+     * chars are matched whole. Longer ones are matched in overlapping [LINE_CAP] windows, with the
+     * same result as on the whole line for every match up to [ContentMatch.maxMatch] chars. `^`, `$`
+     * and `\b` depend on one char on either side, which each window holds but never matches at its cut.
      */
     internal fun grep(input: InputStream, matcher: ContentMatch, limit: Long, guard: Guard = Guard()): Grep {
         input.use { stream ->
@@ -190,21 +222,30 @@ object Search {
             val bytes = ByteBuffer.allocate(64 * 1024)
             val chars = CharBuffer.allocate(64 * 1024)
             val line = StringBuilder()
-            val keep = matcher.maxMatch + 1
-            var continued = false
+            var from = 0 // first match start in [line] not tested yet; above 0 once text was dropped
             var read = 0L
+
+            /** [index], moved off the middle of a surrogate pair. */
+            fun whole(index: Int) =
+                if (index in 1 until line.length && line[index].isLowSurrogate() && line[index - 1].isHighSurrogate()) index - 1 else index
 
             fun test(lineEnd: Boolean): String? {
                 var end = line.length
                 if (lineEnd && end > 0 && line[end - 1] == '\r') end--
-                // In a continuation window the first char was already tested; before the line ends
-                // the last char is tested again in the next window.
-                val from = if (continued) 1 else 0
+                // Before the line ends, the last char is only context for the match.
                 val to = if (lineEnd) end else end - 1
                 if (to <= from) return null
                 val text = line.substring(0, end)
                 val at = try { guard.timed { matcher.find(text, from, to, guard) } } catch (_: Guard.Timeout) { throw TimedOut() }
-                return if (at < 0) null else snippet(text, at)
+                if (at >= 0) return snippet(text, at)
+                if (!lineEnd) {
+                    // Every start before this one had room for the longest match.
+                    val next = whole(to - matcher.maxMatch + 1)
+                    val start = whole(maxOf(0, next - BEFORE))
+                    line.delete(0, start)
+                    from = next - start
+                }
+                return null
             }
 
             fun feed(): String? {
@@ -214,15 +255,11 @@ object Search {
                     if (c == '\n') {
                         test(lineEnd = true)?.let { return it }
                         line.setLength(0)
-                        continued = false
+                        from = 0
                         continue
                     }
+                    if (line.length >= LINE_CAP) test(lineEnd = false)?.let { return it }
                     line.append(c)
-                    if (line.length >= LINE_CAP) {
-                        test(lineEnd = false)?.let { return it }
-                        line.delete(0, line.length - keep)
-                        continued = true
-                    }
                 }
                 chars.clear()
                 return null
@@ -274,7 +311,10 @@ internal sealed class ContentMatch {
     /** Longest match guaranteed to be found on lines longer than [Search.LINE_CAP]. */
     abstract val maxMatch: Int
 
-    /** Start of the first match lying entirely within [from, to) of [text], or -1. */
+    /**
+     * Start of the first match lying entirely within [from, to) of [text], or -1. The line goes on
+     * after [text] when [to] is below its length.
+     */
     abstract fun find(text: String, from: Int, to: Int, guard: Search.Guard): Int
 
     class Literal(private val text: String, private val ignoreCase: Boolean) : ContentMatch() {
@@ -285,95 +325,27 @@ internal sealed class ContentMatch {
         }
     }
 
-    class RegexMatch(private val pattern: Pattern) : ContentMatch() {
-        override val maxMatch get() = Search.LINE_CAP / 2
+    class RegexMatch(private val atLineEnd: Pattern, private val beforeCut: Pattern) : ContentMatch() {
+        override val maxMatch get() = MAX_REGEX
         override fun find(text: String, from: Int, to: Int, guard: Search.Guard): Int {
-            // Transparent, non-anchoring bounds: look-around sees the neighbours, and ^/$ only
-            // match at the real line edges (text start and end), never at a window cut.
-            val m = pattern.matcher(Checked(text, guard)).region(from, to)
-                .useTransparentBounds(true).useAnchoringBounds(false)
-            return if (m.find()) m.start() else -1
+            val m = (if (to < text.length) beforeCut else atLineEnd).matcher(Search.Checked(text, guard))
+            return if (m.find(from)) m.start() else -1
         }
-    }
-
-    /** Lets Stop and the time budget interrupt a backtracking match. */
-    private class Checked(private val s: String, private val guard: Search.Guard) : CharSequence {
-        private var reads = 0
-        override val length get() = s.length
-        override fun get(index: Int): Char {
-            if (++reads and 4095 == 0) guard.check()
-            return s[index]
-        }
-        override fun subSequence(startIndex: Int, endIndex: Int): CharSequence = s.substring(startIndex, endIndex)
-        override fun toString() = s
     }
 
     companion object {
         /** Longest literal the windows can always find. */
         const val MAX_LITERAL = Search.LINE_CAP / 2
 
-        /** Largest counted repetition, nested counts multiplied. A zero-width body repeats
-         * without reading text, so neither Stop nor the time budget could interrupt it. */
-        const val MAX_REPEAT = 1000
+        /** Longest regex match the windows can always find. */
+        const val MAX_REGEX = Search.LINE_CAP / 2
 
         fun of(text: String, regex: Boolean, caseSensitive: Boolean): ContentMatch =
             if (regex) {
-                checkRepeats(text)
-                RegexMatch(Pattern.compile(text, if (caseSensitive) 0 else Pattern.CASE_INSENSITIVE or Pattern.UNICODE_CASE))
+                RegexMatch(Patterns.compile(text, caseSensitive), Patterns.compileBeforeCut(text, caseSensitive))
             } else {
                 require(text.length <= MAX_LITERAL) { "Containing text is limited to $MAX_LITERAL characters" }
                 Literal(text, !caseSensitive)
             }
-
-        private val counted = Regex("""\{(\d+)(?:,(\d*))?}""")
-
-        /** Rejects {n}, {n,} and {n,m} above [MAX_REPEAT], including counts multiplied through groups. */
-        internal fun checkRepeats(pattern: String) {
-            val outer = ArrayList<Long>() // the enclosing groups' largest products
-            var group = 1L // largest product inside the current group
-            var atom = 1L // product of the last atom, before its quantifier
-            var i = 0
-            fun fail(): Nothing = throw IllegalArgumentException("Repeat counts in a pattern are limited to $MAX_REPEAT")
-            while (i < pattern.length) {
-                val c = pattern[i]
-                when {
-                    pattern.startsWith("\\Q", i) -> {
-                        val end = pattern.indexOf("\\E", i + 2)
-                        i = if (end < 0) pattern.length else end + 2
-                        atom = 1
-                        continue
-                    }
-                    c == '\\' -> { i += 2; atom = 1; continue }
-                    c == '[' -> {
-                        var depth = 0
-                        while (i < pattern.length) {
-                            when (pattern[i]) {
-                                '\\' -> i++
-                                '[' -> depth++
-                                ']' -> if (--depth == 0) break
-                            }
-                            i++
-                        }
-                        atom = 1
-                    }
-                    c == '(' -> { outer.add(group); group = 1 }
-                    c == ')' -> {
-                        atom = group
-                        group = maxOf(outer.removeLastOrNull() ?: 1L, atom)
-                    }
-                    c == '{' -> counted.matchAt(pattern, i)?.let { m ->
-                        val low = m.groupValues[1].toLongOrNull() ?: fail()
-                        val high = m.groupValues[2].takeIf { it.isNotEmpty() }?.let { it.toLongOrNull() ?: fail() } ?: low
-                        val count = maxOf(low, high)
-                        if (count > MAX_REPEAT || atom * count > MAX_REPEAT) fail()
-                        atom *= count
-                        group = maxOf(group, atom)
-                        i = m.range.last
-                    }
-                    else -> atom = 1
-                }
-                i++
-            }
-        }
     }
 }

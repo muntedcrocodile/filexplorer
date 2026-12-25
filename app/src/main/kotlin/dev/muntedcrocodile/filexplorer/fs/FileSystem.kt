@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.fs
 
+import dev.muntedcrocodile.filexplorer.remote.RemoteCancellation
 import java.io.InputStream
 import java.io.OutputStream
 import java.util.UUID
@@ -92,13 +93,27 @@ data class Capabilities(
      * may have replaced one that nobody saw, so a move must keep its source.
      */
     val mayOverwrite: Boolean = false,
+    /** A finished write may exist only in the server's or provider's memory (ADR-0013). */
+    val unflushedWrites: Boolean = false,
 )
 
 enum class FsError { NOT_FOUND, ACCESS_DENIED, EXISTS, NOT_EMPTY, NOT_DIRECTORY, IS_DIRECTORY, UNSUPPORTED, INVALID, DISCONNECTED, CANCELLED, AUTH, IO }
 
-class FsException(val error: FsError, message: String, cause: Throwable? = null) : Exception(message, cause) {
-    /** Short user-facing description. */
-    val userMessage: String get() = message ?: error.name
+/**
+ * The message is shown to the user, so never build it from another exception's message. Pass that
+ * exception as the cause and take the wording from a [Failure], [asFsException] or [errorText].
+ */
+class FsException private constructor(
+    val error: FsError, message: String, cause: Throwable?,
+    /** Set when the message is shared wording rather than text for one particular situation. */
+    internal val failure: Failure?,
+) : Exception(message, cause) {
+    constructor(error: FsError, message: String, cause: Throwable? = null) : this(error, message, cause, null)
+    constructor(failure: Failure, name: String, cause: Throwable? = null, host: String? = null) :
+        this(failure.error, failure.text(name, host), cause, failure)
+
+    /** User-facing description. */
+    val userMessage: String get() = message ?: Failure.OTHER.text("")
 }
 
 /**
@@ -275,6 +290,8 @@ internal class SiblingPublisher(
     open: (Location) -> InputStream = { error("No verification reader") },
     private val openExpected: (Entry) -> InputStream = { open(it.location) },
     private val restore: (Location, String, EntryType) -> Unit = { backup, name, _ -> move(stat(backup), name) },
+    /** Throws once the user cancelled the job. Called only where stopping leaves or restores the original. */
+    private val checkCancelled: () -> Unit = { RemoteCancellation.current?.checkStopRequested() },
 ) {
     /** A verified exclusive copy has a new identity. A rename preserves the stage identity. */
     data class Installed(val location: Location, val copyReceipt: Entry? = null)
@@ -352,6 +369,7 @@ internal class SiblingPublisher(
         }
         val approved = stat(expected.location)
         requireVersion(expected, approved)
+        checkCancelled()
         val backup = try {
             move(approved, backupName)
         } catch (failure: FsException) {
@@ -363,8 +381,11 @@ internal class SiblingPublisher(
             original = stat(backup)
             requireVersion(approved, original, moved = true)
             supported(original)
-            verifyOriginal?.invoke(backup) { openExpected(original) }
+            // It may look up the source on another server. That must end with Cancel, not hold up the
+            // rollback. A check of the published file has no rollback waiting for it.
+            if (verifyOriginal != null) RemoteCancellation.interruptible { verifyOriginal(backup) { openExpected(original) } }
             requireVersion(expectedStage ?: incoming, stat(staged))
+            checkCancelled()
             installed = installStage(incoming, expected.name)
         } catch (failure: Throwable) {
             try {

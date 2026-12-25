@@ -131,14 +131,15 @@ class RemoteFileSystem(private val pool: SessionPool) : FileSystem, WebDavCollec
         pool.use(remote(location), retry = false) { it.writeWithReceipt(path(location), write) }
 
     // Pin every phase, including rollback, to the same session. A reconnect could rebind
-    // a saved connection and a replay could repeat a committed mutation.
+    // a saved connection and a replay could repeat a committed mutation. Cancelling a job
+    // leaves this session alone, so an interrupted replacement can put the original back.
     internal fun publisher(
         staged: Location,
         beforeMutation: ((ProtocolSession, Location.Remote) -> Unit)? = null,
         block: (SiblingPublisher) -> Location,
     ): Location {
         val base = remote(staged)
-        return pool.use(base, retry = false) { session ->
+        return pool.use(base, retry = false, critical = true) { session ->
             block(sessionPublisher(base, session, beforeMutation))
         }
     }

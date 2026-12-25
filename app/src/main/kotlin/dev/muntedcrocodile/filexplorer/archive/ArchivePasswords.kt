@@ -24,7 +24,7 @@ import kotlinx.coroutines.withContext
 object ArchivePasswords {
     private val scope = ThreadLocal<String?>()
     private val tabs = PasswordCache<Pair<String, Location>>()
-    // TD-3 releases job references only in JobKind.onTerminal. A queued or paused job may
+    // The job queue releases job references only in JobKind.onTerminal. A queued or paused job may
     // wait longer than any fixed lifetime, so job references never expire on a timer.
     private val jobs = PasswordCache<String>(lifetimeMs = null)
     internal val owner get() = scope.get()

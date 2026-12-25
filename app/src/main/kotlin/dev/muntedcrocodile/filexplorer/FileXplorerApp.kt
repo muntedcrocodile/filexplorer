@@ -15,6 +15,7 @@ import dev.muntedcrocodile.filexplorer.fs.DocumentFileSystem
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.LocalFileSystem
 import dev.muntedcrocodile.filexplorer.jobs.JobManager
+import dev.muntedcrocodile.filexplorer.thumbs.ThumbnailStartup
 import dev.muntedcrocodile.filexplorer.ui.AppState
 import dev.muntedcrocodile.filexplorer.ui.Page
 import kotlinx.coroutines.flow.collectLatest
@@ -28,7 +29,9 @@ class FileXplorerApp : Application() {
         FileSystems.register(DocumentFileSystem(contentResolver))
         Features.registerAll(this)
         JobManager.start(this)
+        ThumbnailStartup.start(this)
         registerActivityLifecycleCallbacks(JobNotificationPermission())
+        dev.muntedcrocodile.filexplorer.jobs.JobNotifications.start(this)
     }
 
     companion object {

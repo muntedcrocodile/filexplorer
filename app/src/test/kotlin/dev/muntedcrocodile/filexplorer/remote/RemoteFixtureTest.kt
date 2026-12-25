@@ -232,6 +232,32 @@ class RemoteFixtureTest {
         }
     }
 
+    /** Closing throws unless the real server accepts fsync@openssh.com on the handle sent by the session. */
+    @Test fun sftpFlushIsAcceptedOnEveryWritePath() {
+        val s = SftpSession(sftpConn(), Ssh.connect(sftpConn(), FixedCredentials(secret("password"))))
+        s.use {
+            assertTrue("OpenSSH offers fsync@openssh.com", s.fsyncSupported)
+            assertFalse(s.capabilities().unflushedWrites)
+            val base = "/data/fx-flush-${System.nanoTime()}"
+            s.mkdir(base)
+            try {
+                val bytes = ByteArray(1024 * 1024 + 5) { (it * 13).toByte() }
+                s.openOutput("$base/new", append = false).use { it.write(bytes) }
+                assertArrayEquals(bytes, read(s.openInput("$base/new", 0)))
+                s.openOutput("$base/new", append = true).use { it.write(1) }
+                assertEquals(bytes.size + 1L, s.stat("$base/new").size)
+                s.createFile("$base/stage")
+                s.openStage(s.stat("$base/stage")).use { it.write(bytes) }
+                assertArrayEquals(bytes, read(s.openInput("$base/stage", 0)))
+                s.replaceContents("$base/stage") { }
+                assertEquals(0L, s.stat("$base/stage").size)
+            } finally {
+                listOf("$base/new", "$base/stage").forEach { runCatching { s.delete(it) } }
+                runCatching { s.delete(base) }
+            }
+        }
+    }
+
     @Test fun sftpEncryptedKeyAndWrongPassphrase() {
         val key = File(state, "secrets/client_key_encrypted").readText()
         val conn = sftpConn(auth = SftpAuth.KEY)

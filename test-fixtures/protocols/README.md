@@ -1,6 +1,6 @@
 # Controlled protocol fixtures
 
-This directory supplies real, disposable remote services for FileXplorer issue #1.
+This directory supplies real, disposable remote services for testing FileXplorer.
 It does not implement a remote backend, application recovery journal, or Android
 terminal. Read the repository specification and development notes before using
 these fixtures as acceptance evidence. Everything this setup changes is confined
@@ -38,10 +38,9 @@ fails partway, use `cleanup` before retrying. State made before the Go servers
 were added has no keys for them, so commands ask for `cleanup` and `init`. `build` rebuilds source changes;
 `up` deliberately uses `--no-build` and does not silently fetch a new image.
 After editing scripts/config, run `build`, `stop`, then `up`.
-When reusing transferred state, commands restore `.state` and secret-directory
+When reusing state copied from another machine, commands restore `.state` and secret-directory
 modes to 0700; OpenSSH also requires secret directories not be group-writable.
-Preserve private-file modes and ownership during transfer. Keep the original
-checkout as rollback rather than cleaning it as part of a migration.
+Preserve private-file modes and ownership when copying it.
 
 Builds are bounded to ten minutes, APT network requests have a 30-second timeout
 and zero retries, and smoke operations have per-request timeouts. Missing tools,
@@ -52,8 +51,8 @@ Snapshot access. A cached image needs neither for subsequent runs.
 A project name derived from the absolute checkout path prevents one checkout's
 `stop` from removing another's containers. Fixed ports intentionally fail on a
 collision. Do not stop unrelated services. The internal bridge uses explicit
-`10.254.246.0/28` because the validation host's default Docker address pools were
-exhausted. If that subnet overlaps another network, choose an unused private
+`10.254.246.0/28` so that it still starts when Docker's default address pools are
+used up. If that subnet overlaps another network, choose an unused private
 subnet, and retain the same environment for **all** commands, for example:
 
 ```bash
@@ -68,7 +67,7 @@ explicitly bind **127.0.0.1**. No HTTP listener or NetBIOS ports are published.
 The daemons listen inside their isolated containers; Docker maps only the stated
 loopback host sockets. Other containers on the fixture network can reach them.
 The bridge permits outbound connections. Docker's `internal: true` was tested
-but suppressed the host port mappings on this Engine, so it is deliberately not
+but suppressed the host port mappings on the tested Engine, so it is deliberately not
 used here; no host forwarding or public listener is added as a workaround.
 Host-network mode is used only for the short-lived Linux SMB **client** smoke
 check, which creates no listener.
@@ -183,11 +182,11 @@ host can connect directly. A standard Android emulator on this host can route
 through its [host-loopback alias `10.0.2.2`](https://developer.android.com/studio/run/emulator-networking-address);
 use the same ports and `https://10.0.2.2:24443/` with the generated CA trusted
 for that profile. The generated certificate includes that exact IP SAN;
-never disable hostname validation. No emulator was launched here.
+never disable hostname validation. The emulator route has not been tested.
 A physical phone cannot reach this host's `127.0.0.1`
-directly. Arrange a separately authorized local-only transport when that testing
-is scheduled; this task performs no ADB, forwarding, public publication or
-network-policy changes. Treat the host and emulator address/port as a profile
+directly. Testing from a phone needs a separate local-only route, which these
+scripts do not set up. They use no ADB or port forwarding and change no network
+policy. Treat the host and emulator address/port as a profile
 setting, never as the operation's identity or credential evidence.
 
 ## Deterministic data and controlled changes
@@ -279,7 +278,12 @@ SFTP/HTTPS endpoints too, plus SMB on Linux via a short-lived host-network clien
 Logs/package inventory are in `.state/results`; `logs [service]` shows bounded
 server logs. Avoid adding request authorization headers or secrets to logs.
 
-See [VALIDATION.md](VALIDATION.md) for exactly what ran in this worktree. Native
-terminal control characters, resize, echo-disabled input, mapping handshakes,
+`smoke` and `recovery-smoke` have passed on Linux x86_64 with Docker Engine 29.6.0
+and Compose v5.1.4. In the same run an SFTP listing returned all 10,000 entries of
+the large directory, and an authenticated HTTPS range request read past 4 GiB in a
+sparse file. No complete transfer over 4 GiB was attempted. SMB durable-handle
+reconnect was not tested.
+
+Native terminal control characters, resize, echo-disabled input, mapping handshakes,
 app UI/recovery, SMB durable reconnect and GrapheneOS remain separate acceptance
 work. An SSH PTY/shell smoke pass is not a full terminal emulator validation.

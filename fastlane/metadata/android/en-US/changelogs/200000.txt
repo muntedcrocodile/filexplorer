@@ -1,0 +1,10 @@
+First public release.
+
+• Lists with full file details, or a grid with thumbnails
+• Shared storage, SFTP, SMB 3 and WebDAV
+• Browse, extract and create archives
+• Copy, move and delete as jobs you can pause and inspect
+• zsh terminal, SSH terminal and text editor
+• No telemetry
+
+This is an early version, so keep backups. There is no trash: deleting is permanent.

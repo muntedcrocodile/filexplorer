@@ -20,10 +20,22 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Optional marker for sources that bound their own loads (GV-4's remote fetch limiter). The core
+ * Optional marker for sources that bound their own loads (the remote fetch limiter). The core
  * then calls [ThumbnailSource.load] directly instead of queueing it behind the local limiter.
  */
 interface SelfLimitingThumbnailSource : ThumbnailSource
+
+/** Optional hook for sources that hold loads back after a failure (an unreachable host). */
+interface RefreshableThumbnailSource : ThumbnailSource {
+    /** The user pressed Refresh: failed loads are about to be retried. Must not block. */
+    fun onRefresh()
+}
+
+/**
+ * Thrown by [ThumbnailSource.load] when nothing could be attempted for now (no usable session
+ * without asking the user). Shown as [ThumbState.Icon], not a failure, but asked again on Refresh.
+ */
+class NoThumbnailYet : Exception("No preview for now")
 
 /** A live request for one entry at one size. Release it when the tile or row leaves composition. */
 interface ThumbRequest {
@@ -57,6 +69,8 @@ class ThumbnailPipeline(
     private val slots = HashMap<ThumbKey, Slot>()
     private val failedKeys = boundedMap<String>(REMEMBERED_OUTCOMES)
     private val iconKeys = boundedMap<String>(REMEMBERED_OUTCOMES)
+    /** Icons from [NoThumbnailYet]: kept like [iconKeys] so scrolling never re-asks, but Refresh does. */
+    private val notYetKeys = boundedMap<String>(REMEMBERED_OUTCOMES)
     private var clearEpoch = 0L
     private val scopeEpochs = HashMap<String, Long>()
 
@@ -98,11 +112,14 @@ class ThumbnailPipeline(
     /** The cache key a request for [entry] at [px] uses, or null when no source would load it. */
     fun keyOf(entry: Entry, px: Int): ThumbKey? = (resolve(entry, px) as? Resolved.Load)?.key
 
-    /** Forgets session failures and reloads the failed keys still on screen (Refresh). */
+    /** Forgets session failures and [NoThumbnailYet] icons, and reloads those still on screen (Refresh). */
     fun retryFailed() {
+        sources.forEach { (it as? RefreshableThumbnailSource)?.onRefresh() }
         synchronized(lock) {
+            val again = slots.values.filter { it.state.value is ThumbState.Failed || it.key in notYetKeys }
             failedKeys.clear()
-            slots.values.filter { it.state.value is ThumbState.Failed }.forEach(::startLoad)
+            notYetKeys.clear()
+            again.forEach(::startLoad)
             updateCounts()
         }
     }
@@ -114,6 +131,7 @@ class ThumbnailPipeline(
             memory.clear()
             failedKeys.clear()
             iconKeys.clear()
+            notYetKeys.clear()
         }
         disk?.clearAll()
         synchronized(lock) {
@@ -132,6 +150,7 @@ class ThumbnailPipeline(
             memory.removeScope(scope)
             failedKeys.keys.removeAll { it.scope == scope }
             iconKeys.keys.removeAll { it.scope == scope }
+            notYetKeys.keys.removeAll { it.scope == scope }
         }
         disk?.clearScope(scope)
         synchronized(lock) {
@@ -180,7 +199,7 @@ class ThumbnailPipeline(
     }
 
     private fun remembered(key: ThumbKey): ThumbState? =
-        failedKeys[key]?.let { ThumbState.Failed(it) } ?: iconKeys[key]?.let { ThumbState.Icon(it) }
+        failedKeys[key]?.let { ThumbState.Failed(it) } ?: (iconKeys[key] ?: notYetKeys[key])?.let { ThumbState.Icon(it) }
 
     /** Caller holds [lock]. */
     private fun startLoad(slot: Slot) {
@@ -193,6 +212,7 @@ class ThumbnailPipeline(
 
     private suspend fun load(slot: Slot, generation: Int, epoch: Pair<Long, Long>) {
         var fromDisk = false
+        var notYet = false
         val outcome: ThumbState = try {
             val cached = disk?.takeIf { persistable(slot.key) }?.let { cache -> diskLimiter.withPermit { cache.get(slot.key) } }
             currentCoroutineContext().ensureActive()
@@ -208,6 +228,9 @@ class ThumbnailPipeline(
             // Our own cancellation propagates; a source's internal timeout is a failure.
             currentCoroutineContext().ensureActive()
             ThumbState.Failed(TIMED_OUT)
+        } catch (_: NoThumbnailYet) {
+            notYet = true
+            ThumbState.Icon(NO_PREVIEW)
         } catch (e: Exception) {
             ThumbState.Failed((e as? FsException)?.userMessage ?: LOAD_FAILED)
         } catch (_: OutOfMemoryError) {
@@ -219,7 +242,7 @@ class ThumbnailPipeline(
             val current = epochOf(slot.key.scope) == epoch
             if (current) when (outcome) {
                 is ThumbState.Ready -> memory.put(slot.key, outcome.bitmap)
-                is ThumbState.Icon -> iconKeys[slot.key] = outcome.reason
+                is ThumbState.Icon -> (if (notYet) notYetKeys else iconKeys)[slot.key] = outcome.reason
                 is ThumbState.Failed -> failedKeys[slot.key] = outcome.reason
                 ThumbState.Loading -> Unit
             }

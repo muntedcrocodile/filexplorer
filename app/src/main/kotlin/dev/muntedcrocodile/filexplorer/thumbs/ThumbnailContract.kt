@@ -5,9 +5,9 @@ import android.graphics.Bitmap
 import dev.muntedcrocodile.filexplorer.fs.Entry
 
 /*
- * Shared contract for the GV thumbnail pipeline (spec #15). The core (GV-1) owns caching,
- * dedupe, scheduling and cancellation; sources (GV-2 local/SAF, GV-4 remote) only decide and
- * decode. The UI (GV-3/GV-5) only renders [ThumbState]. Change this file only through the lead.
+ * Shared contract for the thumbnail pipeline (ADR-0020). The core owns caching, dedupe,
+ * scheduling and cancellation; sources (local, document and remote) only decide and decode.
+ * The UI only renders [ThumbState].
  */
 
 /** What a tile or list row shows for one entry. */

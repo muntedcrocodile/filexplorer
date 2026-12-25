@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Go SFTP servers, for behaviour OpenSSH does not have. Multi-architecture digests.
 FROM drakkan/sftpgo:v2.6.6-distroless-slim@sha256:a4812161a2a9c3335cc5c7a181156048820bfe92b9d436628aa82cf0632b17b9 AS sftpgo
 FROM rclone/rclone:1.71.2@sha256:3103526c506266a9ecdf064efe99bf3677d92ef6407af124d8c56b4f49cbaa51 AS rclone

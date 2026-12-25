@@ -1,0 +1,87 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package dev.muntedcrocodile.filexplorer.ui
+
+import androidx.compose.ui.unit.dp
+import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.remote.Connection
+import dev.muntedcrocodile.filexplorer.remote.ConnectionStore
+import dev.muntedcrocodile.filexplorer.remote.Protocol
+import dev.muntedcrocodile.filexplorer.remote.Remote
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+class AppFrameTest {
+    @get:Rule val folder = TemporaryFolder()
+
+    @Test fun remoteTerminalGivesItsRealReason() {
+        val store = ConnectionStore(folder.root, folder.root, null)
+        Remote.init(store)
+        fun reason(protocol: Protocol, id: String = "frame-$protocol", refused: Boolean = false): String? {
+            val c = Connection(id, protocol, "Server", "host", username = "me", share = if (protocol == Protocol.SMB) "files" else "")
+            store.save(c)
+            if (refused) Remote.recordShell(id, false)
+            val (dir, reason) = Integration.shellDirectory(Location.Remote(id, "/", c.address, c.fingerprint))
+            assertNull(dir)
+            return reason
+        }
+        assertEquals("SMB (Windows file share) connections have no terminal", reason(Protocol.SMB))
+        assertEquals("WebDAV (HTTPS) connections have no terminal", reason(Protocol.WEBDAV))
+        assertEquals("The server refused an interactive terminal for this account", reason(Protocol.SFTP, "frame-refused", refused = true))
+        // An SSH connection that allows shells is only unavailable when its address changed.
+        assertEquals("This connection has changed. Confirm its address first.", reason(Protocol.SFTP))
+        assertEquals("This saved connection no longer exists", Integration.shellDirectory(Location.Remote("frame-gone", "/")).second)
+    }
+
+    @Test fun bottomBarSpeaksWhatOnlyColourShows() {
+        assertEquals("Jobs 2", navDescription("Jobs 2", needsChoice = false, enabled = true, disabledReason = null))
+        assertEquals("Jobs 2, needs your choice", navDescription("Jobs 2", needsChoice = true, enabled = true, disabledReason = null))
+        // The reason is also passed while the terminal is available, and must stay silent then.
+        assertEquals("Terminal", navDescription("Terminal", needsChoice = false, enabled = true, disabledReason = "why"))
+        assertEquals("Terminal, unavailable: why", navDescription("Terminal", needsChoice = false, enabled = false, disabledReason = "why"))
+    }
+
+    @Test fun drawerRowsSpeakTheirStateWithoutGlyphs() {
+        assertEquals("1. docs, /data/docs", tabDescription(1, "docs", "/data/docs", unavailable = false, shell = null))
+        assertEquals("2. srv, me@host/srv, Unavailable, Shell exited",
+            tabDescription(2, "srv", "me@host/srv", unavailable = true, shell = "Shell exited"))
+        assertEquals("1. docs, /data/docs, Shell here", tabDescription(1, "docs", "/data/docs", unavailable = false, shell = "Shell in /data/docs"))
+        assertEquals("1. docs, /data/docs, Shell in /data", tabDescription(1, "docs", "/data/docs", unavailable = false, shell = "Shell in /data"))
+        assertNull(tabState(active = true, split = false))
+        assertEquals("Shown beside the active tab", tabState(active = false, split = true))
+        assertNull(tabState(active = false, split = false))
+    }
+
+    @Test fun panesAreNamedAfterTheirFolder() {
+        assertEquals("Folder docs", folderPaneTitle(Location.Local("/data/docs")))
+        assertEquals("Folder /", folderPaneTitle(Location.Local("/")))
+        assertEquals("File a.txt", overlayPaneTitle(Overlay.Editor(Location.Local("/data/a.txt"))))
+    }
+
+    @Test fun messagesLeaveSpaceForTheBarsBelowThem() {
+        // The bar is 60 dp at the default font, which keeps today's position.
+        assertEquals(48.dp, messageLift(60.dp, selecting = false, line = 24.dp, fontScale = 1f))
+        assertEquals(48.dp, messageLift(0.dp, selecting = false, line = 24.dp, fontScale = 1f))
+        assertEquals(96.dp, messageLift(108.dp, selecting = false, line = 36.dp, fontScale = 2f))
+        // Selection bar at the default font: 24 dp text in 8 dp of button padding and 4 dp of its own.
+        assertEquals(84.dp, messageLift(60.dp, selecting = true, line = 24.dp, fontScale = 1f))
+        // Android scales large text less than small text: 24 sp is 36 dp at 2x.
+        assertEquals(216.dp, messageLift(108.dp, selecting = true, line = 36.dp, fontScale = 2f))
+    }
+
+    @Test fun bottomBarLabelsShrinkOnlyForLargerFonts() {
+        assertNull(navLabelAutoSize(0.85f))
+        assertNull(navLabelAutoSize(1f))
+        assertNotNull(navLabelAutoSize(1.3f))
+    }
+
+    @Test fun rejectedShellNamesTheLocation() {
+        assertEquals("The shell did not change to \"/data/a\".", shellStayedMessage("/data/a"))
+    }
+
+    @Test fun oneMessageNamesEveryEndedShell() {
+        assertEquals("The shell in \"docs\" was ended because its connection changed.", endedShellsMessage(listOf("docs")))
+        assertEquals("The shells in \"docs\", \"srv\" were ended because their connection changed.", endedShellsMessage(listOf("docs", "srv")))
+    }
+}

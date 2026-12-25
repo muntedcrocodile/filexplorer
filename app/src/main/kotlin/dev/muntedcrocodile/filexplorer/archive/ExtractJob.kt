@@ -16,6 +16,8 @@ import dev.muntedcrocodile.filexplorer.jobs.JobKind
 import dev.muntedcrocodile.filexplorer.jobs.JobManager
 import dev.muntedcrocodile.filexplorer.jobs.Transfer
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.InputStream
@@ -62,8 +64,11 @@ object ExtractJob : JobKind {
             if (copyRequests.isNotEmpty()) put("copyConsents", JSONArray((copyRequests + listOfNotNull(copyRequest)).map { it.consent() }))
         }
 
-    suspend fun submit(archive: Location, spec: JSONObject): String =
-        JobManager.submit(kind, "Extract ${containerOf(archive).name}", spec)
+    suspend fun submit(archive: Location, spec: JSONObject): String {
+        val id = JobManager.submit(kind, "Extract ${containerOf(archive).name}", spec)
+        withContext(Dispatchers.IO) { ArchiveStaging.claim(containerOf(archive), id) }
+        return id
+    }
 
     internal fun containerOf(archive: Location) = if (archive is Location.Archive) archive.container else archive
 

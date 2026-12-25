@@ -98,7 +98,7 @@ class RecoveryTest {
         }
         repeat(2) {
             assertThrows(IOException::class.java) {
-                interrupted.save(loc, null, TextEncoding.UTF8, NewlineStyle.LF, "new")
+                interrupted.save(loc, null, TextEncoding.UTF8, NewlineStyle.LF, "new", replaces = draft)
             }
         }
         assertEquals(1, dir.listFiles()!!.size)

@@ -2,9 +2,7 @@
 package dev.muntedcrocodile.filexplorer.jobs
 
 import android.app.Notification
-import android.app.NotificationChannel
 import android.app.NotificationManager
-import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
@@ -14,6 +12,8 @@ import android.os.IBinder
 import android.os.Looper
 import android.util.Log
 import dev.muntedcrocodile.filexplorer.MainActivity
+import dev.muntedcrocodile.filexplorer.R
+import dev.muntedcrocodile.filexplorer.ui.Page
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -93,22 +93,16 @@ class JobService : Service() {
             @OptIn(kotlinx.coroutines.FlowPreview::class)
             JobManager.jobs.sample(1000).collectLatest { jobs ->
                 if (adapter.running !== this@JobService) return@collectLatest
-                val active = jobs.filter { it.status == JobStatus.RUNNING || it.status == JobStatus.QUEUED }
-                val first = active.firstOrNull() ?: return@collectLatest
-                val pct = first.bytesTotal?.takeIf { it > 0 }?.let { (first.bytesDone * 100 / it).toInt() }
-                val text = "${first.title} · ${first.status.name.lowercase()}" +
-                    if (active.size > 1) " (+${active.size - 1} more)" else ""
-                if (nm.areNotificationsEnabled()) nm.notify(ID, build(text, pct))
+                val notice = jobNotices(jobs).progress ?: return@collectLatest
+                if (nm.areNotificationsEnabled()) nm.notify(ID, build(notice))
             }
         }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         try {
-            getSystemService(NotificationManager::class.java).createNotificationChannel(
-                NotificationChannel(CHANNEL, "File jobs", NotificationManager.IMPORTANCE_LOW)
-            )
-            startForeground(ID, build("Preparing file jobs", null), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            JobNotifications.createChannel(this)
+            startForeground(ID, build(JobNotice("FileXplorer jobs", "Preparing file jobs")), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
             adapter.promoted(this, foregroundServiceType)
         } catch (e: Exception) {
             Log.w("FXJobs", "Foreground promotion refused: ${e.javaClass.simpleName}")
@@ -125,21 +119,16 @@ class JobService : Service() {
         super.onDestroy()
     }
 
-    private fun build(text: String, percent: Int?): Notification {
-        val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java)
-            .putExtra(MainActivity.EXTRA_PAGE, "jobs"), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        return Notification.Builder(this, CHANNEL)
-            .setSmallIcon(android.R.drawable.stat_sys_download)
-            .setContentTitle("FileXplorer jobs")
-            .setContentText(text)
-            .setOngoing(true)
-            .setContentIntent(open)
-            .apply { if (percent != null) setProgress(100, percent, false) else setProgress(0, 0, true) }
-            .build()
-    }
+    private fun build(notice: JobNotice): Notification = Notification.Builder(this, JobNotifications.CHANNEL)
+        .setSmallIcon(R.drawable.fx_jobs_notification)
+        .setContentTitle(notice.title)
+        .setContentText(notice.text)
+        .setOngoing(true)
+        .setContentIntent(MainActivity.openPage(this, Page.JOBS))
+        .apply { if (notice.percent != null) setProgress(100, notice.percent, false) else setProgress(0, 0, true) }
+        .build()
 
     companion object {
-        private const val CHANNEL = "jobs"
         private const val ID = 1001
 
         private val adapter = JobServiceAdapter<JobService> { service ->

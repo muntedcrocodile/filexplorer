@@ -99,7 +99,7 @@ object ArchiveFileSystem : FileSystem {
     /** Members indexed for browsing; larger archives are listed partially. */
     var browseLimit = 500_000
 
-    // Indexes are keyed by the generation bound to the pinned source (TD-5 over TD-4).
+    // Indexes are keyed by the generation bound to the pinned source.
     private data class Key(val container: Location, val generation: ArchiveStaging.Generation)
     private const val CACHE_SIZE = 2
     private val cache = object : LinkedHashMap<Key, ArchiveIndex>(16, 0.75f, true) {

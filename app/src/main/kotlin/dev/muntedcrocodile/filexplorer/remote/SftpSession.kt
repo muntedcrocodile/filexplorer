@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.remote
 
+import com.hierynomus.sshj.sftp.RemoteResourceSelector
 import dev.muntedcrocodile.filexplorer.fs.Capabilities
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
@@ -10,10 +11,12 @@ import net.schmizz.sshj.SSHClient
 import net.schmizz.sshj.sftp.FileAttributes
 import net.schmizz.sshj.sftp.FileMode
 import net.schmizz.sshj.sftp.OpenMode
+import net.schmizz.sshj.sftp.PacketType
 import net.schmizz.sshj.sftp.RemoteFile
 import net.schmizz.sshj.sftp.RenameFlags
 import net.schmizz.sshj.sftp.Response
 import net.schmizz.sshj.sftp.SFTPClient
+import net.schmizz.sshj.sftp.SFTPEngine
 import net.schmizz.sshj.sftp.SFTPException
 import java.io.FilterInputStream
 import java.io.FilterOutputStream
@@ -24,7 +27,14 @@ import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 class SftpSession(private val conn: Connection, internal val client: SSHClient) : ProtocolSession {
-    private companion object { const val WRITE_CHUNK = 32 * 1024 }
+    private companion object {
+        const val WRITE_CHUNK = 32 * 1024
+        /** A slow disk can take minutes to write what the server has cached. Keep-alive still ends a dead connection. */
+        const val FSYNC_TIMEOUT_MS = 10 * 60_000L
+        /** Answers that mean the flush itself is unavailable. OpenSSH reports a disk error or a full disk as FAILURE. */
+        val CANNOT_FLUSH = setOf(Response.StatusCode.OP_UNSUPPORTED, Response.StatusCode.BAD_MESSAGE,
+            Response.StatusCode.PERMISSION_DENIED)
+    }
 
     private val sftp: SFTPClient = try {
         client.newSFTPClient()
@@ -35,6 +45,9 @@ class SftpSession(private val conn: Connection, internal val client: SSHClient) 
 
     val hardlinkSupported = sftp.sftpEngine.supportsServerExtension("hardlink", "openssh.com")
     val posixRenameSupported = sftp.sftpEngine.supportsServerExtension("posix-rename", "openssh.com")
+    /** Whether the server offers fsync@openssh.com and has not refused it in this session. */
+    @Volatile var fsyncSupported = sftp.sftpEngine.supportsServerExtension("fsync", "openssh.com")
+        private set
 
     private val cancel = SftpCancel { runCatching { client.socket?.close() } }
 
@@ -99,7 +112,13 @@ class SftpSession(private val conn: Connection, internal val client: SSHClient) 
     }
 
     override fun list(path: String): List<RemoteStat> = run(path) {
-        sftp.ls(path).filter { it.name != "." && it.name != ".." }.map { toStat(RemotePaths.join(path, it.name), it.attributes) }
+        val found = ListingCollector(path)
+        // Convert each entry as it arrives. sshj leaves out "." and "..", and would hold the whole list first.
+        sftp.ls(path, RemoteResourceSelector { info ->
+            found.add(toStat(RemotePaths.join(path, info.name), info.attributes))
+            RemoteResourceSelector.Result.CONTINUE
+        })
+        found.entries
     }
 
     override fun stat(path: String): RemoteStat = run(path) { toStat(path, sftp.lstat(path)) }
@@ -108,16 +127,33 @@ class SftpSession(private val conn: Connection, internal val client: SSHClient) 
         override fun close() { try { super.close() } finally { runCatching { rf.close() } } }
     }
 
+    /** sshj keeps a file's handle protected, and fsync@openssh.com needs it. */
+    private class WritableFile(engine: SFTPEngine, path: String, handle: ByteArray) : RemoteFile(engine, path, handle) {
+        fun fsync() {
+            requester.request(requester.newExtendedRequest("fsync@openssh.com").putString(handle))
+                .retrieve(FSYNC_TIMEOUT_MS, TimeUnit.MILLISECONDS).ensureStatusPacketIsOK()
+        }
+    }
+
+    private fun openWritable(path: String, modes: EnumSet<OpenMode>): WritableFile {
+        val engine = sftp.sftpEngine
+        val request = engine.newRequest(PacketType.OPEN).putString(path, engine.subsystem.remoteCharset)
+            .putUInt32(OpenMode.toMask(modes).toLong()).putFileAttributes(FileAttributes.EMPTY)
+        val handle = engine.request(request).retrieve(engine.timeoutMs.toLong(), TimeUnit.MILLISECONDS)
+            .ensurePacketTypeIs(PacketType.HANDLE).readBytes()
+        return WritableFile(engine, path, handle)
+    }
+
     /**
      * SFTP v3 cannot constrain OPEN itself. A raced FIFO can block OPEN before FSTAT.
      * The user can cancel the job, though cancellation cannot prove server termination.
      * ADR 0012 removed a separate observed-path opt-in. Recheck before OPEN and on the
      * handle before any payload I/O or truncation.
      */
-    private inline fun <T> openRegular(path: String, modes: EnumSet<OpenMode>, before: FileAttributes?,
-        block: (RemoteFile, FileAttributes) -> T): T {
+    private inline fun <F : RemoteFile, T> openRegular(before: FileAttributes?, open: () -> F,
+        block: (F, FileAttributes) -> T): T {
         before?.let { requireRegular(it) }
-        val file = sftp.open(path, modes)
+        val file = open()
         try {
             val actual = file.fetchAttributes()
             requireRegular(actual, before)
@@ -129,7 +165,7 @@ class SftpSession(private val conn: Connection, internal val client: SSHClient) 
     }
 
     override fun openInput(path: String, offset: Long): InputStream = run(path) {
-        openRegular(path, EnumSet.of(OpenMode.READ), sftp.lstat(path)) { rf, _ ->
+        openRegular(sftp.lstat(path), { sftp.open(path, EnumSet.of(OpenMode.READ)) }) { rf, _ ->
             closing(rf, rf.ReadAheadRemoteFileInputStream(16, offset))
         }
     }
@@ -137,7 +173,7 @@ class SftpSession(private val conn: Connection, internal val client: SSHClient) 
     override fun openOutput(path: String, append: Boolean): OutputStream = run(path) {
         val before = if (append) sftp.lstat(path) else lstatOrNull(path)
         if (before == null) return@run createOutput(path)
-        openRegular(path, EnumSet.of(OpenMode.WRITE), before) { rf, actual ->
+        openRegular(before, { openWritable(path, EnumSet.of(OpenMode.WRITE)) }) { rf, actual ->
             if (!append) rf.setLength(0)
             else if (!actual.has(FileAttributes.Flag.SIZE)) throw FsException(FsError.IO, "Missing file size")
             output(path, rf, if (append) actual.size else 0L)
@@ -148,19 +184,24 @@ class SftpSession(private val conn: Connection, internal val client: SSHClient) 
         val path = expected.path
         val before = sftp.lstat(path)
         toStat(path, before).requireStage(expected)
-        openRegular(path, EnumSet.of(OpenMode.WRITE), before) { rf, actual ->
+        openRegular(before, { openWritable(path, EnumSet.of(OpenMode.WRITE)) }) { rf, actual ->
             toStat(path, actual).requireStage(expected)
             output(path, rf, 0)
         }
     }
 
     private fun createOutput(path: String): OutputStream =
-        openRegular(path, EnumSet.of(OpenMode.WRITE, OpenMode.CREAT, OpenMode.EXCL), null) { rf, _ ->
+        openRegular(null, { openWritable(path, EnumSet.of(OpenMode.WRITE, OpenMode.CREAT, OpenMode.EXCL)) }) { rf, _ ->
             output(path, rf, 0)
         }
 
-    private fun output(path: String, rf: RemoteFile, start: Long): OutputStream {
-        val out = rf.RemoteFileOutputStream(start, 16)
+    /**
+     * Closing confirms every write, then flushes the file on its open handle (ADR-0013). The session
+     * cannot tell whether the caller will delete another copy, so every written file is flushed.
+     */
+    private fun output(path: String, rf: WritableFile, start: Long): OutputStream {
+        val file: RemoteFile = rf
+        val out = file.RemoteFileOutputStream(start, 16)
         return object : FilterOutputStream(out) {
             // sshj sends each write as one SFTP request; servers reject requests over ~256 KiB.
             override fun write(b: ByteArray, off: Int, len: Int) {
@@ -174,7 +215,30 @@ class SftpSession(private val conn: Connection, internal val client: SSHClient) 
                     }
                 } catch (e: Exception) { throw Ssh.sftpError(path, e) }
             }
-            override fun close() = run(path) { rf.use { out.close() } }
+            override fun close() = run(path) {
+                rf.use {
+                    out.close()
+                    if (fsyncSupported) flushFile(path, rf)
+                }
+            }
+        }
+    }
+
+    /**
+     * A server can offer the flush and still not do it: some refuse it by policy, others run on a
+     * file system without it. That says nothing about the write, so the session stops asking.
+     */
+    private fun flushFile(path: String, rf: WritableFile) {
+        try {
+            rf.fsync()
+        } catch (e: Exception) {
+            if (e is SFTPException && e.statusCode in CANNOT_FLUSH) {
+                fsyncSupported = false
+                return
+            }
+            val cause = Ssh.sftpError(path, e)
+            if (cause.error == FsError.DISCONNECTED) throw cause
+            throw FsException(FsError.IO, "The server did not confirm that $path is on its disk.", e)
         }
     }
 
@@ -194,7 +258,9 @@ class SftpSession(private val conn: Connection, internal val client: SSHClient) 
         if (path == "/") throw FsException(FsError.INVALID, "The server's root folder cannot be deleted")
         val a = sftp.lstat(path)
         if (a.type == FileMode.Type.DIRECTORY) {
-            if (sftp.ls(path).any { it.name != "." && it.name != ".." }) throw FsException(FsError.NOT_EMPTY, "Folder is not empty: $path")
+            var empty = true
+            sftp.ls(path, RemoteResourceSelector { empty = false; RemoteResourceSelector.Result.BREAK })
+            if (!empty) throw FsException(FsError.NOT_EMPTY, "Folder is not empty: $path")
             sftp.rmdir(path)
         } else {
             sftp.rm(path)
@@ -285,7 +351,7 @@ class SftpSession(private val conn: Connection, internal val client: SSHClient) 
         return posixRenameSupported
     }
 
-    override fun capabilities() = sftpCapabilities(posixRenameSupported, hardlinkSupported)
+    override fun capabilities() = sftpCapabilities(posixRenameSupported, hardlinkSupported, fsyncSupported)
 
     override fun abort() = cancel.abort()
 
@@ -301,10 +367,11 @@ class SftpSession(private val conn: Connection, internal val client: SSHClient) 
  * write where nothing does. [RemoteFileSystem] clears `mayOverwrite` for a file
  * that was published by link.
  */
-internal fun sftpCapabilities(posixRename: Boolean, hardlink: Boolean) = Capabilities(
+internal fun sftpCapabilities(posixRename: Boolean, hardlink: Boolean, fsync: Boolean = true) = Capabilities(
     write = true, rename = true, chmod = true, chown = true, symlink = true,
     hardlink = hardlink, setModified = true, atomicReplace = posixRename, nativeMove = true,
     emptyOnlyDelete = true, publishNoReplace = true, recoverableReplace = true, mayOverwrite = true,
+    unflushedWrites = !fsync,
     note = buildList {
         add("SFTP cannot prevent a path changing during open")
         if (!posixRename) add("files cannot be replaced in one step on this server")

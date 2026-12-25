@@ -106,9 +106,10 @@ class SessionPool(
         }
     }
 
-    private inner class Lease(val slot: Slot) : Closeable {
+    /** Owns [shelter], if any, which decides what may abort the session instead of the job's scope. */
+    private inner class Lease(val slot: Slot, private val shelter: RemoteCancellation?) : Closeable {
         private val released = AtomicBoolean()
-        private val cancellation = RemoteCancellation.current
+        private val cancellation = shelter ?: RemoteCancellation.current
         private val hook = cancellation?.onCancel {
             // Fence late callbacks from an earlier borrower before returning a slot to idle.
             synchronized(this) {
@@ -121,9 +122,13 @@ class SessionPool(
 
         fun check() = cancellation?.check()
 
+        /** Nested calls and waits see the shelter too, so they are not refused halfway. */
+        fun <T> run(block: (Lease) -> T): T = if (shelter == null) block(this) else shelter.run { block(this) }
+
         override fun close() {
             synchronized(this) { if (!released.compareAndSet(false, true)) return }
             hook?.close()
+            shelter?.leave()
             val discard = synchronized(this@SessionPool) {
                 active.remove(slot)
                 if (slot.retired || !slot.session.alive || idle.containsKey(slot.connection.id)) true
@@ -139,13 +144,31 @@ class SessionPool(
 
     @Synchronized fun current(id: String): ProtocolSession? = idle[id]?.session?.takeIf { it.alive }
 
-    private fun <T> borrow(location: Location.Remote, retry: Boolean, block: (Lease) -> T): T {
+    private fun openLease(location: Location.Remote, critical: Boolean): Lease {
+        val scope = RemoteCancellation.current
+        // After Cancel only the job's cleanup still gets here. Its sign-in is sheltered as well.
+        val cleanup = if (scope?.unwinding == true) scope.shelter() else null
+        val slot = try {
+            if (cleanup == null) acquire(location) else cleanup.run { acquire(location) }
+        } catch (e: Throwable) {
+            cleanup?.leave()
+            throw e
+        }
+        try {
+            return Lease(slot, cleanup ?: if (critical) scope?.shelter() else null)
+        } catch (e: Throwable) {
+            Lease(slot, null).close()
+            throw e
+        }
+    }
+
+    private fun <T> borrow(location: Location.Remote, retry: Boolean, critical: Boolean = false, block: (Lease) -> T): T {
         var mayRetry = retry
         while (true) {
-            val lease = Lease(acquire(location))
+            val lease = openLease(location, critical)
             try {
                 lease.check()
-                return block(lease)
+                return lease.run(block)
             } catch (e: Throwable) {
                 val disconnected = e is FsException && e.error == FsError.DISCONNECTED
                 if (disconnected) lease.slot.retired = true
@@ -158,8 +181,9 @@ class SessionPool(
         }
     }
 
-    fun <T> use(location: Location.Remote, retry: Boolean = true, block: (ProtocolSession) -> T): T =
-        borrow(location, retry) { lease -> block(lease.slot.session).also { lease.close() } }
+    /** Cancelling a job does not abort a [critical] use, which must finish or undo its own steps. */
+    fun <T> use(location: Location.Remote, retry: Boolean = true, critical: Boolean = false, block: (ProtocolSession) -> T): T =
+        borrow(location, retry, critical) { lease -> block(lease.slot.session).also { lease.close() } }
 
     fun input(location: Location.Remote, retry: Boolean, open: (ProtocolSession) -> InputStream): InputStream =
         borrow(location, retry) { lease ->

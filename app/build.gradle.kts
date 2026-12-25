@@ -1,3 +1,10 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+import com.android.build.api.artifact.ScopedArtifact
+import com.android.build.api.artifact.SingleArtifact
+import com.android.build.api.variant.ScopedArtifacts
+import dev.muntedcrocodile.filexplorer.buildlogic.StripBouncyCastle
+import dev.muntedcrocodile.filexplorer.buildlogic.StripSoraNumbers
+import dev.muntedcrocodile.filexplorer.buildlogic.VerifySoraNumbers
 import groovy.json.JsonSlurper
 import org.gradle.api.artifacts.component.ModuleComponentIdentifier
 import org.gradle.api.artifacts.component.ProjectComponentIdentifier
@@ -7,9 +14,6 @@ plugins {
     alias(libs.plugins.kotlin.compose)
 }
 
-val distributionCode = providers.environmentVariable("FILEXPLORER_VERSION_CODE").orNull?.toInt() ?: 1
-val distributionName = providers.environmentVariable("FILEXPLORER_VERSION_NAME").orNull ?: "0.2.0-dev"
-require(distributionCode in 1..2_100_000_000) { "Invalid distribution version code" }
 val releaseStore = providers.environmentVariable("FILEXPLORER_SIGNING_STORE").orNull
 val releaseStorePassword = providers.environmentVariable("FILEXPLORER_SIGNING_STORE_PASSWORD").orNull
 val releaseAlias = providers.environmentVariable("FILEXPLORER_SIGNING_ALIAS").orNull
@@ -17,17 +21,29 @@ val releaseKeyPassword = providers.environmentVariable("FILEXPLORER_SIGNING_KEY_
 val releaseSigningReady = listOf(releaseStore, releaseStorePassword, releaseAlias, releaseKeyPassword).all { !it.isNullOrBlank() }
 
 val emulatorSmoke = providers.gradleProperty("filexplorerSmoke").orNull == "true"
+
+// For people who sign the APK themselves, such as F-Droid. Release builds need a key unless this is set.
+val unsignedRelease = providers.gradleProperty("unsignedRelease").orNull == "true"
+require(!unsignedRelease || listOf(releaseStore, releaseStorePassword, releaseAlias, releaseKeyPassword).all { it == null }) {
+    "-PunsignedRelease=true cannot be combined with FILEXPLORER_SIGNING_* variables. Unset them or drop the property"
+}
 android {
     namespace = "dev.muntedcrocodile.filexplorer"
     compileSdk = 37
     buildToolsVersion = "36.0.0"
+    // Packaging strips native libraries with this NDK. Without it the plugin looks for its own
+    // default version and, if that is missing, packages them unstripped with only a warning.
+    ndkVersion = "29.0.14206865"
     defaultConfig {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         applicationId = "dev.muntedcrocodile.filexplorer"
         minSdk = 35
-        targetSdk = 37
-        versionCode = distributionCode
-        versionName = distributionName
+        // Android 17 blocks local network servers for apps that target 37, unless they ask for
+        // ACCESS_LOCAL_NETWORK. The change that asks for it also raises this to 37.
+        targetSdk = 36
+        // tools/ci and F-Droid read these two lines as text, so keep them literal.
+        versionCode = 200000
+        versionName = "0.2.0"
         ndk { abiFilters += if (emulatorSmoke) "x86_64" else "arm64-v8a" }
     }
     if (releaseSigningReady) {
@@ -43,6 +59,7 @@ android {
         buildTypes.getByName("release").signingConfig = signingConfigs.getByName("release")
     }
     buildTypes {
+        getByName("debug") { versionNameSuffix = "-dev" }
         getByName("release") {
             isMinifyEnabled = true
             isShrinkResources = true
@@ -60,6 +77,11 @@ android {
         testBuildType = "smoke"
     }
     buildFeatures { compose = true }
+    // The plugin's dependency list is encrypted for Google Play, so nobody else can read it.
+    dependenciesInfo {
+        includeInApk = false
+        includeInBundle = false
+    }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -150,8 +172,9 @@ tasks.named("preBuild").configure { dependsOn(verifyRuntimeLicences) }
 
 val requireReleaseSigning by tasks.registering {
     doLast {
-        check(releaseSigningReady && file(checkNotNull(releaseStore)).isFile) {
-            "Release builds require all FILEXPLORER_SIGNING_* variables and the keystore"
+        check(unsignedRelease || (releaseSigningReady && file(checkNotNull(releaseStore)).isFile)) {
+            "Release builds require all FILEXPLORER_SIGNING_* variables and the keystore. " +
+                "To build an unsigned APK on purpose, use -PunsignedRelease=true"
         }
     }
 }
@@ -198,4 +221,61 @@ configurations.matching { it.name.contains("UnitTest") }.configureEach {
     resolutionStrategy.dependencySubstitution {
         substitute(module("com.squareup.okhttp3:okhttp")).using(module("com.squareup.okhttp3:okhttp-jvm:${libs.versions.okhttp.get()}"))
     }
+}
+
+// Sora Editor without its Numbers class. Ours is src/main/java/io/github/rosemoe/sora/util/Numbers.java.
+// Every compile and runtime class path asks for AARs that have been through StripSoraNumbers,
+// so unit tests, debug builds and R8 all see the same library.
+val soraNumbersStripped = Attribute.of("dev.muntedcrocodile.filexplorer.sora-numbers-stripped", Boolean::class.javaObjectType)
+dependencies {
+    attributesSchema { attribute(soraNumbersStripped) }
+    artifactTypes.maybeCreate("aar").attributes.attribute(soraNumbersStripped, false)
+    registerTransform(StripSoraNumbers::class) {
+        from.attribute(ArtifactTypeDefinition.ARTIFACT_TYPE_ATTRIBUTE, "aar").attribute(soraNumbersStripped, false)
+        to.attribute(ArtifactTypeDefinition.ARTIFACT_TYPE_ATTRIBUTE, "aar").attribute(soraNumbersStripped, true)
+        parameters { aarName.set("editor-${libs.versions.sora.editor.get()}.aar") }
+    }
+}
+configurations.matching { it.name.endsWith("CompileClasspath") || it.name.endsWith("RuntimeClasspath") }.configureEach {
+    attributes { attribute(soraNumbersStripped, true) }
+}
+
+// Bouncy Castle without the classes in buildSrc/src/main/resources/bouncy-castle-removed.txt.
+// The rule gives the downloaded library a type of its own, and StripBouncyCastle is the only way from
+// that type to "jar". Android's own steps for jars start from "jar", so every compile and runtime class
+// path, the unit tests, D8 and R8 can only get the changed library. The attribute that Sora uses would
+// not work here: it would also mark the jars of :terminal and :shell-runtime, which no step then accepts.
+val downloadedBouncyCastle = "downloaded-bouncy-castle"
+dependencies {
+    components {
+        withModule("org.bouncycastle:bcprov-jdk18on") {
+            allVariants {
+                attributes { attribute(ArtifactTypeDefinition.ARTIFACT_TYPE_ATTRIBUTE, downloadedBouncyCastle) }
+            }
+        }
+    }
+    registerTransform(StripBouncyCastle::class) {
+        from.attribute(ArtifactTypeDefinition.ARTIFACT_TYPE_ATTRIBUTE, downloadedBouncyCastle)
+        to.attribute(ArtifactTypeDefinition.ARTIFACT_TYPE_ATTRIBUTE, ArtifactTypeDefinition.JAR_TYPE)
+    }
+}
+
+androidComponents.onVariants { variant ->
+    val name = variant.name.replaceFirstChar { it.uppercase() }
+    val verifySoraNumbers = tasks.register<VerifySoraNumbers>("verify${name}SoraNumbers") {
+        group = "verification"
+        description = "Check that the ${variant.name} APK gets FileXplorer's Numbers class and not Sora Editor's."
+        report.set(layout.buildDirectory.file("reports/sora-numbers/${variant.name}.txt"))
+    }
+    variant.artifacts.forScope(ScopedArtifacts.Scope.ALL).use(verifySoraNumbers)
+        .toGet(ScopedArtifact.CLASSES, VerifySoraNumbers::getJars, VerifySoraNumbers::getDirectories)
+    val apks = variant.artifacts.get(SingleArtifact.APK)
+    val verifyBouncyCastle = tasks.register<Exec>("verify${name}BouncyCastle") {
+        group = "verification"
+        description = "Check that the ${variant.name} APK has none of the removed parts of Bouncy Castle."
+        inputs.dir(apks)
+        commandLine("python3", rootProject.file("tools/ci/verify_bouncy_castle.py"))
+        argumentProviders.add(CommandLineArgumentProvider { listOf(apks.get().asFile.path) })
+    }
+    tasks.matching { it.name == "assemble$name" }.configureEach { dependsOn(verifySoraNumbers, verifyBouncyCastle) }
 }

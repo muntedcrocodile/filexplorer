@@ -159,6 +159,25 @@ class ThumbCachesTest {
         assertEquals(0, cache.usedBytes())
     }
 
+    @Test fun failedDecodeKeepsAFileAnotherWriterReplacedMeanwhile() {
+        val cache = disk()
+        val k = key("a")
+        cache.put(k, codec.bitmap(diskBytes = 500))
+        val file = File(tmp.root, "thumbs/" + DiskThumbCache.relPath(k, "webp"))
+        file.writeText("garbage")
+        val replacement = codec.bitmap(diskBytes = 600)
+        codec.beforeDecode = { _ ->
+            codec.beforeDecode = null
+            clock += 1_000
+            assertTrue(cache.put(k, replacement)) // a writer replaces the file mid-decode
+            false // and this reader still saw the corrupt one
+        }
+        assertNull(cache.get(k))
+        assertTrue(file.exists())
+        assertEquals(600, cache.usedBytes())
+        assertSame(replacement, cache.get(k))
+    }
+
     @Test fun clearScopeRemovesExactlyThatScopeAndClearAllRemovesEverything() {
         val root = File(tmp.root, "thumbs")
         val cache = disk(root, cap = 100_000)
