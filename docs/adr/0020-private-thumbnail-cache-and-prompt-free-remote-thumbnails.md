@@ -144,7 +144,9 @@ are refused, because they could hide a vector from that count.
   401 refuses it, as usual. Any other answer, such as 403, 429 or 503, affects only
   its own tile, because the server accepted this password before and the answer
   then normally concerns the file or the server's load. Each tile sends the
-  password again until that session ends.
+  password again until that session ends. If the server drops the connection
+  instead, that tile connects again and can send the password a second time
+  before it is refused.
 
 ## Consequences
 
