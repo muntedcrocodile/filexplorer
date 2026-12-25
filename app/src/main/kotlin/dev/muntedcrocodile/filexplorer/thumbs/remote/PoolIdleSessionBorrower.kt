@@ -450,7 +450,8 @@ class PoolIdleSessionBorrower(
     }
 
     private suspend fun <T> interruptible(id: String, block: suspend () -> T): T = coroutineScope {
-        val work = async { block() }
+        // Starts at await, once stopFetch can find it.
+        val work = async(start = CoroutineStart.LAZY) { block() }
         val entry = Running(work)
         running[id] = entry
         try {

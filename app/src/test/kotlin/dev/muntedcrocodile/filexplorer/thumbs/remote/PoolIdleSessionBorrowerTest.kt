@@ -24,12 +24,15 @@ import dev.muntedcrocodile.filexplorer.remote.TrustedHostKey
 import dev.muntedcrocodile.filexplorer.remote.httpChain
 import dev.muntedcrocodile.filexplorer.remote.httpReply
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.yield
 import org.junit.Assert.assertEquals
@@ -52,6 +55,7 @@ import net.schmizz.sshj.userauth.UserAuthException
 import okhttp3.Credentials
 import okhttp3.Request
 import okhttp3.Response
+import kotlin.coroutines.CoroutineContext
 
 /** The real store, pool and prompt-free credentials, with protocol sessions faked at the opener. */
 class PoolIdleSessionBorrowerTest {
@@ -416,6 +420,20 @@ class PoolIdleSessionBorrowerTest {
         gate.countDown()
         assertEquals("pdf:3000", withTimeout(5000) { one.await() })
         assertEquals(2, opened.get())
+    }
+
+    @Test fun aSettingsChangeAtTheStartOfAFetchIsNotLost() = runBlocking {
+        signedIn()
+        val b = borrower()
+        val target = location("/m/a.pdf")
+        // Runs each coroutine as soon as it is started, so the fetch cannot begin any earlier.
+        val atOnce = object : CoroutineDispatcher() {
+            override fun dispatch(context: CoroutineContext, block: Runnable) = block.run()
+        }
+        try {
+            withContext(atOnce) { b.withIdleSession(target) { b.interrupt(profile.id) } }
+            fail("The change was lost")
+        } catch (e: SessionChanged) { /* the fetch re-queues */ }
     }
 
     @Test fun cancellationAbortsTheSession() = runBlocking {
