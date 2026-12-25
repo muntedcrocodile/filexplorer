@@ -65,13 +65,20 @@ class RemoteExtractRequestsTest {
      * sends for the same call: SMB opens, asks and closes for one stat, and WebDAV sends one PROPFIND.
      */
     private class MemorySession(private val protocol: Protocol, folders: Set<String>) : ProtocolSession {
-        private class Node(var data: ByteArray, var version: Long, var modified: Long = 1_600_000_000_000)
+        private class Node(var data: ByteArray, var version: Long, var modified: Long = 1_600_000_000_000, var weakLooks: Int = 0)
 
         private val smb = protocol == Protocol.SMB
         private val folders = folders.toMutableSet()
         private val files = HashMap<String, Node>()
         private var versions = 0L
         val requests = CopyOnWriteArrayList<String>()
+        /** The ETag in the answer to a PUT, made from the real one. Apache sends none. */
+        var uploadTag: (String) -> String? = { it }
+        /** How many looks at a new file still show its ETag as weak, as Apache does for about a second. */
+        var weakLooks = 0
+
+        fun contents() = files.mapValues { it.value.data.decodeToString() }
+        fun put(path: String, text: String) { files[path] = Node(text.toByteArray(), ++versions) }
 
         private fun sent(path: String, vararg kinds: String) { kinds.forEach { requests.add("$it $path") } }
         private fun missing(path: String): Nothing = throw FsException(FsError.NOT_FOUND, path)
@@ -79,15 +86,19 @@ class RemoteExtractRequestsTest {
         private fun observe(path: String): RemoteStat {
             if (path in folders) return RemoteStat(path, RemotePaths.name(path), EntryType.DIRECTORY)
             val node = node(path)
+            val tag = (if (node.weakLooks > 0) "W/" else "") + "\"${node.version}\""
             return RemoteStat(path, RemotePaths.name(path), EntryType.FILE, node.data.size.toLong(), node.modified,
-                inode = node.version.takeIf { smb }, etag = "\"${node.version}\"".takeUnless { smb })
+                inode = node.version.takeIf { smb }, etag = tag.takeUnless { smb })
         }
         private fun look(path: String) = if (smb) sent(path, "OPEN", "QUERY", "CLOSE") else sent(path, "PROPFIND")
 
         override val alive get() = true
         override fun close() {}
         override fun list(path: String): List<RemoteStat> = error("Not listed")
-        override fun stat(path: String): RemoteStat { look(path); return observe(path) }
+        override fun stat(path: String): RemoteStat {
+            look(path)
+            return observe(path).also { files[path]?.run { if (weakLooks > 0) weakLooks-- } }
+        }
         override fun capabilities(): Capabilities = if (smb) smbCapabilities("3.1.1") else webDavCapabilities()
         override fun openInput(path: String, offset: Long): InputStream {
             look(path)
@@ -97,7 +108,7 @@ class RemoteExtractRequestsTest {
         }
         private fun store(path: String, finished: () -> Unit = {}) = object : FilterOutputStream(ByteArrayOutputStream()) {
             override fun close() {
-                files.getOrPut(path) { Node(ByteArray(0), ++versions) }.data = (out as ByteArrayOutputStream).toByteArray()
+                files.getOrPut(path) { Node(ByteArray(0), ++versions, weakLooks = weakLooks) }.data = (out as ByteArrayOutputStream).toByteArray()
                 finished()
             }
         }
@@ -111,7 +122,7 @@ class RemoteExtractRequestsTest {
         override fun writeWithReceipt(path: String, write: (OutputStream) -> Unit): String? {
             sent(path, "PUT")
             store(path).use(write)
-            return observe(path).etag
+            return if (smb) null else uploadTag("\"${node(path).version}\"")
         }
         override fun createFile(path: String) {
             sent(path, "WRITABLE-OPEN", "CLOSE")
@@ -124,7 +135,8 @@ class RemoteExtractRequestsTest {
         override fun rename(from: String, to: String) {
             if (smb) sent(from, "OPEN", "RENAME", "CLOSE") else { look(from); sent(from, "MOVE") }
             if (to in files) throw FsException(FsError.EXISTS, to)
-            files[to] = files.remove(from) ?: missing(from)
+            // The real session waits for a strong ETag before a MOVE.
+            files[to] = (files.remove(from) ?: missing(from)).also { it.weakLooks = 0 }
         }
         override fun setModified(path: String, millis: Long): Boolean {
             sent(path, "OPEN", "SETSTAT", "CLOSE")
@@ -195,7 +207,7 @@ class RemoteExtractRequestsTest {
         }
     }
 
-    private class Server(val dest: Location, val requests: List<String>, val sftp: FakeSftpServer?)
+    private class Server(val dest: Location, val requests: List<String>, val sftp: FakeSftpServer?, val memory: MemorySession)
 
     private fun parents(path: String): List<String> =
         generateSequence(path) { if (it == "/") null else RemotePaths.parent(it) }.toList().asReversed()
@@ -216,7 +228,7 @@ class RemoteExtractRequestsTest {
         pools.add(pool)
         FileSystems.register(RemoteFileSystem(pool))
         val saved = store.get(conn.id)!!
-        return Server(Location.Remote(saved.id, dest, saved.address, saved.fingerprint), sftp?.traffic ?: memory.requests, sftp)
+        return Server(Location.Remote(saved.id, dest, saved.address, saved.fingerprint), sftp?.traffic ?: memory.requests, sftp, memory)
     }
 
     private fun archive(count: Int) = root.resolve("files.tar").also { path ->
@@ -327,7 +339,42 @@ class RemoteExtractRequestsTest {
 
     private fun occupied(): Server = server(Protocol.SFTP, "/a/b/one/two").let { inner ->
         inner.sftp!!.files["/a/b/one/two/file0"] = FakeSftpServer.Node("original".toByteArray())
-        Server((inner.dest as Location.Remote).copy(path = "/a/b"), inner.requests, inner.sftp)
+        Server((inner.dest as Location.Remote).copy(path = "/a/b"), inner.requests, inner.sftp, inner.memory)
+    }
+
+    private fun webDav(weakLooks: Int, uploadTag: (String) -> String?) = server(Protocol.WEBDAV, "/a").also {
+        it.memory.weakLooks = weakLooks
+        it.memory.uploadTag = uploadTag
+    }
+
+    /** Apache answers a PUT without an ETag, and the ETag that it lists can turn strong between any two looks. */
+    @Test fun webDavServerThatSendsNoTagAfterAnUploadGetsEveryFile() {
+        for (weakLooks in 0..8) for (replace in listOf(false, true)) {
+            val what = "$weakLooks weak looks, replace $replace"
+            val extracted = webDav(weakLooks) { null }
+            if (replace) {
+                extracted.memory.mkdir("/a/one")
+                extracted.memory.mkdir("/a/one/two")
+                extracted.memory.put("/a/one/two/file0", "older")
+            }
+            extract(extracted, 2)
+            assertEquals(what, mapOf("/a/one/two/file0" to "contents 0", "/a/one/two/file1" to "contents 1"), extracted.memory.contents())
+
+            val created = webDav(weakLooks) { null }
+            if (replace) created.memory.put("/a/new.tar", "older")
+            val job = FakeJobContext()
+            runBlocking { CreateJob.run(CreateJob.spec(listOf(archive(1).loc()), created.dest, "new.tar", ArchiveFormat.TAR, null), job) }
+            assertEquals(what, listOf(ItemOutcome.DONE), job.results.map { it.outcome })
+            assertEquals(what, setOf("/a/new.tar"), created.memory.contents().keys)
+            assertTrue(what, "contents 0" in created.memory.contents().getValue("/a/new.tar"))
+        }
+    }
+
+    @Test fun webDavUploadThatListsAnotherTagIsRefused() {
+        val server = webDav(0) { "\"other\"" }
+        val error = assertThrows(FsException::class.java) { extract(server, 1) }
+        assertTrue(error.userMessage, error.userMessage.startsWith("Cannot verify staged upload"))
+        assertEquals(emptyMap<String, String>(), server.memory.contents())
     }
 
     @Test fun replacingOnAServerChecksEveryFolderBeforeEachMoveAndTheDeletion() {

@@ -151,7 +151,8 @@ internal class ArchivePublication(
                     fs.writeWithReceipt(fs.child(checked, temp)) { out -> runBlocking(job) { counted(out) } }
                 }
                 val stage = dest.look(parent, temp) ?: conflict("Missing staged upload")
-                if (strongEntityTag(tag) == null || !sameValidator(tag, length, stage.modified, stage.etag, stage.size, stage.modified)) conflict("Cannot verify staged upload " + temp)
+                // Apache sends no ETag here. The stage is then bound to this look, and its bytes are read back after the MOVE.
+                if (tag != null && !sameValidator(tag, length, stage.modified, stage.etag, stage.size, stage.modified)) conflict("Cannot verify staged upload " + temp)
                 own(intent, stage)
             } else {
                 val created = dest.mutate(parent) { create(intent, it, temp, "stageUrl") }
@@ -261,7 +262,7 @@ internal class ArchivePublication(
         ctx.saveState()
         verify(stage)
         val current = dest.look(parent, temp) ?: conflict("Staging entry disappeared")
-        if (current.receipt().toString() != stage.receipt().toString()) conflict("Staging entry changed")
+        if (!sameLook(current, stage)) conflict("Staging entry changed")
         var committed: Entry? = null
         dest.mutate(parent, rewalks = fs is RemoteFileSystem) { dir ->
             val from = fs.child(dir, temp)
@@ -374,8 +375,12 @@ internal class ArchivePublication(
         if (!moved && entry.location is Location.Remote && proof.has("etag") &&
             strongEntityTag(proof.getString("etag")) != null) return proof.matches(entry)
         return matchesBytes(proof) { dest.readBack(entry) } &&
-            fs.stat(entry.location).receipt().toString() == entry.receipt().toString()
+            sameLook(fs.stat(entry.location), entry)
     }
+
+    /** Two looks at an unchanged entry. Its validator may have lost the weak prefix in between (ADR-0013). */
+    private fun sameLook(a: Entry, b: Entry) = sameValidator(a, b) &&
+        a.copy(etag = null).receipt().toString() == b.copy(etag = null).receipt().toString()
 
     private fun matchesBytes(proof: JSONObject, open: () -> InputStream): Boolean {
         val length = proof.getLong("length")

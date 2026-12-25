@@ -1,7 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.remote
 
+import dev.muntedcrocodile.filexplorer.archive.ArchiveFormat
+import dev.muntedcrocodile.filexplorer.archive.CreateJob
+import dev.muntedcrocodile.filexplorer.archive.ExtractJob
 import dev.muntedcrocodile.filexplorer.archive.FakeJobContext
+import dev.muntedcrocodile.filexplorer.archive.FakeProviderFileSystem
+import dev.muntedcrocodile.filexplorer.archive.JavaIoFileSystem
+import dev.muntedcrocodile.filexplorer.archive.TarFixtures
+import dev.muntedcrocodile.filexplorer.archive.TestEnv
+import dev.muntedcrocodile.filexplorer.archive.loc
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FileSystem
@@ -42,6 +50,7 @@ import java.util.Base64
 import java.util.EnumSet
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.zip.ZipInputStream
 
 /**
  * Runs against the real servers in test-fixtures/protocols (./fixture.sh init && ./fixture.sh up).
@@ -685,6 +694,91 @@ class RemoteFixtureTest {
                 p.shutdown()
             }
         }
+    }
+
+    // ---------------- archives ----------------
+
+    /**
+     * Runs [block] in an empty folder on the server, with the app's own [Remote] file system. The
+     * wrappers in the other tests would hide the class for which archives are published differently.
+     */
+    private fun archiveFolder(wanted: Connection, root: String, creds: RemoteCredentials, block: (ProtocolSession, Location.Remote, Path) -> Unit) {
+        val local = TestEnv.init()
+        val store = ConnectionStore(local.resolve("profiles").toFile(), local.resolve("secrets").toFile(), null)
+        Remote.init(store, creds)
+        val id = "archives-${System.nanoTime()}"
+        store.save(wanted.copy(id = id))
+        val conn = store.get(id)!!
+        fun at(path: String) = Location.Remote(id, path, conn.address, conn.fingerprint)
+        FileSystems.register(Remote.fileSystem)
+        try {
+            Remote.fileSystem.list(at(root.ifEmpty { "/" }))
+            val s = Remote.pool.current(id)!!
+            val folder = "$root/fx-archives-${System.nanoTime()}"
+            s.mkdir(folder)
+            try {
+                block(s, at(folder), local)
+            } finally {
+                runCatching { s.removeAll(folder) }
+            }
+        } finally {
+            Remote.pool.shutdown()
+            // The remote file system stays registered for the whole run. Put the usual fixtures back on top.
+            FileSystems.register(FakeProviderFileSystem)
+            FileSystems.register(JavaIoFileSystem)
+            local.toFile().deleteRecursively()
+        }
+    }
+
+    private fun contents(version: Int, file: Int) =
+        ByteArray(300_000).also { java.util.Random(version * 100L + file).nextBytes(it) }
+
+    private fun extractFiles(local: Path, dest: Location, version: Int, count: Int) = FakeJobContext().also { job ->
+        val tar = local.resolve("version$version.tar")
+        TarFixtures.write(tar) { t -> repeat(count) { t.file("one/file$it", contents(version, it)) } }
+        runBlocking { ExtractJob.run(ExtractJob.spec(tar.loc(), null, dest, null, null), job) }
+    }
+
+    /** Extracts and creates an archive, each once to free names and once with Replace. Nothing else may stay behind. */
+    private fun exerciseArchives(conn: Connection, root: String, creds: RemoteCredentials) = archiveFolder(conn, root, creds) { s, dest, local ->
+        for (version in 1..2) {
+            val job = extractFiles(local, dest, version, count = 3)
+            assertTrue("${job.results}", job.results.isNotEmpty() && job.results.all { it.outcome == ItemOutcome.DONE })
+            assertEquals(if (version == 1) 0 else 3, job.conflicts.size)
+            assertEquals(listOf("one"), s.list(dest.path).map { it.name })
+            assertEquals(setOf("file0", "file1", "file2"), s.list("${dest.path}/one").map { it.name }.toSet())
+            repeat(3) { assertArrayEquals("file$it", contents(version, it), read(s.openInput("${dest.path}/one/file$it", 0))) }
+        }
+        val folder = dest.copy(path = "${dest.path}/created")
+        s.mkdir(folder.path)
+        for (version in 1..2) {
+            val source = Files.write(local.resolve("source"), contents(version, 0))
+            val job = FakeJobContext()
+            runBlocking { CreateJob.run(CreateJob.spec(listOf(source.loc()), folder, "new.zip", ArchiveFormat.ZIP, null), job) }
+            assertEquals("${job.results}", listOf(ItemOutcome.DONE), job.results.map { it.outcome })
+            assertEquals(listOf("new.zip"), s.list(folder.path).map { it.name })
+            ZipInputStream(s.openInput("${folder.path}/new.zip", 0)).use { zip ->
+                assertEquals("source", zip.nextEntry!!.name)
+                assertArrayEquals(contents(version, 0), zip.readBytes())
+                assertNull(zip.nextEntry)
+            }
+        }
+    }
+
+    @Test fun archivesOnOpenSsh() = exerciseArchives(sftpConn(), "/data", FixedCredentials(secret("password")))
+
+    @Test fun archivesOnSftpGo() = exerciseArchives(goConn("sftpgo"), "", goCredentials())
+
+    @Test fun archivesOnSmb() = exerciseArchives(smbConn(), "", FixedCredentials(secret("password")))
+
+    /** Apache sends no ETag after an upload, and lists a weak one for about a second. */
+    @Test fun archivesOnWebDav() = exerciseArchives(davConn(), "", FixedCredentials(secret("password")))
+
+    /** rclone cannot claim a name, so extraction must not write any file. */
+    @Test fun extractionWritesNoFileWhereANameCannotBeClaimed() = archiveFolder(goConn("rclone"), "", goCredentials()) { s, dest, local ->
+        val results = extractFiles(local, dest, version = 1, count = 1).results
+        assertEquals("$results", ItemOutcome.FAILED, results.first().outcome)
+        assertEquals(emptyList<String>(), s.list("${dest.path}/one").map { it.name })
     }
 
     // ---------------- SMB ----------------

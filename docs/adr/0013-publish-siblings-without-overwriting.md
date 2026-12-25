@@ -102,6 +102,9 @@ If that session cannot confirm the result, reconcile both names.
   Use `writeWithReceipt` only on a fresh staging name with If-None-Match star.
   A server may truncate when PUT starts, so cancellation alone cannot protect
   an existing destination. Verify and publish the stage separately.
+  Apache answers a PUT without an ETag. An archive job then binds the stage to
+  its first look after the upload, and reads the bytes back after publication.
+  An ETag that the answer does carry must match that look.
   Require HTTP 201 for exclusive MOVE and create-only PUT. A 200 or 204 is
   ambiguous and requires reconciliation. Require reported sizes before
   replacement. A successful MOVE acknowledges
