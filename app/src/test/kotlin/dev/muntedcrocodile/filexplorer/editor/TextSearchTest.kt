@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.editor
 
+import dev.muntedcrocodile.filexplorer.search.Patterns
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -86,6 +88,36 @@ class TextSearchTest {
         val text = "a".repeat(50_000) + "!"
         val r = TextSearch.findAll(text, SearchQuery("(a+)+$", regex = true), timeoutMs = 10_000)
         assertEquals(0, r.count)
+    }
+
+    /** RE2/J never returns from ignoring the case of U+1C80 to U+1C88, alone or in a range. */
+    @Test(timeout = 60_000) fun patternsThatWouldHangAskForMatchCase() {
+        fun refused(q: SearchQuery) {
+            val e = assertThrows("$q", SearchPatternException::class.java) { TextSearch.findAll("abc", q) }
+            assertEquals("$q", Patterns.NEEDS_MATCH_CASE, e.message)
+        }
+        for (regex in listOf("[À-힣]", "[^a-\\x{ffff}]", "x\\x{1c80}", "\\Q\u1c85\\E", "(a|[\\x80-\u1c80]+)")) {
+            refused(SearchQuery(regex, regex = true))
+            refused(SearchQuery(regex, regex = true, wholeWord = true))
+            refused(SearchQuery("(?i)$regex", regex = true, matchCase = true))
+            refused(SearchQuery("(?m-s:a)(?si:$regex)", regex = true, matchCase = true))
+            TextSearch.findAll("abc", SearchQuery(regex, regex = true, matchCase = true))
+        }
+        for (c in 0x1c80..0x1c88) {
+            val text = "a${c.toChar()}"
+            refused(SearchQuery(text))
+            refused(SearchQuery(text, wholeWord = true))
+            assertEquals(listOf(1), starts(TextSearch.findAll("b$text", SearchQuery(text, matchCase = true))))
+        }
+    }
+
+    @Test fun plainTextThatOnlyLooksLikeSuchAPatternIsFound() {
+        for (text in listOf("[À-힣]", "a-\uffff", "\\x{1c80}", "(?i)[À-힣]")) {
+            assertEquals(text, listOf(1), starts(TextSearch.findAll("b$text", SearchQuery(text))))
+        }
+        for (regex in listOf("[à-ÿ]", "[а-я]", "[\\x{4e00}-\\x{9fff}]", "[^\\x00-\\x7f]")) {
+            TextSearch.findAll("abc", SearchQuery(regex, regex = true))
+        }
     }
 
     @Test fun optionalGroupsWithNoOutputStillObserveTemplateLimitsAndCancellation() {
