@@ -102,7 +102,14 @@ The build fails if the downloaded library is not the reviewed one. After a Bounc
    the server and emulator tests. `MinifiedCryptoTest` starts the provider in the minified app.
 
 To put a part back, delete its section from the list and correct the notices. For Streebog, delete the
-two `-dontwarn` rules as well.
+two `-dontwarn` rules as well. These tests expect the part to be missing, so they then fail. Take the
+part out of them and correct the number of classes:
+
+- `BouncyCastleTest`, a unit test: `removedClassesAreGone` for every part. For Kupyna, ZUC and Streebog
+  also `removedAlgorithmsAreRefused` and `onlyStreebogIsRegisteredWithoutItsClass`.
+- `MinifiedCryptoTest`, on the emulator: for Kupyna, ZUC and Streebog.
+- `tools/ci/test_verify_bouncy_castle.py`: for every part. Delete the part from `PARTS` in
+  `verify_bouncy_castle.py` too.
 
 ## Commands
 

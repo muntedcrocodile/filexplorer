@@ -206,6 +206,7 @@ def main_problems(text):
                'pass. Check that it still fails unless every job that had to run succeeded, then update CHECKS_SHA256')
     # Our comments may name what the rules below forbid.
     job = {name: without_comments(body) for name, body in job.items()}
+    yield from smoke_problems(job['smoke'])
     yield from sign_problems(job['sign'])
     for name in ('sign', 'publish'):
         condition = re.search(r'(?m)^    if: >-\n((?:      .*\n)+)', job[name])
@@ -229,6 +230,15 @@ def main_problems(text):
             yield f'job {name} must hand over one artifact that is kept for one day'
     if 'continue-on-error' in job['checks'] + job['release_build'] + job['sign'] + job['publish']:
         yield 'a release step may not fail quietly'
+
+
+def smoke_problems(body):
+    """A test class that the emulator did not run must fail the smoke job, so each has to be named."""
+    tests = sorted(path.stem for path in (ROOT / 'app/src/androidTest').rglob('*Test.*'))
+    expected = '      - name: Require executed smoke tests\n        run: |\n' + ''.join(
+        f'          python3 tools/ci/require_tests.py app/build/outputs/androidTest-results/connected {test}\n' for test in tests)
+    if not tests or expected not in steps(body):
+        yield f'the smoke job must require {", ".join(tests)}, in a step that always counts'
 
 
 def all_problems(files):
@@ -326,6 +336,11 @@ EDITS = {
     'checks can be skipped': ('\n    if: always()\n', '\n', 'checks job must always run'),
     'checks always pass': ('\n  version:\n', '\n          exit 0\n  version:\n', 'the checks job changed'),
     'job that fails quietly': ('\n  build:\n', '\n  build:\n    continue-on-error: true\n', 'job build may not fail quietly'),
+    'smoke test that need not run': (
+        '          python3 tools/ci/require_tests.py app/build/outputs/androidTest-results/connected MinifiedCryptoTest\n', '',
+        'the smoke job must require MinifiedCryptoTest'),
+    'smoke tests that need not run': ('      - name: Require executed smoke tests\n',
+                                      '      - name: Require executed smoke tests\n        if: failure()\n', 'the smoke job must require'),
     'action pinned by tag': (GRADLE, '      - uses: actions/checkout@v4\n' + GRADLE, 'not pinned'),
     'quoted action': (GRADLE, '      - "uses": actions/checkout@v4\n' + GRADLE, LAYOUT),
     'tag trigger': ('    branches: [main]\n', '    branches: [main]\n    tags: [v]\n', 'the triggers changed'),

@@ -228,8 +228,10 @@ jobs:
           if [[ "$FIRST" == success || "$RETRY" == success ]]; then exit 0; fi
           echo '::error::The emulator smoke test failed; see the emulator step logs and test details.'
           exit 1
-      - name: Require executed smoke test
-        run: python3 tools/ci/require_tests.py app/build/outputs/androidTest-results/connected MinifiedSmokeTest
+      - name: Require executed smoke tests
+        run: |
+          python3 tools/ci/require_tests.py app/build/outputs/androidTest-results/connected MinifiedCryptoTest
+          python3 tools/ci/require_tests.py app/build/outputs/androidTest-results/connected MinifiedSmokeTest
       - name: Print failed test details
         # Artifact storage may be unavailable; keep failure messages in the log.
         if: failure()
