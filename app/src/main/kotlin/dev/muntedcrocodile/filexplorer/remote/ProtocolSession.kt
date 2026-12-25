@@ -63,6 +63,8 @@ interface ProtocolSession : Closeable {
     fun mkdir(path: String)
     /** Creates an empty file; fails with EXISTS when something is already there. */
     fun createFile(path: String)
+    /** See [dev.muntedcrocodile.filexplorer.fs.FileSystem.checkNewFile]. */
+    fun checkNewFile(path: String) {}
     /**
      * Requests deletion of a file, link or empty folder. Only [Capabilities.emptyOnlyDelete]
      * guarantees backend enforcement. WebDAV checks listings before and after isolation,
@@ -80,6 +82,8 @@ interface ProtocolSession : Closeable {
     fun checkPublish(type: EntryType, etag: String?) {}
     /** As [checkPublish], for the version of [expected] at [path]. WebDAV may wait for a fresh weak validator. */
     fun checkPublish(path: String, expected: Entry) = checkPublish(expected.type, expected.etag)
+    /** As [checkPublish], naming the app's own file at [staged] that already exists by then. */
+    fun checkPublish(path: String, expected: Entry, staged: String) = checkPublish(path, expected)
     /** A [stat] for publication. WebDAV briefly waits for a fresh weak validator to become strong. */
     fun statForPublication(path: String): RemoteStat = stat(path)
     /** Only used for an admitted sibling publish. Bind server validators where available. */
@@ -89,6 +93,10 @@ interface ProtocolSession : Closeable {
     }
     /** As [publishNoReplace], bound to the full [expected] version where the protocol uses it. */
     fun publishNoReplace(from: String, to: String, expected: Entry) = publishNoReplace(from, to, expected.etag)
+    /** Move the original to its private, random backup name. */
+    fun setAside(from: String, to: String, expected: Entry) = publishNoReplace(from, to, expected)
+    /** Whether the server itself guaranteed that the last published name was free. */
+    val nameGuaranteed: Boolean get() = true
     /** Restore a confirmed backup without overwriting a competing entry. */
     fun restoreBackup(from: String, to: String, type: EntryType) = rename(from, to)
     /** Delete a backup when only its validator is known. */

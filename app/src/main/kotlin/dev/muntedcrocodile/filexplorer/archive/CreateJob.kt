@@ -66,7 +66,9 @@ object CreateJob : JobKind {
 
     private class Item(val location: Location, val path: String, val entry: Entry)
 
-    override suspend fun run(spec: JSONObject, ctx: JobContext) {
+    override suspend fun run(spec: JSONObject, ctx: JobContext) = remoteArchiveJob(ctx) { createOrRecover(spec, ctx) }
+
+    private suspend fun createOrRecover(spec: JSONObject, ctx: JobContext) {
         val ref = spec.optString("passwordRef").takeIf { it.isNotEmpty() }
         val dest = ArchiveDestination(Location.fromJson(spec.getJSONObject("destination")), ctx)
         val publication = ArchivePublication(dest, ctx)

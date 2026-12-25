@@ -120,11 +120,11 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
   may not be fully written to the drive yet. Eject a USB drive or SD card before you unplug it.
 - A file that changes while it is being archived can be stored with old and new parts mixed,
   without an error. The job fails only if the file's size changes.
-- On some SFTP servers, including rclone's, copying, moving, saving or renaming a file can
-  overwrite an existing file with the same name, even one that FileXplorer didn't show. Check
-  the destination folder in another program first, and keep a backup of important files. On
-  other servers, such as SFTPGo, renaming a file can overwrite one that another program
-  creates at the same moment.
+- On SFTP servers without usable hard links, a file that another program saves under the same
+  name at the same moment can still be overwritten. Where a rename replaces files, as on
+  SFTPGo, FileXplorer first claims the name with an empty file, and another program can replace
+  that file just before the rename. OpenSSH can miss a name taken between its own check and its
+  rename.
 
 **Files**
 
@@ -138,7 +138,9 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
 - Copying or moving to another kind of storage can lose permissions, ownership and
   modification times. Shared storage has no Unix permissions or links.
 - Files in folders from the folder picker cannot be replaced or saved in place. Keep both, or
-  save a new file. Some SFTP servers do not allow copying to them or saving on them at all.
+  save a new file.
+- Some SFTP servers, such as rclone's, give FileXplorer no safe way to claim a file name. It
+  does not create, copy, save or rename files there, and says that no file was changed.
 - Android limits how long background transfers may run. A long job can pause until you
   open the app and resume it.
 - Without root, the app cannot see other apps' private data or change a local file's owner.

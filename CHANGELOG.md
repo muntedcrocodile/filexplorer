@@ -8,11 +8,6 @@ from another storage app.
 
 ## [Unreleased]
 
-### Changed
-
-- Hard-linked files in TAR archives are now extracted as separate copies to shared storage,
-  document folders and servers. Before, they were left out.
-
 ### Fixed
 
 - Extracting or compressing now ends as **Completed with problems** when something was left out,
@@ -27,6 +22,31 @@ from another storage app.
 - **Find** in the text editor refuses regular expressions that are too large, such as
   `((a{1000}){1000}){1000}`, instead of running out of memory. Plain text to find is limited to
   8192 characters.
+- On SFTP servers that replace an existing file even when asked not to, copying, moving, saving
+  or renaming a file could overwrite one that FileXplorer didn't show. FileXplorer now tries out
+  what the server refuses, with its own empty files, and uses only requests that protect
+  existing files.
+
+### Changed
+
+- Hard-linked files in TAR archives are now extracted as separate copies to shared storage,
+  document folders and servers. Before, they were left out.
+- Some SFTP servers, such as rclone's, refuse none of these requests. FileXplorer no longer
+  creates, copies, saves or renames files there, and says that no file was changed.
+- If an SFTP server can't guarantee that a new name is free, a move to it from a server or a
+  document folder copies the file and keeps the original. The job's results say why.
+- Copying or moving to, or saving on, SFTP servers no longer needs the OpenSSH `posix-rename`
+  extension.
+
+### Known problems
+
+- On SFTP servers without usable hard links, a file that another program saves under the same
+  name at the same moment can still be overwritten. Where a rename replaces files, as on
+  SFTPGo, FileXplorer first claims the name with an empty file, and another program can replace
+  that file just before the rename. OpenSSH can miss a name taken between its own check and its
+  rename.
+- If your account on an SFTP server may not delete files, FileXplorer's empty test files stay
+  there. Their names start with `.fx-probe-`.
 
 ## [0.2.0]
 

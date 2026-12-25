@@ -194,6 +194,27 @@ class TrimmedReceiptTest {
         assertTrue(results.last { it.name == "a" }.message!!.contains(sourceKept))
     }
 
+    /** The source stays for another reason, so nothing was replaced. */
+    @Test fun trimmedReceiptOfACopyWithAnUnsureNameSurvivesRestarts() {
+        val remote = object : SftpLikeFs() {
+            override fun capabilities(location: Location) = super.capabilities(location).copy(mayOverwrite = true)
+        }.also(FileSystems::register)
+        val files = names.map(::write)
+        val record = submit(files.map(remote::at), remote.at(dest), move = true)
+        assertFalse(run(record) { record.state.optJSONObject("outcomes")?.has("0") == true })
+        val receipt = saved().receipt(0)
+        assertEquals("retained", receipt.getString("phase"))
+        assertEquals(setOf("name", "phase", "final", "hash", "nameUnsure"), receipt.fields())
+        for (key in listOf("name", "final", "hash", "nameUnsure")) refuses(saved()) { it.remove(key) }
+        refuses(saved()) { it.put("nameUnsure", false) }
+        refuses(saved()) { it.put("phase", "published") }
+        repeat(2) { assertTrue(run(saved())) }
+        assertEquals(names, list(source))
+        assertEquals(names, list(dest))
+        for (name in names) assertEquals("contents of $name", Files.readString(dest.resolve(name)))
+        assertTrue(saved().snapshot.results.all { it.outcome == ItemOutcome.DONE })
+    }
+
     @Test fun trimmedReceiptStillStopsASourceOrCopyThatChanged() {
         for (changed in listOf(source, dest)) {
             val file = write("a")

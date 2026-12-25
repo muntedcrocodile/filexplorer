@@ -136,7 +136,9 @@ A transfer keeps one receipt per item until the job ends. The commit that
 records a file as DONE also removes the parts of its receipt that no later
 step reads, such as the stage and backup observations. A move keeps the
 proof its source removal needs, the published entry and its hash, and
-whether a file was replaced, which decides if the source is kept.
+whether a file was replaced, which decides if the source is kept. If the
+source is kept because an SFTP server could not guarantee a free name
+([ADR 0013](0013-publish-siblings-without-overwriting.md)), the receipt says so.
 A document destination keeps the address and name of the published entry,
 which every restart looks up again. Full receipts from earlier versions stay
 valid. A receipt with only some of the removable parts is damaged.

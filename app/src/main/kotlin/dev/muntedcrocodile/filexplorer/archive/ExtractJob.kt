@@ -92,7 +92,7 @@ object ExtractJob : JobKind {
 
     override suspend fun run(spec: JSONObject, ctx: JobContext) {
         val passwordRef = spec.optString("passwordRef").takeIf { it.isNotEmpty() }
-        ArchivePasswords.withJob(ctx.id) { Run(spec, ctx, passwordRef).execute() }
+        remoteArchiveJob(ctx) { ArchivePasswords.withJob(ctx.id) { Run(spec, ctx, passwordRef).execute() } }
     }
 
     override fun onTerminal(spec: JSONObject) {

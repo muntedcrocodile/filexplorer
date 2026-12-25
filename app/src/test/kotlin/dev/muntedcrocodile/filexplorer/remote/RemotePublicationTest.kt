@@ -43,10 +43,7 @@ class RemotePublicationTest {
             val error = assertThrows(Exception::class.java) {
                 sftpRenameExclusive("/target", {
                     if (++checks == 1) false else confirmed ?: throw IOException("stat failed")
-                }) { flags ->
-                    assertTrue(flags.isEmpty())
-                    throw failure
-                }
+                }) { throw failure }
             }
             assertEquals(2, checks)
             if (confirmed == true) assertEquals(FsError.EXISTS, (error as FsException).error)

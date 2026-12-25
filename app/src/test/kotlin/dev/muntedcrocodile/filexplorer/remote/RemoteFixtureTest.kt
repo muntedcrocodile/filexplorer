@@ -2,6 +2,7 @@
 package dev.muntedcrocodile.filexplorer.remote
 
 import dev.muntedcrocodile.filexplorer.archive.FakeJobContext
+import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FileSystem
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
@@ -17,6 +18,9 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import net.schmizz.sshj.sftp.OpenMode
+import net.schmizz.sshj.sftp.Response.StatusCode
+import net.schmizz.sshj.sftp.SFTPException
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
@@ -31,8 +35,11 @@ import org.junit.BeforeClass
 import org.junit.Test
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.Path
 import java.security.MessageDigest
 import java.util.Base64
+import java.util.EnumSet
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
@@ -539,6 +546,142 @@ class RemoteFixtureTest {
                     s.delete(path)
                 }
                 runCatching { remove(base) }
+                p.shutdown()
+            }
+        }
+    }
+
+    private fun goConn(service: String) = sftpConn(port = if (service == "sftpgo") 22224 else 22225,
+        key = TrustedHostKey("ssh-ed25519", fingerprintOf("$service-host.pub")), auth = SftpAuth.KEY)
+        .copy(id = "$service-${System.nanoTime()}")
+
+    private fun goCredentials() = FixedCredentials(null, File(state, "secrets/client_key").readText())
+
+    private fun session(conn: Connection) = SftpSession(conn, Ssh.connect(conn, goCredentials()))
+
+    private fun ProtocolSession.write(path: String, text: String) =
+        openOutput(path, append = false).use { it.write(text.toByteArray()) }
+
+    private fun ProtocolSession.text(path: String) = String(read(openInput(path, 0)))
+
+    private fun ProtocolSession.removeAll(path: String) {
+        if (stat(path).type == EntryType.DIRECTORY) list(path).forEach { removeAll(it.path) }
+        delete(path)
+    }
+
+    /** What the servers themselves do, sent without any of the app's checks. */
+    @Test fun goServersReplaceAnOccupiedNameWhereOpenSshRefuses() {
+        val servers = listOf(sftpConn(auth = SftpAuth.KEY) to "/data", goConn("sftpgo") to "", goConn("rclone") to "")
+        for ((conn, root) in servers) session(conn).use { s ->
+            val openSsh = conn.port == 22222
+            val base = "$root/fx-raw-${System.nanoTime()}"
+            s.mkdir(base)
+            try {
+                s.client.newSFTPClient().use { raw ->
+                    fun refused(block: () -> Unit) = try { block(); null } catch (e: SFTPException) { e.statusCode }
+                    s.write("$base/from", "new")
+                    s.write("$base/to", "old")
+                    val rename = refused { raw.rename("$base/from", "$base/to") }
+                    assertEquals(conn.id, if (openSsh) StatusCode.FAILURE else null, rename)
+                    assertEquals(conn.id, if (openSsh) "old" else "new", s.text("$base/to"))
+
+                    s.write("$base/claimed", "old")
+                    val create = refused {
+                        raw.open("$base/claimed", EnumSet.of(OpenMode.WRITE, OpenMode.CREAT, OpenMode.EXCL)).close()
+                    }
+                    // rclone ignores EXCL, so it has no request that claims a name.
+                    assertEquals(conn.id, if (conn.port == 22225) null else StatusCode.FAILURE, create)
+
+                    // rclone advertises links that it cannot make. SFTPGo does not offer them.
+                    assertEquals(conn.id, conn.port != 22224, s.hardlinkSupported)
+                    if (s.hardlinkSupported) {
+                        s.write("$base/one", "one")
+                        val link = runCatching { s.hardlink("$base/one", "$base/two") }.exceptionOrNull() as FsException?
+                        assertEquals(conn.id, if (openSsh) null else FsError.UNSUPPORTED, link?.error)
+                    }
+                }
+            } finally {
+                runCatching { s.removeAll(base) }
+            }
+        }
+    }
+
+    @Test fun sftpPublicationNeverReplacesAnOccupiedName() {
+        val servers = listOf(sftpConn(auth = SftpAuth.KEY) to "ssh", goConn("sftpgo") to "sftpgo")
+        for ((conn, service) in servers) session(conn).use { s ->
+            val folder = "fx-publish-${System.nanoTime()}"
+            val base = if (service == "ssh") "/data/$folder" else "/$folder"
+            s.mkdir(base)
+            try {
+                s.write("$base/stage", "new")
+                s.write("$base/taken", "theirs")
+                expect(FsError.EXISTS) { s.publishNoReplace("$base/stage", "$base/taken", null) }
+                expect(FsError.EXISTS) { s.rename("$base/stage", "$base/taken") }
+                Files.createSymbolicLink(File(state, "data/$service/$folder/dangling").toPath(), Path.of("nowhere"))
+                expect(FsError.EXISTS) { s.publishNoReplace("$base/stage", "$base/dangling", null) }
+                assertEquals("theirs", s.text("$base/taken"))
+                assertEquals("new", s.text("$base/stage"))
+                s.publishNoReplace("$base/stage", "$base/free", null)
+                assertEquals("Only a working link guarantees the name", conn.port == 22222, s.nameGuaranteed)
+                assertEquals("new", s.text("$base/free"))
+                s.rename("$base/free", "$base/renamed")
+                assertEquals(setOf("dangling", "renamed", "taken"), s.list(base).map { it.name }.toSet())
+            } finally {
+                runCatching { s.removeAll(base) }
+            }
+        }
+    }
+
+    /** rclone answers from a directory cache, so it hides a file made on the server itself. */
+    @Test fun aServerThatCannotClaimANameIsNeverWrittenTo() = session(goConn("rclone")).use { s ->
+        val base = "/fx-hidden-${System.nanoTime()}"
+        val folder = File(state, "data/rclone$base")
+        s.mkdir(base)
+        try {
+            s.write("$base/mine", "mine")
+            s.list(base)
+            File(folder, "late").writeText("theirs")
+            expect(FsError.NOT_FOUND) { s.stat("$base/late") }
+            expect(FsError.UNSUPPORTED) { s.createFile("$base/late") }
+            val late = Entry(Location.Remote("rclone", "$base/late"), "late", EntryType.FILE)
+            expect(FsError.UNSUPPORTED) { s.checkPublish("$base/late", late, "$base/mine") }
+            expect(FsError.UNSUPPORTED) { s.rename("$base/mine", "$base/late") }
+            expect(FsError.UNSUPPORTED) { s.publishNoReplace("$base/mine", "$base/late", null) }
+            assertEquals("theirs", File(folder, "late").readText())
+            assertEquals("mine", s.text("$base/mine"))
+            assertTrue(s.list(base).none { it.name.startsWith(".fx-") })
+            s.mkdir("$base/folder")
+            s.rename("$base/folder", "$base/renamed")
+        } finally {
+            folder.deleteRecursively()
+        }
+    }
+
+    @Test fun aMoveOnAServerWithoutLinksCopiesAndKeepsItsSource() {
+        val conn = goConn("sftpgo")
+        val p = pool(conn, goCredentials())
+        val remote = RemoteFileSystem(p)
+        FileSystems.register(object : FileSystem by remote {
+            override fun handles(location: Location) = location is Location.Remote && location.connectionId == conn.id
+        })
+        fun at(path: String) = Location.Remote(conn.id, path, conn.address, conn.fingerprint)
+        val base = "/fx-move-${System.nanoTime()}"
+        session(conn).use { s ->
+            listOf(base, "$base/from", "$base/to").forEach(s::mkdir)
+            try {
+                s.write("$base/from/a.txt", "contents")
+                val job = FakeJobContext()
+                val spec = JSONObject().put("sources", JSONArray().put(at("$base/from/a.txt").toJson()))
+                    .put("dest", at("$base/to").toJson()).put("move", true)
+                runBlocking { TransferJob.run(spec, job) }
+                val result = job.results.last()
+                assertEquals("${job.results}", ItemOutcome.DONE, result.outcome)
+                assertTrue("${job.results}", result.message.orEmpty().contains("Source kept"))
+                assertEquals("contents", s.text("$base/from/a.txt"))
+                assertEquals("contents", s.text("$base/to/a.txt"))
+                assertEquals(listOf("a.txt"), s.list("$base/to").map { it.name })
+            } finally {
+                runCatching { s.removeAll(base) }
                 p.shutdown()
             }
         }

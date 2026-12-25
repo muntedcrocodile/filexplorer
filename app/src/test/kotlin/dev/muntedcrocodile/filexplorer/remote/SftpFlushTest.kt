@@ -63,6 +63,11 @@ class SftpFlushTest {
         return job
     }
 
+    /** Every event except those of the checks, which name only the app's own test files. */
+    private fun FakeSftpServer.changes() = events().filterNot { event ->
+        event.split(' ').drop(1).all { it.startsWith("/dest/.fx-probe-") }
+    }
+
     private fun text(node: FakeSftpServer.Node?) = node?.data?.decodeToString()
 
     @Test fun moveFlushesTheStageBeforePublishingAndDeletingTheSource() {
@@ -71,8 +76,9 @@ class SftpFlushTest {
         assertEquals(job.results.toString(), ItemOutcome.DONE, job.results.single().outcome)
         val stage = "/dest/.fx-stage-*"
         assertEquals(listOf("open $stage", "close $stage", "open $stage", "write $stage", "fsync $stage", "close $stage",
-            "rename $stage /dest/name", "delete source"), server.events())
+            "rename $stage /dest/name", "delete source"), server.changes())
         assertEquals("new content", text(server.files["/dest/name"]))
+        assertEquals("No stage or test file remains", setOf("/dest/name"), server.files.keys)
         assertFalse(Files.exists(source))
     }
 
@@ -84,7 +90,7 @@ class SftpFlushTest {
         val stage = "/dest/.fx-stage-*"
         val backup = "/dest/.fx-backup-*"
         assertEquals(listOf("open $stage", "close $stage", "open $stage", "write $stage", "fsync $stage", "close $stage",
-            "rename /dest/name $backup", "rename $stage /dest/name", "remove $backup", "delete source"), server.events())
+            "rename /dest/name $backup", "rename $stage /dest/name", "remove $backup", "delete source"), server.changes())
         assertEquals("new content", text(server.files["/dest/name"]))
         assertEquals(setOf("/dest/name"), server.files.keys)
     }
@@ -139,8 +145,9 @@ class SftpFlushTest {
         val bytes = "edited".toByteArray()
         connect(server).publishCopy(dest, "saved", bytes.size.toLong(), TextCodec.sha256(bytes)) { it.write(bytes) }
         assertEquals(listOf("write /dest/.fx-edit-*", "fsync /dest/.fx-edit-*", "close /dest/.fx-edit-*",
-            "rename /dest/.fx-edit-* /dest/saved"), server.events().takeLast(4))
+            "rename /dest/.fx-edit-* /dest/saved"), server.changes().takeLast(4))
         assertEquals("edited", text(server.files["/dest/saved"]))
+        assertEquals(setOf("/dest/saved"), server.files.keys)
     }
 
     @Test fun everyWritePathFlushesOnceAfterItsLastWrite() {

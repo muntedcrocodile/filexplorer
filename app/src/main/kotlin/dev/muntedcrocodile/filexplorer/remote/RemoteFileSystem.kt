@@ -14,6 +14,7 @@ import dev.muntedcrocodile.filexplorer.fs.SiblingPublisher
 import dev.muntedcrocodile.filexplorer.fs.validateName
 import java.io.InputStream
 import java.io.OutputStream
+import java.util.Collections
 
 /** Collection isolation and rollback must stay on a WebDAV session. */
 internal interface WebDavCollections {
@@ -30,6 +31,15 @@ class RemoteFileSystem(private val pool: SessionPool) : FileSystem, WebDavCollec
             gid = expected.gid, links = expected.links, etag = expected.etag, inode = expected.inode,
             smbWriteTime = expected.smbWriteTime, smbChangeTime = expected.smbChangeTime)
     }
+
+    /**
+     * Files recently published under the server's own guarantee that the name was free. A caller
+     * asks right after publishing. A forgotten file counts as not guaranteed.
+     */
+    private val guaranteed: MutableSet<Location> = Collections.synchronizedSet(Collections.newSetFromMap(
+        object : LinkedHashMap<Location, Boolean>() {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Location, Boolean>?) = size > 256
+        }))
 
     override fun handles(location: Location) = location is Location.Remote
 
@@ -74,9 +84,10 @@ class RemoteFileSystem(private val pool: SessionPool) : FileSystem, WebDavCollec
     override fun capabilities(location: Location): Capabilities {
         val r = remote(location)
         return try {
-            pool.use(r) { it.capabilities() }
+            val caps = pool.use(r) { it.capabilities() }
+            if (caps.mayOverwrite && r in guaranteed) caps.copy(mayOverwrite = false) else caps
         } catch (e: FsException) {
-            Capabilities(note = "Not connected: ${e.userMessage}")
+            Capabilities(note = "Not connected: ${e.userMessage}", mayOverwrite = true)
         }
     }
 
@@ -144,14 +155,22 @@ class RemoteFileSystem(private val pool: SessionPool) : FileSystem, WebDavCollec
             move = { from, name ->
                 val target = child(dir, name)
                 beforeMutation?.invoke(session, dir)
-                session.publishNoReplace(path(from.location), path(target), from)
+                session.setAside(path(from.location), path(target), from)
                 target
+            },
+            install = { stage, name ->
+                val target = child(dir, name)
+                beforeMutation?.invoke(session, dir)
+                guaranteed.remove(target)
+                session.publishNoReplace(path(stage.location), path(target), stage)
+                if (session.nameGuaranteed) guaranteed.add(target)
+                SiblingPublisher.Installed(target)
             },
             remove = {
                 beforeMutation?.invoke(session, dir)
                 session.deleteBackup(path(it.location), it)
             },
-            preflight = { session.checkPublish(path(it.location), it) },
+            preflight = { session.checkPublish(path(it.location), it, path(base)) },
             validateComponent = session::validateComponent,
             moveChangesValidators = session.moveChangesValidators,
             restore = { backup, name, type ->
@@ -197,6 +216,11 @@ class RemoteFileSystem(private val pool: SessionPool) : FileSystem, WebDavCollec
         val target = child(dir, name) as Location.Remote
         pool.use(target, retry = false) { it.createFile(target.path) }
         return target
+    }
+
+    override fun checkNewFile(target: Location) {
+        val r = remote(target)
+        pool.use(r, retry = false) { it.checkNewFile(path(r)) }
     }
 
     override fun delete(location: Location) = delete(location, null)

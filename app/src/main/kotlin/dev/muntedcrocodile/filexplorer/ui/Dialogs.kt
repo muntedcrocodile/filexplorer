@@ -80,6 +80,7 @@ import dev.muntedcrocodile.filexplorer.jobs.JobSnapshot
 import dev.muntedcrocodile.filexplorer.ops.Operations
 import dev.muntedcrocodile.filexplorer.remote.Protocol
 import dev.muntedcrocodile.filexplorer.remote.Remote
+import dev.muntedcrocodile.filexplorer.remote.RemoteNotes
 import dev.muntedcrocodile.filexplorer.workspace.Format
 import dev.muntedcrocodile.filexplorer.workspace.SizeFormat
 import dev.muntedcrocodile.filexplorer.workspace.Strftime
@@ -139,20 +140,23 @@ internal class DialogAction(
     /**
      * Runs [work] unless it is already running. [work] returns null, or what went wrong when only
      * part of it could be done. [failed] introduces an error reported outside the dialog, and
-     * [onDone] runs only while the dialog is still open.
+     * [onDone] runs only while the dialog is still open. Notes that [work] tells join its result.
      */
     fun run(success: String, failed: String, onDone: () -> Unit, work: suspend () -> String?) {
         if (running) return
         running = true
         error = null
         scope.launch {
+            val notes = mutableListOf<String>()
+            fun told(result: String) = if (notes.isEmpty()) result else (listOf(result.trimEnd('.')) + notes).joinToString(". ")
             var late: String? = null
-            val problem = try { work().also { late = it } } catch (e: Exception) { failureText(e).also { late = "$failed: $it" } }
+            val problem = try { RemoteNotes.to({ notes += it }, work).also { late = it } }
+                catch (e: Exception) { failureText(e).also { late = "$failed: $it" } }
             running = false
             when {
-                problem == null -> { if (shown()) onDone(); report(success) }
-                shown() -> { error = problem }
-                else -> late?.let(report)
+                problem == null -> { if (shown()) onDone(); report(told(success)) }
+                shown() -> { error = told(problem) }
+                else -> late?.let { report(told(it)) }
             }
         }
     }
