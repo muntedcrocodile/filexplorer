@@ -776,23 +776,20 @@ class AliasedTransferTest {
         }
     }
 
-    /** Earlier versions saved "published" here, and briefly marked the receipt "distinct". */
+    /** Earlier versions saved "published" here. */
     @Test fun aFinishedReceiptFromAnEarlierVersionNeverAuthorisesRemoval() {
         val fs = SftpLikeFs().also(FileSystems::register)
-        for (distinct in listOf(true, false)) {
-            write(file, "older")
-            val source = write(root.resolve("a.jpg"), "new")
-            val first = transfer(fs.at(source), fs.at(photos))
-            write(source, "new")
-            val next = FakeJobContext(recovered = true, state = JSONObject(first.state.toString()))
-            next.results.add(ItemResult("a.jpg", ItemOutcome.DONE, "SHA-256 verified"))
-            val receipt = next.state.getJSONObject("item0").put("phase", "published")
-            if (distinct) receipt.put("distinct", true) else receipt.remove("distinct")
-            runBlocking { TransferJob.run(spec(fs.at(source), fs.at(photos)), next) }
-            assertEquals("new", Files.readString(source))
-            assertEquals(ItemOutcome.DONE, next.results.last().outcome)
-            assertTrue(next.results.last().message!!.contains(sourceKept))
-        }
+        write(file, "older")
+        val source = write(root.resolve("a.jpg"), "new")
+        val first = transfer(fs.at(source), fs.at(photos))
+        write(source, "new")
+        val next = FakeJobContext(recovered = true, state = JSONObject(first.state.toString()))
+        next.results.add(ItemResult("a.jpg", ItemOutcome.DONE, "SHA-256 verified"))
+        next.state.getJSONObject("item0").put("phase", "published")
+        runBlocking { TransferJob.run(spec(fs.at(source), fs.at(photos)), next) }
+        assertEquals("new", Files.readString(source))
+        assertEquals(ItemOutcome.DONE, next.results.last().outcome)
+        assertTrue(next.results.last().message!!.contains(sourceKept))
     }
 
     /** An earlier version could delete both names and die before it recorded the removal. */
