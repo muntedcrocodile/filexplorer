@@ -1,0 +1,67 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package dev.muntedcrocodile.filexplorer.search
+
+import dev.muntedcrocodile.filexplorer.archive.JavaIoFileSystem
+import dev.muntedcrocodile.filexplorer.fs.FileSystem
+import dev.muntedcrocodile.filexplorer.fs.FileSystems
+import dev.muntedcrocodile.filexplorer.fs.Location
+import java.io.File
+import java.io.IOException
+import java.io.InputStream
+import java.nio.file.Files
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Test
+
+class SearchRunTest {
+    /** Files named bad.txt open but fail on the second read, as many under /proc do. */
+    private class FailingReads(private val dir: File, private val beforeFailing: () -> Unit = {}) : FileSystem by JavaIoFileSystem {
+        override fun handles(location: Location) = location is Location.Local && location.path.startsWith(dir.path)
+        override fun openInput(location: Location, offset: Long): InputStream {
+            val input = JavaIoFileSystem.openInput(location, offset)
+            if (location.name != "bad.txt") return input
+            return object : InputStream() {
+                private var reads = 0
+                override fun read(): Int = throw UnsupportedOperationException()
+                override fun read(b: ByteArray, off: Int, len: Int): Int {
+                    if (reads++ == 0) return input.read(b, off, 1)
+                    beforeFailing()
+                    throw IOException("read failed: EIO")
+                }
+                override fun close() = input.close()
+            }
+        }
+    }
+
+    private fun tree(): File = Files.createTempDirectory("search-run").toFile().apply {
+        for (name in listOf("a.txt", "bad.txt", "c.txt", "sub/d.txt")) File(this, name).apply { parentFile!!.mkdirs(); writeText("needle\n") }
+    }
+
+    @Test fun aFileThatFailsWhileReadIsReportedAndTheSearchGoesOn() {
+        val dir = tree()
+        try {
+            FileSystems.register(FailingReads(dir))
+            val events = runBlocking { Search.run(SearchQuery(Location.Local(dir.path), "", content = "needle")).toList() }
+            assertEquals(listOf("a.txt", "c.txt", "sub/d.txt"), events.filterIsInstance<SearchEvent.Match>().map { it.relative })
+            assertEquals(listOf("bad.txt" to "read failed: EIO"), events.filterIsInstance<SearchEvent.Problem>().map { it.location.name to it.message })
+            assertEquals(3, events.filterIsInstance<SearchEvent.Finished>().single().matches)
+        } finally { dir.deleteRecursively() }
+    }
+
+    @Test fun aReadThatFailsBecauseOfStopIsNotReported() {
+        val dir = tree()
+        try {
+            val events = ArrayList<SearchEvent>()
+            runBlocking {
+                var job: Job? = null
+                FileSystems.register(FailingReads(dir) { job!!.cancel() })
+                job = launch { Search.run(SearchQuery(Location.Local(dir.path), "", content = "needle")).collect { events.add(it) } }
+                job.join()
+            }
+            assertEquals(listOf("a.txt"), events.map { (it as SearchEvent.Match).relative })
+        } finally { dir.deleteRecursively() }
+    }
+}

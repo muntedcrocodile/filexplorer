@@ -32,6 +32,7 @@ import java.nio.file.Files;
 import java.util.List;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Pattern;
 
 import static org.junit.Assert.*;
@@ -55,6 +56,28 @@ public final class MinifiedSmokeTest {
         }
     }
 
+    /** RE2/J never returns for some letters, depending on the platform's case mappings. */
+    @Test public void caseInsensitiveLettersCompileOnAndroid() throws Exception {
+        List<String> refused;
+        try (InputStream in = instrumentation.getContext().getAssets().open("refused-folds.txt")) {
+            refused = new String(in.readAllBytes(), StandardCharsets.UTF_8).lines().toList();
+        }
+        AtomicInteger current = new AtomicInteger();
+        Thread compiler = new Thread(() -> {
+            for (int c = 0; c <= Character.MAX_CODE_POINT; c++) {
+                if (Character.toLowerCase(c) == c && Character.toUpperCase(c) == c) continue;
+                if (refused.contains(Integer.toHexString(c))) continue;
+                current.set(c);
+                com.google.re2j.Pattern.compile(new String(Character.toChars(c)), com.google.re2j.Pattern.CASE_INSENSITIVE);
+            }
+            current.set(-1);
+        });
+        compiler.setDaemon(true);
+        compiler.start();
+        compiler.join(60_000);
+        assertEquals("Stuck or failed on U+" + Integer.toHexString(current.get()), -1, current.get());
+    }
+
     @Test public void listOpenSearchAndStartShell() throws Exception {
         Context app = instrumentation.getTargetContext();
         // Only run on a fresh install. Never replace a user's persisted workspace.
@@ -73,7 +96,16 @@ public final class MinifiedSmokeTest {
         click("sample.txt");
         await("3 lines", false);
         click("Close");
+        // Android's own regex engine would take years on this name, and could not be stopped.
+        Files.write(new File(folder, "a".repeat(200)).toPath(), new byte[0]);
+        // Has the name but not the text searched for below.
+        Files.write(new File(folder, "sample.log").toPath(), "other".getBytes(StandardCharsets.UTF_8));
         click("Search here");
+        type("Name", ".*.*.*.*.*.*=");
+        choose("Regex");
+        click("Search");
+        await("Finished: 3 checked, 0 found", true);
+        type("Name", "^sample[.]");
         type("Containing text (optional)", "second");
         click("Search");
         await("1 found", false);
@@ -107,6 +139,25 @@ public final class MinifiedSmokeTest {
             SystemClock.sleep(150);
         } while (SystemClock.elapsedRealtime() < deadline);
         throw timedOut("field " + label);
+    }
+
+    /** Selects the radio button in front of this label. */
+    private void choose(String label) {
+        await(label, true);
+        AccessibilityNodeInfo[] last = new AccessibilityNodeInfo[1];
+        assertTrue("No radio button for " + label, radioBefore(ui.getRootInActiveWindow(), label, last) && last[0] != null);
+        assertTrue("Could not choose " + label, last[0].performAction(AccessibilityNodeInfo.ACTION_CLICK));
+    }
+
+    /** Leaves the last checkable node before the label in {@code last}. */
+    private static boolean radioBefore(AccessibilityNodeInfo node, String label, AccessibilityNodeInfo[] last) {
+        if (label.equals(String.valueOf(node.getText()))) return true;
+        if (node.isCheckable()) last[0] = node;
+        for (int i = 0; i < node.getChildCount(); i++) {
+            AccessibilityNodeInfo child = node.getChild(i);
+            if (child != null && radioBefore(child, label, last)) return true;
+        }
+        return false;
     }
 
     private static AccessibilityNodeInfo scrollable(AccessibilityNodeInfo node) {
