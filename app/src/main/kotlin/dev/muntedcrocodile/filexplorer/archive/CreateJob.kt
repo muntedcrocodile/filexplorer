@@ -202,6 +202,18 @@ object CreateJob : JobKind {
         abstract suspend fun file(path: String, e: Entry, input: InputStream, ctx: JobContext, onBytes: (Long) -> Unit): Long
         abstract fun finish()
 
+        /** Neither ZIP library notices when a source ends early or runs past its [size]. */
+        protected suspend fun copyChecked(
+            input: InputStream, out: OutputStream, size: Long?, ctx: JobContext, onBytes: (Long) -> Unit, path: String,
+        ): Long {
+            val n = Transfer.copy(input, out, ctx) {
+                if (size != null && it > size) throw FsException(FsError.IO, "$path grew while it was being archived")
+                onBytes(it)
+            }
+            if (size != null && n < size) throw FsException(FsError.IO, "$path became shorter while it was being archived")
+            return n
+        }
+
         companion object {
             fun open(format: ArchiveFormat, out: OutputStream, password: CharArray?): Writer = when {
                 format == ArchiveFormat.ZIP && password != null -> EncryptedZipWriter(out, password)
@@ -237,7 +249,7 @@ object CreateJob : JobKind {
 
         override suspend fun file(path: String, e: Entry, input: InputStream, ctx: JobContext, onBytes: (Long) -> Unit): Long {
             zip.putArchiveEntry(entry(path, e, 0x8000 or fileMode(e)).apply { e.size?.let { size = it } })
-            val n = Transfer.copy(input, zip, ctx, onBytes = onBytes)
+            val n = copyChecked(input, zip, e.size, ctx, onBytes, path)
             zip.closeArchiveEntry()
             return n
         }
@@ -278,7 +290,7 @@ object CreateJob : JobKind {
 
         override suspend fun file(path: String, e: Entry, input: InputStream, ctx: JobContext, onBytes: (Long) -> Unit): Long {
             zip.putNextEntry(params(path, e, encrypt = true))
-            val n = Transfer.copy(input, zip, ctx, onBytes = onBytes)
+            val n = copyChecked(input, zip, e.size, ctx, onBytes, path)
             unix(zip.closeEntry(), 0x8000 or fileMode(e), dir = false)
             return n
         }

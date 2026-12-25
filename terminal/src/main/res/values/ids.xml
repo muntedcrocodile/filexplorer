@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<resources>
+    <item name="terminal_show_keyboard" type="id" />
+    <item name="terminal_paste" type="id" />
+    <item name="terminal_copy_visible" type="id" />
+</resources>

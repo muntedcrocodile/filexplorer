@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 export FIXTURE_UID FIXTURE_GID

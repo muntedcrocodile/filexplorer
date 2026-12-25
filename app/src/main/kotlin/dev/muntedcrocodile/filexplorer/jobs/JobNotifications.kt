@@ -6,15 +6,20 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
 import dev.muntedcrocodile.filexplorer.MainActivity
+import dev.muntedcrocodile.filexplorer.R
 import dev.muntedcrocodile.filexplorer.fs.visibleName
 import dev.muntedcrocodile.filexplorer.ui.Page
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
@@ -86,6 +91,28 @@ internal data class JobWatch(private val statuses: Map<String, JobStatus> = empt
     }
 }
 
+/**
+ * Calls [onChange] with each job list, the stops in it that nobody has seen, and whether the app is
+ * visible. What an earlier process left behind is not news, so the list as loaded is where it starts.
+ */
+internal fun CoroutineScope.watchStops(
+    loaded: Flow<Boolean>, jobs: StateFlow<List<JobSnapshot>>, visible: Flow<Boolean>,
+    onChange: (jobs: List<JobSnapshot>, unseen: Set<String>, visible: Boolean) -> Unit,
+): Job {
+    // Unconfined, so that it is read as soon as it loads: later it could already hold a pause made since.
+    val asLoaded = async(Dispatchers.Unconfined) {
+        loaded.first { it }
+        jobs.value
+    }
+    return launch {
+        var watch = JobWatch().next(asLoaded.await(), visible = true)
+        combine(jobs, visible) { list, seen -> list to seen }.collect { (list, seen) ->
+            watch = watch.next(list, seen)
+            onChange(list, watch.unseen, seen)
+        }
+    }
+}
+
 /** Notifications that must outlive [JobService], which exists only while a job runs. Main thread. */
 internal object JobNotifications {
     const val CHANNEL = "jobs"
@@ -101,22 +128,11 @@ internal object JobNotifications {
 
     /** Call right after [JobManager.start]: recovered jobs can stop in a process that never shows an activity. */
     fun start(app: Context) {
-        // Unconfined, so that this is the list as loaded: on Main it could already hold a pause made since.
-        val loaded = scope.async(Dispatchers.Unconfined) {
-            JobManager.loaded.first { it }
-            JobManager.jobs.value
-        }
-        scope.launch {
-            // What an earlier process left behind is not news.
-            var watch = JobWatch().next(loaded.await(), visible = true)
-            combine(JobManager.jobs, visibleActivities) { jobs, activities -> jobs to (activities > 0) }
-                .collect { (jobs, visible) ->
-                    watch = watch.next(jobs, visible)
-                    val notices = jobNotices(jobs, watch.unseen)
-                    show(app, WAITING_ID, notices.waiting)
-                    // An earlier process may have reported a stop that nobody has seen yet. Keep it until then.
-                    if (notices.stopped != null || visible || STOPPED_ID in shown) show(app, STOPPED_ID, notices.stopped)
-                }
+        scope.watchStops(JobManager.loaded, JobManager.jobs, visibleActivities.map { it > 0 }) { jobs, unseen, visible ->
+            val notices = jobNotices(jobs, unseen)
+            show(app, WAITING_ID, notices.waiting)
+            // An earlier process may have reported a stop that nobody has seen yet. Keep it until then.
+            if (notices.stopped != null || visible || STOPPED_ID in shown) show(app, STOPPED_ID, notices.stopped)
         }
     }
 
@@ -140,7 +156,7 @@ internal object JobNotifications {
 
     // Not auto-cancelled: opening the app does not answer the question.
     private fun build(app: Context, notice: JobNotice): Notification = Notification.Builder(app, CHANNEL)
-        .setSmallIcon(android.R.drawable.stat_sys_warning)
+        .setSmallIcon(R.drawable.fx_jobs_notification)
         .setContentTitle(notice.title)
         .setContentText(notice.text)
         .setStyle(Notification.BigTextStyle().bigText(notice.text))

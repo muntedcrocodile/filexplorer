@@ -9,6 +9,7 @@ import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
+import java.util.HexFormat
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -40,10 +41,11 @@ class DiskThumbCache(
     private val tempCounter = AtomicLong()
 
     fun get(key: ThumbKey): Bitmap? {
+        val path = keyPath(key) // hashed before taking the lock
         val (rel, ext, stamp) = synchronized(this) {
             ensureLoaded()
             codec.extensions.firstNotNullOfOrNull { ext ->
-                val rel = relPath(key, ext)
+                val rel = "$path.$ext"
                 index[rel]?.let { Triple(rel, ext, it.stamp) }
             }
         } ?: return null
@@ -71,7 +73,8 @@ class DiskThumbCache(
     fun put(key: ThumbKey, bitmap: Bitmap, stillValid: () -> Boolean = { true }): Boolean {
         synchronized(this) { ensureLoaded() } // the first load deletes stray temp files
         val ext = codec.extensionFor(bitmap)
-        val rel = relPath(key, ext)
+        val path = keyPath(key)
+        val rel = "$path.$ext"
         val target = File(root, rel)
         val dir = target.parentFile ?: return false
         if (!dir.isDirectory && !dir.mkdirs() && !dir.isDirectory) return false
@@ -84,7 +87,7 @@ class DiskThumbCache(
             synchronized(this) {
                 ensureLoaded()
                 if (!stillValid()) return false
-                codec.extensions.forEach { other -> drop(relPath(key, other)) }
+                codec.extensions.forEach { other -> drop("$path.$other") }
                 if (!dir.isDirectory) return false // scope cleared while encoding
                 if (!moveIntoPlace(temp, target)) return false
                 target.setLastModified(now())
@@ -172,7 +175,7 @@ class DiskThumbCache(
     }
 
     companion object {
-        /** Total disk budget for thumbnails (PM default; the owner may override this one constant). */
+        /** Total disk budget for thumbnails. */
         const val CAP_BYTES = 64L * 1024 * 1024
 
         /** Filesystem block size assumed for accounting (ext4/f2fs default). */
@@ -180,7 +183,10 @@ class DiskThumbCache(
 
         private val HASH = Regex("[0-9a-f]{64}")
 
-        fun relPath(key: ThumbKey, ext: String): String = "${sha256(key.scope)}/${sha256(cacheName(key))}.$ext"
+        fun relPath(key: ThumbKey, ext: String): String = "${keyPath(key)}.$ext"
+
+        /** [relPath] without the extension: the costly part, shared by every extension of a key. */
+        private fun keyPath(key: ThumbKey): String = "${sha256(key.scope)}/${sha256(cacheName(key))}"
 
         /** Unambiguous text form of every key field; only ever stored hashed. */
         fun cacheName(key: ThumbKey): String = buildString {
@@ -194,6 +200,6 @@ class DiskThumbCache(
         }
 
         fun sha256(text: String): String =
-            MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+            HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8)))
     }
 }

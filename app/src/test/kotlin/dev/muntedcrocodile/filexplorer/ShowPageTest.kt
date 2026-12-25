@@ -58,6 +58,31 @@ class ShowPageTest {
         assertEquals("Close the editor and Search to see Terminal.", AppState.toast)
     }
 
+    @Test fun aTerminalTapChangesNothingBehindAScreenThatStaysOpen() {
+        val activated = mutableListOf<String>()
+        val screens = listOf(Overlay.Connections, Overlay.Search(Location.Local("/"), "t"), Overlay.Drafts,
+            Overlay.Editor(Location.Local("/note.txt"), "t"))
+        for (overlay in screens) {
+            AppState.overlays.clear()
+            AppState.push(overlay)
+            showShell({ activated += it }) { home }
+            assertSame(overlay, AppState.overlays.single())
+            assertEquals(Page.EXPLORE, AppState.page)
+        }
+        assertEquals(emptyList<String>(), activated)
+    }
+
+    @Test fun aTerminalTapShowsTheTabThatHasAShell() {
+        val activated = mutableListOf<String>()
+        showShell({ activated += it }) { null }
+        assertEquals(Page.EXPLORE, AppState.page)
+        AppState.push(Overlay.Locations("t"))
+        showShell({ activated += it }) { home }
+        assertEquals(listOf("home"), activated)
+        assertEquals(Page.TERMINAL, AppState.page)
+        assertTrue(AppState.overlays.isEmpty())
+    }
+
     private val home = Tab("home", Location.Local("/home"))
     private val other = Tab("other", Location.Local("/other"))
     private val server = Tab("server", Location.Remote("c", "/", fingerprint = "f"))

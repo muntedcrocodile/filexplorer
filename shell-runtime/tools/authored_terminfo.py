@@ -7,7 +7,7 @@ from pathlib import Path
 R=Path(__file__).resolve().parents[2]
 NAME='xterm-256color'
 SOURCE=R/'shell-runtime/terminfo/filexplorer-xterm-256color.terminfo'
-SOURCE_SHA='f8fcf41e57f88fd09e115aafdb97d704b60019e64a6c84e0e1b87a2f279da911'
+SOURCE_SHA='32db5fbc8ce843ea54c362cacd654b170c3294bc561aa462620fc2cd0fd4c937'
 NCURSES_SHA='355b4cbbed880b0381a04c46617b7656e362585d52e9cf84a67e2009b749ff11'
 def sha(p):return hashlib.sha256(Path(p).read_bytes()).hexdigest()
 def unpack(archive,dest):

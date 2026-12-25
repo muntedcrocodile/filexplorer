@@ -82,7 +82,11 @@ private val typography = Typography().let { t ->
     )
 }
 
-/** Material's ripple, plus an [Fx.focus] outline on the control that a keyboard or D-pad has focused. */
+/** The focus outline, and the line just inside it that shows where a control is filled with a colour like the outline. */
+internal val focusOutline = Fx.focus
+internal val focusInnerLine = Fx.bg
+
+/** Material's ripple, plus an outline on the control that a keyboard or D-pad has focused. */
 private object FocusIndication : IndicationNodeFactory {
     override fun create(interactionSource: InteractionSource): DelegatableNode = FocusIndicationNode(interactionSource)
     override fun hashCode() = -1
@@ -91,13 +95,14 @@ private object FocusIndication : IndicationNodeFactory {
 
 private class FocusIndicationNode(source: InteractionSource) : DelegatingNode() {
     init {
-        // Delegates draw in this order, so the outline lies on top.
+        // Delegates draw in this order: the inner line lies on the fill but under the content, the outline on top.
+        delegate(FocusInnerLineNode(source))
         delegate(ripple().create(source))
         delegate(FocusOutlineNode(source))
     }
 }
 
-private class FocusOutlineNode(private val source: InteractionSource) :
+private abstract class FocusLineNode(private val source: InteractionSource) :
     Modifier.Node(), DrawModifierNode, CompositionLocalConsumerModifierNode {
     private var focused = false
 
@@ -117,14 +122,27 @@ private class FocusOutlineNode(private val source: InteractionSource) :
         }
     }
 
+    /** A 2 dp line along the edges, [inset] line widths inside them. */
+    protected fun ContentDrawScope.drawFocusLine(color: Color, inset: Int) {
+        if (!focused || currentValueOf(LocalInputModeManager).inputMode == InputMode.Touch) return
+        val width = 2.dp.toPx()
+        val start = width * (inset + 0.5f)
+        if (size.minDimension <= 2 * start) return
+        drawRect(color, Offset(start, start), Size(size.width - 2 * start, size.height - 2 * start), style = Stroke(width))
+    }
+}
+
+/** Leaves the content to the nodes after it. */
+private class FocusInnerLineNode(source: InteractionSource) : FocusLineNode(source) {
+    override fun ContentDrawScope.draw() = drawFocusLine(focusInnerLine, inset = 1)
+}
+
+private class FocusOutlineNode(source: InteractionSource) : FocusLineNode(source) {
     override fun ContentDrawScope.draw() {
         // The ripple node draws the content, and drawing it again would cover the ripple.
         // Without a ripple configuration there is no such node.
         if (currentValueOf(LocalRippleConfiguration) == null) drawContent()
-        if (!focused || currentValueOf(LocalInputModeManager).inputMode == InputMode.Touch) return
-        val width = 2.dp.toPx()
-        if (size.minDimension <= width) return
-        drawRect(Fx.focus, Offset(width / 2, width / 2), Size(size.width - width, size.height - width), style = Stroke(width))
+        drawFocusLine(focusOutline, inset = 0)
     }
 }
 

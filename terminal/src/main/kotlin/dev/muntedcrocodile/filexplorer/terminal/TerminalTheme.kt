@@ -20,6 +20,8 @@ object TerminalTheme {
     /** Selected-key fill (accent at low alpha over the panel). */
     const val SELECTED = 0x33059669
     // The xterm shades that are too dark on BG, lightened. Black stays: programs use it as a background.
+    // Red and magenta backgrounds occur too. Light text on them loses contrast (white on red 4.6 to 3.3), because
+    // no red reaches 4.5:1 both on BG and under the default text. Coloured text is far more common.
     const val ANSI_RED = "#fb0000"
     const val ANSI_MAGENTA = "#dd00dd"
     const val ANSI_BRIGHT_BLUE = "#6a6aff"

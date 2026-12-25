@@ -1,0 +1,317 @@
+FileXplorer contains a modified Bouncy Castle 1.86. On 2026-12-25 FileXplorer
+left these six parts out of its provider library:
+
+- PhotonBeetle, Elephant, GIFT-COFB, Kupyna (DSTU 7564) and Streebog
+  (GOST R 34.11-2012). We found no licence for the code that they follow.
+- ZUC. The code that it follows has no licence that we can use.
+
+The library's signature is left out too, because it no longer matches. Everything
+else in Bouncy Castle is unchanged.
+
+The rest of Bouncy Castle contains code based on work by other authors. Most of
+it was translated from C, C++ or Python to Java, and all of it was changed. The
+authors and licences of the original code are listed here.
+
+============================================================================
+Apache License 2.0
+============================================================================
+
+The licence text is in terminal-notices/Apache-2.0.txt.
+
+SQIsign
+  Java code: org.bouncycastle.pqc.crypto.sqisign
+  Original:  https://github.com/SQISign/the-sqisign
+  Its NOTICE file:
+
+    Copyright 2023-2025 the SQIsign team. All rights reserved.
+
+    Licensed under the Apache License, Version 2.0 (the "License");
+    you may not use this file except in compliance with the License.
+    You may obtain a copy of the License at
+
+        http://www.apache.org/licenses/LICENSE-2.0
+
+    Unless required by applicable law or agreed to in writing, software
+    distributed under the License is distributed on an "AS IS" BASIS,
+    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+    See the License for the specific language governing permissions and
+    limitations under the License.
+
+    The DPE Library is (C) 2004-2024 Patrick Pelissier, Paul Zimmermann,
+    LORIA/INRIA, and licensed under the GNU Lesser General Public License,
+    version 3. You may obtain a copy of the License at
+
+        https://www.gnu.org/licenses/lgpl-3.0.en.html
+
+    or in the file COPYING.LGPL.
+
+  The file COPYING.LGPL named above is notices/LGPL-3.0.txt here. That licence
+  adds permissions to the GNU General Public License, version 3, which is in
+  notices/GPL-3.0.txt. Dpe.java follows the DPE Library. Its source is in the
+  Bouncy Castle source: https://github.com/bcgit/bc-java
+
+MAYO
+  Java code: org.bouncycastle.pqc.crypto.mayo
+  Original:  https://github.com/PQCMayo/MAYO-C
+  Its NOTICE file:
+
+    Copyright 2023-2025 the MAYO team. All rights reserved.
+
+    Licensed under the Apache License, Version 2.0 (the "License");
+    you may not use this file except in compliance with the License.
+    You may obtain a copy of the License at
+
+        http://www.apache.org/licenses/LICENSE-2.0
+
+    Unless required by applicable law or agreed to in writing, software
+    distributed under the License is distributed on an "AS IS" BASIS,
+    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+    See the License for the specific language governing permissions and
+    limitations under the License.
+
+SDitH
+  Java code: org.bouncycastle.pqc.crypto.sdith
+  Original:  https://github.com/sdith/sdith (version 1)
+  Its NOTICE file:
+
+    Copyright 2023 The SDitH Consortium
+
+============================================================================
+MIT License
+============================================================================
+
+Falcon
+  Java code: org.bouncycastle.pqc.crypto.falcon
+  Original:  https://falcon-sign.info/
+  Copyright (c) 2017-2019  Falcon Project
+
+FAEST
+  Java code: org.bouncycastle.pqc.crypto.faest
+  Original:  https://github.com/faest-sign/faest-ref
+  Copyright (c) 2023-2026 Sebastian Ramacher, AIT Austrian Institute of Technology
+
+MQOM
+  Java code: org.bouncycastle.pqc.crypto.mqom
+  Original:  https://github.com/mqom/mqom-v2
+  Copyright (c) 2025 CryptoExperts
+
+SMAUG-T
+  Java code: org.bouncycastle.pqc.crypto.smaugt
+  Original:  https://github.com/hmchoe0528/SMAUG-T_public
+  Copyright (c) 2023 Team SMAUG-T
+
+SNOVA
+  Java code: org.bouncycastle.pqc.crypto.snova
+  Original:  the SNOVA round 2 submission to NIST
+  Copyright (c) 2024 SNOVA TEAM
+
+NTRU+
+  Java code: org.bouncycastle.pqc.crypto.ntruplus
+  Original:  https://github.com/ntruplus/ntruplus
+  Copyright (c) 2024–2026 NTRU+ TEAM (https://www.ntruplus.org/)
+
+HAETAE
+  Java code: org.bouncycastle.pqc.crypto.haetae
+  Original:  https://github.com/CryptoLabInc/HAETAE
+  Copyright (c) 2026 Team HAETAE
+
+AIMer
+  Java code: org.bouncycastle.pqc.crypto.aimer
+  Original:  https://github.com/samsungsds-opensource/AIMer
+  Copyright (c) 2022-2026 SAMSUNG SDS
+
+Hawk
+  Java code: org.bouncycastle.pqc.legacy.hawk
+  Original:  https://github.com/hawk-sign/dev
+  Copyright (c) 2022 Hawk Project
+
+BearSSL AES code, by way of the SPHINCS+ reference code
+  Java code: org.bouncycastle.pqc.legacy.sphincsplus.HarakaSBase
+  Original:  https://bearssl.org/
+  Copyright (c) 2016 Thomas Pornin <pornin@bolet.org>
+
+Kalyna (DSTU 7624)
+  Java code: org.bouncycastle.crypto.engines.DSTU7624Engine
+  Original:  https://github.com/rkiyanchuk/kalyna
+  Copyright (c) 2019 Ruslan Kiyanchuk, Ruslan Mordvinov, Roman Oliynykov
+
+Romulus
+  Java code: org.bouncycastle.crypto.engines.RomulusEngine and
+             org.bouncycastle.crypto.digests.RomulusDigest
+  Original:  https://github.com/romulusae/romulus
+  Copyright (c) 2019 romulusae
+
+Haraka
+  Java code: org.bouncycastle.crypto.digests.HarakaBase, Haraka256Digest and
+             Haraka512Digest
+  Original:  https://github.com/kste/haraka
+  Copyright (c) 2016 kste
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+============================================================================
+BIKE licence
+============================================================================
+
+BIKE
+  Java code: org.bouncycastle.pqc.legacy.bike
+  Original:  the BIKE round 4 submission to NIST
+  The contact addresses are left out here.
+
+BIKE -- Bit Flipping Key Encapsulation
+
+Copyright (c) 2021 Nir Drucker, Shay Gueron, Rafael Misoczki, Tobias Oder,
+Tim Gueneysu, Jan Richter-Brockmann.
+
+Permission to use this code for BIKE is granted.
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+* Redistributions of source code must retain the above copyright notice,
+  this list of conditions and the following disclaimer.
+
+* Redistributions in binary form must reproduce the above copyright
+  notice, this list of conditions and the following disclaimer in the
+  documentation and/or other materials provided with the distribution.
+
+* The names of the contributors may not be used to endorse or promote
+  products derived from this software without specific prior written
+  permission.
+
+THIS SOFTWARE IS PROVIDED BY THE AUTHORS ""AS IS"" AND ANY
+EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE AUTHORS CORPORATION OR
+CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+============================================================================
+GNU General Public License, version 3
+============================================================================
+
+The licence text is in notices/GPL-3.0.txt.
+
+Sparkle (Schwaemm and Esch)
+  Java code: org.bouncycastle.crypto.engines.SparkleEngine and
+             org.bouncycastle.crypto.digests.SparkleDigest
+  Original:  https://github.com/cryptolu/sparkle
+  Copyright (C) 2019-2021 University of Luxembourg <http://www.uni.lu/>
+  License: GPLv3 (see LICENSE file), other licenses available upon request.
+
+  The Java source is in the Bouncy Castle source:
+  https://github.com/bcgit/bc-java
+
+============================================================================
+Cryptix General License
+============================================================================
+
+Twofish
+  Java code: org.bouncycastle.crypto.engines.TwofishEngine
+  Original:  the Java reference code by Raif S. Naffah, from
+             https://www.schneier.com/academic/twofish/download/
+  Copyright (c) 1997, 1998 Systemics Ltd on behalf of
+  the Cryptix Development Team. All rights reserved.
+
+Copyright (c) 1995-2005 The Cryptix Foundation Limited.
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+  1. Redistributions of source code must retain the copyright notice,
+     this list of conditions and the following disclaimer.
+  2. Redistributions in binary form must reproduce the above copyright
+     notice, this list of conditions and the following disclaimer in
+     the documentation and/or other materials provided with the
+     distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE CRYPTIX FOUNDATION LIMITED AND
+CONTRIBUTORS ``AS IS'' AND ANY EXPRESS OR IMPLIED WARRANTIES,
+INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
+IN NO EVENT SHALL THE CRYPTIX FOUNDATION LIMITED OR CONTRIBUTORS BE
+LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR
+BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY,
+WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE
+OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN
+IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+============================================================================
+Brian Gladman's AES licence
+============================================================================
+
+AES helper functions
+  Java code: org.bouncycastle.crypto.engines.AESEngine, AESFastEngine and
+             AESLightEngine
+  Original:  https://github.com/BrianGladman/aes
+
+Copyright (c) 1998-2018, Brian Gladman, Worcester, UK. All rights reserved.
+
+The redistribution and use of this software (with or without changes)
+is allowed without the payment of fees or royalties provided that:
+
+  source code distributions include the above copyright notice, this
+  list of conditions and the following disclaimer;
+
+  binary distributions include the above copyright notice, this list
+  of conditions and the following disclaimer in their documentation.
+
+This software is provided 'as is' with no explicit or implied warranties
+in respect of its operation, including, but not limited to, correctness
+and fitness for purpose.
+
+============================================================================
+UTF-8 conversion licence
+============================================================================
+
+UTF-8 conversion
+  Java code: org.bouncycastle.util.encoders.UTF8
+  Original:  https://github.com/BobSteagall/CppCon2018
+
+Copyright (c) 2018 Robert N. Steagall and KEWB Computing
+All rights reserved.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
+associated documentation files (the "Software"), to deal with the Software without restriction,
+including without limitation the rights to use, copy, modify, merge, publish, distribute,
+sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+ 1. Redistributions of source code must retain the above copyright notice, this list of conditions
+    and the following disclaimers.
+ 2. Redistributions in binary form must reproduce the above copyright notice, this list of
+    conditions and the following disclaimers in the documentation and/or other materials provided
+    with the distribution.
+ 3. Neither the names of the copyright holder, nor the names of its contributors may be used
+    to endorse or promote products derived from this Software without specific prior written
+    permission.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT
+NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT. IN NO EVENT SHALL THE CONTRIBUTORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS WITH THE SOFTWARE.

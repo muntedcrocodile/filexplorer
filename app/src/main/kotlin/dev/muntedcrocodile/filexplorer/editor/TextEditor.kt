@@ -64,6 +64,8 @@ import dev.muntedcrocodile.filexplorer.fs.validateName
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.ui.Fx
+import dev.muntedcrocodile.filexplorer.ui.PromptGuard
+import dev.muntedcrocodile.filexplorer.ui.ReadInFront
 import io.github.rosemoe.sora.event.ContentChangeEvent
 import io.github.rosemoe.sora.event.SelectionChangeEvent
 import io.github.rosemoe.sora.text.LineSeparator
@@ -190,7 +192,10 @@ private class EditSession(
 
     suspend fun choose(title: String, text: String, choices: List<String>, destructive: Set<Int> = emptySet()): Int {
         val answer = CompletableDeferred<Int>()
-        dialog = { ChoiceDialog(title, text, choices, onChoice = { answer.complete(it) }, onDismiss = { answer.complete(-1) }, destructive = destructive) }
+        // One question can follow another at once, with its buttons in the same place.
+        dialog = {
+            ChoiceDialog(answer, title, text, choices, onChoice = { answer.complete(it) }, onDismiss = { answer.complete(-1) }, destructive = destructive)
+        }
         return try { answer.await() } finally { dialog = null }
     }
 
@@ -200,6 +205,10 @@ private class EditSession(
         val answer = CompletableDeferred<TextEncoding?>()
         dialog = { EncodingPicker(title, note, if (encodingKnown) encoding else null, onPick = { answer.complete(it) }, onDismiss = { answer.complete(null) }) }
         return try { answer.await() } finally { dialog = null }
+    }
+
+    private val claim = DraftClaim(drafts, location) {
+        notice = "Earlier unsaved changes to this file were kept. Find them under Recovery drafts."
     }
 
     private val draftTransition = DraftTransition { frozen ->
@@ -238,8 +247,9 @@ private class EditSession(
                     o.newlines.mixed -> "This file mixes line endings (${o.newlines.label}). They are kept exactly as they are; new lines use ${newlineForNew.label}."
                     else -> null
                 }
+                // Recovered text counts as undrafted, so this editor soon holds a draft of its own.
                 changes = if (o.recovered) 1 else 0
-                drafted = changes
+                drafted = 0
                 dirty = o.recovered
             }
             is Opened.UnknownEncoding -> {
@@ -258,6 +268,7 @@ private class EditSession(
 
     suspend fun start(initial: Opened) {
         if (initial is Opened.Text && initial.recovered) {
+            claim.adopt(withContext(Dispatchers.IO) { drafts.source(initial) })
             show(initial)
             return
         }
@@ -273,8 +284,9 @@ private class EditSession(
         val text = "Changes to ${location.name} from ${formatTime(draft.savedAt)} were not saved before the editor closed." +
             if (changedSince) "\n\nThe file has changed since then. If you restore and save, you'll be asked before it is overwritten." else ""
         when (choose("Restore unsaved changes?", text, listOf("Discard", "Not now", "Restore"), destructive = setOf(0))) {
-            0 -> deleteDraft()
+            0 -> { claim.adopt(draft); deleteDraft() }
             2 -> restore(draft)
+            // Otherwise the draft stays unclaimed, and the first write here sets it aside.
         }
     }
 
@@ -282,6 +294,7 @@ private class EditSession(
         val v = view ?: return
         val text = withContext(Dispatchers.IO) { drafts.text(draft) }
             ?: return tell("Can't restore", "The unsaved changes are damaged and can't be restored. The file is unchanged.")
+        claim.adopt(draft)
         encoding = draft.encoding; encodingKnown = true; undecodable = null
         newlines = TextCodec.newlines(text)
         newlineForNew = draft.newline
@@ -292,7 +305,7 @@ private class EditSession(
         baseline = draft.baseline
         readOnly = writeBlocker()
         notice = "Restored unsaved changes from ${formatTime(draft.savedAt)}."
-        changes++; drafted = changes; dirty = true
+        changes++; dirty = true
     }
 
     // ---- drafts ----
@@ -308,7 +321,7 @@ private class EditSession(
             val nl = newlineForNew
             val base = baseline
             try {
-                withContext(Dispatchers.IO) { drafts.save(location, base, enc, nl, text) }
+                withContext(Dispatchers.IO) { claim.write(base, enc, nl, text) }
                 drafted = count
             } catch (e: Exception) {
                 notice = "Couldn't keep a recovery copy of your changes: ${errorText(e)}"
@@ -316,7 +329,7 @@ private class EditSession(
         }
     }
 
-    private suspend fun deleteDraft() = draftLock.withLock { withContext(Dispatchers.IO) { runCatching { drafts.delete(location) } } }
+    private suspend fun deleteDraft() = draftLock.withLock { withContext(Dispatchers.IO) { runCatching { claim.discard() } } }
 
     // ---- saving ----
 
@@ -354,7 +367,7 @@ private class EditSession(
                 val base = baseline
                 val newline = newlineForNew
                 withContext(Dispatchers.IO) {
-                    drafts.save(location, base, enc, newline, text)
+                    claim.write(base, enc, newline, text)
                 }.also { drafted = snapshot }
             }
         } catch (e: Exception) {
@@ -484,12 +497,14 @@ private class EditSession(
     ): Boolean {
         val parent = withContext(Dispatchers.IO) { copyDirectory(location) }
         val answer = CompletableDeferred<String?>()
+        val guard = PromptGuard<Any>()
         dialog = {
             NumberDialog("Save as…", "New file name", "$reason ${parent.display}.",
                 onValue = { name ->
                     try { validateName(name); answer.complete(name); null }
                     catch (e: FsException) { e.userMessage }
-                }, onDismiss = { answer.complete(null) }, confirmText = "Save")
+                }, onDismiss = { guard.answer(answer) { answer.complete(null) } }, confirmText = "Save",
+                inWindow = { ReadInFront(guard, answer) })
         }
         val name = try { answer.await() } finally { dialog = null } ?: return false
         val (target, saved) = withContext(Dispatchers.IO) {

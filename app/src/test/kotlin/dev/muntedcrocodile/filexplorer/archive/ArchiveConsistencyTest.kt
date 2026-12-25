@@ -35,7 +35,7 @@ import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 
-class ArchiveReviewTest {
+class ArchiveConsistencyTest {
     private val root = TestEnv.init()
     private val out = Files.createDirectory(root.resolve("out"))
     private val source = root.resolve("source.zip")

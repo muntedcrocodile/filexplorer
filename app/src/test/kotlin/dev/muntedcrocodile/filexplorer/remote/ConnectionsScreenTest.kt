@@ -22,7 +22,12 @@ import java.io.IOException
 
 class ConnectionsScreenTest {
     @get:Rule val folder = TemporaryFolder()
-    private val store by lazy { ConnectionStore(folder.root, folder.root, null) }
+    /** Lets the store save secrets, so a test can tell that nothing was saved. */
+    private val cipher = object : SecretCipher {
+        override fun encrypt(plain: ByteArray, aad: ByteArray) = plain
+        override fun decrypt(blob: ByteArray, aad: ByteArray?) = blob
+    }
+    private val store by lazy { ConnectionStore(folder.root, folder.root, cipher) }
     private val pin = TrustedHostKey("ssh-ed25519", "SHA256:abc")
     private val saved = Connection("a", Protocol.SFTP, "Home", "host", port = 2222, username = "me", hostKey = pin)
     private val blank = Connection("b", Protocol.SFTP, "", "")
@@ -52,10 +57,12 @@ class ConnectionsScreenTest {
         val results = mutableListOf<String>()
         var stopped = false
         runBlocking {
-            val attempt = LatestAttempt(this)
-            attempt.start<String>({ try { awaitCancellation() } finally { stopped = true } }) { results += "first" }
-            yield()
-            attempt.start({ "second" }) { results += it.getOrThrow() }
+            withTimeout(5000) {
+                val attempt = LatestAttempt(this)
+                attempt.start<String>({ try { awaitCancellation() } finally { stopped = true } }) { results += "first" }
+                yield()
+                attempt.start({ "second" }) { results += it.getOrThrow() }
+            }
         }
         assertTrue(stopped)
         assertEquals(listOf("second"), results)
@@ -67,7 +74,11 @@ class ConnectionsScreenTest {
         assertEquals("x", results.single().exceptionOrNull()?.message)
     }
 
-    @Test fun cancellingAnOpenWithdrawsItsQuestionAndSavesNothing() {
+    @Test fun lateAnswerIsSavedOnlyWhenTheOpenWasNotCancelled() {
+        for (cancelled in listOf(true, false)) answerAfter(cancelled)
+    }
+
+    private fun answerAfter(cancelled: Boolean) {
         store.save(saved)
         val c = store.get(saved.id)!!
         val login = InteractiveCredentials(store).forAttempt()
@@ -84,14 +95,14 @@ class ConnectionsScreenTest {
             }) { results += it }
             withTimeout(5000) {
                 val prompt = RemotePrompts.pending.first { it.isNotEmpty() }.single()
-                attempt.cancel()
+                if (cancelled) attempt.cancel()
                 RemotePrompts.answer(prompt.id, PromptAnswer.Text("late", save = true))
                 RemotePrompts.pending.first { it.isEmpty() }
             }
         }
-        assertTrue(results.isEmpty())
-        assertTrue(store.secrets(saved.id).isEmpty)
-        assertFalse(store.get(saved.id)!!.saveSecrets)
+        assertEquals(if (cancelled) 0 else 1, results.size)
+        assertEquals(if (cancelled) null else "late", store.secrets(saved.id).password)
+        assertEquals(!cancelled, store.get(saved.id)!!.saveSecrets)
     }
 
     // ---- What to say when a connection did not open ----
@@ -118,6 +129,14 @@ class ConnectionsScreenTest {
         val prompt = RemotePrompt.Password(RemotePrompts.nextId(), "Home", saved.address, "me", retry = false, canSave = true)
         assertEquals(PromptAnswer.TimedOut, RemotePrompts.ask(prompt, timeoutMinutes = 0))
         assertTrue(RemotePrompts.pending.value.isEmpty())
+    }
+
+    @Test fun everySignInQuestionTellsATimeoutFromACancel() {
+        val timeout = runCatching { PromptAnswer.TimedOut.typed() }.exceptionOrNull() as FsException
+        assertEquals("Sign-in was not answered in time. Try again.", timeout.userMessage)
+        assertFalse(isSignInCancelled(timeout))
+        assertTrue(isSignInCancelled(runCatching { PromptAnswer.Cancel.typed() }.exceptionOrNull()!!))
+        assertEquals("x", PromptAnswer.Text("x", save = false).typed().value)
     }
 
     @Test fun failedOpenNamesTheConnectionAndCanBeRetried() {
@@ -169,6 +188,24 @@ class ConnectionsScreenTest {
         assertEquals(TestState.Done(report), testFinished(Result.success(report), sameSettings = true))
         assertTrue(testFinished(Result.success(report), sameSettings = false) is TestState.Note)
         assertTrue(testFinished(Result.failure(IOException("x")), sameSettings = false) is TestState.Note)
+    }
+
+    @Test fun resultIsHiddenOnceTheFormDiffersFromWhatWasTested() {
+        val form = TestedForm(saved.copy(hostKey = null), Secrets(password = "a"))
+        val done = TestState.Done(Remote.TestReport(true, listOf("Signed in"), pin, null))
+        val tested = form.after(done)
+        assertEquals(pin, tested.settings.hostKey)
+        for (state in listOf(done, TestState.Problem("x"))) {
+            assertEquals(state, testShown(state, tested, form.copy(settings = form.settings.copy(hostKey = pin))))
+            val others = listOf(form, tested.copy(typed = Secrets(password = "b")), tested.copy(typed = Secrets()),
+                tested.copy(settings = tested.settings.copy(sftpAuth = SftpAuth.KEY)),
+                tested.copy(settings = tested.settings.copy(smbRequireEncryption = !tested.settings.smbRequireEncryption)),
+                tested.copy(settings = tested.settings.copy(startPath = "/x")),
+                tested.copy(settings = tested.settings.copy(tmuxSession = "x")))
+            for (other in others) assertEquals(TestState.Idle, testShown(state, tested, other))
+        }
+        assertEquals(form, form.after(TestState.Problem("x")))
+        for (state in listOf(TestState.Running, TestState.Note("x"))) assertEquals(state, testShown(state, null, form))
     }
 
     @Test fun missingFieldIsReportedAtTheTest() {

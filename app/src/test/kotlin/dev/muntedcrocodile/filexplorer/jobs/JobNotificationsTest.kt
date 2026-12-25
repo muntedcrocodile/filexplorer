@@ -5,6 +5,11 @@ import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.Location
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.yield
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -98,9 +103,21 @@ class JobNotificationsTest {
         assertNull(stopped(job("b", JobStatus.PAUSED, "x.txt")))
     }
 
-    @Test fun aRecoveredJobThatAndroidRefusesToRunIsReported() {
-        val loaded = JobWatch().next(listOf(job("a", JobStatus.QUEUED)), visible = true)
-        assertEquals(setOf("a"), loaded.next(listOf(job("a", JobStatus.PAUSED)), visible = false).unseen)
+    @Test fun aRecoveredJobThatAndroidRefusesToRunIsReported() = runBlocking {
+        val loaded = MutableStateFlow(false)
+        val jobs = MutableStateFlow(emptyList<JobSnapshot>())
+        val seen = mutableListOf<Set<String>>()
+        val watching = watchStops(loaded, jobs, flowOf(false)) { _, unseen, _ -> seen += unseen }
+        yield()
+        assertTrue(seen.isEmpty())
+        val old = job("old", JobStatus.FAILED)
+        jobs.value = listOf(job("a", JobStatus.QUEUED), old)
+        loaded.value = true
+        // Before the watcher gets its turn: only the list as loaded shows that this pause is new.
+        jobs.value = listOf(job("a", JobStatus.PAUSED), old)
+        withTimeout(10_000) { while (seen.isEmpty()) yield() }
+        watching.cancel()
+        assertEquals(setOf("a"), seen.first())
     }
 
     @Test fun jobsLeftByAnEarlierProcessAreNotReported() {

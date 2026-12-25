@@ -19,7 +19,7 @@ import dev.muntedcrocodile.filexplorer.ui.Page
 /**
  * Foreground service that keeps the process (and its shells) alive while at least one
  * shell runs. It owns no sessions: [TerminalRegistry] does. The notification shows the
- * count and offers "End all shells"; if the user denied notifications the service still runs.
+ * count and offers "End local shells"; if the user denied notifications the service still runs.
  */
 class TerminalService : Service() {
 
@@ -86,7 +86,7 @@ class TerminalService : Service() {
             .setCategory(Notification.CATEGORY_SERVICE)
             .setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
             .setContentIntent(MainActivity.openPage(this, Page.TERMINAL))
-            .addAction(Notification.Action.Builder(null, "End all shells", exitAll).build())
+            .addAction(Notification.Action.Builder(null, "End local shells", exitAll).build())
             .build()
     }
 

@@ -12,6 +12,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.util.Log
 import dev.muntedcrocodile.filexplorer.MainActivity
+import dev.muntedcrocodile.filexplorer.R
 import dev.muntedcrocodile.filexplorer.ui.Page
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -119,7 +120,7 @@ class JobService : Service() {
     }
 
     private fun build(notice: JobNotice): Notification = Notification.Builder(this, JobNotifications.CHANNEL)
-        .setSmallIcon(android.R.drawable.stat_sys_download)
+        .setSmallIcon(R.drawable.fx_jobs_notification)
         .setContentTitle(notice.title)
         .setContentText(notice.text)
         .setOngoing(true)

@@ -28,8 +28,8 @@ private const val ANY_MODIFIER = SHORTCUT_MODIFIERS or KeyEvent.META_ALT_ON or K
  * It goes by the key, not its character, because Shift changes the character differently on each layout.
  * The number pad is left out: with Num Lock off, its keys are arrows, End and Page Down.
  */
-internal fun shortcutPosition(keyCode: Int, metaState: Int, items: Int, reachable: Boolean): Int? {
-    if (!reachable || metaState and ANY_MODIFIER != SHORTCUT_MODIFIERS || keyCode > KeyEvent.KEYCODE_9) return null
+internal fun shortcutPosition(keyCode: Int, metaState: Int, items: Int): Int? {
+    if (metaState and ANY_MODIFIER != SHORTCUT_MODIFIERS || keyCode > KeyEvent.KEYCODE_9) return null
     return (keyCode - KeyEvent.KEYCODE_1).takeIf { it in 0 until items }
 }
 
@@ -47,9 +47,10 @@ internal class PageShortcuts {
         if (action != KeyEvent.ACTION_DOWN || repeatCount > 0) return keyCode in held
         held.remove(keyCode) // Another window may have received the last release.
         val shown = bar ?: return false
-        val position = shortcutPosition(keyCode, metaState, shown.items.size, shown.reachable()) ?: return false
+        val position = shortcutPosition(keyCode, metaState, shown.items.size) ?: return false
         held.add(keyCode)
-        shown.items[position].press()
+        // Behind the open drawer the terminal keeps the focus, and would get a stray character or signal.
+        if (shown.reachable()) shown.items[position].press()
         return true
     }
 

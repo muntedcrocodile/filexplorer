@@ -151,7 +151,7 @@ class ContentSearchTest {
             }
             val text = line.append("-".repeat(random.nextInt(9_000))).toString().trimEnd('\r')
             val pattern = (0..1 + random.nextInt(4)).joinToString("") { if (random.nextInt(3) == 0) pick(anchors) else pick(atoms) }
-            val whole = com.google.re2j.Pattern.compile(pattern).matcher(text)
+            val whole = Patterns.compile(pattern, caseSensitive = true).matcher(text)
             val expected = if (whole.find()) whole.start() else -1
             // Runs of filler can exceed the documented length; those are not promised.
             if (expected >= 0 && whole.end() - expected > ContentMatch.MAX_REGEX) return@repeat
@@ -164,7 +164,7 @@ class ContentSearchTest {
             val from = maxOf(0, expected - 60)
             assertTrue(at, text.substring(from, minOf(text.length, from + 200)).trimStart().startsWith(hit!!))
         }
-        assertTrue("$hits hits, $misses misses", hits > 400 && misses > 100)
+        assertTrue("$hits hits, $misses misses", hits > 200 && misses > 200)
     }
 
     @Test fun literalWindowsEqualWholeLineSearch() {

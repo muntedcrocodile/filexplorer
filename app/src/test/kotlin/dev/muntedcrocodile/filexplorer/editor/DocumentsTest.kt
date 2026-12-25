@@ -279,11 +279,12 @@ class DocumentsTest {
         assertEquals("mine", journal.drafts.recover(row.draft!!.key)!!.text)
         journal.drafts.exportSibling(row.draft, fs, fs.parent(loc), "export.txt")
         assertEquals("mine", String(fs.files.getValue("/etc/export.txt")))
-        journal.drafts.save(loc, base, TextEncoding.UTF8, NewlineStyle.LF, "newer")
+        val newer = journal.drafts.save(loc, base, TextEncoding.UTF8, NewlineStyle.LF, "newer", replaces = row.draft)
         assertThrows(java.io.IOException::class.java) { journal.discard(row) }
-        assertNotNull(journal.pendingRow(loc).draft)
+        assertEquals(newer, journal.pendingRow(loc).draft)
         journal.discard(journal.pendingRow(loc))
-        assertNull(journal.drafts.find(loc))
+        // The interrupted save did not write this draft, so it stays listed.
+        assertEquals(newer, journal.drafts.find(loc))
         assertFalse(journal.pending(loc))
         assertTrue(fs.files.keys.any { it.contains(".fx-backup-") })
     }
@@ -704,8 +705,8 @@ class DocumentsTest {
         assertEquals(listOf("todo.md", "app.conf"), store.list().map { it.fileName })
         assertNull(store.find(local)!!.baseline)
 
-        // Saving again replaces the draft for the same location.
-        store.save(loc, base, TextEncoding.UTF8, NewlineStyle.LF, "newer", now = 300)
+        // Its owner replaces the draft for the same location.
+        store.save(loc, base, TextEncoding.UTF8, NewlineStyle.LF, "newer", now = 300, replaces = d)
         assertEquals(2, store.list().size)
         assertEquals("newer", store.text(store.find(loc)!!))
 

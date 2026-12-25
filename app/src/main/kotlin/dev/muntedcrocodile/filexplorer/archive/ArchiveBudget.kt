@@ -3,6 +3,7 @@ package dev.muntedcrocodile.filexplorer.archive
 
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
+import dev.muntedcrocodile.filexplorer.jobs.SignOfLife
 import java.io.File
 import java.io.FilterInputStream
 import java.io.InputStream
@@ -130,6 +131,7 @@ internal class ArchiveBudget(
             override fun read(): Int = if (read(single, 0, 1) < 0) -1 else single[0].toInt() and 255
             override fun read(b: ByteArray, off: Int, len: Int): Int {
                 val n = decode { input.read(b, off, minOf(len, 64 * 1024)) }
+                SignOfLife.report() // skipping and indexing reach no checkpoint
                 if (n > 0) {
                     requireLimit(n <= maxBytes - expanded, "expanded size")
                     expanded += n

@@ -12,9 +12,10 @@ Android views. Typing goes straight to the program; there is no command field.
 | `TerminalTransport` | `:terminal` | Transport-agnostic byte stream (`start/write/resize/close`), used by local and SSH terminals. |
 | `SshShellTransport` | `:app` | A start folder or tmux session requires a Unix account shell that passes single-quoted arguments literally (including sh, fish and csh) and a POSIX `/bin/sh` with `printf %b`. Paths cross the login shell as octal bytes. Failure to enter the folder stops startup. SSH folders are unsynchronised. Closing the tab disconnects the client. A tmux request already sent may leave a persistent session. |
 | `LocalPtyTransport` | `:terminal` | A worker waits up to 5 s for an exec attempt without a reported error. EOF can also mean death during exec. Close wakes I/O, discards queued input and closes the master after I/O stops, independently of reaping. Cancellation or app pipe loss triggers HUP, then KILL after 500 ms for surviving children, including adopted jobs in other groups. |
-| `TerminalSession` | `:terminal` | Emulator + scrollback. Output is fed into the emulator **on the main thread** (bounded queue with back-pressure, 12 ms slices); rendering and key encoding read emulator state on the same thread, so no locking. Re-attachable to a new transport (restart preserves normal scrollback and starts a fresh emulator). Programs may write the clipboard (OSC 52) but never read it. |
+| `TerminalSession` | `:terminal` | Emulator + scrollback. Output is fed into the emulator **on the main thread** (bounded queue with back-pressure, 12 ms slices); rendering and key encoding read emulator state on the same thread, so no locking. Re-attachable to a new transport (restart preserves normal scrollback and starts a fresh emulator). Programs may write the clipboard (OSC 52) but never read it. If the emulator throws on some output, the session starts a new one with the old scrollback, prints a notice and logs only the exception class and code location. The program keeps running. |
 | `TerminalView` | `:terminal` | Renderer, pinch-zoom font (persisted), drag/fling/wheel scrollback (wheel/arrow events for full-screen programs), long-press selection + floating Copy/Paste/Select all, Ctrl+Shift+C/V, Shift+Insert. IME: committed text is sent and the editor emptied (never duplicated); uncommitted composition stays hidden and is cancelled on focus loss, detach or a new binding. Hardware keys via Termux `KeyHandler` (Ctrl, left Alt = Meta, right Alt = AltGr, dead keys). |
-| `ExtraKeysView`, `ModifierLatch` | `:terminal` | Two rows: `ESC / - HOME ↑ END PGUP` / `TAB CTRL ALT ← ↓ → PGDN`. Non-focusable keys (focus and IME stay on the terminal). CTRL/ALT: tap = next key, long press = lock. Arrows/pages repeat. Encoded for the current cursor/keypad mode. |
+| `ScreenText`, `OutputAnnouncer` | `:terminal` | Screen readers: the view's node carries the visible text with wrapped lines joined and concealed text left blank, reading by character, word and line, transcript scrolling (full-screen programs are scrolled with the extra keys), and Show keyboard, Paste and Copy visible text actions. While touch exploration is on, new lines on the normal screen are announced at most once a second and 300 characters at a time. Output that arrives while another window has focus, such as the notification shade, is announced when focus returns. After a key or a paste, a change to the command line is announced too: a recalled or completed command, or deleted text. Plain typing is announced once, when the line is finished. Not announced: lines that a program rewrites, lists drawn below the cursor, cursor movement and full-screen programs. Everything is read from the emulator's screen, so input without echo is never spoken; only the number of typed characters is kept, to recognise their echo. |
+| `ExtraKeysView`, `ModifierLatch` | `:terminal` | Two rows: `ESC / - HOME ↑ END PGUP` / `TAB CTRL ALT ← ↓ → PGDN`. Non-focusable keys (focus and IME stay on the terminal). CTRL/ALT: tap = next key, long press = lock. Arrows/pages repeat. Encoded for the current cursor/keypad mode. Labels stay on one line and shrink to fit at large font sizes. |
 | `ShellProtocol`, `ZshIntegration`, `assets/filexplorer-terminal/zshrc` | `:terminal` | Directory sync, below. |
 | `ShellSession`, `TerminalRegistry`, `TerminalService`, `TerminalPane` | `:app`, package `dev.muntedcrocodile.filexplorer.terminal` | Process-level session ownership, foreground service, Compose entry point. |
 
@@ -91,14 +92,14 @@ Tag `FXTerminal`; failures only. Terminal content, typed input and the directori
 
 ## Device coverage
 
-The 103801 smoke test
-confirmed zsh startup and command execution, with no runaway process observed
-after exit or force-stop. It also exposed a duplicate prompt. The TD-7 APK
-still needs device checks for prompt layout, IME and restart behavior, directory
-sync, and guardian cleanup under Android procfs and process policies.
+A smoke test of a build from 2026-12-20 on an Android phone confirmed zsh startup and
+command execution, with no runaway process observed after exit or force-stop. It
+also exposed a duplicate prompt. Later builds still need device checks for
+prompt layout, IME and restart behavior, directory sync, and guardian cleanup
+under Android procfs and process policies.
 
 The host harness exercises the shell protocol. Use the [v1 testing decisions](../docs/specifications/filexplorer-v1.md#testing-decisions)
-and [device testing rules](../AGENTS.md) to verify the Android
+and [device testing rules](../AGENTS.md#device-testing) to verify the Android
 PTY, keyboard and IME input, job control, resize, session lifetime and navigation
 while a foreground program runs. Record SSH results separately. Full application
 acceptance remains open.

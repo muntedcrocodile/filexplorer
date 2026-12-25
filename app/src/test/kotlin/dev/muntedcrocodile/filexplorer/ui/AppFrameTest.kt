@@ -46,7 +46,9 @@ class AppFrameTest {
         assertEquals("1. docs, /data/docs", tabDescription(1, "docs", "/data/docs", unavailable = false, shell = null))
         assertEquals("2. srv, me@host/srv, Unavailable, Shell exited",
             tabDescription(2, "srv", "me@host/srv", unavailable = true, shell = "Shell exited"))
-        assertEquals("Active tab", tabState(active = true, split = false))
+        assertEquals("1. docs, /data/docs, Shell here", tabDescription(1, "docs", "/data/docs", unavailable = false, shell = "Shell in /data/docs"))
+        assertEquals("1. docs, /data/docs, Shell in /data", tabDescription(1, "docs", "/data/docs", unavailable = false, shell = "Shell in /data"))
+        assertNull(tabState(active = true, split = false))
         assertEquals("Shown beside the active tab", tabState(active = false, split = true))
         assertNull(tabState(active = false, split = false))
     }
@@ -57,14 +59,15 @@ class AppFrameTest {
         assertEquals("File a.txt", overlayPaneTitle(Overlay.Editor(Location.Local("/data/a.txt"))))
     }
 
-    @Test fun messagesClearTheBarsBelowThem() {
+    @Test fun messagesLeaveSpaceForTheBarsBelowThem() {
         // The bar is 60 dp at the default font, which keeps today's position.
         assertEquals(48.dp, messageLift(60.dp, selecting = false, line = 24.dp, fontScale = 1f))
         assertEquals(48.dp, messageLift(0.dp, selecting = false, line = 24.dp, fontScale = 1f))
-        assertEquals(96.dp, messageLift(108.dp, selecting = false, line = 48.dp, fontScale = 2f))
+        assertEquals(96.dp, messageLift(108.dp, selecting = false, line = 36.dp, fontScale = 2f))
         // Selection bar at the default font: 24 dp text in 8 dp of button padding and 4 dp of its own.
         assertEquals(84.dp, messageLift(60.dp, selecting = true, line = 24.dp, fontScale = 1f))
-        assertEquals(252.dp, messageLift(108.dp, selecting = true, line = 48.dp, fontScale = 2f))
+        // Android scales large text less than small text: 24 sp is 36 dp at 2x.
+        assertEquals(216.dp, messageLift(108.dp, selecting = true, line = 36.dp, fontScale = 2f))
     }
 
     @Test fun bottomBarLabelsShrinkOnlyForLargerFonts() {
@@ -74,6 +77,11 @@ class AppFrameTest {
     }
 
     @Test fun rejectedShellNamesTheLocation() {
-        assertEquals("The shell did not change to \"/data/a\". The explorer stays where it was.", shellStayedMessage("/data/a"))
+        assertEquals("The shell did not change to \"/data/a\".", shellStayedMessage("/data/a"))
+    }
+
+    @Test fun oneMessageNamesEveryEndedShell() {
+        assertEquals("The shell in \"docs\" was ended because its connection changed.", endedShellsMessage(listOf("docs")))
+        assertEquals("The shells in \"docs\", \"srv\" were ended because their connection changed.", endedShellsMessage(listOf("docs", "srv")))
     }
 }

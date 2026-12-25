@@ -9,6 +9,7 @@ import dev.muntedcrocodile.filexplorer.remote.Protocol
 import dev.muntedcrocodile.filexplorer.remote.SessionPool
 import dev.muntedcrocodile.filexplorer.remote.SftpAuth
 import dev.muntedcrocodile.filexplorer.remote.withRemoteCancellation
+import dev.muntedcrocodile.filexplorer.thumbs.LifoLimiter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -20,13 +21,15 @@ import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
-import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
-import kotlinx.coroutines.sync.withLock
+import net.schmizz.sshj.common.DisconnectReason
+import net.schmizz.sshj.common.SSHException
 import java.io.InputStream
 import java.net.ConnectException
 import java.net.NoRouteToHostException
@@ -37,10 +40,17 @@ import java.security.cert.CertificateException
 import javax.net.ssl.SSLHandshakeException
 import javax.net.ssl.SSLPeerUnverifiedException
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+
+/** The server answered about the file itself, so it accepted the sign-in. */
+private val FILE_ERRORS = setOf(FsError.NOT_FOUND, FsError.NOT_DIRECTORY, FsError.IS_DIRECTORY)
+
+/** Which session a [ThumbSessions.signIn] is working with. */
+enum class SignInSession { NONE, NEW, REUSED }
 
 /** The session operations thumbnails need, as a seam over the store and a prompt-free pool. */
 interface ThumbSessions {
-    /** D-1: [location]'s fingerprint is present and equals the saved connection's current one. */
+    /** [location]'s fingerprint is present and equals the saved connection's current one. */
     fun matches(location: Location.Remote): Boolean
 
     /**
@@ -66,15 +76,23 @@ interface ThumbSessions {
     /** A sign-in attempt starts: forget any earlier attempt's sign-in state. */
     fun beginAttempt(connectionId: String) {}
 
-    /** No idle thumbnail session is open for [location]'s connection: a fetch would sign in. */
+    /**
+     * A fetch of [location] could be the first to send a secret: no idle thumbnail session is open,
+     * or the open one has not had its password accepted yet (WebDAV with an anonymous base folder).
+     */
     fun needsSignIn(location: Location.Remote): Boolean = false
 
-    /** Blocking. Opens a session for [location] and leaves it idle for the next fetch. */
-    fun signIn(location: Location.Remote) {}
+    /**
+     * Blocking. Opens a session for [location] and leaves it idle for the next fetch. A server that
+     * did not ask for the password yet gets the chance to on [location]'s own path. [onSession]
+     * reports the session once there is one, so a later failure is about that path's lookup, and
+     * [SignInSession.NONE] when it turned out to be lost and another is being opened.
+     */
+    fun signIn(location: Location.Remote, onSession: (SignInSession) -> Unit = {}) {}
 
     /**
-     * A saved secret has been handed to a sign-in for [connectionId] in this attempt and that
-     * sign-in has not succeeded yet: the auth phase has started.
+     * A saved secret went out for [connectionId] in this attempt (WebDAV: a request carried it;
+     * otherwise it was handed to the sign-in) and nothing has succeeded yet: the auth phase has started.
      */
     fun signingIn(connectionId: String): Boolean = false
 }
@@ -90,6 +108,9 @@ class PoolThumbSessions(
     private val pool: SessionPool,
     private val credentials: PromptFreeCredentials? = null,
 ) : ThumbSessions {
+    /** Connection id -> credential key its latest [signIn] ran with. */
+    private val signedInWith = ConcurrentHashMap<String, String>()
+
     override fun matches(location: Location.Remote) = store.matches(location)
 
     override fun credentialKey(location: Location.Remote): String? {
@@ -115,12 +136,8 @@ class PoolThumbSessions(
     }
 
     override fun openInput(location: Location.Remote, offset: Long): InputStream =
-        pool.input(location, retry = true) {
-            // The pool hands over a session only once its sign-in succeeded. WebDAV with an anonymous
-            // base folder never reports that itself, so an inline sign-in is settled here.
-            credentials?.settled(location.connectionId)
-            it.openInput(location.path, offset)
-        }
+        pool.input(location, retry = true) { it.openInput(location.path, offset) }
+            .also { credentials?.settled(location.connectionId) }
 
     override fun invalidate(connectionId: String) = pool.invalidate(connectionId)
 
@@ -128,10 +145,45 @@ class PoolThumbSessions(
         credentials?.settled(connectionId)
     }
 
-    override fun needsSignIn(location: Location.Remote) = pool.current(location.connectionId) == null
+    override fun needsSignIn(location: Location.Remote) =
+        pool.current(location.connectionId) == null || credentials?.unproven(location.connectionId) == true
 
-    override fun signIn(location: Location.Remote) =
-        pool.use(location, retry = false) { credentials?.settled(location.connectionId) ?: Unit }
+    override fun signIn(location: Location.Remote, onSession: (SignInSession) -> Unit) {
+        val id = location.connectionId
+        // An idle session whose password was never accepted may hold one the user has since replaced.
+        val key = credentialKey(location)
+        if (key != null && signedInWith.put(id, key) != key) pool.invalidate(id)
+        val reused = pool.current(id) != null
+        try {
+            openAndProve(location) { onSession(if (reused) SignInSession.REUSED else SignInSession.NEW) }
+        } catch (e: FsException) {
+            // The server may have closed the idle session: reconnect once. Never after the password
+            // went out, or a server that drops the connection on a wrong one would get it twice.
+            // An unreachable server is not asked again either.
+            if (!reused || e.error != FsError.DISCONNECTED || credentials?.signingIn(id) == true ||
+                PoolIdleSessionBorrower.beforeAuth(e)) throw e
+            onSession(SignInSession.NONE)
+            openAndProve(location) { onSession(SignInSession.NEW) }
+        }
+    }
+
+    private fun openAndProve(location: Location.Remote, onOpen: () -> Unit) {
+        val id = location.connectionId
+        pool.use(location, retry = false) { session ->
+            onOpen()
+            // WebDAV sends the password only when a path asks for it. Let that happen here, where a
+            // scrolled-away tile cannot cut it short, and not in the tile's own fetch.
+            if (credentials?.unproven(id) == true) {
+                try {
+                    session.stat(location.path)
+                } catch (e: FsException) {
+                    // The server answered about the file itself: the password, if sent, got through.
+                    if (e.error in FILE_ERRORS) credentials.settled(id)
+                    throw e
+                }
+            }
+        }
+    }
 
     override fun signingIn(connectionId: String) = credentials?.signingIn(connectionId) == true
 
@@ -147,27 +199,32 @@ class PoolThumbSessions(
 }
 
 /**
- * Prompt-free borrowing for thumbnails (D-1 safe).
+ * Prompt-free borrowing for thumbnails.
  *
  * - A location with no fingerprint, or one that no longer matches the saved profile, gets null
  *   (Icon) without any network I/O; so does a connection with nothing usable saved
  *   ([ThumbSessions.canSignIn]).
  * - A session may be opened, but only with secrets the store already holds for this identity and
- *   a pinned host key ([PromptFreeCredentials]). When the server refuses them (AUTH), or the
- *   attempt fails in any way once a secret has been handed to the sign-in (a disconnect after
- *   a wrong password, MaxAuthTries, an account lockout reported as a connection error, a
- *   timeout), that connection gets no further sign-in attempt until its credential key changes
- *   (credential edit, sign-in, forget, or endpoint change). No timer, and Refresh does not reset
- *   it, so a rejected secret is never retried on its own (no lockout or fail2ban from
- *   thumbnails). A failure before the auth phase (DNS, TCP connect, TLS handshake) stays
- *   retryable.
+ *   a pinned host key ([PromptFreeCredentials]). When the server refuses the sign-in (AUTH), or the
+ *   attempt fails in any way once a secret has gone out (a disconnect after a wrong password,
+ *   MaxAuthTries, an account lockout reported as a connection error, a timeout), that connection
+ *   gets no further sign-in attempt until its credential key changes (credential edit, sign-in,
+ *   forget, or endpoint change). No timer, and Refresh does not reset it, so a rejected secret is
+ *   never retried on its own (no lockout or fail2ban from thumbnails). A failure before
+ *   the auth phase (DNS, TCP connect, a bad certificate or host key) stays retryable, but not at once:
+ *   [ConnectBackoff] fails the connection's other tiles without connecting for a short while,
+ *   until Refresh ([refresh]) or a changed credential key. The same goes for a WebDAV lookup on
+ *   a session that is already open, but only when the server cannot be reached or stops
+ *   answering: an answer about one path says nothing about the others.
  * - Sign-in runs on its own, outside the fetch slots, at most [MAX_SIGN_INS] app-wide, bounded
- *   by [signInMillis]. Its outcome is keyed on the credential revision and fingerprint captured
- *   when it starts. A tile cancelled (scrolled away,
+ *   by [signInMillis], and by the shorter [connectMillis] unless a secret is then waiting for its
+ *   answer, so an offline or silent server frees its slot soon. Waiting for a slot is bounded by
+ *   [signInWaitMillis] and records nothing. Its outcome is keyed on the credential
+ *   revision and fingerprint captured when it starts. A tile cancelled (scrolled away,
  *   preempted) before a secret went out cancels it; after that it finishes and its outcome is
  *   recorded, so fast scrolling over a wrong saved password still makes one sign-in.
- * - One thumbnail fetch per connection at a time: a second waits (cancellably) instead of
- *   returning null, and reuses the idle session the first one returned.
+ * - One thumbnail fetch per connection at a time: others wait (cancellably, newest first)
+ *   instead of returning null, and reuse the idle session the first one returned.
  * - Runs under [withRemoteCancellation]: cancelling the caller aborts the session's I/O, and
  *   [RemoteReader.attempt] gives each fetch attempt its own scope, so a fetch deadline aborts a
  *   stalled connect, sign-in or open as well as a stalled read.
@@ -181,6 +238,14 @@ class PoolIdleSessionBorrower(
     private val signInMillis: Long = RemoteThumbFetcher.DEADLINE_MILLIS,
     /** App-wide cap on concurrent thumbnail sign-ins (one per connection at most anyway). */
     maxSignIns: Int = MAX_SIGN_INS,
+    /**
+     * Bound on a sign-in with no secret waiting for an answer: DNS, TCP connect, key exchange, and
+     * for WebDAV the requests it sends before the server asks for the password.
+     */
+    private val connectMillis: Long = CONNECT_MILLIS,
+    /** Bound on waiting for one of the [maxSignIns] slots. */
+    private val signInWaitMillis: Long = SIGN_IN_WAIT_MILLIS,
+    private val backoff: ConnectBackoff = ConnectBackoff(),
 ) : IdleSessionBorrower {
     private class Running(val job: Job) {
         @Volatile var interrupted = false
@@ -192,7 +257,7 @@ class PoolIdleSessionBorrower(
         @Volatile var stale = false
     }
 
-    private val locks = ConcurrentHashMap<String, Mutex>()
+    private val locks = ConcurrentHashMap<String, LifoLimiter>()
     /** Connection id -> credential key that the server refused. */
     private val refused = ConcurrentHashMap<String, String>()
     private val running = ConcurrentHashMap<String, Running>()
@@ -203,7 +268,7 @@ class PoolIdleSessionBorrower(
     override suspend fun <T> withIdleSession(target: Location.Remote, block: suspend (RemoteReader) -> T): T? {
         if (target.fingerprint == null || !sessions.matches(target)) return null
         val id = target.connectionId
-        return locks.computeIfAbsent(id) { Mutex() }.withLock {
+        return locks.computeIfAbsent(id) { LifoLimiter(1) }.withPermit {
             // A sign-in a cancelled tile left running decides for this tile too.
             signIns[id]?.let { prior ->
                 try {
@@ -214,10 +279,11 @@ class PoolIdleSessionBorrower(
                     // Its outcome (a refusal, or nothing) is already recorded; checked below.
                 }
             }
-            if (!sessions.matches(target)) return@withLock null
-            val key = sessions.credentialKey(target) ?: return@withLock null
-            if (refused[id] == key || !sessions.canSignIn(target)) return@withLock null
+            if (!sessions.matches(target)) return@withPermit null
+            val key = sessions.credentialKey(target) ?: return@withPermit null
+            if (refused[id] == key || !sessions.canSignIn(target)) return@withPermit null
             if (sessions.needsSignIn(target)) {
+                backoff.check(id, key)
                 // The sign-in records its own outcome, under the key it started with.
                 val signIn = startSignIn(target)
                 try {
@@ -226,7 +292,7 @@ class PoolIdleSessionBorrower(
                     throw e
                 } catch (e: Exception) {
                     if (signIn.stale) throw SessionChanged()
-                    if (e is FsException && (e.error == FsError.AUTH || e.error == FsError.INVALID)) return@withLock null
+                    if (e is FsException && (e.error == FsError.INVALID || e.error == FsError.AUTH && !beforeAuth(e))) return@withPermit null
                     throw e
                 }
                 if (signIn.stale) throw SessionChanged()
@@ -253,21 +319,22 @@ class PoolIdleSessionBorrower(
             } catch (e: FsException) {
                 // INVALID: the identity changed under us (an edit raced matches()). Not a refusal:
                 // the key may already be the new one.
-                if (e.error == FsError.INVALID) return@withLock null
-                // AUTH: the server refused what is saved, or sign-in would need the user.
-                if (e.error == FsError.AUTH) {
+                if (e.error == FsError.INVALID) return@withPermit null
+                // AUTH: the server refused what is saved, or sign-in would need the user. Not a
+                // certificate or host key failure, which comes before anything is sent.
+                if (e.error == FsError.AUTH && (sessions.signingIn(id) || !beforeAuth(e))) {
                     refused[id] = key
-                    return@withLock null
+                    return@withPermit null
                 }
                 // The server answered about the file itself: the sign-in got through.
-                if (e.error !in FILE_ERRORS) refuseIfSigningIn(id, key, e)
+                if (e.error !in FILE_ERRORS) recordFailure(id, key, e)
                 throw e
             } catch (e: ThumbFetchTimeout) {
-                refuseIfSigningIn(id, key, e)
+                recordFailure(id, key, e)
                 sessions.invalidate(id)
                 throw e
             } catch (e: Exception) {
-                refuseIfSigningIn(id, key, e)
+                recordFailure(id, key, e)
                 throw e
             }
         }
@@ -278,44 +345,45 @@ class PoolIdleSessionBorrower(
      * [MAX_SIGN_INS] at once app-wide. Its outcome is recorded whoever is still waiting, under
      * the credential key captured as it starts (so a later edit never inherits it): success
      * leaves the session idle for the next fetch; a failure once a secret went out (including a
-     * timeout or a late cancel) is a refusal.
+     * timeout or a late cancel) is a refusal; other failures may start the [ConnectBackoff].
      */
     private fun startSignIn(target: Location.Remote): SignIn {
         val id = target.connectionId
         lateinit var self: SignIn
         val job = background.async(start = CoroutineStart.LAZY) {
+            var permit = false
             try {
-                signInPermits.withPermit {
-                    var key: String? = null
-                    try {
-                        try {
-                            withTimeout(signInMillis) {
-                                withRemoteCancellation {
-                                    sessions.beginAttempt(id)
-                                    key = sessions.credentialKey(target)
-                                        ?: throw FsException(FsError.INVALID, "The connection no longer exists")
-                                    try {
-                                        sessions.signIn(target)
-                                    } catch (e: Exception) {
-                                        currentCoroutineContext().ensureActive() // aborted by the deadline: report the timeout
-                                        throw e
-                                    }
+                // Set only after acquire returned: a wait that times out or is cancelled holds nothing.
+                withTimeoutOrNull(signInWaitMillis) { signInPermits.acquire(); permit = true }
+                if (!permit) throw ThumbFetchTimeout()
+                var key: String? = null
+                var session = SignInSession.NONE
+                try {
+                    withTimeout(signInMillis) {
+                        sessions.beginAttempt(id)
+                        key = sessions.credentialKey(target)
+                            ?: throw FsException(FsError.INVALID, "The connection no longer exists")
+                        connectBounded(id) {
+                            withRemoteCancellation {
+                                try {
+                                    sessions.signIn(target) { session = it }
+                                } catch (e: Exception) {
+                                    currentCoroutineContext().ensureActive() // aborted by a deadline: report the timeout
+                                    throw e
                                 }
                             }
-                        } catch (e: TimeoutCancellationException) {
-                            sessions.invalidate(id)
-                            throw ThumbFetchTimeout(e)
                         }
-                    } catch (e: Throwable) {
-                        // INVALID (identity changed under the sign-in) is never a refusal.
-                        val invalid = e is FsException && e.error == FsError.INVALID
-                        val auth = e is FsException && e.error == FsError.AUTH
-                        val started = key
-                        if (started != null && !invalid && (auth || (sessions.signingIn(id) && !beforeAuth(e)))) refused[id] = started
-                        throw e
                     }
+                    backoff.forget(id)
+                } catch (e: Throwable) {
+                    val timedOut = e is TimeoutCancellationException
+                    if (timedOut) sessions.invalidate(id)
+                    val failure = if (timedOut) ThumbFetchTimeout(e) else e
+                    key?.let { recordSignInFailure(id, it, failure, self.stale, session) }
+                    throw failure
                 }
             } finally {
+                if (permit) signInPermits.release()
                 signIns.remove(id, self)
                 if (self.stale) sessions.invalidate(id)
             }
@@ -325,6 +393,35 @@ class PoolIdleSessionBorrower(
         job.start()
         return self
     }
+
+    /**
+     * Runs a sign-in, stopping it with [ThumbFetchTimeout] when no secret is waiting for its answer
+     * after [connectMillis]. That holds for WebDAV too, up to the request that carries the
+     * password: until then no password is at stake.
+     */
+    private suspend fun connectBounded(id: String, signIn: suspend () -> Unit) = coroutineScope {
+        val stopped = AtomicBoolean()
+        val work = async { signIn() }
+        val watchdog = launch {
+            delay(connectMillis)
+            if (!sessions.signingIn(id)) {
+                stopped.set(true)
+                work.cancel(CancellationException("Connecting took too long"))
+            }
+        }
+        try {
+            work.await()
+        } catch (e: CancellationException) {
+            ensureActive()
+            if (stopped.get()) throw ThumbFetchTimeout(e)
+            throw e
+        } finally {
+            watchdog.cancel()
+        }
+    }
+
+    /** The user pressed Refresh: unreachable servers may be tried again. Refusals stay. */
+    fun refresh() = backoff.clear()
 
     /**
      * Waits for [signIn]. A caller cancelled before any secret went out cancels it; after that the
@@ -351,6 +448,7 @@ class PoolIdleSessionBorrower(
      * has not is cancelled.
      */
     fun reconnect(connectionId: String) {
+        backoff.forget(connectionId)
         val signIn = signIns[connectionId]
         if (signIn != null && sessions.signingIn(connectionId)) {
             signIn.stale = true
@@ -377,22 +475,49 @@ class PoolIdleSessionBorrower(
     /** Drops state for a deleted or re-pointed connection (its credential key changes anyway). */
     fun forget(connectionId: String) {
         refused.remove(connectionId)
+        backoff.forget(connectionId)
     }
 
-    /** A failure once a secret went to the sign-in is a refusal, unless it is plainly pre-auth. */
-    private fun refuseIfSigningIn(id: String, key: String, e: Throwable) {
-        if (sessions.signingIn(id) && !beforeAuth(e)) refused[id] = key
+    /** After a fetch failed: an inline re-sign-in that sent its secret was refused; an unreachable server backs off. */
+    private fun recordFailure(id: String, key: String, e: Exception) {
+        // The secret first: a server may take it, drop the connection and refuse the next one.
+        if (sessions.signingIn(id)) refused[id] = key
+        else if (beforeAuth(e)) backoff.failed(id, key, e)
+    }
+
+    /**
+     * After a background sign-in that started with [key] failed. When no session could be opened,
+     * no tile of the connection can load, whatever the reason. Once there was a [session], only the
+     * lookup of one tile's path failed, which holds the others back only if the server is not there.
+     * Silence on a reused session doesn't show that: the network may have dropped its connection,
+     * and the next tile opens a new one.
+     */
+    private fun recordSignInFailure(id: String, key: String, e: Throwable, stale: Boolean, session: SignInSession) {
+        val error = (e as? FsException)?.error
+        when {
+            error == FsError.INVALID -> Unit // the identity changed under the sign-in: never a refusal
+            // A certificate or host key failure is an AUTH error too, but comes before anything is sent.
+            sessions.signingIn(id) || (error == FsError.AUTH && !beforeAuth(e)) -> refused[id] = key
+            e !is Exception || e is CancellationException || stale -> Unit
+            session == SignInSession.NONE || beforeAuth(e) ||
+                (e is ThumbFetchTimeout && session == SignInSession.NEW) -> backoff.failed(id, key, e)
+        }
     }
 
     companion object {
         /** App-wide concurrent thumbnail sign-ins. */
         const val MAX_SIGN_INS = 2
 
-        private val FILE_ERRORS = setOf(FsError.NOT_FOUND, FsError.NOT_DIRECTORY, FsError.IS_DIRECTORY)
+        /** A little over the transports' own 15 s connect timeouts. */
+        const val CONNECT_MILLIS = 20_000L
+
+        const val SIGN_IN_WAIT_MILLIS = 60_000L
 
         /**
-         * The failure happened before any credential could reach the server: name lookup, TCP
-         * connect or the TLS handshake. (WebDAV hands out its password before connecting.)
+         * The server could not be reached or is not the expected one: name lookup, TCP connect, the
+         * TLS handshake or the check of the SSH host key failed. An
+         * earlier request of the same attempt may still have carried the password, so check
+         * [ThumbSessions.signingIn] first.
          */
         fun beforeAuth(e: Throwable): Boolean {
             var t: Throwable? = e
@@ -402,6 +527,7 @@ class PoolIdleSessionBorrower(
                     is UnknownHostException, is ConnectException, is NoRouteToHostException,
                     is PortUnreachableException, is SSLHandshakeException, is SSLPeerUnverifiedException,
                     is CertificateException -> return true
+                    is SSHException -> if (t.disconnectReason == DisconnectReason.HOST_KEY_NOT_VERIFIABLE) return true
                     is SocketTimeoutException -> if (t.message?.contains("connect", ignoreCase = true) == true) return true
                 }
                 t = t.cause?.takeIf { it !== t }
@@ -411,7 +537,8 @@ class PoolIdleSessionBorrower(
     }
 
     private suspend fun <T> interruptible(id: String, block: suspend () -> T): T = coroutineScope {
-        val work = async { block() }
+        // Starts at await, once stopFetch can find it.
+        val work = async(start = CoroutineStart.LAZY) { block() }
         val entry = Running(work)
         running[id] = entry
         try {

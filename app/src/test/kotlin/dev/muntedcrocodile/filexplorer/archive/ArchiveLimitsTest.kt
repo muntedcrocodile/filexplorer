@@ -36,7 +36,7 @@ import java.nio.file.Path
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
-class ArchivePrTest {
+class ArchiveLimitsTest {
     private val root = TestEnv.init()
     private val out = Files.createDirectory(root.resolve("out"))
     private val tar = root.resolve("input.tar")

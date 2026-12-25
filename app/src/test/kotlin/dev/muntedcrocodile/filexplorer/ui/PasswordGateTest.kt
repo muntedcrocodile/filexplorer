@@ -18,7 +18,7 @@ import org.junit.After
 import org.junit.Assert.*
 import org.junit.Test
 
-/** C-8: a member pre-read, its password prompt and the retry stay bound to the tab's navigation. */
+/** A member pre-read, its password prompt and the retry stay bound to the tab's navigation. */
 class PasswordGateTest {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val store = WorkspaceStore(scope, homePath = { "/home" }) { _, _ -> Listing(emptyList()) }
@@ -26,25 +26,27 @@ class PasswordGateTest {
     private val member = Entry(Location.Archive(archive, "note.txt"), "note.txt", EntryType.FILE, synthetic = setOf("encrypted"))
     private val locked = FsException(FsError.AUTH, "secret.zip is password protected", PasswordNeeded(archive, false))
 
+    private val front = FrontView(Page.EXPLORE, null, tabShown = true)
+
     @After fun stop() = scope.cancel()
 
     @Test fun unchangedTabIsAskedAndMayStoreThePassword() = runBlocking {
         val tab = store.openTab(Location.Archive(archive, ""))
         val ticket = store.ticket(tab)!!
-        val gate = passwordGate(store, ticket, listOf(member)) { locked }
+        val gate = passwordGate(store, ticket, listOf(member), front, { front }) { locked }
         assertEquals(archive, (gate as PasswordGate.Ask).needed.container)
         assertTrue(mayStorePassword(store, DialogRequest.ArchivePassword(archive, false, tab, ticket)))
         // A plain member is not read at all.
         val plain = member.copy(synthetic = emptySet())
-        assertSame(PasswordGate.Run, passwordGate(store, ticket, listOf(plain)) { fail("read"); null })
+        assertSame(PasswordGate.Run, passwordGate(store, ticket, listOf(plain), front, { front }) { fail("read"); null })
     }
 
     @Test fun navigatingDuringThePreReadOpensNothing() = runBlocking {
         val tab = store.openTab(Location.Archive(archive, ""))
         val ticket = store.ticket(tab)!!
-        val asked = passwordGate(store, ticket, listOf(member)) { store.navigate(tab, Location.Local("/data")); locked }
+        val asked = passwordGate(store, ticket, listOf(member), front, { front }) { store.navigate(tab, Location.Local("/data")); locked }
         assertSame(PasswordGate.Stale, asked)
-        assertSame(PasswordGate.Stale, passwordGate(store, ticket, listOf(member)) { null })
+        assertSame(PasswordGate.Stale, passwordGate(store, ticket, listOf(member), front, { front }) { null })
         // A prompt that was already open cannot store a password for the old navigation.
         assertFalse(mayStorePassword(store, DialogRequest.ArchivePassword(archive, false, tab, ticket)))
     }
@@ -53,7 +55,7 @@ class PasswordGateTest {
         val keep = store.openTab(Location.Local("/data"))
         val tab = store.openTab(Location.Archive(archive, ""))
         val ticket = store.ticket(tab)!!
-        val gate = passwordGate(store, ticket, listOf(member)) { store.closeTab(tab); locked }
+        val gate = passwordGate(store, ticket, listOf(member), front, { front }) { store.closeTab(tab); locked }
         assertSame(PasswordGate.Stale, gate)
         assertFalse(mayStorePassword(store, DialogRequest.ArchivePassword(archive, false, tab, ticket)))
         // The listing prompt (no ticket) also refuses a closed tab, and accepts a live one.
