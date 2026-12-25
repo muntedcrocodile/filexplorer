@@ -8,6 +8,12 @@ from another storage app.
 
 ## [Unreleased]
 
+### Fixed
+
+- In the text editor, **Find** no longer hangs on a regular expression with a very wide character
+  range, such as `[À-힣]`, or on a few rare Cyrillic letters. It asks you to turn on
+  **Match case** instead.
+
 ## [0.2.0]
 
 First public release: a file manager and terminal for Android 15 and later on 64-bit ARM

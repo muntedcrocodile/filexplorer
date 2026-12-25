@@ -28,6 +28,7 @@ internal object Patterns {
     private val unsupported = Regex("""\(\?<?[=!]""")
     private val counted = Regex("""\{(\d+)(?:,(\d*))?\}""")
     private val ignoresCase = Regex("""\(\?[a-zA-Z-]*i""")
+    private val oneWay = 0x1C80..0x1C88
 
     /**
      * The Unicode categories of `\w`, close to what Android's means. RE2/J's tables are from Unicode 6.0
@@ -39,7 +40,7 @@ internal object Patterns {
     fun compile(text: String, caseSensitive: Boolean): Pattern {
         if (text.count { it == '(' } > MAX_GROUPS) throw SearchPatternException(TOO_LARGE)
         checkExpansion(text)
-        if (!caseSensitive || ignoresCase.containsMatchIn(text)) checkFolding(text)
+        checkCase(text, caseSensitive)
         val pattern = build(translate(text), caseSensitive)
         if (pattern.programSize() > MAX_PROGRAM) throw SearchPatternException(TOO_LARGE)
         return pattern
@@ -172,6 +173,16 @@ internal object Patterns {
         }
     }
 
+    /** [checkFolding] for a regex that ignores case, as a whole or from a flag such as `(?i)` on. */
+    fun checkCase(text: String, caseSensitive: Boolean) {
+        if (!caseSensitive || ignoresCase.containsMatchIn(text)) checkFolding(text)
+    }
+
+    /** [checkFolding] for plain text, where `-` and `\x` mean nothing special. */
+    fun checkPlainFolding(text: String) {
+        if (text.any { it.code in oneWay }) throw SearchPatternException(NEEDS_MATCH_CASE)
+    }
+
     /**
      * Refuses a pattern that RE2/J 1.8 would never finish compiling when it ignores case. It follows
      * the case variants of every pattern letter and class range until it is back at the start, and
@@ -179,7 +190,6 @@ internal object Patterns {
      * as one with these letters quoted as escapes. The smoke test checks that Android has no others.
      */
     fun checkFolding(text: String) {
-        val oneWay = 0x1C80..0x1C88
         val chars = ArrayList<Int>() // -1 for a - that may form a range
         var i = 0
         while (i < text.length) {

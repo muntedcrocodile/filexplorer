@@ -53,6 +53,7 @@ object TextSearch {
 
     fun compile(q: SearchQuery): Pattern {
         if (q.text.isEmpty()) throw SearchPatternException("Enter something to find")
+        if (q.regex) Patterns.checkCase(q.text, q.matchCase) else if (!q.matchCase) Patterns.checkPlainFolding(q.text)
         var body = if (q.regex) Patterns.translate(q.text) else Pattern.quote(q.text)
         if (q.wholeWord) body = "\\b(?:$body)\\b"
         val flags = Pattern.MULTILINE or (if (q.matchCase) 0 else Pattern.CASE_INSENSITIVE)
