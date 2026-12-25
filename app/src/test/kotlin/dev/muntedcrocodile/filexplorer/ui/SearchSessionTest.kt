@@ -159,9 +159,9 @@ class SearchSessionTest {
 
     @Test fun placesThatCouldNotBeSearchedAreKeptWithTheirReason() {
         val problem = SearchEvent.Problem(Location.Local("/data/private"), "Not allowed.")
-        ended(problem, SearchEvent.Finished(812, 4, 0)) {
+        ended(problem, SearchEvent.Finished(812, 0, 0)) {
             assertFalse(it.failed)
-            assertEquals("Finished: 812 checked, 4 found", it.status)
+            assertEquals("Finished: 812 checked, 0 found", it.status)
             assertEquals(listOf(problem), it.problems.toList())
         }
         ended(*Array(SearchSession.MAX_PROBLEMS + 20) { problem }, SearchEvent.Finished(812, 4, 0)) {

@@ -34,6 +34,10 @@ from another storage app.
   password, or that is on a server or in a document folder. If a job needs the archive's
   password and doesn't have it, for example after the app restarted, it asks for it. If the
   archive has changed or its copy is gone, the job says so and doesn't mix two versions.
+- Extracting an archive to a server or a document folder takes less time per file, most of all
+  on a slow connection and in deep folders.
+- A finished extraction no longer shows fewer items than its total, such as "400/409 items",
+  when nothing is missing.
 
 ### Changed
 

@@ -56,6 +56,9 @@ internal fun conflict(message: String): Nothing = throw FsException(FsError.EXIS
  * by document ID. Android local mutations use a pinned parent descriptor, never a reopened path.
  * Remote sessions expose no directory handle. A client with write access could swap a checked
  * directory between requests (ADR 0013), so remote links are never materialised.
+ *
+ * On servers and document providers each folder in that walk costs a request. There the walk is made
+ * once before each change, and [at] and [look] serve the steps in between, which change nothing.
  */
 internal class ArchiveDestination(private val root: Location, private val ctx: JobContext) {
     val fs: FileSystem = FileSystems.of(root)
@@ -131,6 +134,21 @@ internal class ArchiveDestination(private val root: Location, private val ctx: J
         return dir
     }
 
+    /**
+     * The pinned folder, for a step that changes nothing itself. A folder swapped since the last walk
+     * is found by the walk before the next change. Local storage is always walked.
+     */
+    fun at(rel: String): Location {
+        if (root is Location.Local) return directory(rel)
+        return (pins.optJSONObject(rel) ?: conflict("Missing directory receipt for " + rel)).location()
+    }
+
+    /** As [existing], in the folder from [at]. A decision based on it needs a walk before it takes effect. */
+    fun look(parent: String, name: String): Entry? {
+        checkName(name)
+        return DestinationOps.existing(fs, at(parent), name)
+    }
+
     fun ensure(rel: String, create: Boolean = true, exclusive: Boolean = false): Location {
         if (pins.has(rel)) return directory(rel)
         val parent = ArchivePaths.parentOf(rel).orEmpty()
@@ -144,13 +162,13 @@ internal class ArchiveDestination(private val root: Location, private val ctx: J
         if (existing != null && exclusive) conflict("Directory already exists: " + name)
         if (existing == null && !create) conflict("Link target changed: " + rel)
         val made = if (existing == null) mutate(parent) { fs.createDirectory(it, name) } else null
-        val current = fs.stat(fs.child(directory(parent), name))
+        val current = fs.stat(fs.child(at(parent), name))
         if (made is Location.Document && made != current.location) conflict("Provider changed the destination directory")
         if (existing != null && existing.location !is Location.Remote && !existing.receipt().identifies(current)) {
             conflict("Directory changed: " + rel)
         }
         pin(rel, current, existing == null)
-        return directory(rel)
+        return at(rel)
     }
 
     fun existing(parent: String, name: String): Entry? {
@@ -165,9 +183,12 @@ internal class ArchiveDestination(private val root: Location, private val ctx: J
         }
     }
 
-    /** The returned location from a local mutation is fd-relative and must not escape this block. */
-    fun <T> mutate(parent: String, block: (Location) -> T): T {
-        val dir = directory(parent)
+    /**
+     * The returned location from a local mutation is fd-relative and must not escape this block.
+     * A [block] that calls [rewalk] on its own session before each change needs no walk here.
+     */
+    fun <T> mutate(parent: String, rewalks: Boolean = false, block: (Location) -> T): T {
+        val dir = if (rewalks) at(parent) else directory(parent)
         if (fs !== LocalFileSystem || dir !is Location.Local) return block(dir)
         return pinned(dir, pins.getJSONObject(parent), directory = true, block = block)
     }
@@ -197,7 +218,7 @@ internal class ArchiveDestination(private val root: Location, private val ctx: J
     }
 
     fun metadata(parent: String, expected: Entry, modified: Long?, mode: Int?) {
-        val caps = fs.capabilities(directory(parent))
+        val caps = fs.capabilities(at(parent))
         fun apply(change: (Location) -> Unit) {
             val current = existing(parent, expected.name) ?: conflict("Missing " + expected.name)
             if (expected.type != current.type || (current.location !is Location.Remote && !expected.receipt().identifies(current))) {

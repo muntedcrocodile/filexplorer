@@ -28,9 +28,11 @@ import java.util.concurrent.LinkedBlockingQueue
 /**
  * An in-memory SFTP v3 server behind sshj's real client engine, so tests see the requests
  * that would cross the wire. [log] lists what changes files, in the order it was received.
+ * [traffic] lists every request with the path it is about.
  */
 internal class FakeSftpServer(
     val extensions: Set<String> = setOf("posix-rename@openssh.com", "fsync@openssh.com"),
+    folders: Set<String> = setOf("/", "/dest"),
 ) {
     class Node(
         var data: ByteArray = ByteArray(0), var mode: Int = 420, var time: Long = 1_600_000_000,
@@ -47,6 +49,11 @@ internal class FakeSftpServer(
 
     val files: MutableMap<String, Node> = ConcurrentHashMap()
     val log = CopyOnWriteArrayList<String>()
+    val traffic = CopyOnWriteArrayList<String>()
+    /** Folders that another client has replaced with a link to a folder with the same contents. */
+    val swapped: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    /** Sees each entry of [traffic] on the thread that sent it, before the server answers. */
+    @Volatile var onRequest: (String) -> Unit = {}
     @Volatile var fsyncStatus: StatusCode = StatusCode.OK
 
     /** What every folder contains when listed, [batch] names to a reply. Unrelated to [files]. */
@@ -71,7 +78,8 @@ internal class FakeSftpServer(
     /** Whether attributes include the permissions, and with them the file type. */
     @Volatile var reportsType = true
 
-    val folders = listOf("/", "/dest").associateWith { Node(mode = 493, type = FileMode.Type.DIRECTORY) }
+    private fun folder() = Node(mode = 493, type = FileMode.Type.DIRECTORY)
+    val folders: MutableMap<String, Node> = ConcurrentHashMap<String, Node>().apply { folders.forEach { put(it, folder()) } }
     private val scans = ConcurrentHashMap<String, Iterator<List<Member>>>()
     private val handles = ConcurrentHashMap<String, Handle>()
     private var opened = 0
@@ -218,6 +226,13 @@ internal class FakeSftpServer(
             return version.compactData
         }
         val id = request.readUInt32()
+        val subject = Buffer.PlainBuffer(request.compactData).run {
+            val name = readString()
+            val writes = type == PacketType.OPEN && readUInt32AsInt() and 0x02 != 0
+            (if (writes) "WRITABLE-OPEN" else type.name) + " " + (handles[name]?.path ?: name)
+        }
+        traffic.add(subject)
+        onRequest(subject)
         fun status(code: StatusCode): ByteArray =
             packet(PacketType.STATUS).putUInt32(id).putUInt32(code.code.toLong()).putString(code.name).putString("").compactData
         fun stat(node: Node): ByteArray = packet(PacketType.ATTRS).putUInt32(id).putRawBytes(attributes(node)).compactData
@@ -290,6 +305,7 @@ internal class FakeSftpServer(
             PacketType.LSTAT -> {
                 val path = request.readString()
                 requests.add("lstat $path")
+                if (path in swapped) return packet(PacketType.ATTRS).putUInt32(id).putRawBytes(linkAttributes).compactData
                 val reply = (files[path] ?: folders[path])?.let { stat(it) } ?: status(StatusCode.NO_SUCH_FILE)
                 afterLstat(path)
                 return reply
@@ -298,6 +314,12 @@ internal class FakeSftpServer(
                 val path = request.readString()
                 requests.add("stat $path")
                 return stat(followed(path) ?: return status(StatusCode.NO_SUCH_FILE))
+            }
+            PacketType.MKDIR -> {
+                val path = request.readString()
+                if (path in files || folders.putIfAbsent(path, folder()) != null) return status(StatusCode.FAILURE)
+                log.add("mkdir $path")
+                return status(StatusCode.OK)
             }
             PacketType.SETSTAT -> {
                 val path = request.readString()
