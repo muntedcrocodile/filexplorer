@@ -61,6 +61,7 @@ import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.ZipInputStream
@@ -912,6 +913,9 @@ class RemoteFixtureTest {
         val changes = listOf("create folder", "upload", "rename", "delete", "replace")
         val pauses = listOf(500L, 1_500L, 4_000L, 4_800L, 5_000L, 5_500L, 7_000L, 9_800L, 10_500L)
         val cases = changes.flatMap { change -> pauses.map { change to it } }
+        // The first request opens the connection and signs in. When all its workers are busy, Apache may end
+        // a connection in between, so only a few start at a time. The pauses still overlap.
+        val starts = Semaphore(4)
         webDavFolders({ null }) { folder, _ ->
             val failures = atOnce(cases, cases.size) { (change, pause) ->
                 val dir = folder("${change.replace(' ', '-')}-$pause")
@@ -921,8 +925,11 @@ class RemoteFixtureTest {
                 val fs = FileSystems.of(dir)
                 fun upload(name: String) = fs.child(dir, name).also { up -> fs.writeWithReceipt(up) { it.write("new contents".toByteArray()) } }
                 runCatching {
-                    val stage = if (change == "replace") upload(".fx-stage-test").let(fs::stat) else null
-                    val entry = fs.stat(fs.child(dir, "old.txt"))
+                    starts.acquire()
+                    val (stage, entry) = try {
+                        val stage = if (change == "replace") upload(".fx-stage-test").let(fs::stat) else null
+                        stage to fs.stat(fs.child(dir, "old.txt"))
+                    } finally { starts.release() }
                     Thread.sleep(pause)
                     when (change) {
                         "create folder" -> {
