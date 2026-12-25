@@ -158,7 +158,9 @@ public class MalformedOutputTest extends TerminalTestCase {
 			if (random.nextInt(4) == 0) start.append("\033[?7l");
 			if (random.nextInt(3) == 0) start.append("\033[4h");
 			start.append("\033[").append(1 + random.nextInt(rows)).append(';').append(1 + random.nextInt(columns)).append('H').append(character);
-			final int count = 1 + random.nextInt(random.nextBoolean() ? 2 * columns : 3 * columns * rows);
+			// Margins at the edges of the screen are the same as none, and there REP stops after one screen.
+			final int most = left == 1 && right == columns ? columns * rows : 3 * columns * rows;
+			final int count = 1 + random.nextInt(random.nextBoolean() ? Math.min(2 * columns, most) : most);
 			final String context = "seed=" + seed + ", round=" + round + ", " + columns + "x" + rows + ", count=" + count + ", "
 				+ start.toString().replace('\033', '^');
 
