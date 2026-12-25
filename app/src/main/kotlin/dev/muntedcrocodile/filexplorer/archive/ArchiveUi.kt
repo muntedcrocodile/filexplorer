@@ -446,7 +446,7 @@ fun ExtractDialog(
                     else -> "All items"
                 }
                 Line("${info?.format?.label ?: ""} $what".trim())
-                info?.unsafeMembers?.takeIf { it > 0 }?.let { Muted("$it item(s) with unsafe names will be skipped.") }
+                info?.unsafeMembers?.takeIf { it > 0 }?.let { Muted("$it item(s) with unsafe names will be left out.") }
                 copied?.let { Muted("Copied " + formatBytes(it)) }
                 staging?.let {
                     Line("${it.source} will first be copied into app storage (${it.sizeBytes?.let(::formatBytes) ?: "size unknown"}).", Fx.warn)
@@ -534,7 +534,7 @@ fun CreateArchiveDialog(sources: List<Location>, destinationDir: Location, onDis
                 Muted("File names stay visible; file contents are encrypted. The password is not saved.")
             }
         }
-        Muted("Links are stored as links. Devices, FIFOs and sockets are skipped.")
+        Muted("Links are stored as links. Devices, FIFOs and sockets are left out.")
         error?.let { Error(it) }
     }
 }

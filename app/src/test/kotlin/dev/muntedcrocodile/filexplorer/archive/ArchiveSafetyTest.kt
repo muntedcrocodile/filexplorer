@@ -160,7 +160,8 @@ class ArchiveSafetyTest {
         }
         val ctx = FakeJobContext()
         extract(ctx)
-        assertEquals(3, ctx.results.count { it.outcome == ItemOutcome.SKIPPED })
+        assertEquals(setOf("escape/file", "link", "link2"),
+            ctx.results.filter { it.outcome == ItemOutcome.FAILED && it.name != out.toString() }.map { it.name }.toSet())
         assertTrue(outside.toFile().list()!!.isEmpty())
         assertFalse(Files.isSymbolicLink(out.resolve("link")))
 
@@ -198,7 +199,7 @@ class ArchiveSafetyTest {
         extract(ctx)
         assertTrue(Files.isSameFile(root.resolve("moved"), out.resolve("ok")))
         assertEquals("keep", Files.readString(original))
-        assertTrue(ctx.results.any { it.name == "occupied" && it.outcome == ItemOutcome.SKIPPED })
+        assertTrue(ctx.results.any { it.name == "occupied" && it.outcome == ItemOutcome.FAILED })
     }
 
     @Test fun lostPasswordCleansOnlyVerifiedPartialStage() {

@@ -247,8 +247,8 @@ class ArchiveRoundTripTest {
         assertFalse(Files.exists(x.resolve("sub/through.txt")))
         assertFalse(Files.exists(x.resolve("pipe"), LinkOption.NOFOLLOW_LINKS))
         assertFalse(Files.exists(x.resolve("tty"), LinkOption.NOFOLLOW_LINKS))
-        val skipped = ctx.results.filter { it.outcome == ItemOutcome.SKIPPED }.map { it.name }.toSet()
-        assertEquals(setOf("../escape.txt", "/abs.txt", "esc", "abslink", "inlink/through.txt", "pipe", "tty"), skipped)
+        val leftOut = ctx.results.filter { it.outcome == ItemOutcome.FAILED && it.name != x.toString() }.map { it.name }.toSet()
+        assertEquals(setOf("../escape.txt", "/abs.txt", "esc", "abslink", "inlink/through.txt", "pipe", "tty"), leftOut)
     }
 
     @Test fun nonLocalArchivesNeedConsentedCopies() = runBlocking {

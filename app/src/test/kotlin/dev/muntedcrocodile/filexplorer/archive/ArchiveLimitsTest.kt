@@ -278,7 +278,7 @@ class ArchiveLimitsTest {
         ExtractJob.run(ExtractJob.spec(tar.loc(), null, out.loc(), null, null), ctx)
         val receipts = ctx.state.getJSONObject("receipts")
         assertEquals(receipts.getJSONObject("0").getString("sha256"), receipts.getJSONObject("1").getString("sha256"))
-        assertTrue(ctx.results.any { it.name == "second" && it.outcome == ItemOutcome.SKIPPED })
+        assertTrue(ctx.results.any { it.name == "second" && it.outcome == ItemOutcome.FAILED })
         assertEquals("keep", Files.readString(existing))
     }
 
@@ -302,7 +302,7 @@ class ArchiveLimitsTest {
         val resumed = FakeJobContext(recovered = true, state = JSONObject(snapshot!!))
         ExtractJob.run(spec, resumed)
         assertFalse(Files.isSymbolicLink(out.resolve("target")))
-        assertTrue(resumed.results.any { it.name == "target" && it.outcome == ItemOutcome.SKIPPED })
+        assertTrue(resumed.results.any { it.name == "target" && it.outcome == ItemOutcome.FAILED })
     }
 
     @Test fun hardLinkReadbacksShareOneBoundAcrossPublicationAndRecovery() = runBlocking {
