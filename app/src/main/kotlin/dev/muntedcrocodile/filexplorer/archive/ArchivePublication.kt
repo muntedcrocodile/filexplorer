@@ -19,6 +19,7 @@ import dev.muntedcrocodile.filexplorer.fs.strongEntityTag
 import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
 import dev.muntedcrocodile.filexplorer.jobs.ItemResult
 import dev.muntedcrocodile.filexplorer.jobs.JobContext
+import dev.muntedcrocodile.filexplorer.jobs.SignOfLife
 import dev.muntedcrocodile.filexplorer.jobs.Transfer
 import dev.muntedcrocodile.filexplorer.remote.Protocol
 import dev.muntedcrocodile.filexplorer.remote.Remote
@@ -360,7 +361,7 @@ internal class ArchivePublication(
         val length = proof.getLong("length")
         chargeVerification(length)
         val digest = MessageDigest.getInstance("SHA-256")
-        open().use { input ->
+        SignOfLife.reading(open()).use { input ->
             val buf = ByteArray(minOf(length, Transfer.BUFFER.toLong()).toInt())
             var left = length
             while (left > 0) {

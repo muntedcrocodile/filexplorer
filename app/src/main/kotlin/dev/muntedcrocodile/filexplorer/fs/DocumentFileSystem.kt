@@ -9,6 +9,7 @@ import android.provider.DocumentsContract.Document
 import android.system.ErrnoException
 import android.system.Os
 import android.webkit.MimeTypeMap
+import dev.muntedcrocodile.filexplorer.jobs.SignOfLife
 import dev.muntedcrocodile.filexplorer.remote.RemoteCancellation
 import java.io.FileNotFoundException
 import java.io.FileOutputStream
@@ -357,7 +358,7 @@ internal fun FileSystem.publishDocument(
         if (child(dir, name) != target) throw FsException(FsError.EXISTS, "Document name conflict: $name")
         onCreated(created)
         val digest = MessageDigest.getInstance("SHA-256")
-        val count = java.security.DigestInputStream(openInput(staged), digest).use { data ->
+        val count = java.security.DigestInputStream(SignOfLife.reading(openInput(staged)), digest).use { data ->
             openOutput(target).use { output ->
                 var copied = 0L
                 val buffer = ByteArray(256 * 1024)
@@ -374,7 +375,7 @@ internal fun FileSystem.publishDocument(
         }
         val written = stat(target)
         val expected = digest.digest()
-        openInput(target).use { input ->
+        SignOfLife.reading(openInput(target)).use { input ->
             val buffer = ByteArray(256 * 1024)
             while (true) {
                 check()

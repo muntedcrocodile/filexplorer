@@ -5,6 +5,7 @@ import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
 import android.system.StructStat
+import dev.muntedcrocodile.filexplorer.jobs.SignOfLife
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -598,7 +599,7 @@ private fun LocalMoveOps.copyExclusive(
         created = stat(to)
         if (!identity.matches(created)) throw FsException(FsError.IO, "Destination changed: $to")
         onCreated?.invoke(created)
-        val count = DigestInputStream(open(from, stage), digest).use { it.copyTo(out) }
+        val count = DigestInputStream(SignOfLife.reading(open(from, stage)), digest).use { it.copyTo(out) }
         if (count != stage.size) throw FsException(FsError.IO, "Stage length changed: $from")
     }
     // Keep both names on any failure. Never delete an unverified public file.
@@ -612,7 +613,7 @@ private fun LocalMoveOps.copyExclusive(
         throw FsException(FsError.IO, "Restored metadata could not be verified: $to")
     }
     val expected = digest.digest()
-    open(to, written).use { input ->
+    SignOfLife.reading(open(to, written)).use { input ->
         val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
         while (true) {
             val n = input.read(buffer)
