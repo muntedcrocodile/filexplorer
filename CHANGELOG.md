@@ -83,8 +83,11 @@ development builds, never in a released version.
   file just then, it may not notice, and the new contents are lost.
 - If replacing a file is cancelled or interrupted, or storage runs out, the original can be
   left under a hidden name starting with `.fx-backup-`, or a copy under `.fx-stage-` or
-  `.fxpart-`. Once the job has ended, its failed items name them. Check them before you delete
-  anything, because one may be the only copy.
+  `.fxpart-`. Once the job has ended, its failed items name these files, with one exception:
+  when a copy or move breaks off just as the new file gets its name, for example because the
+  connection to a server is lost, a spare copy can stay under a `.fx-stage-` name that no
+  message mentions. The file you copied or moved is then still in its place. Check every
+  hidden file before you delete it. One that a failed item names may be the only copy.
 - An interrupted save in the text editor can leave files starting with `.fx-backup-` and
   `.fx-edit-`. To recover it, open the file again, or open **Recovery drafts** under
   **Locations & access**.
