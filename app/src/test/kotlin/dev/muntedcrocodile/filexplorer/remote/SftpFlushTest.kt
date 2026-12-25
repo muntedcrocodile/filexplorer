@@ -178,4 +178,16 @@ class SftpFlushTest {
             assertEquals("old", text(server.files["/dest/kept"]))
         }
     }
+
+    /** The copy is already published, so an attribute the server will not change is only noted. */
+    @Test fun attributesTheServerRefusesAreNotedAndTheMoveCompletes() {
+        val server = FakeSftpServer(setOf("posix-rename@openssh.com", "lsetstat@openssh.com"))
+        server.lsetstatRefusal = { if (it != 0) StatusCode.PERMISSION_DENIED else null }
+        val result = move(server).results.single()
+        assertEquals(result.toString(), ItemOutcome.DONE, result.outcome)
+        for (note in listOf("modification time not preserved", "mode not preserved"))
+            assertTrue(result.toString(), note in result.message.orEmpty())
+        assertEquals("new content", text(server.files["/dest/name"]))
+        assertFalse(Files.exists(source))
+    }
 }
