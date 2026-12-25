@@ -6,6 +6,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
 import dev.muntedcrocodile.filexplorer.MainActivity
+import dev.muntedcrocodile.filexplorer.R
 import dev.muntedcrocodile.filexplorer.fs.visibleName
 import dev.muntedcrocodile.filexplorer.ui.Page
 import kotlinx.coroutines.CoroutineScope
@@ -155,7 +156,7 @@ internal object JobNotifications {
 
     // Not auto-cancelled: opening the app does not answer the question.
     private fun build(app: Context, notice: JobNotice): Notification = Notification.Builder(app, CHANNEL)
-        .setSmallIcon(android.R.drawable.stat_sys_warning)
+        .setSmallIcon(R.drawable.fx_jobs_notification)
         .setContentTitle(notice.title)
         .setContentText(notice.text)
         .setStyle(Notification.BigTextStyle().bigText(notice.text))
