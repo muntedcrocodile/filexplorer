@@ -49,6 +49,44 @@ class RemoteLifetimeTest {
         }
     }
 
+    /** Getting the real fingerprint from the server's administrator can take any time. */
+    @Test fun hostKeyQuestionHasNoTimeLimit() = runBlocking {
+        for (answer in listOf(PromptAnswer.Accept, PromptAnswer.Cancel)) {
+            val question = RemotePrompt.TrustHostKey(RemotePrompts.nextId(), "label", conn.address, "ssh-ed25519", "abc")
+            withTimeout(5000) {
+                // With this limit any other question ends at once.
+                val reply = async(Dispatchers.IO) { withRemoteCancellation { RemotePrompts.ask(question, timeoutMinutes = 0) } }
+                assertEquals(question, RemotePrompts.pending.first { it.isNotEmpty() }.single())
+                RemotePrompts.answer(question.id, answer)
+                assertEquals(answer, reply.await())
+                assertTrue(RemotePrompts.pending.value.isEmpty())
+            }
+        }
+    }
+
+    @Test fun deletingTheConnectionEndsItsHostKeyQuestion() = runBlocking {
+        store.save(conn.copy(protocol = Protocol.SFTP, username = "me"))
+        val c = store.get(conn.id)!!
+        val pool = SessionPool(store::get, creds, scheduleReaper = false, opener = {
+            creds.trustNewHostKey(it, TrustedHostKey("ssh-ed25519", "abc"))
+            error("The question ended like an answered one")
+        })
+        store.onChanged = { old, _ -> if (old != null) pool.invalidate(old) }
+        try {
+            withTimeout(5000) {
+                val failure = async(Dispatchers.IO) {
+                    withRemoteCancellation {
+                        runCatching { pool.use(root.copy(fingerprint = c.fingerprint)) { fail("Unexpected session") } }.exceptionOrNull()
+                    }
+                }
+                RemotePrompts.pending.first { it.isNotEmpty() }
+                store.delete(c.id)
+                assertTrue(failure.await() is CancellationException)
+                assertTrue(RemotePrompts.pending.value.isEmpty())
+            }
+        } finally { pool.shutdown() }
+    }
+
     @Test fun concurrentTrustPromptsDoNotOverwriteTheFirstPin() = runBlocking {
         store.save(conn.copy(protocol = Protocol.SFTP, username = "me"))
         val c = store.get(conn.id)!!

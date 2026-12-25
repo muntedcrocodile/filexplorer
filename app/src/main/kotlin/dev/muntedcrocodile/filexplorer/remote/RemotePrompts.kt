@@ -51,6 +51,9 @@ sealed class PromptAnswer {
 /**
  * Pending questions for the UI. Backend threads call [ask] and block until [RemotePromptHost]
  * (or anything else) calls [answer]. Never call [ask] on the main thread.
+ *
+ * Cancelling the current [RemoteCancellation] or interrupting the thread ends a question too.
+ * Nothing else ends [RemotePrompt.TrustHostKey]: no connection is open while the user checks the key.
  */
 object RemotePrompts {
     private class Pending(val prompt: RemotePrompt, val future: CompletableFuture<PromptAnswer>)
@@ -97,7 +100,8 @@ object RemotePrompts {
         waiting.update { it + p }
         publish()
         return try {
-            p.future.get(timeoutMinutes, TimeUnit.MINUTES).also { cancellation?.check() }
+            val answer = if (prompt is RemotePrompt.TrustHostKey) p.future.get() else p.future.get(timeoutMinutes, TimeUnit.MINUTES)
+            answer.also { cancellation?.check() }
         } catch (e: TimeoutException) {
             PromptAnswer.Cancel
         } catch (e: InterruptedException) {
