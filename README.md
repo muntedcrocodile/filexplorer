@@ -105,12 +105,10 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
 
 **Problems that can lose files**
 
-- If replacing a file is cancelled or interrupted, the original can be left under a hidden
-  name starting with `.fx-backup-`, or a copy under `.fx-stage-` or `.fxpart-`. Once the job
-  has ended, its failed items name them. Check them before you delete anything, because one
-  may be the only copy.
-- If storage runs out while a file is being replaced, the original can be left under a hidden
-  name starting with `.fx-backup-`, and the job does not tell you.
+- If replacing a file is cancelled or interrupted, or storage runs out, the original can be
+  left under a hidden name starting with `.fx-backup-`, or a copy under `.fx-stage-` or
+  `.fxpart-`. Once the job has ended, its failed items name them. Check them before you delete
+  anything, because one may be the only copy.
 - Android doesn't always report read errors from a failing SD card or USB drive. A copy
   or archive can then say it completed while files are missing, so check the copy before you
   erase the card.
