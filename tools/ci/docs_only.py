@@ -17,7 +17,6 @@ import subprocess
 # Before adding a path, or code that reads one of them, check that this stays true.
 # Markdown elsewhere is not listed: some of it is packaged or checked by tests.
 DOC_FILES = {
-    b'LICENSE',
     b'fastlane/README.md',
     b'.github/pull_request_template.md',
 }
