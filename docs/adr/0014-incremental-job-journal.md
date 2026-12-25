@@ -1,5 +1,7 @@
 # Persist job changes in a framed, append-only journal
 
+Status: accepted.
+
 FileXplorer retains one private `jobs/<uuid>.json` file per job. A single IO
 owner orders journal writes, user commands and worker completion. Rewriting all
 prior results and the complete per-item state for every new result made total
@@ -77,8 +79,9 @@ describes that phase.
 There is a crash window between tapping Cancel and the cancellation becoming
 durable. If the process dies in that window and leaves the previous active
 checkpoint intact, an otherwise auto-recoverable job replays on restart.
-A torn cancellation instead triggers the confirmation rule below. TD-9 tracks
-the Jobs UI acknowledgement under `td9-cancel-status-ui`.
+A torn cancellation instead triggers the confirmation rule below. The Jobs page
+shows “Cancelling…” until the request is acknowledged, and says so if the job
+was not cancelled.
 
 Recovery reads the fixed prefix and exactly the declared number of payload
 bytes, then verifies the LF at the expected position. It checks the checksum,
@@ -127,12 +130,25 @@ For a fixed-size item and edit, ordinary appends are proportional to the new
 data plus status fields and the digits in offsets and indices. Existing
 results share append-only storage with fixed-length UI views.
 
+A transfer keeps one receipt per item until the job ends. The commit that
+records a file as DONE also removes the parts of its receipt that no later
+step reads, such as the stage and backup observations. A move keeps the
+proof its source removal needs, the published entry and its hash, and
+whether a file was replaced, which decides if the source is kept.
+A document destination keeps the address and name of the published entry,
+which every restart looks up again. Full receipts from earlier versions stay
+valid. A receipt with only some of the removable parts is damaged.
+
 After appended frames reach the larger of 1 MiB and the last snapshot's
 byte length, the next checkpoint replaces the file with one full snapshot
 including that checkpoint. Scaling the threshold with retained data avoids
 frequent rewrites of large, growing result histories. Creation, migration
 and compaction all sync a unique sibling temporary file, atomically rename
 it over the destination, then sync the directory.
+
+A full snapshot is first measured without encoding it. The count is a lower
+bound, so it rejects only snapshots that cannot fit the payload limit. They
+fail as an oversized encoding does, without the memory to build one.
 
 Before rename the old log is authoritative. If a compaction fails at this
 stage, the owner frees the staging space, appends and syncs the pending delta

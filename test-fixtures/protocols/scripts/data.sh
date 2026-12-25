@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
 set -euo pipefail
 # Sourced by setup/scenario scripts; no randomness in file contents or baseline times.
 seed_tree() {

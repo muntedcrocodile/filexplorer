@@ -26,6 +26,8 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONException
 
+internal const val COPYRIGHT = "Copyright © 2026 FileXplorer contributors"
+
 internal data class Licence(
     val name: String,
     val summary: String,

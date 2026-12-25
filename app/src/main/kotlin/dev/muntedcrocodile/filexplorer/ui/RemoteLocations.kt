@@ -33,14 +33,14 @@ internal fun RebindLocation(location: Location, freshPlan: Boolean = false, onCo
     Column {
         // Locations saved before endpoint identity checks have no fingerprint; they need the
         // same explicit confirmation as a changed endpoint, never an automatic upgrade.
-        Text(if (origin.fingerprint == null) "Saved before connection checks: confirm the address to use it"
+        Text(if (origin.fingerprint == null) "This location was saved by an older version. Confirm its address to use it."
             else "Remote location unavailable", color = Fx.warn, fontSize = 11.sp)
         if (profile == null) {
             Text("The saved connection was removed.", color = Fx.muted, fontSize = 10.sp)
             return@Column
         }
         var confirm by remember(location, profile) { mutableStateOf(false) }
-        BarButton(if (freshPlan) "Rebind for a new plan…" else "Rebind…") { confirm = true }
+        BarButton(if (freshPlan) "Start again in a new tab…" else "Use current connection…") { confirm = true }
         if (confirm) {
             val next = location.rebound(profile)
             val account = listOf(profile.domain, profile.username).filter { it.isNotBlank() }.joinToString("\\")
@@ -48,12 +48,12 @@ internal fun RebindLocation(location: Location, freshPlan: Boolean = false, onCo
                 onDismissRequest = { confirm = false },
                 title = { Text("Use this connection?") },
                 text = {
-                    Column {
+                    DialogBody {
                         Text("Previous address\n" + visibleName(location.display))
                         Text("New address\n" + visibleName(next.display))
                         Text("Account " + visibleName(account.ifBlank { "(default)" }))
                         Text("This location will use the connection's current sign-in.")
-                        if (freshPlan) Text("Open a new tab to plan the operation again. This job stays paused.")
+                        if (freshPlan) Text("Open a new tab to start the operation again. This job stays paused.")
                     }
                 },
                 confirmButton = {
@@ -61,7 +61,7 @@ internal fun RebindLocation(location: Location, freshPlan: Boolean = false, onCo
                         confirm = false
                         if (Remote.store.matches(checkNotNull(next.remoteOrigin()))) onConfirm(next)
                         else AppState.show("Connection changed again. Check the new address.")
-                    }) { Text(if (freshPlan) "Open new tab" else "Rebind") }
+                    }) { Text(if (freshPlan) "Open new tab" else "Use connection") }
                 },
                 dismissButton = { TextButton({ confirm = false }) { Text("Cancel") } },
             )

@@ -29,7 +29,7 @@ interface IdleSessionBorrower {
      *
      * The guarantee is about what a thumbnail may send, not whether a session already exists:
      * an implementation may sign in, but only with the secrets the store already holds for
-     * [target]'s exact endpoint identity (D-1 fingerprint), only to a pinned host key, at most
+     * [target]'s exact endpoint identity (fingerprint), only to a pinned host key, at most
      * once per stored-credential revision, and never with a prompt. It never borrows or holds a
      * session that user jobs or browsing use.
      *

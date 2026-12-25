@@ -1,0 +1,43 @@
+name: Feature request
+description: Suggest a new feature or a change to an existing one
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        One person maintains FileXplorer, so not every good idea can be added. The [contributing guide](https://github.com/muntedcrocodile/filexplorer/blob/main/CONTRIBUTING.md#suggest-a-change) lists the app's fixed limits.
+
+        Everything you write here is public. Remove host names, user names, private paths, passwords and keys.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: Describe the task and what gets in the way today.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What would you like the app to do?
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: What do you do now instead?
+      description: Another app, a terminal command, or a way round it. Name apps that already do this well.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before you send this
+      options:
+        - label: I have searched the existing issues.
+          required: true
+  - type: dropdown
+    id: help
+    attributes:
+      label: Would you like to work on it?
+      options:
+        - "Yes"
+        - "Yes, with some guidance"
+        - "No"

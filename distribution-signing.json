@@ -1,8 +1,7 @@
 {
   "applicationId": "dev.muntedcrocodile.filexplorer",
-  "certificateSha256": "6b99993721bdba85d6e850b692e3126337f26ea438c487cba677d96d4d5b1f2f",
-  "algorithm": "RSA-4096 / SHA256withRSA",
-  "keyAlias": "filexplorer-release",
-  "keystore": "Private local backup and GitHub Actions encrypted secrets; never source control",
+  "certificateSha256": "344e47937316c321bf109ee69cbe22e90357ff6f541f197bb5fa0f0c64ba0ee3",
+  "algorithm": "RSA-4096 / SHA512withRSA",
+  "keyAlias": "filexplorer",
   "updateSource": "https://github.com/muntedcrocodile/filexplorer"
 }

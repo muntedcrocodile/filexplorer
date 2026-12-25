@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Keep stack traces readable in bug reports.
 -keepattributes SourceFile,LineNumberTable,Signature,InnerClasses,EnclosingMethod,*Annotation*
 -renamesourcefileattribute SourceFile
@@ -31,6 +32,10 @@
 -dontwarn java.awt.**
 -dontwarn sun.security.**
 -dontwarn org.bouncycastle.jsse.**
+# The build removes these two (docs/development.md). Only BcDefaultDigestProvider in bcpkix creates them, and
+# nothing in the app uses it. Keep the exact names, so that R8 reports any other use of a removed class.
+-dontwarn org.bouncycastle.crypto.digests.GOST3411_2012_256Digest
+-dontwarn org.bouncycastle.crypto.digests.GOST3411_2012_512Digest
 -dontwarn org.conscrypt.**
 -dontwarn org.openjsse.**
 -dontwarn com.jcraft.jzlib.**
@@ -38,6 +43,6 @@
 -dontwarn javax.annotation.**
 -dontwarn kotlin.reflect.jvm.internal.**
 
-# Code editor component (LGPL, kept unmodified and unobfuscated).
+# Code editor component (LGPL, one class replaced: see app/THIRD_PARTY.md). Kept unobfuscated.
 -keep class io.github.rosemoe.** { *; }
 -dontwarn io.github.rosemoe.**

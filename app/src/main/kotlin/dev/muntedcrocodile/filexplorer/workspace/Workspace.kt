@@ -105,7 +105,7 @@ open class WorkspaceStore internal constructor(
     private val list: (String, Location) -> Listing = { _, location ->
         location.remoteOrigin()?.let {
             if (!Remote.store.matches(it)) throw FsException(dev.muntedcrocodile.filexplorer.fs.FsError.INVALID,
-                "Remote location unavailable. Check the connection and rebind.")
+                "Remote location unavailable. Check its saved connection, then choose \"Use current connection…\".")
         }
         FileSystems.of(location).list(location)
     },
@@ -200,17 +200,26 @@ open class WorkspaceStore internal constructor(
     /** Parses each entry on its own; [dropped] is called for every entry that cannot be read. */
     private fun parse(o: JSONObject, dropped: () -> Unit): WorkspaceState {
         fun <T> each(block: () -> T): T? = runCatching(block).onFailure { dropped() }.getOrNull()
-        val tabs = o.optJSONArray("tabs")?.let { a -> (0 until a.length()).mapNotNull { each { Tab.fromJson(a.getJSONObject(it), dropped) } } } ?: emptyList()
-        val bookmarks = o.optJSONArray("bookmarks")?.let { a ->
+        // A present top-level field of the wrong type is dropped like any unreadable entry.
+        fun <T> field(name: String, type: Class<T>): T? {
+            if (!o.has(name)) return null
+            val value = o.opt(name)
+            return if (type.isInstance(value)) type.cast(value) else { dropped(); null }
+        }
+        val tabs = field("tabs", JSONArray::class.java)?.let { a -> (0 until a.length()).mapNotNull { each { Tab.fromJson(a.getJSONObject(it), dropped) } } } ?: emptyList()
+        val bookmarks = field("bookmarks", JSONArray::class.java)?.let { a ->
             (0 until a.length()).mapNotNull { i -> each { a.getJSONObject(i).let { Bookmark(it.getString("name"), Location.fromJson(it.getJSONObject("location"))) } } }
         } ?: emptyList()
-        val presets = o.optJSONObject("presets")?.let { p ->
+        val presets = field("presets", JSONObject::class.java)?.let { p ->
             p.keys().asSequence().toList().mapNotNull { k -> each { k to ViewSettings.fromJson(p.getJSONObject(k)) } }.toMap()
         } ?: emptyMap()
+        val active = field("active", String::class.java)
+        val split = field("split", String::class.java)
+        val defaults = field("defaults", JSONObject::class.java)?.let { d -> each { ViewSettings.fromJson(d) } } ?: ViewSettings()
         return WorkspaceState(
-            tabs = tabs, active = o.optString("active").takeIf { id -> tabs.any { it.id == id } } ?: tabs.firstOrNull()?.id,
-            split = o.optString("split").takeIf { id -> tabs.any { it.id == id } },
-            bookmarks = bookmarks, defaults = each { ViewSettings.fromJson(o.optJSONObject("defaults")) } ?: ViewSettings(),
+            tabs = tabs, active = active.takeIf { id -> tabs.any { it.id == id } } ?: tabs.firstOrNull()?.id,
+            split = split.takeIf { id -> tabs.any { it.id == id } },
+            bookmarks = bookmarks, defaults = defaults,
             presets = presets,
         )
     }
@@ -476,9 +485,13 @@ open class WorkspaceStore internal constructor(
     fun setOverrides(tabId: String, overrides: ViewOverrides) = updateTab(tabId) { it.copy(overrides = overrides) }
     fun resetOverrides(tabId: String) = updateTab(tabId) { it.copy(overrides = ViewOverrides()) }
 
-    /** Changes one tab's effective settings (stored as overrides relative to the defaults). */
+    /** Changes one tab's effective settings (stored as overrides relative to the defaults), keeping its view mode. */
     fun setTabSettings(tabId: String, settings: ViewSettings) =
-        updateTab(tabId) { it.copy(overrides = ViewOverrides.diff(state.value.defaults, settings)) }
+        updateTab(tabId) { it.copy(overrides = ViewOverrides.diff(state.value.defaults, settings).copy(viewMode = it.overrides.viewMode)) }
+
+    /** List or grid for one tab only; LIST is stored as "inherit". */
+    fun setViewMode(tabId: String, mode: ViewMode) =
+        updateTab(tabId) { it.copy(overrides = it.overrides.copy(viewMode = mode.takeIf { m -> m != ViewMode.LIST })) }
 
     fun savePreset(name: String, settings: ViewSettings) = mutate { it.copy(presets = it.presets + (name to settings)) }
     fun deletePreset(name: String) = mutate { it.copy(presets = it.presets - name) }

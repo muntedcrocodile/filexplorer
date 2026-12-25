@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.remote
 
+import android.util.Log
+import dev.muntedcrocodile.filexplorer.fs.Failure
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
+import dev.muntedcrocodile.filexplorer.fs.THE_SERVER
+import dev.muntedcrocodile.filexplorer.fs.describe
+import dev.muntedcrocodile.filexplorer.fs.errorText
+import dev.muntedcrocodile.filexplorer.fs.failureOf
 import net.schmizz.keepalive.KeepAliveProvider
 import net.schmizz.sshj.DefaultConfig
 import net.schmizz.sshj.SSHClient
@@ -40,19 +46,24 @@ import javax.net.SocketFactory
 
 /** SSH connection set-up shared by the SFTP backend and the SSH terminal. */
 object Ssh {
+    /** The button in the connection settings. The changed-key message names it. */
+    const val FORGET_SERVER_KEY = "Forget this server key"
+
     @Volatile private var cryptoReady = false
 
     /**
      * Android ships a stripped-down provider registered as "BC" that lacks algorithms sshj needs
      * (X25519, Ed25519, ...). Replace it with the full BouncyCastle provider and point sshj at it.
+     * WebDAV relies on the lock too: until the swap is done, its trust setup finds no "BC".
      */
     @Synchronized
     fun ensureCrypto() {
         if (cryptoReady) return
         val existing = Security.getProvider(BouncyCastleProvider.PROVIDER_NAME)
         if (existing == null || existing.javaClass != BouncyCastleProvider::class.java) {
+            val full = BouncyCastleProvider() // If this throws, Android's own provider stays.
             Security.removeProvider(BouncyCastleProvider.PROVIDER_NAME)
-            Security.addProvider(BouncyCastleProvider())
+            Security.addProvider(full)
         }
         SecurityUtils.setRegisterBouncyCastle(false)
         SecurityUtils.setSecurityProvider(BouncyCastleProvider.PROVIDER_NAME)
@@ -68,26 +79,19 @@ object Ssh {
 
     fun algorithm(key: PublicKey): String = KeyType.fromKey(key).toString()
 
-    private class Verifier(val conn: Connection, val creds: RemoteCredentials) : HostKeyVerifier {
-        private val cancellation = RemoteCancellation.current
-        private var pinned = conn.hostKey
-        var changed: TrustedHostKey? = null
-        var declined = false
+    /** Decides at once, on sshj's reader thread: the key exchange has 30 seconds in all. */
+    private class Verifier(val conn: Connection) : HostKeyVerifier {
+        /** The server's key when none is pinned. [connect] asks the user about it. */
+        @Volatile var unknown: TrustedHostKey? = null
+        @Volatile var changed: TrustedHostKey? = null
 
         override fun verify(hostname: String, port: Int, key: PublicKey): Boolean {
             val seen = TrustedHostKey(algorithm(key), fingerprint(key))
-            val trusted = pinned
-            if (trusted != null) {
-                if (trusted == seen) return true
-                changed = seen
-                return false
+            when (conn.hostKey) {
+                seen -> return true
+                null -> unknown = seen
+                else -> changed = seen
             }
-            val trust = { creds.trustNewHostKey(conn, seen) }
-            if (cancellation?.run(trust) ?: trust()) {
-                pinned = seen
-                return true
-            }
-            declined = true
             return false
         }
 
@@ -275,12 +279,21 @@ object Ssh {
         throw FsException(FsError.AUTH, "The server did not accept the user name or password.")
     }
 
-    /** Opens, verifies and authenticates an SSH connection. Throws [FsException] with a plain-language reason. */
+    /**
+     * Opens, verifies and authenticates an SSH connection. Throws [FsException] with a plain-language reason.
+     *
+     * No connection is open while the user checks an unknown key. sshj would fail the key exchange
+     * after 30 s, and a server drops a client that has not signed in (OpenSSH after 120 s). The first
+     * connection only learns the key. After the answer a second one must present that same key.
+     *
+     * Each connection fails if the server stops answering: 15 s to connect, 90 s of silence before its
+     * identification, 30 s for the key exchange and 30 s for each sign-in reply.
+     */
     fun connect(conn: Connection, creds: RemoteCredentials, socketFactory: SocketFactory? = null): SSHClient {
         ensureCrypto()
         val login = creds.forAttempt()
-        val verifier = Verifier(conn, login)
-        fun open(): SSHClient {
+        @Suppress("NAME_SHADOWING") // The second connection pins the accepted key.
+        fun open(conn: Connection, verifier: Verifier = Verifier(conn)): SSHClient {
             val client = SSHClient(config())
             if (socketFactory != null) client.socketFactory = socketFactory
             client.addHostKeyVerifier(verifier)
@@ -293,18 +306,25 @@ object Ssh {
                 runCatching { client.disconnect() }
                 if (verifier.changed != null) {
                     val c = verifier.changed!!
-                    throw FsException(FsError.AUTH,
-                        "The server's identity has changed. Expected ${conn.hostKey?.algorithm} ${conn.hostKey?.fingerprint}, " +
-                            "but it presented ${c.algorithm} ${c.fingerprint}. This can mean someone is intercepting the connection. " +
-                            "If you know the server was reinstalled, remove the saved server key in the connection settings and connect again.", e)
+                    throw FsException(FsError.AUTH, changedKeyText(conn.hostKey, c), e)
                 }
-                if (verifier.declined) throw FsException(FsError.AUTH, "You did not trust the server's identity, so the connection was not made.", e)
                 throw networkError(conn, e)
             }
             return client
         }
 
-        val client = open()
+        val first = Verifier(conn)
+        val client = try { open(conn, first) } catch (e: FsException) {
+            val seen = first.unknown ?: throw e
+            val trusted = try {
+                RemoteCancellation.current?.check()
+                login.trustNewHostKey(conn, seen)
+            } catch (failure: Exception) {
+                throw networkError(conn, failure)
+            }
+            if (!trusted) throw FsException(FsError.AUTH, "You did not trust the server's identity, so the connection was not made.", e)
+            open(conn.copy(hostKey = seen))
+        }
         try {
             when (conn.sftpAuth) {
                 SftpAuth.PASSWORD -> passwordLogin(conn, login, object : PasswordAuth {
@@ -365,14 +385,41 @@ object Ssh {
         }
     }
 
+    internal fun changedKeyText(expected: TrustedHostKey?, seen: TrustedHostKey): String =
+        "The server's identity has changed. Expected ${expected?.algorithm} ${expected?.fingerprint}, " +
+            "but it presented ${seen.algorithm} ${seen.fingerprint}. This can mean someone is intercepting the connection. " +
+            "If you know the server was reinstalled, open this connection's settings, choose \"$FORGET_SERVER_KEY\" " +
+            "and connect again. Otherwise do not connect."
+
+    /** [errorText] that also knows SSHJ's own connection errors. */
+    internal fun failureText(e: Throwable, name: String, host: String? = null): String =
+        errorText(if ((e is TransportException || e is ConnectionException) && causes(e).none { it is FsException })
+            FsException(Failure.LOST, name, e, host) else e, name, host)
+
+    private fun causes(e: Throwable) = generateSequence(e) { it.cause }.take(16)
+
+    /** SSHJ reports a failed algorithm negotiation as a plain TransportException. Only its text tells. */
+    private fun noCommonAlgorithm(e: Throwable) =
+        causes(e).any { it is TransportException && it.message?.startsWith("Unable to reach a settlement of") == true }
+
+    private fun timedOut(e: Throwable) = causes(e).any { it is TimeoutException || it is SocketTimeoutException }
+
     fun networkError(conn: Connection, e: Throwable): FsException = when (e) {
         is FsException -> e
         is UnknownHostException -> FsException(FsError.DISCONNECTED, "Cannot find the server \"${conn.host}\". Check the address and your network.", e)
         is ConnectException, is NoRouteToHostException -> FsException(FsError.DISCONNECTED, "Cannot reach ${conn.host} on port ${conn.port}. The server may be off or blocked.", e)
-        is SocketTimeoutException -> FsException(FsError.DISCONNECTED, "The server ${conn.host} did not respond in time.", e)
+        is SocketTimeoutException -> FsException(Failure.TIMEOUT, conn.host, e, conn.host)
         is UserAuthException -> FsException(FsError.AUTH, "The server did not accept the sign-in.", e)
-        is TransportException, is SocketException -> FsException(FsError.DISCONNECTED, "The connection to ${conn.host} was lost.", e)
-        else -> FsException(FsError.DISCONNECTED, "Could not connect to ${conn.host}: ${e.message ?: e.javaClass.simpleName}", e)
+        is TransportException, is SocketException ->
+            if (noCommonAlgorithm(e)) FsException(FsError.DISCONNECTED,
+                "${conn.host} only offers outdated security settings that FileXplorer does not use. Update the server.", e)
+            else FsException(if (timedOut(e)) Failure.TIMEOUT else Failure.LOST, conn.host, e, conn.host)
+        else -> {
+            val known = if (timedOut(e)) Failure.TIMEOUT else failureOf(e)?.takeIf { it.error == FsError.DISCONNECTED }
+            if (known != null) FsException(known, conn.host, e, conn.host)
+            else FsException(FsError.DISCONNECTED,
+                "Could not connect to ${conn.host}. Check the address and that the server is running.", e)
+        }
     }
 
     /** Maps an SFTP status to the closest [FsError]. */
@@ -380,20 +427,24 @@ object Ssh {
         if (e is FsException) return e
         if (e !is SFTPException) {
             return if (e is IOException) FsException(FsError.DISCONNECTED, "The connection was lost while working on $path.", e)
-            else FsException(FsError.IO, e.message ?: e.javaClass.simpleName, e)
+            else FsException(FsError.IO, describe(e, path, THE_SERVER), e)
         }
-        val (err, msg) = when (e.statusCode) {
-            Response.StatusCode.NO_SUCH_FILE, Response.StatusCode.NO_SUCH_PATH -> FsError.NOT_FOUND to "Not found: $path"
-            Response.StatusCode.PERMISSION_DENIED, Response.StatusCode.WRITE_PROTECT -> FsError.ACCESS_DENIED to "Permission denied: $path"
-            Response.StatusCode.FILE_ALREADY_EXISTS -> FsError.EXISTS to "Already exists: $path"
-            Response.StatusCode.DIR_NOT_EMPTY -> FsError.NOT_EMPTY to "Folder is not empty: $path"
-            Response.StatusCode.NOT_A_DIRECTORY -> FsError.NOT_DIRECTORY to "Not a folder: $path"
-            Response.StatusCode.FILE_IS_A_DIRECTORY -> FsError.IS_DIRECTORY to "Is a folder: $path"
-            Response.StatusCode.OP_UNSUPPORTED -> FsError.UNSUPPORTED to "The server does not support this operation"
-            Response.StatusCode.NO_CONNECTION, Response.StatusCode.CONNECITON_LOST -> FsError.DISCONNECTED to "The connection was lost"
-            Response.StatusCode.NO_SPACE_ON_FILESYSTEM, Response.StatusCode.QUOTA_EXCEEDED -> FsError.IO to "The server is out of space"
-            else -> FsError.IO to "The server refused the operation on $path${e.message?.let { ": $it" } ?: ""}"
+        val failure = when (e.statusCode) {
+            Response.StatusCode.NO_SUCH_FILE, Response.StatusCode.NO_SUCH_PATH -> Failure.GONE
+            Response.StatusCode.PERMISSION_DENIED -> Failure.DENIED
+            Response.StatusCode.WRITE_PROTECT -> Failure.READ_ONLY
+            Response.StatusCode.FILE_ALREADY_EXISTS -> Failure.EXISTS
+            Response.StatusCode.DIR_NOT_EMPTY -> Failure.NOT_EMPTY
+            Response.StatusCode.NOT_A_DIRECTORY -> Failure.NOT_DIRECTORY
+            Response.StatusCode.FILE_IS_A_DIRECTORY -> Failure.IS_DIRECTORY
+            Response.StatusCode.OP_UNSUPPORTED -> Failure.UNSUPPORTED
+            Response.StatusCode.NO_CONNECTION, Response.StatusCode.CONNECITON_LOST -> Failure.LOST
+            Response.StatusCode.NO_SPACE_ON_FILESYSTEM, Response.StatusCode.QUOTA_EXCEEDED -> Failure.FULL
+            else -> {
+                Log.w("FXError", "SFTP status ${e.statusCode}")
+                Failure.REFUSED
+            }
         }
-        return FsException(err, msg, e)
+        return FsException(failure, path, e, THE_SERVER)
     }
 }

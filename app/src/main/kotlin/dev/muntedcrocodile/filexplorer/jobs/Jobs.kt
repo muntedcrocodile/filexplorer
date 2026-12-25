@@ -8,6 +8,7 @@ import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.remote.Remote
 import dev.muntedcrocodile.filexplorer.remote.RemoteCancellation
 import dev.muntedcrocodile.filexplorer.remote.withRemoteCancellation
+import dev.muntedcrocodile.filexplorer.workspace.Workspace
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -167,9 +168,20 @@ internal const val RESUME_CONFIRMATION = "resumeConfirmation"
 /** A kind of job. [run] must be restartable from [JobContext.state]. */
 interface JobKind {
     val kind: String
+    /** False for a job that only reads. */
+    val changesFiles: Boolean get() = true
     suspend fun run(spec: JSONObject, ctx: JobContext)
     /** Release job-scoped resources after the final worker exits, including cancellation before launch. */
     fun onTerminal(spec: JSONObject) = Unit
+}
+
+/** Runs [refresh] however a run of [job] ends: a failed or cancelled one may have changed files too. */
+internal class RefreshingJob(private val job: JobKind, private val refresh: () -> Unit) : JobKind by job {
+    override suspend fun run(spec: JSONObject, ctx: JobContext) = try {
+        job.run(spec, ctx)
+    } finally {
+        refresh()
+    }
 }
 
 /** The journal directory and its contents are first touched on the queue thread. */
@@ -179,13 +191,16 @@ object JobManager {
     val jobs get() = queue.jobs
     val loaded: StateFlow<Boolean> get() = queue.loaded
 
-    fun register(kind: JobKind) { kinds[kind.kind] = kind }
+    fun register(kind: JobKind) {
+        kinds[kind.kind] = if (kind.changesFiles) RefreshingJob(kind) { Workspace.refreshShowing(null) } else kind
+    }
 
     @Synchronized
     fun start(context: Context) {
         if (::queue.isInitialized) return
         val app = context.applicationContext
-        queue = JobQueue({ JobJournal(File(app.filesDir, "jobs")) }, kinds, JobService.controller(app), { app })
+        queue = JobQueue({ JobJournal(File(app.filesDir, "jobs")) }, kinds, JobService.controller(app), { app },
+            wakeLock = PartialWakeLock(app))
         queue.start()
     }
 
@@ -239,6 +254,13 @@ internal class JobQueue(
     /** How long a cancelled worker may clean up before its connections are closed, then to report. */
     private val unwindLimit: suspend () -> Unit = { delay(30_000) },
     private val abortMillis: Long = 5_000,
+    private val wakeLock: JobWakeLock = JobWakeLock.None,
+    /**
+     * How long a running worker may give no sign of life and still keep the device awake. Loops over
+     * a file's bytes report through checkpoints or [SignOfLife]. A single call can't, and closing an
+     * SFTP upload may take 10 minutes while the server stores it.
+     */
+    private val stallMillis: Long = 900_000,
     private val matches: (Location.Remote) -> Boolean = { Remote.store.matches(it) },
 ) {
     private val journal by lazy(journalFactory)
@@ -253,6 +275,8 @@ internal class JobQueue(
     val loaded: StateFlow<Boolean> = ready.asStateFlow()
     private var session: ForegroundSession? = null
     private var promoted = false
+    /** Extends the wake lock and looks for silent workers. Not null exactly while the lock is held. */
+    private var awake: Job? = null
 
     private class Task(val record: JobRecord, val restored: Boolean = false) {
         val bindings = remoteBindings(record.spec)
@@ -270,6 +294,15 @@ internal class JobQueue(
         var slot = false
         var interrupted = false
         var removed = false
+        /** When the worker last reported through [JobQueue.signOfLife]. */
+        @Volatile var lastSign = 0L
+        /** Silent for too long to keep the device awake. Set by the owner, cleared by the next sign. */
+        @Volatile var stalled = false
+
+        fun signOfLife() {
+            lastSign = System.nanoTime()
+            stalled = false
+        }
     }
 
     private fun command(action: () -> Unit) = owner.execute {
@@ -370,6 +403,7 @@ internal class JobQueue(
             else -> JobStatus.QUEUED
         }
         if (commit(task, task.snapshot.copy(status = status, current = null)) && status == JobStatus.RUNNING) {
+            task.signOfLife()
             task.runnable.value = true
         }
     }
@@ -399,6 +433,7 @@ internal class JobQueue(
             worker.cancel()
             task.interrupted = false
             if (!commit(task, cancelIntent(task))) return@command
+            task.signOfLife()
             task.deadline = scope.launch {
                 unwindLimit()
                 task.remote?.abort()
@@ -512,7 +547,56 @@ internal class JobQueue(
             current = null, question = null, error = message))
     }
 
+    /** Runs after every change to a slot, a status or the session. */
     private fun schedule() {
+        admit()
+        keepAwake()
+    }
+
+    /**
+     * The one place that acquires and releases the wake lock. It compares what the slots need with
+     * [awake], so a second release or acquire does nothing and a missed one is made up by the next
+     * command. Paused, waiting and interrupted jobs are not RUNNING. A cancelled job is, until its
+     * worker has cleaned up or its deadline has passed. If the service stops first, the lock goes too.
+     */
+    private fun keepAwake() {
+        val working = promoted && tasks.values.any { it.slot && !it.stalled && it.snapshot.status == JobStatus.RUNNING }
+        if (working == (awake != null)) return
+        if (working) {
+            wakeLock.acquire(stallMillis)
+            awake = scope.launch {
+                while (true) {
+                    delay(stallMillis / 10)
+                    command(::extendWakeLock)
+                }
+            }
+        } else {
+            awake?.cancel()
+            awake = null
+            wakeLock.release()
+        }
+    }
+
+    /** Called on the worker's thread, for each buffer it handles. Never waits or throws. */
+    private fun signOfLife(task: Task) {
+        task.lastSign = System.nanoTime()
+        if (task.stalled) {
+            task.stalled = false
+            command {} // takes the wake lock again
+        }
+    }
+
+    /** Android ends the lock by itself if the owner is stuck and this stops running. */
+    private fun extendWakeLock() {
+        val now = System.nanoTime()
+        for (task in tasks.values) {
+            if (task.slot && now - task.lastSign >= stallMillis * 1_000_000) task.stalled = true
+        }
+        keepAwake()
+        if (awake != null) wakeLock.acquire(stallMillis)
+    }
+
+    private fun admit() {
         if (session?.revoked == true) return
         var slots = tasks.values.count { it.slot }
         val queued = tasks.values.filter {
@@ -552,6 +636,7 @@ internal class JobQueue(
                 if (request.revoked || cancelling.containsKey(id)) false else {
                     task.admission = request
                     task.slot = true
+                    task.signOfLife()
                     slots++
                     task.runnable.value = true
                     true
@@ -561,6 +646,7 @@ internal class JobQueue(
                 if (request.revoked) return
                 continue
             }
+            keepAwake() // before the worker starts, and before the next admission is synced
             if (task.worker == null) launch(task, kind)
         }
         if (slots == 0) stopForeground()
@@ -592,7 +678,7 @@ internal class JobQueue(
         val remote = RemoteCancellation()
         task.remote = remote
         task.leftoversReported = false
-        val worker = scope.async(start = CoroutineStart.LAZY) {
+        val worker = scope.async(SignOfLife.reportingTo { signOfLife(task) }, CoroutineStart.LAZY) {
             ctx.checkpoint()
             withRemoteCancellation(remote) {
                 val outcome = runCatching { kind.run(JSONObject(task.record.spec.toString()), ctx) }
@@ -647,6 +733,7 @@ internal class JobQueue(
 
         /** Synchronous JobContext methods must return only after the owner commits. */
         private fun <T> onOwner(action: () -> T): T = try {
+            signOfLife(task)
             owner.submit<T> {
                 if (task.snapshot.status.finished || task.interrupted) throw CancellationException()
                 // A completed operation may have enqueued its checkpoint before timeout.
@@ -687,6 +774,7 @@ internal class JobQueue(
 
         override suspend fun checkpoint() {
             kotlinx.coroutines.yield()
+            signOfLife(task)
             if (!task.runnable.value) {
                 onOwner {
                     if (!task.runnable.value) {
@@ -946,6 +1034,50 @@ private object StateChanges {
     }
 }
 
+/**
+ * Counts the fewest bytes JSON text can take without building it, and stops once past [limit].
+ * Every UTF-16 code unit takes at least one byte. Escapes only add to that.
+ */
+private class LeastBytes(private val limit: Long) {
+    var total = 0L
+        private set
+
+    fun skip(bytes: Int) { total += bytes }
+
+    fun add(value: Any?) {
+        when (value) {
+            is String -> total += value.length + 2L
+            is JSONObject -> {
+                total += 2
+                val keys = value.keys()
+                while (total <= limit && keys.hasNext()) {
+                    val key = keys.next()
+                    total += key.length + 3L // its quotes and colon
+                    add(value.opt(key))
+                    if (keys.hasNext()) total++
+                }
+            }
+            is JSONArray -> {
+                total += 2
+                var i = 0
+                while (total <= limit && i < value.length()) {
+                    if (i > 0) total++
+                    add(value.opt(i++))
+                }
+            }
+            is Int, is Long -> {
+                var rest = (value as Number).toLong()
+                if (rest < 0) total++
+                do {
+                    total++
+                    rest /= 10
+                } while (rest != 0L)
+            }
+            else -> total++
+        }
+    }
+}
+
 /** Only the queue owner can modify a record. Workers get their own mutable state. */
 internal class JobRecord(
     var snapshot: JobSnapshot,
@@ -1014,7 +1146,22 @@ internal class JobRecord(
             .put("results", JSONArray().apply { results.forEach { put(it.toJson()) } })
     }
 
+    /** A floor for the size of [encode], at most one entry past the payload limit. */
+    fun leastSnapshotBytes(): Long = LeastBytes(MAX_PAYLOAD_BYTES.toLong()).apply {
+        add(spec)
+        add(state)
+        for (item in snapshot.results) {
+            if (total > MAX_PAYLOAD_BYTES) break
+            skip(RESULT_BYTES)
+            add(item.name)
+            add(item.outcome.name)
+            item.message?.let { add(it) }
+        }
+    }.total
+
     fun entry(full: Boolean = offset == 0L): ByteArray {
+        // Building text that cannot fit would take several times its size in memory.
+        if (full) require(leastSnapshotBytes() <= MAX_PAYLOAD_BYTES) { "Job payload exceeds journal limit" }
         val body = if (full) encode() else delta(changes, pendingResult)
         val encoded = body.toString()
         require(encoded.length <= MAX_PAYLOAD_BYTES) { "Job payload exceeds journal limit" }
@@ -1060,6 +1207,7 @@ internal class JobRecord(
         private const val HEADER = "[\"FXJ\",3]\n"
         private const val OLD_HEADER = "[\"FXJ\",2]\n"
         private const val PREFIX = 18
+        private const val RESULT_BYTES = 20 // {"name":,"outcome":}
 
         private fun hex(value: Long) = value.toString(16).padStart(8, '0')
 

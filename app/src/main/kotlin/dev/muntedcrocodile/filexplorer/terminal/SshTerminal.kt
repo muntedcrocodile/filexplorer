@@ -15,32 +15,46 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
-import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.remote.Remote
+import dev.muntedcrocodile.filexplorer.remote.Ssh
 import dev.muntedcrocodile.filexplorer.remote.SshShellTransport
 import dev.muntedcrocodile.filexplorer.ui.Fx
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
 /** Adapts the remote package's SSH PTY channel to the terminal module's transport interface. */
 internal class SshTransport(
     private val ssh: SshShellTransport,
     private val error: MutableStateFlow<String?>,
+    /** Set once the server has started the shell. */
+    private val connected: MutableStateFlow<Boolean>,
 ) : TerminalTransport {
     override fun start(cols: Int, rows: Int, onOutput: (ByteArray, Int) -> Unit, onExit: (Int) -> Unit) {
         thread(name = "fx-ssh-start", isDaemon = true) {
+            val exited = AtomicBoolean()
             try {
-                ssh.start(cols, rows, onOutput) { code ->
+                ssh.start(cols, rows, { bytes, length ->
+                    connected.value = true // Output can arrive before start returns.
+                    onOutput(bytes, length)
+                }) { code ->
+                    exited.set(true)
                     ssh.ioFailure?.let { error.value = it }
                     onExit(code)
                 }
+                // A cancelled start returns too, but only after it has reported its exit.
+                if (!exited.get()) connected.value = true
             } catch (e: Exception) {
-                error.value = (e as? FsException)?.userMessage ?: e.message ?: e.javaClass.simpleName
+                error.value = Ssh.failureText(e, "SSH terminal")
                 onExit(-1)
             }
         }
@@ -55,12 +69,23 @@ internal class SshTransport(
 }
 
 /** An SSH terminal session owned by a tab (one per tab and connection). */
-class SshSession internal constructor(val connectionId: String, val fingerprint: String?, val startPath: String?) {
+class SshSession internal constructor(
+    val connectionId: String, val fingerprint: String?, val startPath: String?,
+    private val transport: (MutableStateFlow<String?>, MutableStateFlow<Boolean>) -> TerminalTransport = { error, connected ->
+        SshTransport(SshShellTransport(connectionId, startPath, fingerprint), error, connected)
+    },
+) {
     val terminal = TerminalSession()
     private val _error = MutableStateFlow<String?>(null)
     val error: StateFlow<String?> = _error
     private val _exit = MutableStateFlow<Int?>(null)
     val exitCode: StateFlow<Int?> = _exit
+    private val _connected = MutableStateFlow(false)
+    /** True once the server has started the shell. Stays true after it ends, until [restart]. */
+    val connected: StateFlow<Boolean> = _connected
+
+    /** True while the remote shell runs: not while still connecting, and not after it ended. */
+    val isLive: Boolean get() = terminal.isRunning && _connected.value
 
     init {
         terminal.addListener(object : TerminalSession.Listener {
@@ -72,7 +97,8 @@ class SshSession internal constructor(val connectionId: String, val fingerprint:
     private fun start() {
         _error.value = null
         _exit.value = null
-        terminal.attach(SshTransport(SshShellTransport(connectionId, startPath, fingerprint), _error))
+        _connected.value = false
+        terminal.attach(transport(_error, _connected))
     }
 
     fun restart() { if (!terminal.isRunning) start() }
@@ -83,15 +109,29 @@ class SshSession internal constructor(val connectionId: String, val fingerprint:
 object SshSessions {
     private val sessions = HashMap<String, SshSession>()
 
+    private fun serves(session: SshSession, location: Location.Remote) =
+        session.connectionId == location.connectionId && session.fingerprint == location.fingerprint
+
+    /** Whether [getOrStart] for [location] would end a live shell in [session], the tab's current one. */
+    internal fun endsLiveShell(session: SshSession?, location: Location.Remote): Boolean =
+        session != null && session.isLive && !serves(session, location)
+
+    /** Ends the tab's session on any other connection; ask first when [endsLiveShell]. */
     fun getOrStart(tabId: String, location: Location.Remote): SshSession {
-        sessions[tabId]?.let {
-            if (it.connectionId == location.connectionId && it.fingerprint == location.fingerprint) return it else it.close()
-        }
+        sessions[tabId]?.let { if (serves(it, location)) return it else it.close() }
         return SshSession(location.connectionId, location.fingerprint, location.path).also { sessions[tabId] = it }
     }
 
     fun get(tabId: String): SshSession? = sessions[tabId]
     fun close(tabId: String) { sessions.remove(tabId)?.close() }
+}
+
+/** What the pane says about a session that has no running shell, or null while one runs. */
+internal fun sshStatus(address: String, connected: Boolean, exit: Int?): String? = when {
+    exit == null -> if (connected) null else "Connecting to $address…"
+    exit >= 0 -> "Remote shell exited with status $exit"
+    connected -> "Disconnected"
+    else -> "Could not connect"
 }
 
 /** Terminal pane for an SFTP tab: a real remote PTY shell over SSH. */
@@ -100,15 +140,17 @@ fun SshTerminalPane(tabId: String, location: Location.Remote, modifier: Modifier
     val session = remember(tabId, location.connectionId, location.fingerprint) { SshSessions.getOrStart(tabId, location) }
     val error by session.error.collectAsState()
     val exit by session.exitCode.collectAsState()
+    val connected by session.connected.collectAsState()
     Column(modifier.background(Fx.bg).imePadding()) {
         Text("SSH ${location.label} · Start folder: ${session.startPath} · not synchronised with the explorer",
             color = Fx.muted, fontSize = 10.sp, maxLines = 1,
             modifier = Modifier.fillMaxWidth().background(Fx.panel2).padding(horizontal = 8.dp, vertical = 3.dp))
-        error?.let { Text(it, color = Fx.danger, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)) }
-        exit?.let { code ->
-            Row(Modifier.fillMaxWidth().background(Fx.panel).padding(horizontal = 8.dp, vertical = 3.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(if (code < 0) "Disconnected" else "Remote shell exited with status $code", color = Fx.warn, fontSize = 11.sp, modifier = Modifier.weight(1f))
-                Text("Reconnect", color = Fx.accent, fontSize = 11.sp, modifier = Modifier.clickable { session.restart() }.padding(4.dp))
+        error?.let { Text(it, color = Fx.danger, fontSize = 11.sp, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }.padding(horizontal = 8.dp, vertical = 3.dp)) }
+        sshStatus(location.label, connected, exit)?.let { status ->
+            Row(Modifier.fillMaxWidth().background(Fx.panel).semantics { liveRegion = LiveRegionMode.Polite }.padding(horizontal = 8.dp, vertical = 3.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(status, color = if (exit == null) Fx.muted else Fx.warn, fontSize = 11.sp, modifier = Modifier.weight(1f))
+                if (exit != null) Text("Reconnect", color = Fx.accent, fontSize = 11.sp,
+                    modifier = Modifier.clickable(role = Role.Button) { session.restart() }.padding(4.dp))
             }
         }
         AndroidView(factory = { ctx -> TerminalWorkspace(ctx).also { it.bind(session.terminal) } },

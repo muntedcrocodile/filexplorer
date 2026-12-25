@@ -11,6 +11,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -23,6 +24,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyGridItemSpanScope
+import androidx.compose.material.icons.automirrored.filled.ViewList
+import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
@@ -55,6 +60,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -68,11 +78,21 @@ import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.fs.visibleName
 import dev.muntedcrocodile.filexplorer.workspace.DirState
+import dev.muntedcrocodile.filexplorer.thumbs.Thumbnails
+import dev.muntedcrocodile.filexplorer.thumbs.rememberThumbnail
+import dev.muntedcrocodile.filexplorer.ui.grid.FileGrid
+import dev.muntedcrocodile.filexplorer.ui.grid.GridSpec
+import dev.muntedcrocodile.filexplorer.ui.grid.ListThumb
+import dev.muntedcrocodile.filexplorer.ui.grid.ListThumbSize
+import dev.muntedcrocodile.filexplorer.ui.grid.ThumbStatus
+import dev.muntedcrocodile.filexplorer.ui.grid.ThumbView
+import dev.muntedcrocodile.filexplorer.ui.grid.stableKey
 import dev.muntedcrocodile.filexplorer.workspace.Field
 import dev.muntedcrocodile.filexplorer.workspace.Format
 import dev.muntedcrocodile.filexplorer.workspace.SortKey
 import dev.muntedcrocodile.filexplorer.workspace.Sorting
 import dev.muntedcrocodile.filexplorer.workspace.Strftime
+import dev.muntedcrocodile.filexplorer.workspace.ViewMode
 import dev.muntedcrocodile.filexplorer.workspace.ViewSettings
 import dev.muntedcrocodile.filexplorer.workspace.Workspace
 import kotlinx.coroutines.Dispatchers
@@ -140,7 +160,8 @@ fun ExplorerPane(tabId: String, modifier: Modifier = Modifier, compactHeader: Bo
     fun selectAll() { AppState.selection[tabId] = visible.mapTo(mutableSetOf()) { it.location } }
 
     Column(modifier.background(Fx.bg)) {
-        PathBar(tabId, tab.location, ws.bookmarks.any { it.location == tab.location }, tab.back.isNotEmpty(), tab.forward.isNotEmpty(), path.crumbs, ::selectAll)
+        PathBar(tabId, tab.location, ws.bookmarks.any { it.location == tab.location }, tab.back.isNotEmpty(), tab.forward.isNotEmpty(), path.crumbs,
+            tab.overrides.effectiveViewMode, ::selectAll)
         val waiting = pendingTargets[tabId]
         if (waiting != null) Banner("Waiting for the shell prompt to open ${visibleName(waiting.name.ifEmpty { waiting.display })}", "Cancel") {
             Workspace.cancelPending(tabId)
@@ -154,8 +175,12 @@ fun ExplorerPane(tabId: String, modifier: Modifier = Modifier, compactHeader: Bo
         if (dir?.loading == true || sorted == null) LinearProgressIndicator(Modifier.fillMaxWidth(), color = Fx.accent, trackColor = Fx.panel2)
         if (sorted == null) return@Column
         val listState = remember(tabId, tab.location) { AppState.restoreScroll(tabId, tab.location) }
-        DisposableEffect(listState) {
-            onDispose { AppState.saveScroll(tabId, tab.location, listState) }
+        val gridState = remember(tabId, tab.location) { AppState.restoreGridScroll(tabId, tab.location) }
+        DisposableEffect(listState, gridState) {
+            onDispose {
+                AppState.saveScroll(tabId, tab.location, listState)
+                AppState.saveGridScroll(tabId, tab.location, gridState)
+            }
         }
         LaunchedEffect(tabId, tab.location, reveal, current) {
             if (reveal == null) return@LaunchedEffect
@@ -163,7 +188,8 @@ fun ExplorerPane(tabId: String, modifier: Modifier = Modifier, compactHeader: Bo
                 RevealDecision.Wait -> return@LaunchedEffect
                 RevealDecision.Drop -> Unit // The listing failed; do not reveal it later.
                 is RevealDecision.Show -> {
-                    listState.scrollToItem(decision.index + 1) // parent row
+                    if (tab.overrides.effectiveViewMode == ViewMode.GRID) gridState.scrollToItem(decision.index + 1) // parent row
+                    else listState.scrollToItem(decision.index + 1) // parent row
                     AppState.selection[tabId] = setOf(reveal.target)
                 }
                 RevealDecision.Hidden -> AppState.show("This match is hidden. Enable Show hidden entries in View.")
@@ -171,30 +197,39 @@ fun ExplorerPane(tabId: String, modifier: Modifier = Modifier, compactHeader: Bo
             }
             Workspace.consumedReveal(tabId, reveal)
         }
-        LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = listState) {
-            item(key = "..") { ParentRow(tabId, tab.location, path) }
-            if (dir?.error != null) {
-                item(key = "error") {
-                    val password = dev.muntedcrocodile.filexplorer.archive.ArchiveErrors.passwordNeeded(dir.error)
-                    val copy = dev.muntedcrocodile.filexplorer.archive.ArchiveErrors.stagingNeeded(dir.error)
-                    Column(Modifier.padding(10.dp)) {
-                        Text(when {
-                            password != null -> if (password.wrongPassword) "Wrong password for this archive" else "This archive is encrypted"
-                            copy != null -> "This archive must be copied to the device before it can be browsed"
-                            else -> dir.error.userMessage
-                        }, color = if (password != null || copy != null) Fx.warn else Fx.danger, fontSize = 12.sp)
-                        if (password != null) BarButton("Enter password") { AppState.dialog = DialogRequest.ArchivePassword(password.container, password.wrongPassword, tabId) }
-                        if (copy != null) BarButton("Copy and open…") { Workspace.ticket(tabId)?.let { AppState.dialog = DialogRequest.ArchiveCopy(copy, tabId, tab.location, it) } }
-                    }
-                }
-            } else if (dir != null && !dir.loading && visible.isEmpty()) {
-                item(key = "empty") {
-                    Text(if (dir.entries.isEmpty()) "Empty folder" else "Only hidden entries (hidden entries are turned off in View)",
-                        color = Fx.muted, fontSize = 11.sp, modifier = Modifier.padding(10.dp))
+        val error = dir?.error
+        val emptyText = if (error == null && dir != null && !dir.loading && visible.isEmpty())
+            (if (dir.entries.isEmpty()) "Empty folder" else "Only hidden entries (hidden entries are turned off in View)") else null
+        if (tab.overrides.effectiveViewMode == ViewMode.GRID) {
+            BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+                val density = LocalDensity.current
+                val tilePx = with(density) { ((maxWidth - GridSpec.outerPadding * 2 - GridSpec.gap * (GridSpec.COLUMNS - 1)) / GridSpec.COLUMNS).roundToPx() }
+                    .coerceAtLeast(1)
+                FileGrid(
+                    entries = visible, settings = settings, selection = selection,
+                    onOpen = { e -> if (e.isDirectory) Workspace.navigate(tabId, e.location) else Integration.open(context, tabId, e) },
+                    onToggle = { AppState.toggle(tabId, it) },
+                    onSetSelection = { AppState.selection[tabId] = it },
+                    onDetails = { AppState.dialog = DialogRequest.Details(it, tabId) },
+                    thumb = { e, m -> EntryThumb(e, tilePx, m) },
+                    modifier = Modifier.fillMaxSize(),
+                    state = gridState,
+                ) {
+                    val full: LazyGridItemSpanScope.() -> GridItemSpan = { GridItemSpan(maxLineSpan) }
+                    item(key = "..", span = full) { ParentRow(tabId, tab.location, path) }
+                    if (error != null) item(key = "error", span = full) { ListingError(tabId, tab.location, error) }
+                    else if (emptyText != null) item(key = "empty", span = full) { EmptyListing(emptyText) }
                 }
             }
-            items(visible, key = { it.location.toJson().toString() }) { e ->
-                EntryRow(tabId, e, settings, e.location in selection, selection.isNotEmpty())
+        } else {
+            val listThumbPx = with(LocalDensity.current) { ListThumbSize.roundToPx() }
+            LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = listState) {
+                item(key = "..") { ParentRow(tabId, tab.location, path) }
+                if (error != null) item(key = "error") { ListingError(tabId, tab.location, error) }
+                else if (emptyText != null) item(key = "empty") { EmptyListing(emptyText) }
+                items(visible, key = { stableKey(it.location) }) { e ->
+                    EntryRow(tabId, e, settings, e.location in selection, selection.isNotEmpty(), listThumbPx)
+                }
             }
         }
         if (selection.isNotEmpty()) SelectionBar(tabId, selected, tab.location, path.containerParent, ::selectAll)
@@ -232,6 +267,33 @@ internal fun revealDecision(dir: DirState?, sorted: SortedListing?, key: Any, ta
 internal fun effectiveSelection(entries: List<Entry>, selected: Set<Location>) =
     if (selected.isEmpty()) emptyList() else entries.filter { it.location in selected }
 
+@Composable
+private fun ListingError(tabId: String, location: Location, error: dev.muntedcrocodile.filexplorer.fs.FsException) {
+    val password = dev.muntedcrocodile.filexplorer.archive.ArchiveErrors.passwordNeeded(error)
+    val copy = dev.muntedcrocodile.filexplorer.archive.ArchiveErrors.stagingNeeded(error)
+    Column(Modifier.padding(10.dp)) {
+        Text(when {
+            password != null -> if (password.wrongPassword) "Wrong password for this archive" else "This archive is encrypted"
+            copy != null -> "This archive must be copied to the device before it can be browsed"
+            else -> error.userMessage
+        }, color = if (password != null || copy != null) Fx.warn else Fx.danger, fontSize = 12.sp)
+        if (password != null) BarButton("Enter password") { AppState.dialog = DialogRequest.ArchivePassword(password.container, password.wrongPassword, tabId) }
+        if (copy != null) BarButton("Copy and open…") { Workspace.ticket(tabId)?.let { AppState.dialog = DialogRequest.ArchiveCopy(copy, tabId, location, it) } }
+    }
+}
+
+@Composable
+private fun EmptyListing(text: String) {
+    Text(text, color = Fx.muted, fontSize = 11.sp, modifier = Modifier.padding(10.dp))
+}
+
+/** Pipeline thumbnail for a grid tile or list row; decorative (the tile or row carries the semantics). */
+@Composable
+private fun EntryThumb(entry: Entry, px: Int, modifier: Modifier) {
+    val state by rememberThumbnail(entry, px)
+    ThumbView(state, entry, modifier.clearAndSetSemantics {})
+}
+
 private data class PathInfo(
     val crumbs: List<Pair<Location, String>>,
     val containerParent: Location? = null,
@@ -266,7 +328,7 @@ private fun pathInfo(location: Location): PathInfo = key(location) {
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun PathBar(tabId: String, location: Location, bookmarked: Boolean, canBack: Boolean, canForward: Boolean,
-                    crumbs: List<Pair<Location, String>>, selectAll: () -> Unit) {
+                    crumbs: List<Pair<Location, String>>, viewMode: ViewMode, selectAll: () -> Unit) {
     val context = LocalContext.current
     var menu by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().background(Fx.panel).padding(horizontal = 6.dp, vertical = 3.dp)) {
@@ -275,8 +337,14 @@ private fun PathBar(tabId: String, location: Location, bookmarked: Boolean, canB
             Spacer(Modifier.weight(1f))
             ToolIcon(Icons.AutoMirrored.Filled.ArrowBack, "Back", enabled = canBack) { Workspace.back(tabId) }
             ToolIcon(Icons.AutoMirrored.Filled.ArrowForward, "Forward", enabled = canForward) { Workspace.forward(tabId) }
-            ToolIcon(Icons.Default.Refresh, "Refresh") { Workspace.refresh(tabId) }
+            ToolIcon(Icons.Default.Refresh, "Refresh") {
+                Workspace.refresh(tabId)
+                Thumbnails.retryFailed()
+            }
             ToolIcon(Icons.Default.Search, "Search here") { AppState.push(Overlay.Search(location, tabId)) }
+            ToolIcon(if (viewMode == ViewMode.GRID) Icons.AutoMirrored.Filled.ViewList else Icons.Default.GridView, viewMode.toggleLabel) {
+                Workspace.setViewMode(tabId, viewMode.toggled)
+            }
             ToolIcon(if (bookmarked) Icons.Default.Star else Icons.Default.StarBorder, if (bookmarked) "Remove bookmark" else "Bookmark",
                 tint = if (bookmarked) Fx.warn else Fx.muted) {
                 if (bookmarked) Workspace.removeBookmark(location) else AppState.dialog = DialogRequest.Bookmark(location)
@@ -349,7 +417,14 @@ private fun StatusLine(dir: dev.muntedcrocodile.filexplorer.workspace.DirState?,
         dir.note?.let { add(it) }
         if (dir.loadedAt > 0) add("listed " + Strftime.format(dir.loadedAt, "%H:%M:%S", s.utc))
     }
-    Text(parts.joinToString(" · "), color = if (!dir.complete) Fx.warn else Fx.muted, fontSize = 9.sp,
+    val loading by Thumbnails.loading.collectAsState()
+    val failed by Thumbnails.failed.collectAsState()
+    val text = buildAnnotatedString {
+        append(parts.joinToString(" · "))
+        ThumbStatus.loading(loading)?.let { withStyle(SpanStyle(color = Fx.focus)) { append(" · $it") } }
+        ThumbStatus.failed(failed)?.let { withStyle(SpanStyle(color = Fx.warn)) { append(" · $it") } }
+    }
+    Text(text, color = if (!dir.complete) Fx.warn else Fx.muted, fontSize = 9.sp,
         modifier = Modifier.fillMaxWidth().background(Fx.panel2).padding(horizontal = 8.dp, vertical = 2.dp))
 }
 
@@ -405,7 +480,7 @@ private fun ParentRow(tabId: String, location: Location, path: PathInfo) {
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun EntryRow(tabId: String, e: Entry, s: ViewSettings, selected: Boolean, selecting: Boolean) {
+private fun EntryRow(tabId: String, e: Entry, s: ViewSettings, selected: Boolean, selecting: Boolean, thumbPx: Int) {
     val context = LocalContext.current
     val nameColor = when {
         e.isDirectory -> Fx.accent
@@ -428,10 +503,11 @@ private fun EntryRow(tabId: String, e: Entry, s: ViewSettings, selected: Boolean
     ) {
         Checkbox(selected, onCheckedChange = { AppState.toggle(tabId, e.location) }, modifier = Modifier.size(28.dp),
             colors = CheckboxDefaults.colors(checkedColor = Fx.accent, uncheckedColor = Fx.border))
+        // With list thumbnails on, the type-glyph column becomes a 36 dp thumbnail square.
+        ListThumb(e, thumb = { entry, m -> EntryThumb(entry, thumbPx, m) },
+            modifier = Modifier.padding(top = 2.dp, end = 6.dp).clearAndSetSemantics {})
         Column(Modifier.weight(1f).padding(top = 4.dp)) {
             Row {
-                Text(e.type.glyph.toString(), color = if (e.isDirectory) Fx.accent else if (e.type == EntryType.SYMLINK) Fx.warn else Fx.muted,
-                    fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.width(12.dp))
                 Text(visibleName(e.name) + if (e.isDirectory) "/" else "", color = nameColor, fontSize = 12.sp,
                     fontWeight = if (e.isDirectory) FontWeight.SemiBold else FontWeight.Normal, modifier = Modifier.weight(1f))
                 if (Field.SIZE in s.fields && !e.isDirectory) {

@@ -294,6 +294,22 @@ class WorkspaceStoreTest {
         } finally { scope.cancel(); dir.deleteRecursively() }
     }
 
+    @Test fun wrongTypedTopLevelFieldsCountAsDropped() {
+        val dir = Files.createTempDirectory("workspace-test").toFile()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val file = File(dir, "workspace.json")
+            val text = """{"tabs": {}, "bookmarks": "x"}"""
+            file.writeText(text)
+            val store = WorkspaceStore(scope, homePath = { "/home" }) { _, _ -> Listing(emptyList()) }
+            store.loadFile(file)
+            assertEquals(listOf(Location.Local("/home")), store.state.value.tabs.map { it.location })
+            assertTrue(store.notice.value!!.contains("2 saved workspace entries"))
+            val aside = dir.listFiles()!!.single { it.name.startsWith("workspace.json.unreadable-") }
+            assertEquals(text, aside.readText())
+        } finally { scope.cancel(); dir.deleteRecursively() }
+    }
+
     @Test fun unreadableWorkspaceIsMovedAsideAndNeverOverwritten() = runBlocking {
         val dir = Files.createTempDirectory("workspace-test").toFile()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)

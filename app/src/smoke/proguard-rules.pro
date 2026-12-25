@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Smoke build type only; release never reads this file.
 # The instrumentation APK is shrunk against the unshrunk app and omits classes
 # it expects the app to provide. Keep exactly the app-side members that
@@ -23,3 +24,10 @@
 -keep class kotlin.LazyKt** {
     public static kotlin.Lazy lazy(kotlin.jvm.functions.Function0);
 }
+
+# MinifiedSmokeTest reads the terminal through these when a wait times out. Keeps the
+# members only; the app itself uses the classes. SmokeTerminalNamesTest checks the names.
+-keepclassmembers class dev.muntedcrocodile.filexplorer.terminal.TerminalView { public ** getSession(); }
+-keepclassmembers class dev.muntedcrocodile.filexplorer.terminal.TerminalSession { public ** getEmulator(); }
+-keepclassmembers class com.termux.terminal.TerminalEmulator { public ** getScreen(); }
+-keepclassmembers class com.termux.terminal.TerminalBuffer { public java.lang.String getTranscriptText(); }

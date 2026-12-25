@@ -142,7 +142,7 @@ internal class SearchSession(
                 if (generation == current) status = "Search failed: ${e.message}"
             } catch (e: LinkageError) {
                 // A class that fails to initialise must not take the app down.
-                if (generation == current) status = "Search failed: ${generateSequence<Throwable>(e) { it.cause }.last().message}"
+                if (generation == current) status = "Search failed: ${generateSequence<Throwable>(e) { it.cause }.last().let { it.message ?: it.toString() }}"
             } finally {
                 if (generation == current) running = false
             }
@@ -191,6 +191,7 @@ fun SearchScreen(route: Overlay.Search, onClose: () -> Unit) {
                         MatchMode.entries.forEach { m -> Row(verticalAlignment = Alignment.CenterVertically) { RadioButton(mode == m, { mode = m }); Text(m.label, fontSize = 11.sp) } }
                         Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(caseSensitive, { caseSensitive = it }); Text("Match case", fontSize = 11.sp) }
                     }
+                    if (mode == MatchMode.REGEX) Text("\\w matches letters, digits and _ in any language, \\d matches digits. \\s and \\b know ASCII only.", color = Fx.muted, fontSize = 10.sp)
                     FlowRow {
                         TypeFilter.entries.forEach { t -> Row(verticalAlignment = Alignment.CenterVertically) { RadioButton(type == t, { type = t }); Text(t.label, fontSize = 11.sp) } }
                         Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(hidden, { hidden = it }); Text("Hidden", fontSize = 11.sp) }
@@ -323,6 +324,8 @@ fun AboutScreen(onClose: () -> Unit) {
             Text("FileXplorer $version", fontSize = 13.sp, fontWeight = FontWeight.Bold)
             Text("Free software under the GNU Affero General Public License v3.0 or later. Source: https://github.com/muntedcrocodile/filexplorer",
                 fontSize = 11.sp, color = Fx.muted)
+            Text(COPYRIGHT, fontSize = 11.sp, color = Fx.muted, modifier = Modifier.padding(top = 4.dp))
+            Text("There is no warranty, to the extent permitted by law.", fontSize = 11.sp, color = Fx.muted, modifier = Modifier.padding(top = 4.dp))
             Text("No telemetry. FileXplorer only connects to servers you configure.", fontSize = 11.sp, color = Fx.muted, modifier = Modifier.padding(top = 4.dp))
             SectionTitle("Open-source licences")
             if (licences == null) {

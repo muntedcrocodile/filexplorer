@@ -172,10 +172,12 @@ private fun JobRow(j: JobSnapshot, open: Boolean, toggle: () -> Unit) {
 fun ViewScreen(modifier: Modifier = Modifier) {
     val ws by Workspace.state.collectAsState()
     val tab = ws.activeTab
-    var tabOnly by rememberSaveable(tab?.id) { mutableStateOf(tab?.overrides?.isEmpty == false) }
+    // Explore can give a tab its own settings, or take them away, while this page is left.
+    val ownSettings = tab?.overrides?.isEmpty == false
+    var tabOnly by rememberSavedFor("${tab?.id} $ownSettings", shown = "${tab?.id}") { ownSettings }
     val current: ViewSettings = if (tabOnly && tab != null) ws.settingsFor(tab) else ws.defaults
     fun apply(next: ViewSettings) { if (tabOnly && tab != null) Workspace.setTabSettings(tab.id, next) else Workspace.setDefaults(next) }
-    var format by rememberSaveable(tab?.id, tabOnly, current.timeFormat) { mutableStateOf(current.timeFormat) }
+    var format by rememberSavedFor("${tab?.id} $tabOnly ${current.timeFormat}") { current.timeFormat }
     val formatError = Strftime.validate(format)
     var presetName by rememberSaveable { mutableStateOf("") }
     val context = LocalContext.current
@@ -255,12 +257,12 @@ fun ViewScreen(modifier: Modifier = Modifier) {
         }
         SectionTitle("Editor & cache")
         val scope = rememberCoroutineScope()
-        var cacheBytes by remember { mutableStateOf<Long?>(null) }
+        var cacheBytes by remember { mutableStateOf<dev.muntedcrocodile.filexplorer.thumbs.CacheUsage?>(null) }
         suspend fun refreshCache(clear: Boolean) {
             cacheBytes = null
             cacheBytes = withContext(Dispatchers.IO) {
-                if (clear) Opener.clearStagingCache(context)
-                Opener.stagingCacheSize(context)
+                dev.muntedcrocodile.filexplorer.thumbs.CacheClear.run(clear,
+                    clearStaging = { Opener.clearStagingCache(context) }, stagingSize = { Opener.stagingCacheSize(context) })
             }
         }
         LaunchedEffect(Unit) { refreshCache(false) }
@@ -282,8 +284,11 @@ fun ViewScreen(modifier: Modifier = Modifier) {
         }
         Text("Larger text files open in a read-only streaming viewer.", color = Fx.muted, fontSize = 10.sp)
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 4.dp)) {
-            Text("Copies made for other apps: " + (cacheBytes?.let { Format.size(it, current.sizeFormat) } ?: "Checking…") +
-                ". Copies are protected from clearing for one hour from launch.", fontSize = 11.sp, modifier = Modifier.weight(1f))
+            Column(Modifier.weight(1f)) {
+                Text("Copies made for other apps: " + (cacheBytes?.let { Format.size(it.staging, current.sizeFormat) } ?: "Checking…") +
+                    ". Copies are protected from clearing for one hour from launch.", fontSize = 11.sp)
+                Text("Thumbnails: " + (cacheBytes?.let { Format.size(it.thumbnails, current.sizeFormat) } ?: "Checking…"), fontSize = 11.sp)
+            }
             BarButton("Clear", enabled = cacheBytes != null) { scope.launch { refreshCache(true) } }
         }
         var archiveBytes by remember { mutableStateOf<Long?>(null) }
@@ -297,7 +302,7 @@ fun ViewScreen(modifier: Modifier = Modifier) {
         LaunchedEffect(Unit) { refreshArchives(false) }
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 4.dp)) {
             Text("Archive copies for browsing and extraction: " + (archiveBytes?.let { Format.size(it, current.sizeFormat) } ?: "Checking…") +
-                ". Copies in use are removed once they are closed. Paused extractions lose their copy and must be started again.", fontSize = 11.sp, modifier = Modifier.weight(1f))
+                ". Copies in use are removed once they are closed. Copies that unfinished extractions need are kept.", fontSize = 11.sp, modifier = Modifier.weight(1f))
             BarButton("Clear", enabled = archiveBytes != null) { scope.launch { refreshArchives(true) } }
         }
         SectionTitle("About")

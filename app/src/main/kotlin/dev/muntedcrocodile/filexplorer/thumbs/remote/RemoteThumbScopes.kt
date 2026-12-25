@@ -10,7 +10,7 @@ import java.security.MessageDigest
 
 /**
  * Durable record of which remote connections may have thumbnails in the disk cache, and for
- * which endpoint identities (SHA-256 of the D-1 fingerprint, never the fingerprint itself).
+ * which endpoint identities (SHA-256 of the endpoint fingerprint, never the fingerprint itself).
  * Lets [RemoteThumbInvalidation] wipe scopes whose connection was deleted or re-pointed while
  * the process was not running, or before a wipe finished. One small private file in cacheDir;
  * written durably and atomically, only when a new (connection, identity) pair appears or a wipe

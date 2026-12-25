@@ -36,7 +36,6 @@ import dev.muntedcrocodile.filexplorer.remote.WebDavCollections
 import dev.muntedcrocodile.filexplorer.remote.WebDavSession
 import dev.muntedcrocodile.filexplorer.remote.webDavDeletePrefix
 import dev.muntedcrocodile.filexplorer.remote.webDavIsolationName
-import dev.muntedcrocodile.filexplorer.workspace.Workspace
 import java.io.File
 import java.io.IOException
 import java.security.MessageDigest
@@ -235,6 +234,10 @@ private fun Entry.snapshot() = JSONObject().put("location", location.toJson()).p
     .put("device", device).put("inode", inode).put("changed", changed).put("etag", etag)
     .put("target", linkTarget).put("links", links).put("uid", uid).put("gid", gid)
 
+/** The parts of a [snapshot] that say where an entry is, without the version it had there. */
+private fun JSONObject.place() = JSONObject().put("location", getJSONObject("location"))
+    .put("name", getString("name")).put("type", getString("type"))
+
 private fun JSONObject.entry(): Entry {
     fun number(k: String) = if (has(k)) getLong(k) else null
     return Entry(Location.fromJson(getJSONObject("location")), getString("name"), EntryType.valueOf(getString("type")),
@@ -396,11 +399,7 @@ private fun Item.reconcileDelete(isolation: JSONObject?): ItemResult {
 object DeleteJob : JobKind {
     override val kind = "ops.delete"
 
-    override suspend fun run(spec: JSONObject, ctx: JobContext) = try {
-        execute(spec, ctx)
-    } finally {
-        Workspace.refreshShowing(null)
-    }
+    override suspend fun run(spec: JSONObject, ctx: JobContext) = execute(spec, ctx)
 
     private suspend fun execute(spec: JSONObject, ctx: JobContext) {
         val items = (spec.optJSONArray("plan") ?: invalid("Confirm deletion again. No saved plan."))
@@ -469,6 +468,7 @@ object DeleteJob : JobKind {
 
 object ChecksumJob : JobKind {
     override val kind = "ops.checksum"
+    override val changesFiles get() = false
 
     override suspend fun run(spec: JSONObject, ctx: JobContext) {
         val targets = Operations.locations(spec.getJSONArray("targets"))
@@ -531,11 +531,8 @@ object ChecksumJob : JobKind {
 object TransferJob : JobKind {
     override val kind = "ops.transfer"
 
-    override suspend fun run(spec: JSONObject, ctx: JobContext) = try {
+    override suspend fun run(spec: JSONObject, ctx: JobContext) =
         runWithSync(spec, ctx) { target, parent -> syncLocalDestination(target, parent) }
-    } finally {
-        Workspace.refreshShowing(null)
-    }
 
     internal suspend fun runWithSync(spec: JSONObject, ctx: JobContext, sync: (Entry, Location) -> Unit) {
         val sources = Operations.locations(spec.getJSONArray("sources"))
@@ -564,7 +561,7 @@ object TransferJob : JobKind {
             val items = plan.items()
             val directory = Operations.checkDestination(items.filter { it.parent == null }.map { it.source }, dest, ctx::checkpoint, targetFs)
             if (items.any { aliases(it.source, directory) }) invalid("Cannot transfer a folder into itself")
-            // TD-0 outcomes and earlier done lists lack identity. Carry them as exclusions only.
+            // Outcomes and done lists from the oldest journals lack identity. Carry them as exclusions only.
             if (oldOutcomes.length() != 0) state.put("legacyOutcomes", oldOutcomes)
             state.put("plan", plan).put("destination", directory.snapshot())
             state.put("outcomes", JSONObject())
@@ -952,6 +949,12 @@ private fun JSONObject.validateReceipt(item: Item, dir: Location?, outcome: Any?
     val type = item.source.type
     val folder = type == EntryType.DIRECTORY
     val native = phase == "moving" || (phase == "deleted" && !has("final"))
+    // A finished file's receipt keeps only what a later step reads, see [TransferRun.trimReceipt].
+    // Earlier versions kept every field, and one with only some of them left is damaged. After
+    // DONE only a failed source removal changes the outcome.
+    val trimmed = !folder && !native && phase in setOf("published", "deleting", "deleted", "retained") &&
+        (outcome == "DONE" || (move && outcome == "FAILED")) &&
+        listOf("stage", "stageName", "backup", "created").none { has(it) }
     if (has("phase")) valid(phase.isNotEmpty() && name.isNotEmpty())
     else valid(!has("stage") && !has("stageName") && !has("backup") && !has("hash") && !has("final"))
     for (key in listOf("replace", "stage", "created", "final")) if (has(key)) {
@@ -963,7 +966,7 @@ private fun JSONObject.validateReceipt(item: Item, dir: Location?, outcome: Any?
     if (has("created")) {
         valid(!folder && has("stage") && phase in setOf("publishing", "published", "deleting", "deleted", "retained"))
         if (has("final")) valid(getJSONObject("created").entry().samePublication(getJSONObject("final").entry()))
-    } else if (dir is Location.Local && !folder && has("final")) {
+    } else if (dir is Location.Local && !folder && has("final") && !trimmed) {
         valid(getJSONObject("stage").entry().sameLocalIdentity(getJSONObject("final").entry()))
     }
     if (has("backup")) valid(has("replace") && ownedName("backup", ".fx-backup-"))
@@ -973,7 +976,7 @@ private fun JSONObject.validateReceipt(item: Item, dir: Location?, outcome: Any?
         valid(!folder && ownedName("stageName", ".fx-stage-"))
         valid(has("replace") == has("backup"))
     }
-    if (has("hash")) valid(type == EntryType.FILE && has("stage") && SHA256.matches(getString("hash")))
+    if (has("hash")) valid(type == EntryType.FILE && (has("stage") || trimmed) && SHA256.matches(getString("hash")))
     when (phase) {
         "" -> valid(outcome != null && outcome != "DONE")
         "moving" -> valid(move)
@@ -981,7 +984,8 @@ private fun JSONObject.validateReceipt(item: Item, dir: Location?, outcome: Any?
         "writing" -> valid(has("stageName") && !has("stage"))
         "copied", "verified", "publishing" -> valid(has("stage"))
         "restoring" -> valid(has("stage") && has("backup") && !has("created"))
-        "published" -> valid(has("final"))
+        // Only a move or a document destination is looked at again after a file is done.
+        "published" -> valid(has("final") || (trimmed && !move && dir !is Location.Document))
         "retained" -> valid(move && has("final") && outcome == "DONE" &&
             (folder || (has("replace") && item.source.location !is Location.Local)))
         "deleting", "deleted" -> valid(move && (native || has("final")))
@@ -991,8 +995,10 @@ private fun JSONObject.validateReceipt(item: Item, dir: Location?, outcome: Any?
         !has("replace") && !has("stageName"))
     if (has("final")) valid(phase in setOf("published", "deleting", "deleted", "retained"))
     if (has("stage") || (has("final") && !folder)) {
-        valid(has("stage") && has("stageName") && type in setOf(EntryType.FILE, EntryType.SYMLINK))
-        if (type == EntryType.FILE) valid(has("hash"))
+        valid(type in setOf(EntryType.FILE, EntryType.SYMLINK))
+        if (!trimmed) valid(has("stage") && has("stageName"))
+        // Source removal compares both sides with this hash.
+        if (type == EntryType.FILE && (move || !trimmed)) valid(has("hash"))
     }
     if (outcome == "DONE") valid(phase in setOf("published", "deleting", "deleted", "retained"))
     if (phase == "deleted") valid(outcome == "DONE")
@@ -1647,13 +1653,16 @@ private class TransferRun(
             }
             owned = stage
             job.checkpoint()
-            if (src.type == EntryType.FILE && (verify || saved != null || replace != null || dir !is Location.Local)) {
+            val readBack = src.type == EntryType.FILE && (verify || saved != null || replace != null || dir !is Location.Local)
+            if (readBack) {
                 verifying = true
                 verifyBytes(item, stage)
                 verifying = false
             }
             if (src.type == EntryType.SYMLINK && stage.linkTarget != src.linkTarget) invalid("Link target changed")
-            item.phase("verified")
+            // Recovery treats "copied" and "verified" alike, so a fresh stage that was not read
+            // back needs no save. A resumed "publishing" does: its retry has not begun to publish.
+            if (readBack || receipt.getString("phase") != "copied") item.phase("verified")
             val unfinished = if (replace == null) emptyList() else unfinishedSources(item, stage, replace)
             job.checkpoint()
             item.checkParents()
@@ -1814,8 +1823,31 @@ private class TransferRun(
             invalid("Destination changed before recording publication. Source kept.")
         val kept = item.keepsReplacedSource()
         receipt.put("phase", if (kept) "retained" else "published").put("final", confirmed.snapshot())
+        trimReceipt(receipt)
         item.record(Outcome.DONE, listOfNotNull(SOURCE_KEPT.takeIf { kept },
             notes.joinToString("; ").ifEmpty { null }).joinToString(". ").ifEmpty { null })
+    }
+
+    /**
+     * Drops what nothing reads once a file is done, because a job keeps every receipt to its end.
+     * The stage and backup are gone, and their identities have just been checked against "final".
+     * A move still needs its proof to remove the source: "final" and "hash". Whether anything was
+     * replaced decides if the source is kept. A document destination is looked up again on every restart.
+     * The same commit records DONE, so a restart finds the full receipt or this one, never a mix.
+     */
+    private fun trimReceipt(receipt: JSONObject) {
+        for (key in listOf("stage", "stageName", "backup", "created", "distinct")) receipt.remove(key)
+        if (move) {
+            val final = receipt.getJSONObject("final")
+            for (key in listOf("links", "uid", "gid")) final.remove(key) // never compared
+            receipt.optJSONObject("replace")?.let { receipt.put("replace", it.place()) }
+            return
+        }
+        receipt.remove("hash")
+        for (key in listOf("final", "replace")) {
+            val entry = receipt.optJSONObject(key) ?: continue
+            if (destination.location is Location.Document) receipt.put(key, entry.place()) else receipt.remove(key)
+        }
     }
 
     private fun metadata(item: Item, target: Entry): String? {

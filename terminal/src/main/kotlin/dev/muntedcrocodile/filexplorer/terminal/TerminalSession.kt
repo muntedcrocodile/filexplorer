@@ -4,6 +4,7 @@ package dev.muntedcrocodile.filexplorer.terminal
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Log
 import com.termux.terminal.TerminalEmulator
 import com.termux.terminal.TerminalOutput
 import com.termux.terminal.TerminalSessionClient
@@ -33,10 +34,15 @@ class TerminalSession(columns: Int = 80, rows: Int = 24, private val transcriptR
         /** A program asked (OSC 52) to put [text] on the clipboard. */
         fun onCopyToClipboard(text: String) {}
         fun onStarted() {}
+        /** [emulator] failed and was replaced while the program keeps running. */
+        fun onEmulatorReplaced() {}
         fun onExit(code: Int) {}
     }
 
-    private val main = Handler(Looper.getMainLooper())
+    private val main by lazy { Handler(Looper.getMainLooper()) }
+    /** Queues work on the main thread. Unit tests replace this and [clock]: a plain JVM has no main looper. */
+    internal var post: (Runnable) -> Unit = { main.post(it) }
+    internal var clock: () -> Long = { SystemClock.uptimeMillis() }
     private val listeners = CopyOnWriteArrayList<Listener>()
     private var transport: TerminalTransport? = null
     private var output: OutputQueue? = null
@@ -92,7 +98,7 @@ class TerminalSession(columns: Int = 80, rows: Int = 24, private val transcriptR
                 if (output !== queue) return
                 if (feed(queue)) {
                     // Budget exhausted with output remaining: yield to input/rendering first.
-                    if (scheduled.compareAndSet(false, true)) main.post(this)
+                    if (scheduled.compareAndSet(false, true)) post(this)
                 }
             }
         }
@@ -101,40 +107,82 @@ class TerminalSession(columns: Int = 80, rows: Int = 24, private val transcriptR
             emulator.mColumns, emulator.mRows,
             onOutput = { bytes, length ->
                 queue.put(bytes, length)
-                if (scheduled.compareAndSet(false, true)) main.post(drain)
+                if (scheduled.compareAndSet(false, true)) post(drain)
             },
             onExit = { code ->
                 queue.finish()
-                main.post {
-                    if (transport !== newTransport) return@post
-                    while (feed(queue)) { /* drain everything before reporting */ }
-                    transport = null
-                    output = null
-                    exitCode = code
-                    listeners.forEach { it.onExit(code) }
-                }
+                post(object : Runnable {
+                    override fun run() {
+                        if (transport !== newTransport) return
+                        // Show everything before reporting, but keep yielding to input and rendering.
+                        if (feed(queue)) {
+                            post(this)
+                            return
+                        }
+                        transport = null
+                        output = null
+                        exitCode = code
+                        listeners.forEach { it.onExit(code) }
+                    }
+                })
             },
         )
     }
 
     /** Feeds queued output into the emulator; returns true if more remains. */
     private fun feed(queue: OutputQueue): Boolean {
-        val chunk = drainBuffer
-        val deadline = SystemClock.uptimeMillis() + FEED_BUDGET_MS
+        val deadline = clock() + FEED_BUDGET_MS
         var any = false
         var more = true
         while (more) {
-            val n = queue.take(chunk)
+            val n = queue.take(slice)
             if (n <= 0) { more = false; break }
-            emulator.append(chunk, n)
+            append(slice, n)
             any = true
-            if (SystemClock.uptimeMillis() >= deadline) break
+            if (clock() >= deadline) break
         }
         if (any) listeners.forEach { it.onScreenUpdated() }
         return more && queue.available() > 0
     }
 
-    private val drainBuffer = ByteArray(16 * 1024)
+    /** Tiny, because the budget is checked between slices and three bytes can redraw a whole screen. */
+    private val slice = ByteArray(16)
+
+    /**
+     * Last resort for a defect in the emulator: an exception here would end the app and with it
+     * every open shell and running job. The rest of [bytes] is dropped.
+     */
+    private fun append(bytes: ByteArray, length: Int) {
+        try {
+            emulator.append(bytes, length)
+        } catch (e: Exception) {
+            // Never log the message: it may quote terminal content.
+            Log.e(TAG, "emulator failed: ${e.javaClass.name} at ${e.stackTrace.firstOrNull()}")
+            replaceFailedEmulator()
+        }
+    }
+
+    /**
+     * The failure may have left the cursor or any row inconsistent, which would break the next
+     * redraw, so start a new emulator. Keeps the scrollback if it is still readable. Does not
+     * go through [append], so a failure here cannot repeat itself.
+     */
+    private fun replaceFailedEmulator() {
+        val old = emulator
+        try {
+            emulator = try {
+                newEmulator(old.mColumns, old.mRows).also { it.restoreScrollback(old) }
+            } catch (_: Exception) {
+                newEmulator(old.mColumns, old.mRows)
+            }
+            listeners.forEach { it.onEmulatorReplaced() }
+            if (old.title != null) listeners.forEach { it.onTitleChanged(null) }
+            val notice = RESET_NOTICE.toByteArray(Charsets.UTF_8)
+            emulator.append(notice, notice.size)
+        } catch (e: Exception) {
+            Log.e(TAG, "emulator reset failed: ${e.javaClass.name}")
+        }
+    }
 
     /** Sends raw bytes to the running program. */
     fun write(bytes: ByteArray, offset: Int = 0, length: Int = bytes.size) {
@@ -164,13 +212,16 @@ class TerminalSession(columns: Int = 80, rows: Int = 24, private val transcriptR
     /** Shows an application notice on the screen (not sent to the program). */
     fun printNotice(text: String) {
         val bytes = text.replace("\n", "\r\n").toByteArray(Charsets.UTF_8)
-        emulator.append(bytes, bytes.size)
+        append(bytes, bytes.size)
         listeners.forEach { it.onScreenUpdated() }
     }
 
-    /** Hangs up the running program, if any. Its exit is still reported to listeners. */
+    /**
+     * Hangs up the running program, if any. Its exit is still reported to listeners, but output that
+     * is not shown yet is dropped: it can take the main thread much longer than anyone would wait.
+     */
     fun close() {
-        output?.finish() // release any reader blocked on main-thread back-pressure
+        output?.discard() // also releases any reader blocked on main-thread back-pressure
         transport?.close()
     }
 
@@ -184,6 +235,11 @@ class TerminalSession(columns: Int = 80, rows: Int = 24, private val transcriptR
         private var size = 0
         private var finished = false
         private val lock = Object()
+
+        // Taken from [buffer] but not fed yet. Only the main thread uses these.
+        private val batch = ByteArray(16 * 1024)
+        private var batchHead = 0
+        private var batchSize = 0
 
         fun put(src: ByteArray, length: Int) {
             var off = 0
@@ -200,20 +256,38 @@ class TerminalSession(columns: Int = 80, rows: Int = 24, private val transcriptR
             }
         }
 
-        fun take(dst: ByteArray): Int = synchronized(lock) {
+        /** Takes a whole batch from the producer at a time, so that small reads do not wake it each time. */
+        fun take(dst: ByteArray): Int {
+            if (batchHead == batchSize) {
+                batchSize = takeBatch()
+                batchHead = 0
+            }
+            val n = minOf(dst.size, batchSize - batchHead)
+            System.arraycopy(batch, batchHead, dst, 0, n)
+            batchHead += n
+            return n
+        }
+
+        private fun takeBatch(): Int = synchronized(lock) {
             if (size == 0) return 0
-            val n = minOf(dst.size, size, buffer.size - head)
-            System.arraycopy(buffer, head, dst, 0, n)
+            val n = minOf(batch.size, size, buffer.size - head)
+            System.arraycopy(buffer, head, batch, 0, n)
             head = (head + n) % buffer.size
             size -= n
             lock.notifyAll()
             n
         }
 
-        fun available(): Int = synchronized(lock) { size }
+        fun available(): Int = batchSize - batchHead + synchronized(lock) { size }
 
         /** No more input is accepted, but what is queued stays readable. */
         fun finish() = synchronized(lock) { finished = true; lock.notifyAll() }
+
+        /** No more input is accepted, and what is queued is dropped. Main thread only. */
+        fun discard() {
+            batchHead = batchSize
+            synchronized(lock) { size = 0; finish() }
+        }
     }
 
     companion object {
@@ -221,5 +295,7 @@ class TerminalSession(columns: Int = 80, rows: Int = 24, private val transcriptR
         const val MIN_COLUMNS = 4
         const val MIN_ROWS = 2
         private const val FEED_BUDGET_MS = 12L
+        private const val RESET_NOTICE = "[Terminal reset: some output could not be shown]\r\n"
+        private const val TAG = "FXTerminal"
     }
 }
