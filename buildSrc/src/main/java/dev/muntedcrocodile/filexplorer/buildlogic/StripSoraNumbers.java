@@ -105,7 +105,7 @@ public abstract class StripSoraNumbers implements TransformAction<StripSoraNumbe
     }
 
     /** Keeps the input's entry order. Fixed times and no compression give the same bytes on every machine. */
-    private static void write(ZipOutputStream out, String name, byte[] content) throws IOException {
+    static void write(ZipOutputStream out, String name, byte[] content) throws IOException {
         CRC32 crc = new CRC32();
         crc.update(content);
         ZipEntry entry = new ZipEntry(name);
