@@ -44,8 +44,12 @@ import dev.muntedcrocodile.filexplorer.ui.Fx
 import dev.muntedcrocodile.filexplorer.ui.PromptGuard
 import dev.muntedcrocodile.filexplorer.ui.ReadInFront
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -272,6 +276,44 @@ fun StagingConsentDialog(request: ArchiveStaging.Request, onReady: () -> Unit, o
     }
 }
 
+// --- submitting ----------------------------------------------------------------
+
+/**
+ * The work behind a dialog's confirm button. Cancel stops it until the job goes to the queue,
+ * which may accept a job even when its submitter is cancelled. From then on the dialog stays
+ * until the job is saved or refused, so nothing starts after a Cancel. Main thread only.
+ */
+internal class Submission(private val scope: CoroutineScope) {
+    private var work: Job? = null
+    var committing by mutableStateOf(false)
+        private set
+
+    fun launch(block: suspend () -> Unit) { work = scope.launch { block() } }
+
+    fun cancel(onDismiss: () -> Unit) {
+        if (committing) return
+        work?.cancel()
+        onDismiss()
+    }
+
+    /** Reports the job through [onStarted] even if the dialog goes away meanwhile. */
+    suspend fun commit(onStarted: (jobId: String) -> Unit, submit: suspend () -> String) {
+        currentCoroutineContext().ensureActive()
+        committing = true
+        try {
+            withContext(NonCancellable) { onStarted(submit()) }
+        } finally {
+            committing = false
+        }
+    }
+}
+
+@Composable
+private fun rememberSubmission(): Submission {
+    val scope = rememberCoroutineScope()
+    return remember { Submission(scope) }
+}
+
 // --- extract -------------------------------------------------------------------
 
 /**
@@ -302,7 +344,7 @@ fun ExtractDialog(
     var maxItems by remember { mutableStateOf(ExtractJob.DEFAULT_MAX_ENTRIES.toString()) }
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
-    val scope = rememberCoroutineScope()
+    val submission = rememberSubmission()
 
     suspend fun <T> scoped(block: suspend () -> T): T =
         withContext(Dispatchers.IO) { if (tabId != null) ArchivePasswords.withTab(tabId, block) else block() }
@@ -332,7 +374,7 @@ fun ExtractDialog(
         error = null
         busy = true
         copied = 0
-        scope.launch {
+        submission.launch {
             try {
                 scoped { ArchiveStaging.stage(request) { c, _ -> copied = c } }
                 approved = approved + request
@@ -360,7 +402,7 @@ fun ExtractDialog(
         outerCopy?.let { copyOuter(it); return }
         if ((needsPassword || info?.encrypted == true) && password.isEmpty()) { error = "Enter the archive password"; return }
         busy = true
-        scope.launch {
+        submission.launch {
             try {
                 val ref = password.takeIf { it.isNotEmpty() }?.toCharArray().usePassword { pw ->
                     if (pw != null && staging == null) {
@@ -375,7 +417,7 @@ fun ExtractDialog(
                     newDirectory = if (newDir) dirName.trim() else null, passwordRef = ref,
                     maxBytes = gib shl 30, maxEntries = items, copyRequest = staging, copyRequests = approved,
                 )
-                onStarted(ExtractJob.submit(archive, spec))
+                submission.commit(onStarted) { ExtractJob.submit(archive, spec) }
             } catch (e: Throwable) {
                 if (e is CancellationException) throw e
                 error = messageOf(e)
@@ -386,12 +428,12 @@ fun ExtractDialog(
 
     FxDialog(
         title = "Extract ${container.name}",
-        onDismiss = onDismiss,
+        onDismiss = { submission.cancel(onDismiss) },
         confirm = {
             Action(when { outerCopy != null -> "Copy " + outerCopy.name; staging != null -> "Copy and extract"; else -> "Extract" },
                 enabled = !loading && !busy && loadError == null) { answers.answer(asked) { start() } }
         },
-        dismiss = { Action("Cancel", onClick = onDismiss) },
+        dismiss = { Action("Cancel", enabled = !submission.committing) { submission.cancel(onDismiss) } },
     ) {
         ReadInFront(answers, asked)
         when {
@@ -441,7 +483,7 @@ fun CreateArchiveDialog(sources: List<Location>, destinationDir: Location, onDis
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
 
-    val scope = rememberCoroutineScope()
+    val submission = rememberSubmission()
 
     fun choose(f: ArchiveFormat) {
         val base = if (ArchiveFormat.byName(name) != null) ArchiveFormat.baseName(name) else name
@@ -457,12 +499,13 @@ fun CreateArchiveDialog(sources: List<Location>, destinationDir: Location, onDis
         if (encrypt && password.isEmpty()) { error = "Enter a password"; return }
         if (encrypt && password != confirm) { error = "The passwords do not match"; return }
         busy = true
-        scope.launch {
+        submission.launch {
             try {
                 val ref = if (encrypt) password.toCharArray().usePassword { ArchivePasswords.remember(it!!) } else null
                 password = ""
                 confirm = ""
-                onStarted(CreateJob.submit(CreateJob.spec(sources, destinationDir, finalName, format, ref)))
+                val spec = CreateJob.spec(sources, destinationDir, finalName, format, ref)
+                submission.commit(onStarted) { CreateJob.submit(spec) }
             } catch (e: Throwable) {
                 if (e is CancellationException) throw e
                 error = messageOf(e)
@@ -473,9 +516,9 @@ fun CreateArchiveDialog(sources: List<Location>, destinationDir: Location, onDis
 
     FxDialog(
         title = "Create archive",
-        onDismiss = onDismiss,
+        onDismiss = { submission.cancel(onDismiss) },
         confirm = { Action("Create", enabled = !busy) { start() } },
-        dismiss = { Action("Cancel", onClick = onDismiss) },
+        dismiss = { Action("Cancel", enabled = !submission.committing) { submission.cancel(onDismiss) } },
     ) {
         Line(if (sources.size == 1) sources[0].name else "${sources.size} items")
         Muted("In: ${destinationDir.display}")

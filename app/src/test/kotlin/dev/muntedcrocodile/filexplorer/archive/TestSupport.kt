@@ -161,6 +161,7 @@ object TestEnv {
             // No JobQueue runs here. Password prompts pause and resume nothing.
             ArchivePasswords.jobControl = ArchivePasswords.JobControl({}, {})
         }
+        ArchiveStaging.resumableJobs = { emptySet() }
         ArchiveStaging.init(root.resolve("staging").toFile())
         return root
     }
