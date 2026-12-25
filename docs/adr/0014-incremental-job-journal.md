@@ -59,10 +59,12 @@ the directory already exists. A prior process may have died between creating
 the directory and syncing its parent. A failed sync is retried on the next
 write.
 
-A failed write stops the worker. The owner attempts a terminal failure
+A failed write stops the worker. The owner attempts a failure
 checkpoint. If this also fails, the owner tries to retire the old record.
 Successful retirement preserves the bytes in quarantine and makes the job
-unavailable for ordinary resume. If retirement also fails, an older active
+unavailable for ordinary resume. The worker then gets time to clean up, and the
+owner tries to save the terminal record once more, as
+[ADR 0025](0025-let-a-cancelled-worker-roll-back.md) describes. If retirement also fails, an older active
 checkpoint may remain eligible for replay. Neither outcome guarantees a
 durable FAILED checkpoint. A pending directory sync after atomic replacement
 has separate handling below.
