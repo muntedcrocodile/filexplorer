@@ -665,7 +665,7 @@ private fun TransferDialog(req: DialogRequest.Transfer, close: () -> Unit) {
     }
     val title = rememberTitle("${if (req.move) "Move" else "Copy"} ${Operations.describe(req.items.map { it.location })}")
     AlertDialog(onDismissRequest = close,
-        title = { TitleText(title) },
+        title = { ShieldTapsBehind(); TitleText(title) },
         text = {
             DialogBody(title) {
                 Text("Destination", color = Fx.muted, fontSize = 10.sp)

@@ -43,6 +43,7 @@ import dev.muntedcrocodile.filexplorer.fs.validateName
 import dev.muntedcrocodile.filexplorer.ui.Fx
 import dev.muntedcrocodile.filexplorer.ui.PromptGuard
 import dev.muntedcrocodile.filexplorer.ui.ReadInFront
+import dev.muntedcrocodile.filexplorer.ui.ShieldTapsBehind
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -160,6 +161,7 @@ fun ArchivePasswordDialog(
         },
         dismiss = { Action("Cancel", onClick = onDismiss) },
     ) {
+        ShieldTapsBehind()
         if (wrongPassword) Error("That password is wrong. Try again.")
         Field(password, { password = it }, "Password", password = true)
         Muted("Kept in memory for up to five minutes.")

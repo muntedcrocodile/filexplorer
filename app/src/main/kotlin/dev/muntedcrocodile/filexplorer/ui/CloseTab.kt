@@ -93,7 +93,7 @@ internal fun ReplaceSshShellDialog(location: Location.Remote, onCancel: () -> Un
 @Composable
 private fun EndShellDialog(question: EndShellQuestion, detail: String, confirm: String, onCancel: () -> Unit, onConfirm: () -> Unit) {
     AlertDialog(onDismissRequest = onCancel,
-        title = { Text(question.title, fontSize = 14.sp) },
+        title = { ShieldTapsBehind(); Text(question.title, fontSize = 14.sp) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 Text(visibleName(detail), color = Fx.muted, fontSize = 10.sp)

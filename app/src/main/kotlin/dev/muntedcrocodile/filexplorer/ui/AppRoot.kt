@@ -145,6 +145,7 @@ internal fun AppRoot(shortcuts: PageShortcuts, onExit: () -> Unit) {
                 }
             }
         }
+        TapShieldHost()
         DialogHost()
         CloseTabHost()
         ConflictHost()
