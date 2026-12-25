@@ -126,7 +126,8 @@ def plan_release(pages):
     for other_tag, other in unreleased_versions(published).items():
         if other_tag != tag and (other.order >= version.order or other.code >= version.code):
             raise Refused(f"{version.name} ({version.code}) is not newer than tag {other_tag} ({other.code}), "
-                          "which has no release. Prepare a version above it")
+                          "which has no release. Prepare a version above it, or see 'Make a release' in "
+                          "docs/development.md if that tag was never published")
     if git("rev-parse", "--verify", "--quiet", f"refs/tags/{tag}").returncode == 0:
         raise Refused(f"tag {tag} already exists without a release. Prepare a new version. Only if {version.name} "
                       "was never published can an administrator remove the tag instead; the tag rules "

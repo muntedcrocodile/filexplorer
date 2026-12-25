@@ -25,7 +25,9 @@ SECRETS = ['FILEXPLORER_KEYSTORE_BASE64', 'FILEXPLORER_KEYSTORE_PASSWORD']
 JOBS = ['changes', 'build', 'integration', 'smoke', 'checks', 'version', 'release_build', 'sign', 'publish', 'cleanup']
 TOKENS = {'sign': '{}', 'publish': 'contents: write', 'cleanup': 'actions: write'}
 # The sign job and the values at the top of the workflow that it uses, exactly as reviewed.
-SIGN_SHA256 = '4663d3596941aae9f59568da4d96aa9da9fb8026fdc3fc5ea12842382317f810'
+SIGN_SHA256 = 'ad61e9179f8905fc71e8317813fc4cb7b39b0fc41554fc9ef00996d9f3e40409'
+# The text of the checks job, the one check that a pull request must pass.
+CHECKS_SHA256 = '2dae07a3d966f9d1b8fba7bed6601bec8640ab08a85609e204c6ccda91021f7b'
 SIGN_ACTIONS = ['actions/download-artifact', 'actions/upload-artifact']
 TRIGGERS = '''on:
   push:
@@ -54,8 +56,13 @@ def indent(line):
 
 def top_level(text):
     """The text of each unindented key."""
-    parts = re.split(r'(?m)^(?=[^\s#])', text)
-    return {part.split(':')[0]: part for part in parts[1:]}
+    found = {}
+    for part in re.split(r'(?m)^(?=[^\s#])', text)[1:]:
+        key = part.split(':')[0]
+        if key in found:
+            raise ValueError(f'repeated top-level key {key!r}')
+        found[key] = part
+    return found
 
 
 def jobs(text):
@@ -75,8 +82,8 @@ def jobs(text):
 
 
 def without_comments(text):
-    """Without the lines that are only a comment. Never use this to look for secrets."""
-    return re.sub(r'(?m)^ *#.*\n', '', text)
+    """Without the lines that are empty or only a comment. Never use this to look for secrets."""
+    return re.sub(r'(?m)^ *(?:#.*)?\n', '', text)
 
 
 def steps(job):
@@ -179,9 +186,11 @@ def main_problems(text):
             yield from access_problems(f'job {name}', body)
         if re.findall(r'(?m)^    runs-on: (.*)$', body) != ['ubuntu-24.04']:
             yield f'job {name} must run on ubuntu-24.04'
-        granted = re.search(r'(?m)^    permissions:(.*\n(?:      .*\n)*)', body)
+        granted = re.search(r'(?m)^    permissions:(.*\n(?:      .*\n)*)', without_comments(body))
         if (' '.join(granted[1].split()) if granted else None) != TOKENS.get(name) or body.lower().count('permissions:') > 1:
             yield f'unexpected token permissions in job {name}'
+        if re.search(r'(?im)^    continue-on-error *:', body):
+            yield f'job {name} may not fail quietly'
 
     found = hashlib.sha256(sign_text(text).encode()).hexdigest()
     if found != SIGN_SHA256:
@@ -191,6 +200,10 @@ def main_problems(text):
                'download; that it still checks the SHA-256, package and version of the APK before signing and the '
                'certificate after; that a failed check stops it; and that only the signing step gets the two '
                'secrets and nothing prints them. Only then update SIGN_SHA256')
+    found = hashlib.sha256(job['checks'].encode()).hexdigest()
+    if found != CHECKS_SHA256:
+        yield (f'the checks job changed (SHA-256 is now {found}). It is the only check that a pull request must '
+               'pass. Check that it still fails unless every job that had to run succeeded, then update CHECKS_SHA256')
     # Our comments may name what the rules below forbid.
     job = {name: without_comments(body) for name, body in job.items()}
     yield from sign_problems(job['sign'])
@@ -236,8 +249,7 @@ def sign_problems(body):
     if not re.search(r'(?m)^    environment: release\s*$', body):
         yield 'the sign job must use the release environment'
     for word in ('checkout', 'cache', 'gradle', 'python', 'tools/ci', './', 'container:', 'services:'):
-        # ./aapt2 runs as an unprivileged user from a directory that the job has just made.
-        if word in body.replace('sudo -u nobody timeout 60 ./aapt2', '').lower():
+        if word in body.lower():
             yield f'the sign job must not contain {word!r}'
     for action in re.findall(r'uses: ([^@\s]+)', body):
         if action not in SIGN_ACTIONS:
@@ -301,10 +313,19 @@ EDITS = {
                                  'token permissions in job release_build'),
     'write token by default': ('permissions:\n  contents: read\n', 'permissions:\n  contents: write\n', 'must be read-only'),
     'write token for the wrong thing': ('      actions: write\n', '      contents: write\n', 'token permissions in job cleanup'),
+    'write token after a comment': ('      actions: write\n', '      actions: write\n      # a\n      contents: write\n',
+                                    'token permissions in job cleanup'),
+    'write token after a less indented comment': ('      contents: write\n', '      contents: write\n  # a\n      id-token: write\n',
+                                                  'token permissions in job publish'),
+    'write token after an empty line': ('      contents: write\n', '      contents: write\n\n      id-token: write\n',
+                                        'token permissions in job publish'),
+    'repeated top-level key': ('\njobs:\n', '\npermissions:\n  contents: write\njobs:\n', "repeated top-level key 'permissions'"),
     'cache in the release build': ("          cache: 'false'\n", '', 'must not use a cache'),
     'checkout in cleanup': (CLEANUP, CHECKOUT + CLEANUP, 'cleanup job must not use an action'),
     'no cleanup after a failure': ('if: always() && github', 'if: github', 'cleanup job must run last'),
     'checks can be skipped': ('\n    if: always()\n', '\n', 'checks job must always run'),
+    'checks always pass': ('\n  version:\n', '\n          exit 0\n  version:\n', 'the checks job changed'),
+    'job that fails quietly': ('\n  build:\n', '\n  build:\n    continue-on-error: true\n', 'job build may not fail quietly'),
     'action pinned by tag': (GRADLE, '      - uses: actions/checkout@v4\n' + GRADLE, 'not pinned'),
     'quoted action': (GRADLE, '      - "uses": actions/checkout@v4\n' + GRADLE, LAYOUT),
     'tag trigger': ('    branches: [main]\n', '    branches: [main]\n    tags: [v]\n', 'the triggers changed'),
