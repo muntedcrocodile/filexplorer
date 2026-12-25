@@ -34,11 +34,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
@@ -234,6 +232,8 @@ private fun DeleteDialog(req: DialogRequest.Delete, close: () -> Unit) {
     var plan by remember(req) { mutableStateOf<org.json.JSONObject?>(null) }
     var paths by remember(req) { mutableStateOf(emptyList<String>()) }
     var error by remember(req) { mutableStateOf<String?>(null) }
+    // Details can put this question where its own Delete button was.
+    val answers = remember { PromptGuard<DialogRequest.Delete>() }
     LaunchedEffect(req) {
         try {
             val (confirmed, names) = fileIo {
@@ -248,7 +248,7 @@ private fun DeleteDialog(req: DialogRequest.Delete, close: () -> Unit) {
     }
     val dirs = req.items.count { it.isDirectory && it.type == EntryType.DIRECTORY }
     AlertDialog(onDismissRequest = close,
-        title = { Text("Permanently delete ${Operations.describe(req.items.map { it.location })}?", fontSize = 14.sp) },
+        title = { ReadInFront(answers, req); Text("Permanently delete ${Operations.describe(req.items.map { it.location })}?", fontSize = 14.sp) },
         text = {
             Column {
                 Text("This cannot be undone: there is no trash." +
@@ -264,8 +264,10 @@ private fun DeleteDialog(req: DialogRequest.Delete, close: () -> Unit) {
         confirmButton = {
             TextButton(enabled = plan != null, onClick = {
                 val confirmed = plan ?: return@TextButton
-                close(); AppState.clearSelection(req.tabId)
-                startFileJob("Delete") { Operations.delete(confirmed) }
+                answers.answer(req) {
+                    close(); AppState.clearSelection(req.tabId)
+                    startFileJob("Delete") { Operations.delete(confirmed) }
+                }
             }) { Text("Delete permanently", color = Fx.danger) }
         },
         dismissButton = { TextButton(close) { Text("Cancel") } })
@@ -558,9 +560,7 @@ fun ConflictHost() {
     AlertDialog(onDismissRequest = {},
         title = { Text("\"${visibleName(q.incomingName)}\" already exists", fontSize = 14.sp) },
         text = {
-            // This dialog's own window, not the activity's. A prompt or another app in front takes its focus.
-            val inFront = LocalWindowInfo.current.isWindowFocused
-            LaunchedEffect(q, inFront) { if (inFront) answers.show(q, { withFrameNanos { } }) else answers.covered() }
+            ReadInFront(answers, q)
             Column {
                 Text("Existing: ${describe(q.existing)}", fontSize = 11.sp)
                 Text("Incoming: ${describe(q.incoming)}", fontSize = 11.sp)

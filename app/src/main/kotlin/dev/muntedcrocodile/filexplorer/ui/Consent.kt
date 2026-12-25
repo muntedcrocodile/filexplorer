@@ -7,6 +7,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.unit.sp
 import dev.muntedcrocodile.filexplorer.workspace.Format
 import dev.muntedcrocodile.filexplorer.workspace.SizeFormat
@@ -47,13 +48,15 @@ object Consent {
 fun ConsentHost() {
     val pending by Consent.pending.collectAsState()
     val r = pending ?: return
-    AlertDialog(onDismissRequest = { r.answer.complete(false) },
-        title = { Text("Copy \"${r.name}\" to this device?", fontSize = 14.sp) },
+    val answers = remember { PromptGuard<Consent.Request>() }
+    fun answer(copy: Boolean) { answers.answer(r) { r.answer.complete(copy) } }
+    AlertDialog(onDismissRequest = { answer(false) },
+        title = { ReadInFront(answers, r); Text("Copy \"${r.name}\" to this device?", fontSize = 14.sp) },
         text = {
             Text("Another app can only open a local copy. This copies " +
                 (r.bytes?.let { Format.size(it, SizeFormat.DECIMAL) } ?: "a file of unknown size") +
                 " into FileXplorer's cache (clearable in View).", fontSize = 12.sp)
         },
-        confirmButton = { TextButton({ r.answer.complete(true) }) { Text("Copy and open") } },
-        dismissButton = { TextButton({ r.answer.complete(false) }) { Text("Cancel") } })
+        confirmButton = { TextButton({ answer(true) }) { Text("Copy and open") } },
+        dismissButton = { TextButton({ answer(false) }) { Text("Cancel") } })
 }

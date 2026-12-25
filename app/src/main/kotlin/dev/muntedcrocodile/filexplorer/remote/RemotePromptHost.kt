@@ -26,6 +26,15 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import dev.muntedcrocodile.filexplorer.ui.Fx
+import dev.muntedcrocodile.filexplorer.ui.PromptGuard
+import dev.muntedcrocodile.filexplorer.ui.ReadInFront
+
+/** Passes on answers to remote prompts, but not to one the user cannot have read yet. */
+internal class RemoteAnswers : PromptGuard<RemotePrompt>() {
+    /** False if the answer was ignored. */
+    fun answer(prompt: RemotePrompt, given: PromptAnswer): Boolean =
+        answer(prompt) { RemotePrompts.answer(prompt.id, given) }
+}
 
 /** Shows whatever remote sign-in or trust question is pending. Place once at the app root. */
 @Composable
@@ -68,10 +77,11 @@ private fun SecretDialog(prompt: RemotePrompt, title: String, body: String, labe
         is RemotePrompt.PrivateKey -> prompt.canSave
         else -> false
     }
+    val answers = remember { RemoteAnswers() }
     AlertDialog(
-        onDismissRequest = { RemotePrompts.answer(prompt.id, PromptAnswer.Cancel) },
+        onDismissRequest = { answers.answer(prompt, PromptAnswer.Cancel) },
         properties = DialogProperties(dismissOnClickOutside = false),
-        title = { Text(title, style = MaterialTheme.typography.titleMedium) },
+        title = { ReadInFront(answers, prompt); Text(title, style = MaterialTheme.typography.titleMedium) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(body, style = MaterialTheme.typography.bodyMedium, color = Fx.muted)
@@ -85,7 +95,7 @@ private fun SecretDialog(prompt: RemotePrompt, title: String, body: String, labe
                 )
                 if (canSave) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(checked = save, onCheckedChange = { save = it })
+                        Checkbox(checked = save, onCheckedChange = { if (answers.readable(prompt)) save = it })
                         Text("Remember on this device (encrypted)", style = MaterialTheme.typography.bodySmall)
                     }
                     if (!save) Text("Otherwise it is kept only until the app closes.", style = MaterialTheme.typography.bodySmall, color = Fx.muted)
@@ -93,19 +103,20 @@ private fun SecretDialog(prompt: RemotePrompt, title: String, body: String, labe
             }
         },
         confirmButton = {
-            TextButton(enabled = value.isNotEmpty(), onClick = { RemotePrompts.answer(prompt.id, PromptAnswer.Text(value, save)) }) { Text("Sign in") }
+            TextButton(enabled = value.isNotEmpty(), onClick = { answers.answer(prompt, PromptAnswer.Text(value, save)) }) { Text("Sign in") }
         },
-        dismissButton = { TextButton(onClick = { RemotePrompts.answer(prompt.id, PromptAnswer.Cancel) }) { Text("Cancel") } },
+        dismissButton = { TextButton(onClick = { answers.answer(prompt, PromptAnswer.Cancel) }) { Text("Cancel") } },
         containerColor = Fx.panel,
     )
 }
 
 @Composable
 private fun TrustDialog(prompt: RemotePrompt.TrustHostKey) {
+    val answers = remember { RemoteAnswers() }
     AlertDialog(
-        onDismissRequest = { RemotePrompts.answer(prompt.id, PromptAnswer.Cancel) },
+        onDismissRequest = { answers.answer(prompt, PromptAnswer.Cancel) },
         properties = DialogProperties(dismissOnClickOutside = false),
-        title = { Text("New server: ${prompt.connectionName}", style = MaterialTheme.typography.titleMedium) },
+        title = { ReadInFront(answers, prompt); Text("New server: ${prompt.connectionName}", style = MaterialTheme.typography.titleMedium) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
@@ -119,8 +130,8 @@ private fun TrustDialog(prompt: RemotePrompt.TrustHostKey) {
                     style = MaterialTheme.typography.bodySmall, color = Fx.muted)
             }
         },
-        confirmButton = { TextButton(onClick = { RemotePrompts.answer(prompt.id, PromptAnswer.Accept) }) { Text("Trust and connect") } },
-        dismissButton = { TextButton(onClick = { RemotePrompts.answer(prompt.id, PromptAnswer.Cancel) }) { Text("Don't connect") } },
+        confirmButton = { TextButton(onClick = { answers.answer(prompt, PromptAnswer.Accept) }) { Text("Trust and connect") } },
+        dismissButton = { TextButton(onClick = { answers.answer(prompt, PromptAnswer.Cancel) }) { Text("Don't connect") } },
         containerColor = Fx.panel,
     )
 }
