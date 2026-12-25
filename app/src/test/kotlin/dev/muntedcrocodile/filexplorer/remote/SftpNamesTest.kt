@@ -133,7 +133,7 @@ class SftpNamesTest {
         server.files["/d/target"] = Node("theirs")
         server.hidden += "/d/target"
         val before = server.texts()
-        fails(FsError.UNSUPPORTED) { server.names.requireSafe("/d/target") }
+        fails(FsError.UNSUPPORTED) { server.names.createFile("/d/target") }
         fails(FsError.UNSUPPORTED) { server.names.publish("/d/stage", "/d/target") }
         fails(FsError.UNSUPPORTED) { server.names.rename("/d/stage", "/d/target") }
         assertEquals(before, server.texts())
@@ -151,6 +151,8 @@ class SftpNamesTest {
     @Test fun aLostReplyToTheLinkIsNeverFollowedByARename() {
         val server = openSsh()
         server.files["/d/stage"] = Node("new")
+        server.names.requirePublishable("/d/target", "/d/stage")
+        server.calls.clear()
         val failure = lost()
         server.before["link"] = { server.files["/d/target"] = server.files.getValue("/d/stage"); throw failure }
         assertSame(failure, assertThrows(SFTPException::class.java) { server.names.publish("/d/stage", "/d/target") })
@@ -161,6 +163,7 @@ class SftpNamesTest {
     @Test fun aLostRemovalKeepsBothNamesAndReportsThem() {
         val server = openSsh()
         server.files["/d/stage"] = Node("new")
+        server.names.requirePublishable("/d/target", "/d/stage")
         server.before["remove"] = { throw lost() }
         val error = assertThrows(FsException::class.java) { server.names.publish("/d/stage", "/d/target") }
         assertTrue(error.message, "/d/target" in error.message!! && "/d/stage" in error.message!!)
@@ -171,6 +174,7 @@ class SftpNamesTest {
     @Test fun theStageStaysIfTheServerLinkedSomethingElse() {
         val server = openSsh()
         server.files["/d/stage"] = Node("new")
+        server.names.requirePublishable("/d/target", "/d/stage")
         server.before["link"] = {
             server.before["lstat"] = { server.files["/d/target"] = Node("something else", time = 5) }
         }
@@ -283,7 +287,7 @@ class SftpNamesTest {
         val server = rclone()
         server.files["/d/stage"] = Node("new")
         val reason = "can't protect existing files from being overwritten"
-        for (attempt in listOf<() -> Unit>({ server.names.requireSafe("/d/target") },
+        for (attempt in listOf<() -> Unit>({ server.names.createFile("/d/target") },
             { server.names.requirePublishable("/d/target", null) }, { server.names.rename("/d/stage", "/d/target") })) {
             val error = fails(FsError.UNSUPPORTED, attempt)
             assertTrue(error.message, reason in error.message!! && "No file was changed" in error.message!!)
@@ -326,14 +330,14 @@ class SftpNamesTest {
     @Test fun aTestFileThatCannotBeRemovedIsNamed() {
         for (server in all()) {
             server.onRequest = { name, _ -> if (name == "remove") throw SFTPException(StatusCode.PERMISSION_DENIED, "no") }
-            val error = runCatching { server.names.requireSafe("/d/target") }.exceptionOrNull()
+            val error = runCatching { server.names.checkNewFile("/d/target") }.exceptionOrNull()
             assertTrue("${server.links}", server.files.isNotEmpty())
             assertNamed(error, server.files.keys)
             assertEquals(FsError.ACCESS_DENIED, (error as FsException).error)
 
             // The check itself was conclusive. Another one would only leave more files.
             val left = server.texts()
-            val again = runCatching { server.names.requireSafe("/d/target") }.exceptionOrNull()
+            val again = runCatching { server.names.checkNewFile("/d/target") }.exceptionOrNull()
             assertEquals(if (server.createReplaces) FsError.UNSUPPORTED else null, (again as FsException?)?.error)
             assertEquals(left, server.texts())
         }
@@ -374,7 +378,7 @@ class SftpNamesTest {
         val session = object : ProtocolSession {
             override val alive get() = server.connected
             override fun capabilities() = sftpCapabilities(true, true)
-            override fun createFile(path: String) = server.names.requireSafe(path)
+            override fun createFile(path: String) = server.names.createFile(path)
             override fun abort() = server.cancel.abort()
             override fun close() {}
             override fun stat(path: String) = error("unexpected stat")

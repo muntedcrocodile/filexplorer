@@ -64,7 +64,7 @@ interface ProtocolSession : Closeable {
     /** Creates an empty file; fails with EXISTS when something is already there. */
     fun createFile(path: String)
     /** See [dev.muntedcrocodile.filexplorer.fs.FileSystem.checkNewFile]. */
-    fun checkNewFile(path: String) {}
+    fun checkNewFile(path: String): String? = null
     /**
      * Requests deletion of a file, link or empty folder. Only [Capabilities.emptyOnlyDelete]
      * guarantees backend enforcement. WebDAV checks listings before and after isolation,

@@ -86,13 +86,20 @@ internal class SftpNames(
     var guaranteed = false
         private set
 
-    /** Fails before anything is written if a new name such as [path] cannot be claimed safely. */
-    fun requireSafe(path: String) {
+    /** Creates the empty file [path], unless the server could open an existing file instead. */
+    fun createFile(path: String) {
         if (!refusesCreate(path)) unprotected(null)
+        server.create(path)
+    }
+
+    /** Fails before anything is written if a file cannot be published as [path] safely. */
+    fun checkNewFile(path: String): String? {
+        requirePublishable(path, null)
+        return null
     }
 
     /**
-     * As [requireSafe], before a file is published. The app's own file at [staged] may already
+     * As [checkNewFile], just before publication. The app's own file at [staged] may already
      * exist. Tries RENAME now too, so that no check is left to fail while an original is moved.
      */
     fun requirePublishable(path: String, staged: String?) {
