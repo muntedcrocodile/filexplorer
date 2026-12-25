@@ -205,7 +205,7 @@ object ExtractJob : JobKind {
                 throw ArchiveErrors.needPassword(container, false)
             }
             selection?.forEach { if (idx.nodes[it] == null) throw FsException(FsError.NOT_FOUND, "$it is not in ${container.name}") }
-            precheck(idx)
+            precheck(idx, plan)
             root = prepareRoot()
             if (!idx.truncated) {
                 state.put("planned", JSONArray().apply { plan.forEach { put(it.ordinal) } })
@@ -301,7 +301,7 @@ object ExtractJob : JobKind {
             return path.substring(base.length + 1)
         }
 
-        private fun precheck(idx: ArchiveIndex) {
+        private fun precheck(idx: ArchiveIndex, plan: List<RawMember>) {
             var count = 0
             var total = 0L
             // Selecting members from different parents can bring previously disjoint
@@ -324,7 +324,9 @@ object ExtractJob : JobKind {
                 FsError.INVALID, "This archive expands to ${formatBytes(total)}, more than the limit of ${formatBytes(maxBytes)}. Raise the limit to extract it.",
             )
             declaredTotal = total
-            countTotal = count
+            // Count what handle() counts: archive entries. The limit above also covers folders that only
+            // appear in the paths of other entries, and counts a repeated name once.
+            countTotal = plan.size
         }
 
         private fun prepareRoot(): String {
@@ -387,7 +389,14 @@ object ExtractJob : JobKind {
 
         private suspend fun handle(m: RawMember, open: () -> InputStream) {
             val path = when (val p = ArchivePaths.normalize(m.rawName)) {
-                is MemberPath.Unsafe -> { if (selection == null) { entries++; report(m.rawName, ItemOutcome.SKIPPED, "Not extracted: ${p.reason}") }; return }
+                is MemberPath.Unsafe -> {
+                    if (selection == null) {
+                        entries++
+                        report(m.rawName, ItemOutcome.SKIPPED, "Not extracted: ${p.reason}")
+                        progress(null)
+                    }
+                    return
+                }
                 MemberPath.Root -> return
                 is MemberPath.Safe -> p.path
             }
@@ -442,7 +451,8 @@ object ExtractJob : JobKind {
 
         /** Resolves a name clash. Returns the name to write and the entry to replace, or throws Skip. */
         private suspend fun placement(parent: String, name: String, m: RawMember): Pair<String, Entry?> {
-            val existing = dest.existing(parent, name) ?: return name to null
+            // parent() has just walked to this folder.
+            val existing = dest.look(parent, name) ?: return name to null
             val decision = ctx.resolveConflict(existing, name, incoming(m, name))
             checkContainer()
             val dir = dest.directory(parent)
