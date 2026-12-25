@@ -2,9 +2,10 @@
 package io.github.rosemoe.sora.util;
 
 /**
- * Replaces the class of the same name in Sora Editor. It was written from a description of what
- * the class must do, without the original source or bytecode. The build removes the original
- * from the library, so Sora's compiled code calls this one.
+ * Replaces the class of the same name in Sora Editor 0.23.6. FileXplorer made this change on
+ * 25 December 2026. The class was written from a description of what it must do, without the
+ * original source or bytecode. The build removes the original from the library, so Sora's
+ * compiled code calls this one.
  *
  * <p>Sora draws line numbers with {@link #stringSize} and {@link #getChars} on every frame, so
  * nothing here allocates.

@@ -81,6 +81,9 @@ jobs:
         # The same check runs on a release. This way a pull request already shows a failure.
         if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
         run: python3 tools/ci/verify_elf.py app/build/outputs/apk/debug/app-debug.apk
+      - name: Check that the debug APK has our Numbers class
+        if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+        run: python3 tools/ci/verify_sora_numbers.py app/build/outputs/apk/debug/app-debug.apk
       - name: Upload debug APK
         if: github.event_name == 'pull_request'
         # PR-only convenience artifact: a storage-quota failure must not fail the build.
