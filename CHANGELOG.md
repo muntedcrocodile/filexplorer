@@ -8,6 +8,11 @@ from another storage app.
 
 ## [Unreleased]
 
+### Fixed
+
+- With very large text and the phone held sideways, the question about a file that already exists
+  showed only its title and buttons. The rest can now be scrolled into view.
+
 ## [0.2.0]
 
 First public release: a file manager and terminal for Android 15 and later on 64-bit ARM
