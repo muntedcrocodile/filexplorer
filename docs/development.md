@@ -98,7 +98,8 @@ The build fails if the downloaded library is not the reviewed one. After a Bounc
    a part to the list and to `verify_bouncy_castle.py`.
 3. Update the SHA-256 in
    [StripBouncyCastle.java](../buildSrc/src/main/java/dev/muntedcrocodile/filexplorer/buildlogic/StripBouncyCastle.java)
-   and the version in the notices, then run the unit tests, which include `BouncyCastleTest`.
+   and the version in the notices, then run the unit tests, which include `BouncyCastleTest`, and
+   the server and emulator tests. `MinifiedCryptoTest` starts the provider in the minified app.
 
 To put a part back, delete its section from the list and correct the notices. For Streebog, delete the
 two `-dontwarn` rules as well.
