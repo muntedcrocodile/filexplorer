@@ -1,8 +1,10 @@
-Fixes two security weaknesses in 0.2.0 and several ways to lose or miss files. Please update.
+First public release.
 
-• Permission, owner and time changes on SFTP are refused for links
-• Hidden characters in file names are now visible
-• Safer copying to SFTP servers that overwrite files
-• The original is kept if storage runs out during a replace
-• Archive jobs say what they left out
-• Copying out of protected and server archives works again
+• Lists with full file details, or a grid with thumbnails
+• Shared storage, SFTP, SMB 3 and WebDAV
+• Browse, extract and create archives
+• Copy, move and delete as jobs you can pause and inspect
+• zsh terminal, SSH terminal and text editor
+• No telemetry
+
+This is an early version, so keep backups. There is no trash: deleting is permanent.

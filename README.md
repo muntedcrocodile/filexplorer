@@ -105,10 +105,25 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
 
 **Problems that can lose files**
 
+- If another program changes a file while FileXplorer is moving or replacing it, that change
+  can be lost without an error. Don't let anything else write to those files until the job has
+  ended. Where file times are only exact to one or two seconds, such as on many SD cards and
+  some servers, there is one more case: another program rewrites a file with the same size, in
+  the same moment in which the file was last saved. If FileXplorer is replacing or moving that
+  file just then, it may not notice, and the new contents are lost.
 - If replacing a file is cancelled or interrupted, or storage runs out, the original can be
   left under a hidden name starting with `.fx-backup-`, or a copy under `.fx-stage-` or
   `.fxpart-`. Once the job has ended, its failed items name them. Check them before you delete
   anything, because one may be the only copy.
+- An interrupted save in the text editor can leave files starting with `.fx-backup-` and
+  `.fx-edit-`. To recover it, open the file again, or open **Recovery drafts** under
+  **Locations & access**.
+- If a job that replaces a file is interrupted twice, for example because Android closes the
+  app, and another program deletes the new file in between, the job stays paused with
+  "Recovery uncertain. Check completed work before choosing Resume.", and resuming it does not
+  help. Cancel it. Its failed items then name the hidden files and their folder. The original
+  can be under a name starting with `.fx-backup-`, or already back under its own name, so some
+  of the named files may no longer exist. Check them, then start a new job for the rest.
 - Android doesn't always report read errors from a failing SD card or USB drive. A copy
   or archive can then say it completed while files are missing, so check the copy before you
   erase the card.
@@ -123,9 +138,10 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
   or archive a folder that you mean to delete.
 - On SFTP servers without usable hard links, a file that another program saves under the same
   name at the same moment can still be overwritten. Where a rename replaces files, as on
-  SFTPGo, FileXplorer first claims the name with an empty file, and another program can replace
-  that file just before the rename. OpenSSH can miss a name taken between its own check and its
-  rename.
+  SFTPGo, FileXplorer first claims the name with an empty file, and another program can
+  replace that file just before the rename. OpenSSH can miss a name taken between its own
+  check and its rename. The same can happen when you rename or move a file within the phone's
+  shared storage.
 
 **Files**
 
@@ -145,6 +161,8 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
 - Android limits how long background transfers may run. A long job can pause until you
   open the app and resume it.
 - Without root, the app cannot see other apps' private data or change a local file's owner.
+- Search lists the first 5,000 matches and counts the rest. It searches only the first 8 MiB
+  of each file's contents.
 - Other apps cannot open a file in FileXplorer through "Open with" or "Share".
 
 **Servers**
@@ -153,6 +171,11 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
   changes also need the server to supply strong ETags.
 - SFTP cannot rule out that another user on the server swaps part of a path between the
   app's check and its use of the file.
+- If the password of an SFTP connection is not saved, and a tab opens its folder and its
+  terminal at the same time, the app can ask for the password twice. The terminal then says
+  "Credentials changed. Sign in again." and "Could not connect". Tap **Reconnect**.
+- If an SFTP server stops answering on an open connection, the app says "The server refused to
+  do this" after a while. Check the server and the network, then try again.
 - To make thumbnails, the app reads the images, videos and PDFs you scroll past in a
   server folder, up to 25 MiB each, on mobile data too. This cannot be turned off.
 - Searching file contents on a server downloads up to 8 MiB of each file it checks.
@@ -163,6 +186,10 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
   history is lost when the shell closes.
 - SSH terminals do not follow the file list, and Android may end them while the app is
   in the background. SMB, WebDAV, folder-picker folders and archives have no terminal.
+- Turning the phone can overwrite the last line of output in the terminal. Run the command
+  again to see it.
+- In a tab with a shell, "Waiting for the shell prompt" can stay after you tap a folder that
+  you may not open. Tap **Cancel**.
 
 **Archives**
 
