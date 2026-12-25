@@ -136,7 +136,8 @@ class PoolThumbSessions(
     }
 
     override fun openInput(location: Location.Remote, offset: Long): InputStream =
-        pool.input(location, retry = true) { it.openInput(location.path, offset) }
+        // As in signIn: no second connection once the password went out and nothing accepted it.
+        pool.input(location, retry = true, reconnect = { !signingIn(location.connectionId) }) { it.openInput(location.path, offset) }
             .also { credentials?.settled(location.connectionId) }
 
     override fun invalidate(connectionId: String) = pool.invalidate(connectionId)

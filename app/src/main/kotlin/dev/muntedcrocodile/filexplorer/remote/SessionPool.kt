@@ -162,7 +162,9 @@ class SessionPool(
         }
     }
 
-    private fun <T> borrow(location: Location.Remote, retry: Boolean, critical: Boolean = false, block: (Lease) -> T): T {
+    private fun <T> borrow(
+        location: Location.Remote, retry: Boolean, critical: Boolean = false, reconnect: () -> Boolean = { true }, block: (Lease) -> T,
+    ): T {
         var mayRetry = retry
         while (true) {
             val lease = openLease(location, critical)
@@ -175,7 +177,7 @@ class SessionPool(
                 lease.close()
                 if (e is FsException && e.cause is WebDavSession.RecoveryRequired) throw e
                 lease.check()
-                if (!mayRetry || !disconnected) throw e
+                if (!mayRetry || !disconnected || !reconnect()) throw e
                 mayRetry = false
             }
         }
@@ -185,8 +187,11 @@ class SessionPool(
     fun <T> use(location: Location.Remote, retry: Boolean = true, critical: Boolean = false, block: (ProtocolSession) -> T): T =
         borrow(location, retry, critical) { lease -> block(lease.slot.session).also { lease.close() } }
 
-    fun input(location: Location.Remote, retry: Boolean, open: (ProtocolSession) -> InputStream): InputStream =
-        borrow(location, retry) { lease ->
+    /** With [retry], a lost connection is opened again once, if [reconnect] still allows it by then. */
+    fun input(
+        location: Location.Remote, retry: Boolean, reconnect: () -> Boolean = { true }, open: (ProtocolSession) -> InputStream,
+    ): InputStream =
+        borrow(location, retry, reconnect = reconnect) { lease ->
             object : FilterInputStream(open(lease.slot.session)) {
                 private val closed = AtomicBoolean()
                 override fun close() {

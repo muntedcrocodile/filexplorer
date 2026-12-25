@@ -128,7 +128,8 @@ are refused, because they could hide a vector from that count.
   - A tile's own fetch may carry the password: when the server asks for it only
     on downloads, or when the session was lost and the fetch signs in again. If
     that tile is cancelled, or a job takes over, before the server answers, that
-    counts as a refusal too.
+    counts as a refusal too. So does a connection lost before the answer: the
+    fetch does not connect again and send the password a second time.
 
   After a false refusal that connection shows type icons, while browsing keeps
   working. Saving the connection again (the same password is enough) or
@@ -138,6 +139,12 @@ are refused, because they could hide a vector from that count.
   with 404 or 410. It gets that password once per tile. Such an answer normally
   means the file is gone, and refusing after a few of them would block thumbnails
   whenever a folder was moved on the server. No server is known to do this.
+
+  A password that stops working while its WebDAV session is open is another. A
+  401 refuses it, as usual. Any other answer, such as 403, 429 or 503, affects only
+  its own tile, because the server accepted this password before and the answer
+  then normally concerns the file or the server's load. Each tile sends the
+  password again until that session ends.
 
 ## Consequences
 
