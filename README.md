@@ -177,6 +177,9 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
 - If the password of an SFTP connection is not saved, and a tab opens its folder and its
   terminal at the same time, the app can ask for the password twice. The terminal then says
   "Credentials changed. Sign in again." and "Could not connect". Tap **Reconnect**.
+- Deleting a folder on a WebDAV server such as Apache can end as **Completed with problems**
+  and leave one or more empty folders, with the message "Folder changed before deletion". The
+  files in them are already deleted. Delete the folder again to remove the rest.
 - If an SFTP server stops answering on an open connection, the app says "The server refused to
   do this" after a while. Check the server and the network, then try again.
 - To make thumbnails, the app reads the images, videos and PDFs you scroll past in a
