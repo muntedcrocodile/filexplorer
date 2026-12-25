@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.remote
 
+import com.hierynomus.sshj.sftp.RemoteResourceSelector
 import dev.muntedcrocodile.filexplorer.fs.Capabilities
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FsError
@@ -100,7 +101,13 @@ class SftpSession(private val conn: Connection, internal val client: SSHClient) 
     }
 
     override fun list(path: String): List<RemoteStat> = run(path) {
-        sftp.ls(path).filter { it.name != "." && it.name != ".." }.map { toStat(RemotePaths.join(path, it.name), it.attributes) }
+        val found = ListingCollector(path)
+        // Convert each entry as it arrives. sshj leaves out "." and "..", and would hold the whole list first.
+        sftp.ls(path, RemoteResourceSelector { info ->
+            found.add(toStat(RemotePaths.join(path, info.name), info.attributes))
+            RemoteResourceSelector.Result.CONTINUE
+        })
+        found.entries
     }
 
     override fun stat(path: String): RemoteStat = run(path) { toStat(path, sftp.lstat(path)) }
@@ -238,7 +245,9 @@ class SftpSession(private val conn: Connection, internal val client: SSHClient) 
         if (path == "/") throw FsException(FsError.INVALID, "The server's root folder cannot be deleted")
         val a = sftp.lstat(path)
         if (a.type == FileMode.Type.DIRECTORY) {
-            if (sftp.ls(path).any { it.name != "." && it.name != ".." }) throw FsException(FsError.NOT_EMPTY, "Folder is not empty: $path")
+            var empty = true
+            sftp.ls(path, RemoteResourceSelector { empty = false; RemoteResourceSelector.Result.BREAK })
+            if (!empty) throw FsException(FsError.NOT_EMPTY, "Folder is not empty: $path")
             sftp.rmdir(path)
         } else {
             sftp.rm(path)
