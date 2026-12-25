@@ -806,8 +806,12 @@ class WebDavSession internal constructor(
             throw FsException(FsError.INVALID, "Invalid isolation name for $path")
         }
         val current = requireEmptyCollection(path, path)
-        if (original.modified != current.stat.modified || !sameValidator(original.etag, original.size,
-                original.modified, current.stat.etag, current.stat.size, current.stat.modified))
+        // Apache's tag for a folder is weak for a second after its last child is deleted. Folders have no
+        // size, so sameValidator would take the strong form after that for a change. The tag only confirms
+        // the folder seen before. The listings before and after the MOVE decide whether it is empty.
+        val sameTag = original.etag == current.stat.etag ||
+            (original.modified != null && sameVersion(original, current.stat))
+        if (original.modified != current.stat.modified || !sameTag)
             throw FsException(FsError.INVALID, "Folder changed before deletion: $path")
         val hidden = RemotePaths.join(parent, isolationName)
         try {

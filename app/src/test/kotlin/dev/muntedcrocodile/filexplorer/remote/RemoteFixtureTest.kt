@@ -20,6 +20,8 @@ import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.jobs.InvalidCheckpoint
 import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
 import dev.muntedcrocodile.filexplorer.jobs.Leftovers
+import dev.muntedcrocodile.filexplorer.ops.DeleteJob
+import dev.muntedcrocodile.filexplorer.ops.Operations
 import dev.muntedcrocodile.filexplorer.ops.TransferJob
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -1062,6 +1064,142 @@ class RemoteFixtureTest {
             val faults = atOnce(steps, threads = 96) { (job, cut) -> run(job, cut)?.let { "CUT ${job.title}: $cut\n  $it" } }
             println("CUT ${steps.size} cases, ${faults.size} with a fault")
             faults.forEach(::println)
+            assertEquals(faults.joinToString("\n"), 0, faults.size)
+        }
+    }
+
+    /** Runs the delete job for [folder]. [planned] runs between the user's confirmation and the job. */
+    private fun deleteJob(folder: Location.Remote, planned: () -> Unit = {}): Pair<FakeJobContext, Throwable?> {
+        val spec = runBlocking { Operations.prepareDelete(listOf(FileSystems.of(folder).stat(folder))) }
+        planned()
+        val ctx = FakeJobContext(id = folder.connectionId)
+        return ctx to runCatching { runBlocking { DeleteJob.run(spec, ctx) } }.exceptionOrNull()
+    }
+
+    private fun File.names() = walkTopDown().drop(1).map { it.relativeTo(this).path }.toList()
+
+    /** Apache's tag for a folder turns from weak to strong a second after its last child is deleted. */
+    @Test fun webdavDeletesNestedFoldersInOneGo() {
+        val cases = (3..5).flatMap { depth -> (1..10).map { depth to it } }
+        // A slow network, so that the second can end at any step of the job.
+        val slow = { name: String ->
+            val random = java.util.Random(name.hashCode().toLong())
+            Interceptor { chain ->
+                Thread.sleep(random.nextInt(300).toLong())
+                chain.proceed(chain.request())
+            }
+        }
+        webDavFolders(slow) { folder, _ ->
+            val failures = atOnce(cases, threads = 20) { (depth, n) ->
+                val dir = folder("depth$depth-$n")
+                val files = onServer(dir)
+                var inner = files
+                repeat(depth) {
+                    inner = File(inner, "level$it")
+                    File(inner, "file.txt").old("file")
+                }
+                files.walkBottomUp().filter { it.isDirectory }.forEach { it.setLastModified(1_600_000_000_000) }
+                val (ctx, failure) = deleteJob(dir.copy(path = "${dir.path}/level0"))
+                val problems = ctx.results.filter { it.outcome != ItemOutcome.DONE }.map { "${it.name}: ${it.message}" }
+                val left = files.names()
+                if (failure == null && problems.isEmpty() && left.isEmpty()) null
+                else "depth $depth, number $n: ${failure ?: ""} $problems, left: $left"
+            }
+            println("NESTED ${cases.size} deletes, ${failures.size} incomplete")
+            assertEquals(failures.joinToString("\n"), 0, failures.size)
+        }
+    }
+
+    /**
+     * Another program adds something just before request number [at] of a delete job. It goes into the
+     * folder, also when the job has given it a private name, or into a new folder with the old name
+     * ([recreate]). With [timeBack] the program also puts the folder's time back, so its tag stays the same.
+     * With [hold] a second passes before the last look at the folder, so its tag has become strong.
+     */
+    private class Added(val at: Int, val what: String, val recreate: Boolean, val timeBack: Boolean, val hold: Boolean) : Interceptor {
+        val requests = AtomicInteger()
+        /** The folder to delete, once the job starts. */
+        @Volatile var folder: File? = null
+        @Volatile var method: String? = null
+        private var held = false
+        private var named = false
+
+        override fun intercept(chain: Interceptor.Chain): okhttp3.Response {
+            val folder = folder ?: return chain.proceed(chain.request())
+            val request = chain.request()
+            if (hold && named && !held && request.header("Depth") == "1") {
+                held = true
+                Thread.sleep(1_200)
+            }
+            if (PRIVATE in request.url.encodedPath) named = true
+            if (requests.incrementAndGet() == at) add(folder, request.method)
+            return chain.proceed(request)
+        }
+
+        private fun add(folder: File, before: String) {
+            val moved = folder.parentFile!!.listFiles()!!.singleOrNull { PRIVATE in it.name }
+            val into = when {
+                recreate -> folder.takeIf { it.mkdir() }
+                folder.isDirectory -> folder
+                else -> moved
+            } ?: return
+            // Nothing the server says would show this one.
+            if (timeBack && before == "DELETE" && into == moved) return
+            val time = Files.getLastModifiedTime(into.toPath())
+            val late = File(into, "late")
+            if (what == "a file") late.writeText("late") else check(late.mkdir())
+            if (what == "a folder with a file") File(late, "more").writeText("late")
+            if (timeBack) Files.setLastModifiedTime(into.toPath(), time)
+            method = before
+        }
+
+        override fun toString() = "$what before request $at, $method" + (if (recreate) ", old name" else "") +
+            (if (timeBack) ", time put back" else "") + (if (hold) ", tag strong" else "")
+
+        private companion object { const val PRIVATE = ".filexplorer-delete-" }
+    }
+
+    /** A WebDAV DELETE also takes whatever is in the folder by then. */
+    @Test fun webdavFolderDeleteKeepsWhatAnotherProgramAdds() {
+        val programs = ConcurrentHashMap<String, Added>()
+        webDavFolders(programs::getValue) { folder, _ ->
+            val numbers = AtomicInteger()
+            fun run(added: Added): String? {
+                val id = "added${numbers.incrementAndGet()}".also { programs[it] = added }
+                val dir = folder(id)
+                val root = onServer(dir)
+                val target = File(root, "x")
+                File(target, "a.txt").old("a")
+                target.setLastModified(1_600_000_000_000)
+                val (ctx, failure) = deleteJob(dir.copy(path = "${dir.path}/x")) { added.folder = target }
+                val messages = ctx.results.map { "${it.name}: ${it.outcome} ${it.message}" } + listOfNotNull(failure?.toString())
+                val done = failure == null && ctx.results.last().outcome == ItemOutcome.DONE
+                val left = root.names()
+                val kept = left.singleOrNull { it.endsWith(if (added.what == "a folder with a file") "/late/more" else "/late") }
+                val fault = when {
+                    added.method == null -> if (done && left.isEmpty()) null else "NOT DELETED"
+                    kept == null -> "LOST"
+                    !kept.startsWith("x/") && messages.none { kept.substringBefore('/') in it } -> "NOT NAMED"
+                    done && !added.recreate -> "FALSE SUCCESS"
+                    else -> null
+                }
+                return fault?.let { "$it\n  messages: $messages\n  left: $left" }
+            }
+            val cases = listOf(false, true).flatMap { hold ->
+                val whole = Added(Int.MAX_VALUE, "", recreate = false, timeBack = false, hold)
+                assertNull(run(whole))
+                // The number of looks at a weak tag can vary.
+                (1..whole.requests.get() + 3).flatMap { at ->
+                    listOf("a file", "a folder", "a folder with a file").flatMap { what ->
+                        listOf(false, true).flatMap { recreate -> listOf(false, true).map { Added(at, what, recreate, it, hold) } }
+                    }
+                }
+            }
+            val faults = atOnce(cases, threads = 32) { added -> run(added)?.let { "ADDED $added: $it" } }
+            val before = cases.mapNotNull { it.method }.groupingBy { it }.eachCount()
+            println("ADDED ${before.values.sum()} times, before $before: ${faults.size} with a fault")
+            faults.forEach(::println)
+            assertTrue("$before", before.keys.containsAll(listOf("PROPFIND", "MOVE", "DELETE")))
             assertEquals(faults.joinToString("\n"), 0, faults.size)
         }
     }

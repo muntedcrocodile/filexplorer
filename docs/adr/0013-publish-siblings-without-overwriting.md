@@ -93,7 +93,9 @@ If that session cannot confirm the result, reconcile both names.
   the `W/` prefix; anything else is a change and the operation stops. A strong
   ETag is still required afterwards, so weak-only servers remain unsupported.
   A caller's weak validator matches the strong form only with the same known
-  size and modification time. The publisher's own version checks (expected
+  size and modification time. Folders have no size. For a collection DELETE the
+  same modification time is enough, because the two listings and not the tag
+  show that the folder is empty. The publisher's own version checks (expected
   original and staged file) and the editor's save checks use the same rule.
   Remaining limit: server modification times are coarse (one second, or two
   on FAT), so a same-size rewrite made between the first weak look and the
