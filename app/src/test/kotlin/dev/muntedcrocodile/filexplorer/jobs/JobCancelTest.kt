@@ -106,6 +106,7 @@ class JobCancelTest {
         /** Setting the record aside is the last thing the queue does when a save fails. */
         val setAside = CompletableDeferred<Unit>()
         @Volatile var freedOnceSetAside = false
+        @Volatile var wrote: (JSONObject) -> Unit = {}
         override fun retire(id: String) {
             super.retire(id)
             if (freedOnceSetAside) full = false
@@ -114,6 +115,7 @@ class JobCancelTest {
         override fun write(record: JobRecord) {
             if (full) throw IOException("No space left on device")
             super.write(record)
+            wrote(record.state)
             val file = File(dir, "${record.snapshot.id}.json")
             if (!cancelled.isCompleted && JobRecord.decode(file).snapshot.status == JobStatus.CANCELLED) {
                 crashed?.let { file.copyTo(File(it, file.name)) }
@@ -595,6 +597,10 @@ class JobCancelTest {
         // The original is back under its own name, so only the stage is left.
         assertEquals("Stopped before it finished. Check stage .fxpart-1 in /folder.",
             find(lookup = { _, name -> name != ".fx-backup-1" }).single().message)
+        // A provider's address is unreadable, but Android's own storage uses paths as document IDs.
+        pending.put("directory", Location.Document("content://com.android.externalstorage.documents/tree/primary%3ADownload",
+            "primary:Download/Photos").toJson())
+        assertTrue(find().single().message!!, " in the folder Download/Photos." in find().single().message!!)
     }
 
     @Test fun cancelledUploadLeavesNoUnnamedStageAndStartsNoFurtherItem() = runBlocking {
@@ -757,12 +763,16 @@ class JobCancelTest {
     // ------------------------------------------------------------------ full storage
 
     /** A folder with the original a.txt, on storage where [step] decides what each rename does. */
-    private fun folder(name: String = "a.txt", step: (from: String, to: String, rename: () -> Location) -> Location): Path {
+    private fun folder(
+        name: String = "a.txt", looked: (String) -> Unit = {},
+        step: (from: String, to: String, rename: () -> Location) -> Location = { _, _, rename -> rename() },
+    ): Path {
         val dest = temp.newFolder().toPath()
         Files.writeString(dest.resolve(name), "original")
         FileSystems.register(object : TransferTestFs(dest) {
             override fun rename(location: Location, newName: String) =
                 step(location.name, newName) { super.rename(location, newName) }
+            override fun stat(location: Location) = super.stat(location).also { looked(location.name) }
         })
         return dest
     }
@@ -972,6 +982,93 @@ class JobCancelTest {
         }
     }
 
+    /**
+     * The queue fails to save a job whose worker is at [last], its last look at storage before
+     * it saves that it is about to change a file. Nothing in between asks whether to go on.
+     */
+    private suspend fun failSaveAt(last: Gate, journal: Journal, stop: () -> Unit) {
+        last.awaitReached()
+        journal.full = true
+        stop()
+        journal.setAside.await()
+        last.open()
+    }
+
+    private fun calledFrom(method: String) = Thread.currentThread().stackTrace.any { it.methodName == method }
+
+    @Test fun replaceDoesNotStartOnceATimeLimitCouldNotBeSaved() = runBlocking {
+        withTimeout(120_000) {
+            val last = Gate()
+            var verified = false
+            val moved = java.util.concurrent.CopyOnWriteArrayList<String>()
+            val journal = Journal(temp.newFolder())
+            journal.wrote = { if ("\"phase\":\"verified\"" in it.toString()) verified = true }
+            val dest = folder(looked = { if (verified && it.startsWith(".fx-stage-") && !last.wasReached) last.hold() }) { _, to, rename ->
+                moved.add(to)
+                rename()
+            }
+            val q = queue(journal, transfer())
+            val id = q.replace(dest.loc())
+            failSaveAt(last, journal) { promoted!!.unavailable("Timeout") }
+            q.failed(id)
+            assertEquals("original", Files.readString(dest.resolve("a.txt")))
+            assertEquals("The original was moved", emptyList<String>(), moved.toList())
+            assertEquals(emptyList<String>(), dest.names().hidden(".fx-backup-"))
+        }
+    }
+
+    @Test fun archiveReplaceDoesNotStartOnceATimeLimitCouldNotBeSaved() = runBlocking {
+        withTimeout(120_000) {
+            val last = Gate()
+            val journal = Journal(temp.newFolder())
+            val dest = folder("saved.zip", { if (it.startsWith(".fxpart-") && calledFrom("publish") && !last.wasReached) last.hold() })
+            val q = queue(journal, transfer(CreateJob.kind, CreateJob::run))
+            val id = q.submit(CreateJob.kind, "Create",
+                CreateJob.spec(listOf(source().loc()), dest.loc(), "saved.zip", ArchiveFormat.ZIP, null))
+            q.replaceWhenAsked(id)
+            failSaveAt(last, journal) { promoted!!.unavailable("Timeout") }
+            val job = q.failed(id)
+            assertEquals("original", Files.readString(dest.resolve("saved.zip")))
+            job.assertNames(dest.names().hidden(".fxpart-").single(), dest.toString())
+        }
+    }
+
+    @Test fun moveKeepsItsSourceOnceAPauseCouldNotBeSaved() = runBlocking {
+        withTimeout(120_000) {
+            val last = Gate()
+            val journal = Journal(temp.newFolder())
+            val from = folder(looked = { if (it == "a.txt" && calledFrom("checkRemoval") && !last.wasReached) last.hold() })
+            val dest = temp.newFolder().toPath()
+            FileSystems.register(TransferTestFs(dest))
+            val q = queue(journal, transfer())
+            val id = q.submit(TransferJob.kind, "Move", JSONObject()
+                .put("sources", JSONArray().put(from.resolve("a.txt").loc().toJson()))
+                .put("dest", dest.loc().toJson()).put("move", true))
+            failSaveAt(last, journal) { q.pause(id) }
+            q.failed(id)
+            assertEquals("original", Files.readString(from.resolve("a.txt")))
+            assertEquals("original", Files.readString(dest.resolve("a.txt")))
+        }
+    }
+
+    /** The install fails after the queue could not save the job. The refused save must not stop the rollback. */
+    @Test fun rollbackAfterAPauseThatCouldNotBeSavedPutsTheOriginalBack() = runBlocking {
+        withTimeout(120_000) {
+            val install = Gate()
+            val journal = Journal(temp.newFolder())
+            val dest = folder { from, _, rename ->
+                if (from.startsWith(".fx-stage-")) { install.hold(); noSpace() } else rename()
+            }
+            val q = queue(journal, transfer())
+            val id = q.replace(dest.loc())
+            failSaveAt(install, journal) { q.pause(id) }
+            val job = q.failed(id)
+            assertEquals("original", Files.readString(dest.resolve("a.txt")))
+            assertEquals(emptyList<String>(), dest.names().hidden(".fx-backup-"))
+            job.assertNames(dest.names().hidden(".fx-stage-").single(), "The original is back in place.")
+        }
+    }
+
     // ------------------------------------------------------------------ document provider
 
     @Test fun cancelDuringADocumentPublishCopyNamesTheDocumentAndItsStage() = runBlocking {
@@ -1018,7 +1115,7 @@ class JobCancelTest {
             val job = q.settled(id, dir)
             val names = documents.keys.map { it.name }
             assertEquals(2, names.size)
-            job.assertNames("a.txt", names.hidden(".fx-stage-").single())
+            job.assertNames("a.txt", names.hidden(".fx-stage-").single(), "in the folder folder")
         }
     }
 
