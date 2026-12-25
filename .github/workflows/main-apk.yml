@@ -237,7 +237,10 @@ jobs:
         with:
           retention-days: ${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || inputs.release == true) && 1 || 0 }}
           name: smoke-results
-          path: app/build/reports/androidTests/connected/
+          # The second folder has the picture, terminal text and log that a timed-out wait saves.
+          path: |
+            app/build/reports/androidTests/connected/
+            app/build/outputs/connected_android_test_additional_output/
           if-no-files-found: ignore
       - name: Explain dependency verification failures
         if: failure() && hashFiles('**/build/reports/dependency-verification/**/dependency-verification-report.html') != ''
