@@ -126,6 +126,25 @@ class DocumentListingTest {
         assertEquals(0, provider.opened)
     }
 
+    @Test fun aCancelledJobInterruptsItsReadButItsCleanupReadsTheFolder() {
+        val scope = RemoteCancellation()
+        val reading = Provider(1_000) { if (it == 1) scope.unwind() }
+        assertThrows(CancellationException::class.java) { scope.run { reading.fs.list(dir) } }
+        assertEquals(1, reading.stops)
+
+        val job = RemoteCancellation()
+        val cleanup = Provider(1_000)
+        job.run {
+            job.unwind()
+            assertEquals(1_000, cleanup.fs.list(dir).entries.size)
+            assertEquals(false, cleanup.stoppable)
+            // The time for cleanup is over.
+            job.abort()
+            assertThrows(CancellationException::class.java) { cleanup.fs.list(dir) }
+        }
+        assertEquals(1, cleanup.opened)
+    }
+
     @Test fun aFinishedReadIsNoLongerTiedToItsCaller() {
         val scope = RemoteCancellation()
         val provider = Provider(1_000)

@@ -86,9 +86,11 @@ class DocumentFileSystem internal constructor(
     /**
      * Stops when the caller's [RemoteCancellation] is cancelled. Whatever the provider made of the
      * interruption is then no answer about the folder, so the read ends only as a cancellation.
+     * A job that is unwinding after Cancel reads in full, because its cleanup looks for what it left.
      */
     override fun list(dir: Location): Listing {
         val scope = RemoteCancellation.current ?: return listFully(dir)
+        if (scope.unwinding) return listFully(dir)
         scope.check()
         val d = doc(dir)
         val query = childQuery(d, true)
