@@ -314,7 +314,7 @@ class JobWakeLockTest {
         val ids = List(3) { q.submit(it) }
         q.await(ids[0], JobStatus.RUNNING)
         q.await(ids[1], JobStatus.RUNNING)
-        assertEquals(JobStatus.QUEUED, q.jobs.value.single { it.id == ids[2] }.status)
+        q.await(ids[2], JobStatus.QUEUED) // It shows up just after submit returns.
         lock.assertHeld(1)
         gates[0].complete(Unit)
         q.await(ids[0], JobStatus.COMPLETED)

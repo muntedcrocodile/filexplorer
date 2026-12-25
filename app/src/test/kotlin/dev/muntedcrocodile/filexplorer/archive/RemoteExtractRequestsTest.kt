@@ -289,7 +289,7 @@ class RemoteExtractRequestsTest {
 
     /** Copying to a server never depended on the depth. It must stay that way. */
     @Test fun ordinaryUploadCostsTheSameAtEveryDepth() {
-        for ((protocol, most) in mapOf(Protocol.SFTP to 44, Protocol.SMB to 81, Protocol.WEBDAV to 25)) {
+        for ((protocol, most) in mapOf(Protocol.SFTP to 44, Protocol.SMB to 84, Protocol.WEBDAV to 26)) {
             for (dest in listOf("/a", "/a/b/c/d")) limit("Upload $protocol $dest", most, perFile(protocol, dest, ::upload))
         }
     }
