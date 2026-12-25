@@ -442,7 +442,9 @@ class JobQueueTest {
             assertTrue(q.await(id, JobStatus.FAILED).error!!.contains("checkpoint"))
             stops.receive()
             assertEquals(1, phase.get())
-            assertTrue(temp.root.listFiles()!!.none { it.extension in setOf("tmp", "json") })
+            // Once the damaged record was set aside, the last save could replace it.
+            assertEquals(JobStatus.FAILED, disk(id).snapshot.status)
+            assertEquals(listOf("$id.json"), temp.root.list()!!.toList())
         }
     }
 
@@ -853,7 +855,8 @@ class JobQueueTest {
             val failed = q.await(id, JobStatus.FAILED)
             stops.receive()
             assertEquals(persistent, failed.error!!.contains("uncertain"))
-            assertEquals(3, journal.syncs)
+            // The failed save, the next one, and if that failed too the last one after the worker.
+            assertEquals(if (persistent) 4 else 3, journal.syncs)
             val saved = disk(id)
             assertEquals(JobStatus.FAILED, saved.snapshot.status)
             assertEquals(failed.results, saved.snapshot.results)

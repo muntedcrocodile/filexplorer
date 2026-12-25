@@ -9,9 +9,10 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * Names the files a cancelled job, or one that could not be saved, may have left behind (ADR-0025). It reads only the names
- * that workers journal before they touch storage: transfer receipts ("item<n>"), a delete's
- * WebDAV isolation name and an archive's "pending" publication. It never changes storage.
+ * Names the files that a job may have left behind when it was cancelled or could not be saved
+ * (ADR-0025). It reads only the names that workers journal before they touch storage: transfer
+ * receipts ("item<n>"), a delete's WebDAV isolation name and an archive's "pending" publication.
+ * It never changes storage.
  * It lives here because the queue must also do this after a crash or while the worker is
  * stuck, when no worker can answer.
  */
@@ -39,6 +40,13 @@ internal object Leftovers {
     }
 
     private val ITEM = Regex("item([0-9]+)")
+
+    /** Where to look for a hidden file. A folder that can't be shown must not hide the file's name. */
+    fun place(dir: Location?): String = try {
+        if (dir == null) "" else " in ${dir.display}"
+    } catch (_: Exception) {
+        ""
+    }
 
     fun find(spec: JSONObject, state: JSONObject, results: List<ItemResult>, lookup: Lookup): List<ItemResult> {
         val told = results.filter { it.outcome == ItemOutcome.FAILED }
@@ -98,8 +106,7 @@ internal object Leftovers {
             return result("Check ${names.joinToString()}$place.$original")
         }
 
-        /** The names are hidden files, which say nothing about where to look for them. */
-        private val place = if (dir == null) "" else " in ${dir.display}"
+        private val place = place(dir)
 
         private fun result(message: String) = ItemResult(label, ItemOutcome.FAILED, "Stopped before it finished. $message")
     }

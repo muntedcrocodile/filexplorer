@@ -26,6 +26,7 @@ import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
 import dev.muntedcrocodile.filexplorer.jobs.ItemResult
 import dev.muntedcrocodile.filexplorer.jobs.JobContext
 import dev.muntedcrocodile.filexplorer.jobs.JobKind
+import dev.muntedcrocodile.filexplorer.jobs.Leftovers
 import dev.muntedcrocodile.filexplorer.jobs.JobManager
 import dev.muntedcrocodile.filexplorer.jobs.Transfer
 import dev.muntedcrocodile.filexplorer.remote.Connection
@@ -1123,8 +1124,8 @@ private class TransferRun(
             // A hidden backup may be the only copy of the original. Say where it is.
             val backup = saved?.optString("backup").orEmpty()
             val dir = if (parent == null) destination else directories[parent]
-            if (dir == null || backup.isEmpty() || message?.contains(backup) != true) message
-            else "$message Folder: ${dir.location.display}"
+            val place = if (backup.isEmpty() || message?.contains(backup) != true) "" else Leftovers.place(dir?.location)
+            if (place.isEmpty()) message else "$message Look$place."
         }
         outcomes.put(key, outcome.name)
         job.commit(ItemResult(rel, outcome.result, note), listOf("outcomes", key), listOf("item$key"))

@@ -868,6 +868,7 @@ class JobCancelTest {
             journal.full = true
             q.pause(id)
             journal.setAside.await()
+            delay(100) // a closed connection would end the rollback now
             rollback.open()
             val job = q.failed(id)
             assertEquals("original", server.text("a.txt"))
@@ -897,7 +898,8 @@ class JobCancelTest {
             val dir = temp.newFolder()
             val journal = Journal(dir).also { it.freedOnceSetAside = true }
             val dest = folder { from, _, rename ->
-                if (from.startsWith(".fx-")) { journal.full = true; noSpace() } else rename()
+                if (from.startsWith(".fx-stage-")) journal.full = true
+                if (from.startsWith(".fx-")) noSpace() else rename()
             }
             val q = queue(journal, transfer())
             val id = q.replace(dest.loc())

@@ -19,6 +19,7 @@ import dev.muntedcrocodile.filexplorer.fs.strongEntityTag
 import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
 import dev.muntedcrocodile.filexplorer.jobs.ItemResult
 import dev.muntedcrocodile.filexplorer.jobs.JobContext
+import dev.muntedcrocodile.filexplorer.jobs.Leftovers
 import dev.muntedcrocodile.filexplorer.jobs.SignOfLife
 import dev.muntedcrocodile.filexplorer.jobs.Transfer
 import dev.muntedcrocodile.filexplorer.remote.Protocol
@@ -109,7 +110,7 @@ internal class ArchivePublication(
         val artifact = intent.optString("stageName", temp)
         val result = ItemResult(artifact, ItemOutcome.FAILED,
             "Check stage " + artifact + " and destination " + intent.getString("name") +
-                intent.optJSONObject("directory")?.let { " in " + Location.fromJson(it).display }.orEmpty() + ". " + cause.message.orEmpty())
+                Leftovers.place(intent.optJSONObject("directory")?.let(Location::fromJson)) + ". " + cause.message.orEmpty())
         if (result !in ctx.previousResults) ctx.result(result)
     }
 
