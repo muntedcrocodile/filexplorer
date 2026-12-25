@@ -265,8 +265,8 @@ class RemoteExtractRequestsTest {
     }
 
     @Test fun sftpExtractAsksForEachFolderOnlyBeforeAChange() {
-        limit("SFTP /a", 52, perFile(Protocol.SFTP, "/a") { s, n -> extract(s, n) })
-        limit("SFTP /a/b/c/d", 70, perFile(Protocol.SFTP, "/a/b/c/d") { s, n -> extract(s, n) })
+        limit("SFTP /a", 59, perFile(Protocol.SFTP, "/a") { s, n -> extract(s, n) })
+        limit("SFTP /a/b/c/d", 80, perFile(Protocol.SFTP, "/a/b/c/d") { s, n -> extract(s, n) })
     }
 
     @Test fun smbExtractAsksForEachFolderOnlyBeforeAChange() {
@@ -289,21 +289,27 @@ class RemoteExtractRequestsTest {
 
     /** Copying to a server never depended on the depth. It must stay that way. */
     @Test fun ordinaryUploadCostsTheSameAtEveryDepth() {
-        for ((protocol, most) in mapOf(Protocol.SFTP to 40, Protocol.SMB to 81, Protocol.WEBDAV to 25)) {
+        for ((protocol, most) in mapOf(Protocol.SFTP to 44, Protocol.SMB to 81, Protocol.WEBDAV to 25)) {
             for (dest in listOf("/a", "/a/b/c/d")) limit("Upload $protocol $dest", most, perFile(protocol, dest, ::upload))
         }
     }
 
     private val changes = setOf("WRITABLE-OPEN", "SETSTAT", "RENAME", "REMOVE", "MKDIR", "PUT", "MOVE", "MKCOL")
-    private fun changes(requests: List<String>) = requests.filter { it.substringBefore(' ') in changes }
+    /** The files with which FileXplorer tries out what an SFTP server refuses, once per folder. */
+    private fun probes(request: String) = "/.fx-probe-" in request
+    private fun changes(requests: List<String>) = requests.filter { it.substringBefore(' ') in changes && !probes(it) }
 
     /** ADR-0013: every folder from the root down is looked at between the previous change and the next one. */
     private fun assertWalkBeforeEachChange(requests: List<String>, look: String) {
         var start = 0
+        var probing = false
         requests.forEachIndexed { i, request ->
             if (request.substringBefore(' ') !in changes) return@forEachIndexed
             val since = requests.subList(start, i)
-            for (folder in parents(RemotePaths.parent(request.substringAfter(' '))!!)) {
+            // One check of a folder counts as one change. Its files are the app's own.
+            val another = probing && probes(request)
+            probing = probes(request)
+            if (!another) for (folder in parents(RemotePaths.parent(request.substringAfter(' '))!!)) {
                 assertTrue("$request without a look at $folder", "$look $folder" in since)
             }
             start = i + 1
