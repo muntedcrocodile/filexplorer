@@ -49,8 +49,9 @@ class RemoteThumbFetcher<B : Any>(
     /** Holds a possibly-null decode result so null from the borrower means "no session". */
     private class Box<B>(val value: B?)
 
-    suspend fun fetch(entry: Entry, px: Int): B? = try {
-        fetchOnce(entry, px)
+    /** [onNoSession] runs when null means "no session usable without prompting" (nothing was attempted). */
+    suspend fun fetch(entry: Entry, px: Int, onNoSession: () -> Unit = {}): B? = try {
+        fetchOnce(entry, px, onNoSession)
     } catch (e: Throwable) {
         // A cancelled caller never sees a failure (it would be recorded as Failed).
         if (e !is CancellationException && !currentCoroutineContext().isActive) {
@@ -59,7 +60,7 @@ class RemoteThumbFetcher<B : Any>(
         throw e
     }
 
-    private suspend fun fetchOnce(entry: Entry, px: Int): B? {
+    private suspend fun fetchOnce(entry: Entry, px: Int, onNoSession: () -> Unit): B? {
         require(px > 0)
         if (policy.plan(entry) != SourcePlan.Try) return null
         val target = entry.location as? Location.Remote ?: return null
@@ -76,7 +77,10 @@ class RemoteThumbFetcher<B : Any>(
                     box != null -> Attempt.Done(box.value)
                     // The borrower refused because a job wants the session: wait, don't show Icon.
                     pressure.pressure(connection).first() -> Attempt.Preempted
-                    else -> Attempt.Done(null)
+                    else -> {
+                        onNoSession()
+                        Attempt.Done(null)
+                    }
                 }
             }
             when (attempt) {

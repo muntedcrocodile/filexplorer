@@ -44,7 +44,21 @@ data class ViewSettings(
     }
 }
 
-/** Per-tab overrides; null fields inherit the global defaults. */
+/** Explorer layout for one tab. Per tab only; the global default is always [LIST]. */
+enum class ViewMode {
+    LIST, GRID;
+
+    /** What the path bar's toggle switches this mode to. */
+    val toggled: ViewMode get() = if (this == GRID) LIST else GRID
+
+    /** TalkBack label of the path bar's toggle while this mode is shown. */
+    val toggleLabel: String get() = if (this == GRID) "Switch to list view" else "Switch to grid view"
+}
+
+/**
+ * Per-tab overrides; null fields inherit the global defaults. [viewMode] is a tab-only override
+ * (null = [ViewMode.LIST]); it is not part of [ViewSettings], defaults or presets.
+ */
 data class ViewOverrides(
     val sizeFormat: SizeFormat? = null,
     val utc: Boolean? = null,
@@ -54,8 +68,12 @@ data class ViewOverrides(
     val grouping: Grouping? = null,
     val showHidden: Boolean? = null,
     val fields: Set<Field>? = null,
+    val viewMode: ViewMode? = null,
 ) {
-    val isEmpty get() = this == ViewOverrides()
+    /** No metadata/sort overrides (the tab's view mode does not count: it is switched from the path bar). */
+    val isEmpty get() = copy(viewMode = null) == ViewOverrides()
+
+    val effectiveViewMode: ViewMode get() = viewMode ?: ViewMode.LIST
 
     fun resolve(d: ViewSettings) = ViewSettings(
         sizeFormat ?: d.sizeFormat, utc ?: d.utc, timeFormat ?: d.timeFormat, sortKey ?: d.sortKey,
@@ -66,10 +84,11 @@ data class ViewOverrides(
         sizeFormat?.let { put("sizeFormat", it.name) }; utc?.let { put("utc", it) }; timeFormat?.let { put("timeFormat", it) }
         sortKey?.let { put("sortKey", it.name) }; ascending?.let { put("ascending", it) }; grouping?.let { put("grouping", it.name) }
         showHidden?.let { put("showHidden", it) }; fields?.let { f -> put("fields", JSONArray(f.map { it.name })) }
+        viewMode?.let { put("viewMode", it.name) }
     }
 
     companion object {
-        /** Overrides that turn [defaults] into [target] (fields equal to the default are inherited). */
+        /** Overrides that turn [defaults] into [target] (fields equal to the default are inherited). Never sets [viewMode]. */
         fun diff(defaults: ViewSettings, target: ViewSettings) = ViewOverrides(
             target.sizeFormat.takeIf { it != defaults.sizeFormat }, target.utc.takeIf { it != defaults.utc },
             target.timeFormat.takeIf { it != defaults.timeFormat }, target.sortKey.takeIf { it != defaults.sortKey },
@@ -88,6 +107,7 @@ data class ViewOverrides(
                 o.optString("grouping").let { s -> Grouping.entries.firstOrNull { it.name == s } },
                 if (o.has("showHidden")) o.getBoolean("showHidden") else null,
                 o.optJSONArray("fields")?.let { a -> (0 until a.length()).mapNotNull { runCatching { Field.valueOf(a.getString(it)) }.getOrNull() }.toSet() },
+                o.optString("viewMode").let { s -> ViewMode.entries.firstOrNull { it.name == s } },
             )
         }
     }

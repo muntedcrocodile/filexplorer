@@ -1,0 +1,57 @@
+# 25. Let a cancelled worker roll back before the job ends
+
+Date: 2026-12-25
+
+## Context
+
+Cancel used to write the terminal frame of [ADR 0014](0014-incremental-job-journal.md)
+at once and close the worker's connections. The worker could then save nothing. A
+replacement (ADR 0013) that had moved the original to its backup name could not
+record its rollback, so it did not start one, and no result named the backup.
+
+## Decision
+
+- Cancelling a running job first writes a durable intent: a frame with status
+  CANCELLED and `"cancelling": true`. Versions that do not know the field load a
+  cancelled job. No version resumes it.
+- From then on `checkpoint()` throws. The worker may still save state and results.
+  Its ordinary connections are closed. A connection that is publishing or replacing
+  a file stays open, and cleanup may open new ones.
+- A replacement checks for Cancel just before it moves the original and just before
+  it installs the stage. The second check triggers the ordinary rollback.
+- Once the new file is installed, a Cancel during its read-back keeps both versions.
+  After the last block is read, the replacement completes and the backup is removed.
+  A symbolic link and an archive job have no cancellable read-back, so they complete
+  too. A completed transfer may then end without its own result.
+- A check that runs while the original is away may look up its source on another
+  server. Cancel closes such a lookup and refuses the next one, so the rollback
+  never waits for that server.
+- When the worker has exited, the terminal frame drops the field. The user sees
+  “Cancelling…” until then.
+- Before it exits, the worker looks up the names in its saved state. Each item with
+  a remaining stage, backup or partial file gets one FAILED result that names them.
+  A failed lookup counts as “may remain”, and so does a missing name in a folder
+  that is itself missing. An aborted remote write is always named, because it can
+  still become visible later. The final name is listed only with a backup, or if it
+  may be the job's own partial copy.
+- The worker has 30 seconds. Then all its connections are closed, and 5 seconds later
+  the job ends without it. The queue names every possible leftover from the saved
+  state without looking at storage, and gives the slot to the next job.
+- If the process dies while cancelling, the next start does the same from the saved
+  state. It runs no job code. A job cancelled while paused is handled in the same way.
+
+A foreground timeout is not a Cancel. It still closes every connection at once,
+refuses further writes and leaves the checkpoint for Resume.
+
+## Consequences
+
+Cancel can take up to 35 seconds to finish on a connection that does not answer. A
+blocked thread can outlive its job. It can no longer write to the journal, and its
+connections are closed, but a local call already in progress can still complete.
+
+After a rollback the verified stage stays in the folder and is named. Names taken
+from saved state alone can include files that are already gone.
+
+The reader of saved names (`Leftovers`) lives with the queue, because it must work
+when no worker can answer. It knows the receipt fields of transfers, deletes and
+archive publications, so a change to those fields must update it.

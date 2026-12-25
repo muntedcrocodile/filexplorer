@@ -12,14 +12,13 @@ address the user chose. The specification still required strong identity
 binding and an SFTP no-follow guarantee by default. Many backends cannot supply
 stable identity or a no-follow open, so those requirements would make them
 refuse ordinary operations. Refusing on such backends is what made the first
-implementation unusable
-([device triage](../acceptance/device-triage-103601-old-app.md)).
+implementation unusable in the device test described in ADR-0012. Connecting to
+SFTP, SMB and WebDAV servers was not tested then.
 
-The owner's principle is that backends do the safest thing they can. The owner
-accepted ADR-0012 on 2026-12-21
-(issue #1 record), and the
-maintainer decided on the same day, under that owner decision, that the specification adopts
-ADR-0012's address semantics as set out below.
+The guiding principle is that backends do the safest thing they can. ADR-0012 was
+accepted on 2026-12-21. On the strength of that, it was then decided separately, on
+the same day, that the specification adopts ADR-0012's address semantics as set
+out below.
 
 ## Decision
 
@@ -32,7 +31,7 @@ ADR-0012's address semantics as set out below.
   ETag.
 - Never silently overwrite. Every other safety rule stays: no invented identity
   or durability, no permission or capability bypass, no silent fallback after
-  a failed strong check, the move-source proof gates, and no blind replay of
+  a failed strong check, the proof required before a move deletes its source, and no blind replay of
   ambiguous mutations.
 - SFTP refuses known symlinks and non-regular files at the pre-check. SFTP v3
   has no no-follow or regular-file-only open, so a path component can still

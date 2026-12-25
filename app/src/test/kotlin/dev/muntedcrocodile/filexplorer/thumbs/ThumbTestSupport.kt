@@ -50,8 +50,12 @@ internal class FakeCodec : ThumbCodec {
         return true
     }
 
+    /** Runs inside [decode] before reading; returning false makes the decode fail. */
+    @Volatile var beforeDecode: ((File) -> Boolean)? = null
+
     override fun decode(file: File, extension: String): Bitmap? {
         decodes.incrementAndGet()
+        if (beforeDecode?.invoke(file) == false) return null
         val text = file.readText()
         if (!text.startsWith("FAKE")) return null
         return synchronized(this) { byId[text.removePrefix("FAKE").substringBefore('\n').toInt()] }

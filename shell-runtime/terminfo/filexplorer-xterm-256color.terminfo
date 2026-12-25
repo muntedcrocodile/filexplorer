@@ -2,8 +2,7 @@
 # Copyright 2026 FileXplorer contributors
 # ORIGINAL AUTHORING from the pinned Termux VT implementation and control-protocol
 # facts. No historical terminfo entry copied, no aliases, no use= inheritance.
-# Standard lookup name is a reviewed interoperability choice, not full xterm parity.
-# This file is a REVIEW DRAFT until the source SHA/provenance proposal is accepted.
+# Standard lookup name is an interoperability choice, not full xterm parity.
 xterm-256color|FileXplorer supported VT subset with 256 indexed colors,
  am, bce, xenl,
  cols#80, lines#24, it#8, colors#256, pairs#65536,

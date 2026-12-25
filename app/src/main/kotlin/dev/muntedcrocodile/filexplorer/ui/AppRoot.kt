@@ -32,6 +32,8 @@ import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -64,7 +66,7 @@ import dev.muntedcrocodile.filexplorer.workspace.Workspace
 import kotlinx.coroutines.launch
 
 @Composable
-fun AppRoot(onExit: () -> Unit) {
+internal fun AppRoot(shortcuts: PageShortcuts, onExit: () -> Unit) {
     val ws by Workspace.state.collectAsState()
     val drawer = rememberDrawerState(DrawerValue.Closed)
     val leftPages = rememberSaveableStateHolder()
@@ -123,7 +125,9 @@ fun AppRoot(onExit: () -> Unit) {
                             }
                         }
                         Box(Modifier.onSizeChanged { bottomBarHeight = it.height }) {
-                            BottomBar(onTabs = { scope.launch { drawer.open() } })
+                            // An open drawer covers the bar: a tap there only closes the drawer.
+                            BottomBar(shortcuts, reachable = { AppState.overlays.isEmpty() && AppState.dialog == null && !drawer.isOpen },
+                                onTabs = { scope.launch { drawer.open() } })
                         }
                     }
                 }
@@ -193,7 +197,7 @@ private fun PaneFrame(tab: Tab, isActive: Boolean, modifier: Modifier) {
 }
 
 @Composable
-private fun BottomBar(onTabs: () -> Unit) {
+private fun BottomBar(shortcuts: PageShortcuts, reachable: () -> Boolean, onTabs: () -> Unit) {
     val ws by Workspace.state.collectAsState()
     val jobs by JobManager.jobs.collectAsState()
     val activeJobs = jobs.count { !it.status.finished }
@@ -201,38 +205,39 @@ private fun BottomBar(onTabs: () -> Unit) {
     val tab = ws.activeTab
     val (shellDir, reason) = tab?.let { Integration.shellDirectory(it.location) } ?: (null to "No tab open")
     val terminalAvailable = shellDir != null || (tab != null && !unavailable(tab.location) && FeatureScreens.terminalAvailable(tab.location))
+    // The one list of items. A shortcut's number is the item's position in it.
+    val items = listOf(
+        BarItem("☰", "Tabs (${ws.tabs.size})", null, onPress = onTabs),
+        BarItem("▤", "Explore", AppState.page == Page.EXPLORE) { AppState.page = Page.EXPLORE },
+        BarItem(">_", "Terminal", AppState.page == Page.TERMINAL, terminalAvailable,
+            disabledReason = reason) { AppState.page = Page.TERMINAL },
+        BarItem(if (waiting) "!" else "⇅", if (activeJobs > 0) "Jobs $activeJobs" else "Jobs", AppState.page == Page.JOBS,
+            highlight = waiting) { AppState.page = Page.JOBS; answerConflict() },
+        BarItem("◫", "View", AppState.page == Page.VIEW) { AppState.page = Page.VIEW },
+    )
+    SideEffect { shortcuts.bar = ShownBar(items, reachable) }
+    DisposableEffect(shortcuts) { onDispose { shortcuts.bar = null } }
     Row(Modifier.fillMaxWidth().background(Fx.panel).selectableGroup().padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-        NavItem("☰", "Tabs (${ws.tabs.size})", null, true, Modifier.weight(1f), onClick = onTabs)
-        NavItem("▤", "Explore", AppState.page == Page.EXPLORE, true, Modifier.weight(1f)) { AppState.page = Page.EXPLORE }
-        NavItem(">_", "Terminal", AppState.page == Page.TERMINAL, terminalAvailable, Modifier.weight(1f),
-            disabledReason = reason) { AppState.page = Page.TERMINAL }
-        NavItem(if (waiting) "!" else "⇅", if (activeJobs > 0) "Jobs $activeJobs" else "Jobs", AppState.page == Page.JOBS, true, Modifier.weight(1f),
-            highlight = waiting) { AppState.page = Page.JOBS }
-        NavItem("◫", "View", AppState.page == Page.VIEW, true, Modifier.weight(1f)) { AppState.page = Page.VIEW }
+        items.forEach { NavItem(it, Modifier.weight(1f)) }
     }
 }
 
-/** [selected] is null for an item that opens something instead of being a page. */
 @Composable
-private fun NavItem(glyph: String, label: String, selected: Boolean?, enabled: Boolean, modifier: Modifier,
-                    disabledReason: String? = null, highlight: Boolean = false, onClick: () -> Unit) {
+private fun NavItem(item: BarItem, modifier: Modifier) {
     val color = when {
-        !enabled -> Fx.border
-        highlight -> Fx.warn
-        selected == true -> Fx.accent
+        !item.enabled -> Fx.border
+        item.highlight -> Fx.warn
+        item.selected == true -> Fx.accent
         else -> Fx.muted
     }
-    val press: () -> Unit = {
-        if (enabled) onClick() else AppState.show("Terminal unavailable: ${disabledReason ?: "no shell for this location"}")
-    }
-    val pressable = if (selected == null) Modifier.clickable(role = Role.Button, onClick = press)
-        else Modifier.selectable(selected = selected, role = Role.Tab, onClick = press)
+    val pressable = if (item.selected == null) Modifier.clickable(role = Role.Button, onClick = item::press)
+        else Modifier.selectable(selected = item.selected, role = Role.Tab, onClick = item::press)
     Column(modifier.then(pressable).semantics {
-        contentDescription = navDescription(label, needsChoice = highlight, enabled, disabledReason)
-        if (!enabled) disabled()
+        contentDescription = navDescription(item.label, needsChoice = item.highlight, item.enabled, item.disabledReason)
+        if (!item.enabled) disabled()
     }.padding(vertical = 4.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-        Text(glyph, color = color, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-        Text(label, color = color, fontSize = 9.sp, autoSize = navLabelAutoSize(LocalDensity.current.fontScale),
+        Text(item.glyph, color = color, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+        Text(item.label, color = color, fontSize = 9.sp, autoSize = navLabelAutoSize(LocalDensity.current.fontScale),
             textAlign = TextAlign.Center, softWrap = false, maxLines = 1)
     }
 }

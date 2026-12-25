@@ -25,6 +25,8 @@ class HttpAuth(
     private val host: String,
     private val port: Int,
     onAuthenticated: (() -> Unit)? = null,
+    /** Called just before the password goes out, for as long as no request that carried it has succeeded. */
+    private val onSending: (() -> Unit)? = null,
 ) : Authenticator, Interceptor {
     private class DigestState(val realm: String, val nonce: String, val opaque: String?, val algorithm: String, val qop: String?, val userhash: Boolean) {
         val nc = AtomicInteger()
@@ -45,6 +47,7 @@ class HttpAuth(
         if (req.header("Authorization") != null || !sameOrigin(req)) return chain.proceed(req)
         val header = authorization(req) ?: return chain.proceed(req)
         val sent = req.newBuilder().header("Authorization", header).build()
+        if (firstSuccess.get() != null) onSending?.invoke()
         return chain.proceed(sent).also { response ->
             rejectedPassword = passwordRejected(sent, response)
             if (response.isSuccessful) {

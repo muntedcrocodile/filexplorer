@@ -10,6 +10,7 @@ import android.provider.DocumentsContract.Document
 import android.system.ErrnoException
 import android.system.Os
 import android.webkit.MimeTypeMap
+import dev.muntedcrocodile.filexplorer.jobs.SignOfLife
 import dev.muntedcrocodile.filexplorer.remote.RemoteCancellation
 import java.io.FileNotFoundException
 import java.io.FileOutputStream
@@ -453,7 +454,8 @@ internal fun documentCapabilities(e: Entry?, unflushed: Boolean = false): Capabi
  * consuming the staged document. A provider cannot guarantee an atomic replacement.
  */
 internal fun FileSystem.publishDocument(
-    dir: Location, staged: Location, name: String, check: () -> Unit = {}, onCreated: (Entry) -> Unit = {},
+    dir: Location, staged: Location, name: String,
+    check: () -> Unit = { RemoteCancellation.current?.checkStopRequested() }, onCreated: (Entry) -> Unit = {},
 ): Location {
     validateName(name)
     val source = stat(staged)
@@ -470,7 +472,7 @@ internal fun FileSystem.publishDocument(
         if (child(dir, name) != target) throw FsException(FsError.EXISTS, "Document name conflict: $name")
         onCreated(created)
         val digest = MessageDigest.getInstance("SHA-256")
-        val count = java.security.DigestInputStream(openInput(staged), digest).use { data ->
+        val count = java.security.DigestInputStream(SignOfLife.reading(openInput(staged)), digest).use { data ->
             openOutput(target).use { output ->
                 var copied = 0L
                 val buffer = ByteArray(256 * 1024)
@@ -487,7 +489,7 @@ internal fun FileSystem.publishDocument(
         }
         val written = stat(target)
         val expected = digest.digest()
-        openInput(target).use { input ->
+        SignOfLife.reading(openInput(target)).use { input ->
             val buffer = ByteArray(256 * 1024)
             while (true) {
                 check()
@@ -506,7 +508,8 @@ internal fun FileSystem.publishDocument(
         delete(staged)
         return target
     } catch (cancelled: kotlinx.coroutines.CancellationException) {
-        // The caller already journalled both names. Leave them for reconciliation.
+        // The caller already journalled both names. Leave them for reconciliation. After a
+        // user's Cancel the queue reports them from that journal (ADR-0025).
         throw cancelled
     } catch (failure: Exception) {
         // SAF has no conditional delete. Even matching size and mtime cannot prove

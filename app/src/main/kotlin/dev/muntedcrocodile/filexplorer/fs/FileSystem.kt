@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.fs
 
+import dev.muntedcrocodile.filexplorer.remote.RemoteCancellation
 import java.io.InputStream
 import java.io.OutputStream
 import java.util.UUID
@@ -279,6 +280,8 @@ internal class SiblingPublisher(
     open: (Location) -> InputStream = { error("No verification reader") },
     private val openExpected: (Entry) -> InputStream = { open(it.location) },
     private val restore: (Location, String, EntryType) -> Unit = { backup, name, _ -> move(stat(backup), name) },
+    /** Throws once the user cancelled the job. Called only where stopping leaves or restores the original. */
+    private val checkCancelled: () -> Unit = { RemoteCancellation.current?.checkStopRequested() },
 ) {
     /** A verified exclusive copy has a new identity. A rename preserves the stage identity. */
     data class Installed(val location: Location, val copyReceipt: Entry? = null)
@@ -356,6 +359,7 @@ internal class SiblingPublisher(
         }
         val approved = stat(expected.location)
         requireVersion(expected, approved)
+        checkCancelled()
         val backup = try {
             move(approved, backupName)
         } catch (failure: FsException) {
@@ -367,8 +371,11 @@ internal class SiblingPublisher(
             original = stat(backup)
             requireVersion(approved, original, moved = true)
             supported(original)
-            verifyOriginal?.invoke(backup) { openExpected(original) }
+            // It may look up the source on another server. That must end with Cancel, not hold up the
+            // rollback. A check of the published file has no rollback waiting for it.
+            if (verifyOriginal != null) RemoteCancellation.interruptible { verifyOriginal(backup) { openExpected(original) } }
             requireVersion(expectedStage ?: incoming, stat(staged))
+            checkCancelled()
             installed = installStage(incoming, expected.name)
         } catch (failure: Throwable) {
             try {

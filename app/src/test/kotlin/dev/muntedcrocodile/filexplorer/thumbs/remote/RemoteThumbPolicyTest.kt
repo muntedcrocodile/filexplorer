@@ -64,7 +64,7 @@ class RemoteThumbPolicyTest {
         assertEquals(5L, key.size); assertEquals(7L, key.modified); assertEquals("\"e1\"", key.version); assertEquals(96, key.px)
         // The label is display-only and must not change identity.
         assertEquals(key, source.keyOf(e.copy(location = Location.Remote("c9", "/x/a.jpg", "Renamed", "fp-1")), 96))
-        // A changed endpoint (D-1) never hits the old endpoint's thumbnails.
+        // A changed endpoint never hits the old endpoint's thumbnails.
         val moved = source.keyOf(e.copy(location = Location.Remote("c9", "/x/a.jpg", "Box", "fp-2")), 96)
         assertEquals("c9", moved.scope)
         assertNotEquals(key.identity, moved.identity)

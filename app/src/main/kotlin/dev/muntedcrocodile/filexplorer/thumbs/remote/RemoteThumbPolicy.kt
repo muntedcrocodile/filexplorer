@@ -8,7 +8,7 @@ import dev.muntedcrocodile.filexplorer.thumbs.SourcePlan
 import dev.muntedcrocodile.filexplorer.thumbs.sources.ThumbKind
 import dev.muntedcrocodile.filexplorer.thumbs.sources.ThumbKinds
 
-/** The only content kinds fetched for remote thumbnails (spec #15: images, video and PDF). */
+/** The only content kinds fetched for remote thumbnails (images, video and PDF). */
 enum class RemoteThumbKind { IMAGE, VIDEO, PDF }
 
 /**
@@ -36,9 +36,9 @@ class RemoteThumbPolicy(val kindOf: (Entry) -> RemoteThumbKind? = { remoteKind(i
     }
 
     companion object {
-        /** Owner-approved "Skip remote files larger than: 25 MB"; also the per-thumbnail read budget. */
+        /** Remote files larger than this are skipped; also the per-thumbnail read budget. */
         const val MAX_BYTES: Long = 25L * 1024 * 1024
-        /** Owner-approved "Remote fetches at once: 2 parallel". */
+        /** Remote fetches at once. */
         const val MAX_PARALLEL = 2
 
         const val TOO_LARGE = "Larger than 25 MB: not fetched for a thumbnail"

@@ -52,7 +52,7 @@ class SshShellTransportFixtureTest {
     }
 
     @Test fun tabStartsInQuotedDirectoryAndResizesExecPty() {
-        val path = "/data/td8-${System.nanoTime()} it's \$(false)"
+        val path = "/data/shell-${System.nanoTime()} it's \$(false)"
         SftpSession(conn, Ssh.connect(conn, credentials)).use { files ->
             files.mkdir(path)
             try {
@@ -88,12 +88,12 @@ class SshShellTransportFixtureTest {
     }
 
     @Test fun missingDirectoryReportsFailureWithoutStartingElsewhere() {
-        val tab = start("/data/td8-missing-${System.nanoTime()}")
+        val tab = start("/data/shell-missing-${System.nanoTime()}")
         try {
             assertTrue(exited.await(20, TimeUnit.SECONDS))
             assertNull(error.value)
             assertTrue(code!! > 0)
-            assertTrue(output.toString(Charsets.UTF_8).contains("td8-missing-"))
+            assertTrue(output.toString(Charsets.UTF_8).contains("shell-missing-"))
         } finally { tab.close() }
     }
 

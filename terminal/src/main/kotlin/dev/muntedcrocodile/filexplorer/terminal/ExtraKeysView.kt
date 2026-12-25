@@ -78,6 +78,9 @@ class ExtraKeysView @JvmOverloads constructor(context: Context, attrs: Attribute
         contentDescription = key.description
         gravity = Gravity.CENTER
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+        // At large font sizes "HOME" would wrap and lose a letter in a key of fixed size.
+        maxLines = 1
+        setAutoSizeTextTypeUniformWithConfiguration(6, 11, 1, TypedValue.COMPLEX_UNIT_SP)
         typeface = Typeface.MONOSPACE
         setTextColor(TerminalTheme.FG)
         isFocusable = false

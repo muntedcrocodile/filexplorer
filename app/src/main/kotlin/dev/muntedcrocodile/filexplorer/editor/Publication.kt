@@ -143,7 +143,7 @@ internal class SaveJournal(
 
     fun pending(location: Location) = record(location).exists()
 
-    // A callback marker alone cannot prove TD-1's final destination check passed.
+    // A callback marker alone cannot prove the publisher's final destination check passed.
     fun unsavedDraft(location: Location): Draft? = drafts.find(location)
 
     fun pendingLocations(): List<Location> = directory.listFiles { f -> f.name.endsWith(".json") }.orEmpty()
@@ -158,13 +158,27 @@ internal class SaveJournal(
     fun pendingRow(location: Location): Pending {
         val json = JSONObject(record(location).readText())
         require(Location.fromJson(json.getJSONObject("destination")) == location)
-        return Pending(location, json.getString("backup"), json.getString("stage"), unsavedDraft(location))
+        // Another editor may have set this save's draft aside and written its own.
+        val draft = drafts.find(location, json.optString("generation")) ?: unsavedDraft(location)
+        return Pending(location, json.getString("backup"), json.getString("stage"), draft)
     }
 
-    /** Called after confirmation. Never delete unverified siblings or a newer draft. */
+    data class Recovery(val pending: List<Pending>, val drafts: List<Draft>)
+
+    /** Every interrupted save, and every draft that none of their rows already shows. */
+    fun recovery(): Recovery {
+        val rows = pendingLocations().mapNotNull { location ->
+            try { pendingRow(location) } catch (_: Exception) { null }
+        }
+        val shown = rows.mapNotNullTo(hashSetOf()) { it.draft?.id }
+        return Recovery(rows, drafts.list().filterNot { it.id in shown })
+    }
+
+    /** Called after confirmation. Never delete unverified siblings or a draft this save did not write. */
     fun discard(row: Pending) = exclusive(row.location) {
         if (pendingRow(row.location) != row) throw IOException("The interrupted save changed. Reopen unsaved changes.")
-        drafts.discardIfCurrent(row.location, row.draft)
+        val generation = JSONObject(record(row.location).readText()).optString("generation")
+        if (row.draft?.generation == generation) drafts.retire(row.location, generation)
         finish(row.location)
     }
 

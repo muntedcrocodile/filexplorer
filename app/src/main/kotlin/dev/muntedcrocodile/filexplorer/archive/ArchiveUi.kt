@@ -41,9 +41,15 @@ import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.fs.validateName
 import dev.muntedcrocodile.filexplorer.ui.Fx
+import dev.muntedcrocodile.filexplorer.ui.PromptGuard
+import dev.muntedcrocodile.filexplorer.ui.ReadInFront
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -168,21 +174,27 @@ fun ArchiveJobPasswordHost() {
     val waiting by ArchivePasswords.prompts.collectAsState()
     val prompt = waiting.firstOrNull() ?: return
     var password by remember(prompt) { mutableStateOf("") }
+    val answers = remember { PromptGuard<ArchivePasswords.Prompt>() }
     fun cancel() {
-        password = ""
-        prompt.cancel()
+        answers.answer(prompt) {
+            password = ""
+            prompt.cancel()
+        }
     }
     FxDialog(
         title = "Resume extraction of " + prompt.container.name,
         onDismiss = ::cancel,
         confirm = {
             Action("Resume", enabled = password.isNotEmpty()) {
-                prompt.submit(password.toCharArray())
-                password = ""
+                answers.answer(prompt) {
+                    prompt.submit(password.toCharArray())
+                    password = ""
+                }
             }
         },
         dismiss = { Action("Cancel extraction", onClick = ::cancel) },
     ) {
+        ReadInFront(answers, prompt)
         if (prompt.wrong) Error("That password is wrong. Try again.")
         Field(password, { password = it }, "Password", password = true)
     }
@@ -202,6 +214,10 @@ fun StagingConsentDialog(request: ArchiveStaging.Request, onReady: () -> Unit, o
     var copied by remember { mutableStateOf(0L) }
     var error by remember { mutableStateOf<String?>(null) }
     var job by remember { mutableStateOf<Job?>(null) }
+    // Cancel takes the place of the copy button while copying, and the next copy's button takes it back.
+    val asked = remember(current, copying) { Any() }
+    val answers = remember { PromptGuard<Any>() }
+    fun cancel() { answers.answer(asked) { job?.cancel(); onDismiss() } }
     val scope = rememberCoroutineScope()
 
     fun start() {
@@ -237,10 +253,11 @@ fun StagingConsentDialog(request: ArchiveStaging.Request, onReady: () -> Unit, o
 
     FxDialog(
         title = "Copy ${current.name} to open it?",
-        onDismiss = { job?.cancel(); onDismiss() },
-        confirm = { if (!copying) Action(if (error != null) "Try again" else "Copy and open") { start() } },
-        dismiss = { Action("Cancel") { job?.cancel(); onDismiss() } },
+        onDismiss = ::cancel,
+        confirm = { if (!copying) Action(if (error != null) "Try again" else "Copy and open") { answers.answer(asked) { start() } } },
+        dismiss = { Action("Cancel", onClick = ::cancel) },
     ) {
+        ReadInFront(answers, asked)
         Line("This archive can't be read where it is. FileXplorer needs to copy it into its own storage first.")
         Line("Size: ${current.sizeBytes?.let { formatBytes(it) } ?: "unknown"}")
         Muted("From: ${current.source}")
@@ -257,6 +274,44 @@ fun StagingConsentDialog(request: ArchiveStaging.Request, onReady: () -> Unit, o
         }
         error?.let { Error(it) }
     }
+}
+
+// --- submitting ----------------------------------------------------------------
+
+/**
+ * The work behind a dialog's confirm button. Cancel stops it until the job goes to the queue,
+ * which may accept a job even when its submitter is cancelled. From then on the dialog stays
+ * until the job is saved or refused, so nothing starts after a Cancel. Main thread only.
+ */
+internal class Submission(private val scope: CoroutineScope) {
+    private var work: Job? = null
+    var committing by mutableStateOf(false)
+        private set
+
+    fun launch(block: suspend () -> Unit) { work = scope.launch { block() } }
+
+    fun cancel(onDismiss: () -> Unit) {
+        if (committing) return
+        work?.cancel()
+        onDismiss()
+    }
+
+    /** Reports the job through [onStarted] even if the dialog goes away meanwhile. */
+    suspend fun commit(onStarted: (jobId: String) -> Unit, submit: suspend () -> String) {
+        currentCoroutineContext().ensureActive()
+        committing = true
+        try {
+            withContext(NonCancellable) { onStarted(submit()) }
+        } finally {
+            committing = false
+        }
+    }
+}
+
+@Composable
+private fun rememberSubmission(): Submission {
+    val scope = rememberCoroutineScope()
+    return remember { Submission(scope) }
 }
 
 // --- extract -------------------------------------------------------------------
@@ -289,7 +344,7 @@ fun ExtractDialog(
     var maxItems by remember { mutableStateOf(ExtractJob.DEFAULT_MAX_ENTRIES.toString()) }
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
-    val scope = rememberCoroutineScope()
+    val submission = rememberSubmission()
 
     suspend fun <T> scoped(block: suspend () -> T): T =
         withContext(Dispatchers.IO) { if (tabId != null) ArchivePasswords.withTab(tabId, block) else block() }
@@ -311,12 +366,15 @@ fun ExtractDialog(
     val showPassword = needsPassword || info?.encrypted == true || staging != null
     // A containing archive is copied here, after its own approval; only then can the next copy be named.
     val outerCopy = staging?.takeIf { it.container != container }
+    // The same button approves each copy in turn, then starts the extraction.
+    val asked = remember(staging) { Any() }
+    val answers = remember { PromptGuard<Any>() }
 
     fun copyOuter(request: ArchiveStaging.Request) {
         error = null
         busy = true
         copied = 0
-        scope.launch {
+        submission.launch {
             try {
                 scoped { ArchiveStaging.stage(request) { c, _ -> copied = c } }
                 approved = approved + request
@@ -344,7 +402,7 @@ fun ExtractDialog(
         outerCopy?.let { copyOuter(it); return }
         if ((needsPassword || info?.encrypted == true) && password.isEmpty()) { error = "Enter the archive password"; return }
         busy = true
-        scope.launch {
+        submission.launch {
             try {
                 val ref = password.takeIf { it.isNotEmpty() }?.toCharArray().usePassword { pw ->
                     if (pw != null && staging == null) {
@@ -359,7 +417,7 @@ fun ExtractDialog(
                     newDirectory = if (newDir) dirName.trim() else null, passwordRef = ref,
                     maxBytes = gib shl 30, maxEntries = items, copyRequest = staging, copyRequests = approved,
                 )
-                onStarted(ExtractJob.submit(archive, spec))
+                submission.commit(onStarted) { ExtractJob.submit(archive, spec) }
             } catch (e: Throwable) {
                 if (e is CancellationException) throw e
                 error = messageOf(e)
@@ -370,13 +428,14 @@ fun ExtractDialog(
 
     FxDialog(
         title = "Extract ${container.name}",
-        onDismiss = onDismiss,
+        onDismiss = { submission.cancel(onDismiss) },
         confirm = {
             Action(when { outerCopy != null -> "Copy " + outerCopy.name; staging != null -> "Copy and extract"; else -> "Extract" },
-                enabled = !loading && !busy && loadError == null) { start() }
+                enabled = !loading && !busy && loadError == null) { answers.answer(asked) { start() } }
         },
-        dismiss = { Action("Cancel", onClick = onDismiss) },
+        dismiss = { Action("Cancel", enabled = !submission.committing) { submission.cancel(onDismiss) } },
     ) {
+        ReadInFront(answers, asked)
         when {
             loading -> Muted("Reading archive…")
             loadError != null -> Error(loadError!!)
@@ -424,7 +483,7 @@ fun CreateArchiveDialog(sources: List<Location>, destinationDir: Location, onDis
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
 
-    val scope = rememberCoroutineScope()
+    val submission = rememberSubmission()
 
     fun choose(f: ArchiveFormat) {
         val base = if (ArchiveFormat.byName(name) != null) ArchiveFormat.baseName(name) else name
@@ -440,12 +499,13 @@ fun CreateArchiveDialog(sources: List<Location>, destinationDir: Location, onDis
         if (encrypt && password.isEmpty()) { error = "Enter a password"; return }
         if (encrypt && password != confirm) { error = "The passwords do not match"; return }
         busy = true
-        scope.launch {
+        submission.launch {
             try {
                 val ref = if (encrypt) password.toCharArray().usePassword { ArchivePasswords.remember(it!!) } else null
                 password = ""
                 confirm = ""
-                onStarted(CreateJob.submit(CreateJob.spec(sources, destinationDir, finalName, format, ref)))
+                val spec = CreateJob.spec(sources, destinationDir, finalName, format, ref)
+                submission.commit(onStarted) { CreateJob.submit(spec) }
             } catch (e: Throwable) {
                 if (e is CancellationException) throw e
                 error = messageOf(e)
@@ -456,9 +516,9 @@ fun CreateArchiveDialog(sources: List<Location>, destinationDir: Location, onDis
 
     FxDialog(
         title = "Create archive",
-        onDismiss = onDismiss,
+        onDismiss = { submission.cancel(onDismiss) },
         confirm = { Action("Create", enabled = !busy) { start() } },
-        dismiss = { Action("Cancel", onClick = onDismiss) },
+        dismiss = { Action("Cancel", enabled = !submission.committing) { submission.cancel(onDismiss) } },
     ) {
         Line(if (sources.size == 1) sources[0].name else "${sources.size} items")
         Muted("In: ${destinationDir.display}")

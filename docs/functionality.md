@@ -1,13 +1,13 @@
 # Agreed FileXplorer functionality
 
-The [design interview](design.md) records the decisions behind these requirements.
+The [architecture decisions](adr/README.md) record the main technical choices behind these requirements.
 The [v1 specification](specifications/filexplorer-v1.md#implementation-status)
 tracks differences between the agreement and the [ADR-0012 rebuild](adr/0012-rebuild-the-application-layer.md).
 Full implementation and device acceptance remain open.
 
 ## Product and access
 
-- A technical Android file explorer for official unrooted GrapheneOS, privately distributed as a signed sideloaded APK from the private `muntedcrocodile/filexplorer` repository.
+- A technical Android file explorer for official unrooted GrapheneOS, distributed as a signed APK for sideloading.
 - Request all-files access, respect Storage Scopes and actual filesystem permissions, and surface access limitations. Root/Shizuku support is deferred.
 - Browse local/attached storage, SFTP, SMB 3, HTTPS WebDAV, and Android document providers.
 - Show complete exact location identity: the absolute navigation path for local locations, resolved symlink path separately, endpoint/share-qualified server path for remote locations, clearly labeled exact document URI for providers, and archive container plus member path for archive entries. No fabricated filesystem paths.
@@ -15,9 +15,11 @@ Full implementation and device acceptance remain open.
 ## Tabs and listings
 
 - Independent open directory contexts are **tabs**, each owning both an explorer view and a terminal, with a shared current location, navigation history, and selection.
-- Directory changes in either the terminal or explorer change the current directory for both. Explorer requests wait at the last confirmed shared location until shell integration acknowledges a safe boundary. Show pending navigation, never interrupt work automatically, and leave both views unchanged if the change fails. Shell reports update the explorer; unrelated child-process cwd does not redefine the parent shell's cwd.
-- Support multiple tabs, bookmarks, explicit refresh, and more than one visible directory. Use the selected [B Wrap layout](ui-examples/wrap-terminal/index.html).
-- Browse in list view by default; each tab can switch to the thumbnail grid below. In both views hidden entries are included, `.` is omitted, and `..` is an explicit parent-navigation entry. The user's first UI review introduced `..` in place of the back button, superseding the earlier decision to omit both dot entries.
+- Directory changes in either the terminal or explorer change the current directory for both. Explorer requests wait at the last confirmed shared location until shell integration acknowledges a safe boundary. Show pending navigation, never interrupt work automatically, offer interruption only as an explicit user action, and leave both views unchanged if the change fails. Shell reports update the explorer; unrelated child-process cwd does not redefine the parent shell's cwd.
+- Support multiple tabs, bookmarks, explicit refresh, and more than one visible directory. Use the selected [Wrap layout](ui-examples/wrap-terminal/index.html).
+- Browse in list view by default; each tab can switch to the thumbnail grid below. In both views hidden entries are included, `.` is omitted, and `..` is an explicit parent-navigation entry. The first design review introduced `..` in place of the back button, superseding the earlier decision to omit both dot entries.
+- Keep tabs, navigation history, bookmarks, settings, recovery drafts and job receipts on the device, with clear controls.
+- Show control characters in names in a reversible escaped form. Operations and copied addresses use the original name.
 - Expose `ls -al` information: file type/mode, link count, owner/group, exact byte size, modification time, symbolic-link targets, and block totals where supplied by the backend.
 - Resolve owner/group names where possible while making numeric IDs available. Identify missing and synthetic metadata rather than inventing values or implying universal POSIX support.
 - An SFTP or SMB folder can be listed up to 200,000 entries, or 32 MB of names, paths and link targets (about 16 million characters outside ASCII). A larger one shows an error instead of part of its contents, and cannot be searched, copied, moved, deleted or compressed as a whole. Its subfolders still open through a bookmark or as a connection's start folder.
@@ -25,32 +27,30 @@ Full implementation and device acceptance remain open.
 - Each listing column has a clickable header that sorts ascending/descending by that column.
 - View settings configure included fields and listing behavior, including size format, timezone, timestamp format, and grouping/sorting. Persist global defaults, per-tab overrides, and named saved view presets, with reset/inherit controls. View mode (list or grid) is a per-tab override: the default is list, reset returns to list, and presets do not carry it. Sorting uses underlying values rather than formatted strings, and optional column choices never remove the exact location address.
 - Default size format: decimal kB/MB/GB at two significant figures. Allow binary KiB/MiB/GiB and exact bytes; properties retain exact bytes. For example, 1,500,000 bytes displays as 1.5 MB by default, but sorts by 1,500,000.
-- Default timestamp format: `%d/%m/%Y - %H:%M:%S`, converted to local time. Allow calendar time in UTC, validated custom strftime strings, presets that assign a format string, a sample output, and the requested generator link. Unsupported or invalid format codes produce a clear error rather than being silently reinterpreted. Unix epoch output is not an additional agreed requirement.
-- Sorting supports all entries together or directories/files separately, with either group first. Default: sort groups separately with directories first. Other earlier proposed defaults do not override this user choice.
+- Default timestamp format: `%d/%m/%Y - %H:%M:%S`, converted to local time. Allow calendar time in UTC, validated custom strftime strings, presets that assign a format string, a sample output, and a generator link. Unsupported or invalid format codes produce a clear error rather than being silently reinterpreted. Unix epoch output is not required.
+- Sorting supports all entries together or directories/files separately, with either group first. Default: sort groups separately with directories first.
 
 ## Selected UI direction and requested refinements
 
 The current explorer shows a toolbar with Back and Forward before the path.
 The agreed layout below still calls for the path first and no Back button.
 
-- B Wrap from the dense Atlas iterations is the selected UI direction.
-- Use Ledger's dark/green colour treatment.
+- The [Wrap prototype](ui-examples/wrap-terminal/README.md) is the selected UI direction, including its dark/green colours.
 - Prioritize information density: reduce row spacing and compact column content/widths so the list fits without horizontal table scrolling.
 - The first content at the very top of the app is the exact full location path/address. Each path segment is a clickable navigation control; endpoint/provider identity must stay truthful and complete.
 - Remove the back button; use the `..` list entry for parent navigation instead.
-- Keep Atlas's bottom navigation. Add Tabs as the far-left button, opening a left-side drawer containing all tabs; remove the space-consuming persistent top tab strip.
+- Use bottom navigation with Tabs as the far-left button, opening a left-side drawer containing all tabs. Do not use a persistent top tab strip.
 - Reduce other top chrome so directory contents get substantially more vertical space. Use Wrap's compact layout with fuller metadata values on wrapping lines.
 - The terminal is a directly typed live shell surface, with no separate command field or Send button. If a real shell is unavailable for the selected location, grey out and disable Terminal.
-- The user explicitly approved the updated Wrap/direct-terminal/extra-key preview as the template for the full native implementation. Preserve that approved structure and interaction rather than returning to the earlier alternatives.
+- The Wrap prototype, with its direct terminal and extra keys, is the approved template for the native implementation. Preserve its structure and interaction.
 
 ## Grid view and thumbnails
 
-The owner approved grid mock v1 on 2026-12-21 (issue #15).
-Its values are fixed, not user settings. ADR-0020 records the thumbnail cache and remote fetch policy.
+The grid design was approved on 2026-12-21. Its values are fixed, not user settings. ADR-0020 records the thumbnail cache and remote fetch policy.
 
 - A path-bar icon immediately after Search switches the current tab between list and grid.
 - The grid has 4 columns with 2 dp gaps and square tiles. Photos and video frames crop to fill; folders show the folder glyph.
-- Names sit below the tile in up to 2 lines at 10 sp, middle-truncated with the extension kept, followed by size · date. Symlinks keep the list's warning colour and show their target.
+- Names sit below the tile in up to 2 lines at 10 sp, middle-truncated with the extension kept, followed by size · date for files and the date alone for folders. Symlinks keep the list's warning colour and show their target instead.
 - Hold starts selection, then taps toggle; hold-and-drag extends the selection with edge autoscroll. Checkboxes show only while selecting. The bottom selection bar, a ⋮ details button on each tile and a full-width `..` work as in the list. TalkBack actions cover select, open and details without dragging.
 - List rows show a small thumbnail in place of the type glyph.
 - Thumbnails come from local images, video frames, PDF first pages, APK icons, text heads and audio art; document providers' own thumbnails with a local fallback; and remote images, video and PDFs up to 25 MB (always on, every read capped at 25 MB; the implementation uses 25 MiB, 26,214,400 bytes). Archive members show icons.
@@ -62,27 +62,27 @@ Its values are fixed, not user settings. ADR-0020 records the thumbnail cache an
 
 The [ADR-0012 rebuild](adr/0012-rebuild-the-application-layer.md) retired the
 separate observed-path, SFTP path-resolution and WebDAV parent-time modes
-(ADRs 0008, 0009 and 0011). The owner accepted ADR-0012 on 2026-12-21
-(issue #1 record), so those modes are not required. The direct backends must still
+(ADRs 0008, 0009 and 0011). ADR-0012 was accepted on 2026-12-21, so
+those modes are not required. The direct backends must still
 meet the agreed safety requirements below, with identity binding and re-checks
 as refined by [ADR-0018](adr/0018-bind-identity-where-available-and-recheck-the-chosen-address.md). See [outstanding gaps](specifications/filexplorer-v1.md#implementation-status).
 
 - Multiple selection, copy, move, rename, confirmed permanent deletion, file/directory creation, checksums, opening, and sharing.
 - Queue inspectable jobs with progress, cancellation, recorded failures, and exact reporting of completed/partial work.
-- Resolve conflicts explicitly with replace, skip, or keep both. Never silently replace an existing file.
+- Resolve conflicts explicitly with replace (merge for two directories), skip, or keep both, or decide later: the job keeps waiting and Jobs in the bottom bar asks again. Never silently replace an existing file.
 - Cross-backend moves read back the destination and compare SHA-256 before deleting source items. Retain the source on mismatch or if it changed during copying. Ordinary copies check completion and byte count, with optional hash verification.
 - Attempt to preserve modification time and POSIX mode where supported, report metadata losses, and do not change ownership automatically. Offer SHA-256 and SHA-512 checksum actions.
 - Jobs have durable per-item checkpoints and phase journals, pause/resume controls, and automatic recovery of previously running work after restart, reboot, or network loss when Android permits execution and credentials are available.
-- Revalidate the source, destination, and retained bytes before recovering; resume at verified offsets where supported, otherwise restart only the unfinished item. Completed items remain complete and paused jobs remain paused.
-- Reconcile verification, publication, and source-deletion phases after crashes. Stop for changed files, new conflicts, or ambiguous outcomes; automatic move-source deletion retains its required identity, verification and durability gates. Trash and rollback of already completed items remain outside the accepted scope.
+- Revalidate the source, destination, and retained bytes before recovering; resume at verified offsets where supported ([not implemented yet](specifications/filexplorer-v1.md#implementation-status)), otherwise restart only the unfinished item. Completed items remain complete and paused jobs remain paused.
+- Reconcile verification, publication, and source-deletion phases after crashes. Stop for changed files, new conflicts, or ambiguous outcomes; automatic move-source deletion retains its required identity, verification and durability checks. Trash and rollback of already completed items remain outside the accepted scope.
 - Bind operations to identity wherever the backend gives evidence (inode or file ID, ETag, endpoint identity). Otherwise act on the chosen address after the strongest available re-check (type, size, modification time or ETag) immediately before the effect. Never silently overwrite. On SFTP, refuse known symlinks and non-regular files at the pre-check and disclose that a path component can change between the re-check and the open. Use every available check, never invent identity/durability or silently downgrade after a failed strong check. Moves retain their sources when required durability proof is missing; unknown outcomes are not replayed.
 - Preserve symbolic links as links during recursive copies rather than following them; fail explicitly when the destination cannot represent them. Normally copy hard-linked files independently unless explicitly creating a hard link.
-- Search recursively by filename with literal/glob/regex matching, metadata filters, optional text-content search, cancellation, streamed results, and complete location addresses. Do not follow links or recursively search archive contents by default; disclose remote-content download costs.
+- Search recursively by filename, including hidden entries, with literal/glob/regex matching, metadata filters, optional text-content search, cancellation, streamed results, and complete location addresses. Do not follow links or recursively search archive contents by default; disclose remote-content download costs.
 
 ## Archives
 
-- Browse and extract ZIP, 7z, TAR, TAR.GZ, and TAR.XZ.
-- Create ZIP and TAR variants, read/write encrypted ZIP, and extract encrypted 7z.
+- Browse and extract ZIP, 7z, TAR, TAR.GZ, TAR.XZ, and TAR.BZ2.
+- Create ZIP, TAR, TAR.GZ, and TAR.XZ (not TAR.BZ2), read/write encrypted ZIP, and extract encrypted 7z.
 - Explicitly account for temporary downloads needed for remote/seek-dependent archive access.
 - Reject archive paths escaping the destination, including escapes through links. Do not create device/socket/FIFO entries; report skipped unsupported entries and enforce configurable expansion/count limits. Nested archives may be opened explicitly without automatic recursive extraction.
 - RAR, multipart archives, direct modification of existing archives, and encrypted 7z creation are outside the agreed v1 scope.
@@ -103,11 +103,12 @@ and encrypted history/transcripts remain outstanding.
 
 - A real interactive packaged FOSS zsh shell with native synchronization integration, connected to a PTY and terminal emulator, plus PTY-backed interactive SSH shell sessions. Each tab retains its own session; do not implement the terminal as repeated one-command execution or a command-and-send form.
 - Deliver keystrokes, input-method composition, paste, control characters, cursor/navigation keys, and resize events to the live terminal session. Support terminal output/escape sequences, scrollback, password entry without forced echo, and interaction with foreground terminal programs.
-- Match the user's Termux reference with a compact two-row extra-key strip above the software keyboard: first row ESC, /, -, HOME, Up, END, PGUP; second row TAB, CTRL, ALT, Left, Down, Right, PGDN. Keep it inside the terminal workspace and usable while foreground programs run. Ctrl/Alt are stateful modifiers with visible active state and next-key behavior; all keys use the terminal's mode-aware input encoding rather than textual command substitution.
+- Follow the Termux key layout with a compact two-row extra-key strip above the software keyboard: first row ESC, /, -, HOME, Up, END, PGUP; second row TAB, CTRL, ALT, Left, Down, Right, PGDN. Keep it inside the terminal workspace and usable while foreground programs run. Ctrl/Alt are stateful modifiers with visible active state and next-key behavior; all keys use the terminal's mode-aware input encoding rather than textual command substitution.
 - User input continues to reach running foreground programs. Only explorer-originated automatic directory requests wait for a safe shell boundary; do not freeze ordinary terminal input while a command runs.
+- On a hardware keyboard, Ctrl+Shift+1 to 5 open the five bottom-bar items from left to right, on every page, exactly as a tap would. A program in the terminal does not receive these five combinations. They do nothing where the bar cannot be tapped, such as behind the editor, search, a dialog or the open tabs drawer. The number pad does not count. Android's keyboard shortcut list shows them.
 - Support ordinary shell features available in the chosen genuine shell, including pipes, redirection, scripts, history/completion, job control, and interactive programs. A terminal emulator does not itself supply extra command binaries.
 - Local sessions start in the active accessible filesystem directory when applicable. A remote URL or document URI is not a local working directory.
-- Local processes use FileXplorer's actual app identity and permissions; SSH uses the authenticated server identity.
+- Local processes use FileXplorer's actual app identity and permissions; SSH uses the authenticated server identity. Terminal commands run directly with those privileges: file-job conflict checks and confirmations do not cover them, and they cannot be undone from the app.
 - A full Linux distribution and package manager are deferred.
 - Use the packaged FOSS zsh shell under the Android app identity for local locations, with an immutable installer-managed executable and applicable source/notices. Use SSH for SFTP locations when shell access is separately allowed and the filesystem path mapping is valid. This supplies a shell, not a Linux distribution, package manager or extra command suite; do not download executables into writable app-home storage or silently substitute an unrelated shell.
 - Where a real local/SSH shell is unavailable or cannot represent the location faithfully—including ordinary SMB/WebDAV/document/archive locations and SFTP-only servers—grey out and disable Terminal and make the reason discoverable. Explorer operations remain available according to backend capabilities. Do not provide a substitute command interpreter, fabricated mount, or unrelated local shell for that location.
@@ -127,21 +128,18 @@ and encrypted history/transcripts remain outstanding.
 - SFTP password and passphrase-protected key authentication with verified host keys.
 - SMB username/password/domain with signing and encryption where supported.
 - HTTPS WebDAV credentials using normal TLS validation and explicitly trusted private CAs.
+- Opening or testing a connection can be cancelled at any time: its sockets are closed, a late result is dropped, and nothing is saved after the cancel. Leaving the connection editor with unsaved changes asks first.
 - Optional encrypted credential saving. No secrets in exported location addresses or logs.
-- No telemetry or unrelated background networking. Additional authentication mechanisms have not been requested.
+- No telemetry or unrelated background networking. Other authentication mechanisms are outside v1.
 
 ## Compatibility and verification
 
 - Native Android application without Google Play dependencies; Android 15+ ARM64 baseline, hardware-keyboard support, and accessibility support.
 - Verify app-visible storage/job behavior through a shared application-facing contract against local, document-provider, SFTP, SMB, and WebDAV fixtures, plus Android UI tests.
-- Cover 10,000-entry directories (list and grid), long paths, files over 4 GiB, interruption, concurrent external edits, and large-file viewing; keep blocking work off the UI thread.
-- The user has authorized testing on the shared non-GrapheneOS Android device. Follow the [device testing rules](../AGENTS.md) for exclusive access.
-- Successful verification on the shared test device is sufficient for initial delivery. The user will test on their own GrapheneOS device. Automated real-GrapheneOS validation is not a release gate and must not be claimed.
-- Keep a stable private APK signing identity outside Git.
+- Cover 10,000-entry directories (list and grid), long paths, files over 4 GiB, interruption, concurrent external edits, and large-file viewing; keep blocking work off the UI thread. Do not load a whole huge file or directory in work the UI waits for, and set performance budgets from measurements.
+- Follow the [device testing rules](../AGENTS.md#device-testing) when testing on a phone.
+- Successful verification on one Android phone that does not run GrapheneOS is sufficient for initial delivery. Testing on GrapheneOS is separate. It is not a condition of the first release and must not be claimed.
+- Keep a stable APK signing identity, with the private key outside Git.
 - Grid and thumbnail acceptance covers the per-tab toggle across restart, the 4-column grid at 360 dp, each thumbnail kind including SAF and remote sources during a running transfer, selection gestures, a TalkBack pass, and cache wiping.
 - Terminal acceptance covers real PTY input/output and resize, control keys, password echo behavior, a foreground interactive program, and directory synchronization while work is running; a simulated browser command form does not satisfy these tests.
 - Verify every on-screen extra key against a real terminal program, including Ctrl+C, Ctrl+D, Ctrl+Z, Ctrl+L, Alt combinations, Tab completion, Home/End, arrows, and PageUp/PageDown. Tapping an extra key must preserve terminal focus and keep the software keyboard/session active.
-
-## Next stage
-
-The selected Wrap example now demonstrates direct terminal interaction, the exact extra-key strip, and disabled terminal availability. The final specification is published as repository issue #1 and native Android implementation is in progress. Browser simulation does not satisfy the real PTY/device acceptance criteria; no further layout alternatives are requested.

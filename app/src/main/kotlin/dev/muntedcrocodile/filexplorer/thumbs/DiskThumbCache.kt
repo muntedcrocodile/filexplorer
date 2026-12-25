@@ -9,6 +9,7 @@ import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
+import java.util.HexFormat
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -28,25 +29,37 @@ class DiskThumbCache(
     /** Allocation unit: the cap counts whole blocks, so small files cost what they take on disk. */
     private val blockBytes: Long = BLOCK_BYTES,
 ) {
-    /** Relative path ("scopeHash/keyHash.ext") -> size, in access order (eldest first). */
-    private val index = LinkedHashMap<String, Long>(256, 0.75f, true)
+    /** One indexed file: its counted size and the write that produced it. */
+    private class Stored(val size: Long, val stamp: Long)
+
+    /** Relative path ("scopeHash/keyHash.ext") -> file, in access order (eldest first). */
+    private val index = LinkedHashMap<String, Stored>(256, 0.75f, true)
     private var total = 0L
+    /** Bumped for every file indexed, so a reader can tell whether a path still holds the file it read. */
+    private var stamps = 0L
     private var loaded = false
     private val tempCounter = AtomicLong()
 
     fun get(key: ThumbKey): Bitmap? {
-        val (rel, ext) = synchronized(this) {
+        val path = keyPath(key) // hashed before taking the lock
+        val (rel, ext, stamp) = synchronized(this) {
             ensureLoaded()
-            codec.extensions.firstNotNullOfOrNull { ext -> relPath(key, ext).takeIf { index.containsKey(it) }?.let { it to ext } }
+            codec.extensions.firstNotNullOfOrNull { ext ->
+                val rel = "$path.$ext"
+                index[rel]?.let { Triple(rel, ext, it.stamp) }
+            }
         } ?: return null
         val file = File(root, rel)
         val bitmap = runCatching { codec.decode(file, ext) }.getOrNull()
         synchronized(this) {
+            // The cache is this directory's only writer, so an unchanged stamp means the path
+            // still holds the file that was read. A file replaced meanwhile is left alone.
+            val current = index[rel]
             if (bitmap == null) {
-                drop(rel)
+                if (current?.stamp == stamp) drop(rel)
                 return null
             }
-            if (index[rel] == null) return null // cleared while decoding
+            if (current == null) return null // cleared while decoding
             file.setLastModified(now())
         }
         return bitmap
@@ -60,7 +73,8 @@ class DiskThumbCache(
     fun put(key: ThumbKey, bitmap: Bitmap, stillValid: () -> Boolean = { true }): Boolean {
         synchronized(this) { ensureLoaded() } // the first load deletes stray temp files
         val ext = codec.extensionFor(bitmap)
-        val rel = relPath(key, ext)
+        val path = keyPath(key)
+        val rel = "$path.$ext"
         val target = File(root, rel)
         val dir = target.parentFile ?: return false
         if (!dir.isDirectory && !dir.mkdirs() && !dir.isDirectory) return false
@@ -73,11 +87,11 @@ class DiskThumbCache(
             synchronized(this) {
                 ensureLoaded()
                 if (!stillValid()) return false
-                codec.extensions.forEach { other -> drop(relPath(key, other)) }
+                codec.extensions.forEach { other -> drop("$path.$other") }
                 if (!dir.isDirectory) return false // scope cleared while encoding
                 if (!moveIntoPlace(temp, target)) return false
                 target.setLastModified(now())
-                index[rel] = size
+                index[rel] = Stored(size, ++stamps)
                 total += size
                 evict()
                 return true
@@ -107,7 +121,7 @@ class DiskThumbCache(
     @Synchronized fun clearScope(scope: String) {
         ensureLoaded()
         val prefix = sha256(scope) + "/"
-        index.keys.filter { it.startsWith(prefix) }.forEach { total -= index.remove(it) ?: 0 }
+        index.keys.filter { it.startsWith(prefix) }.forEach { total -= index.remove(it)?.size ?: 0 }
         File(root, sha256(scope)).deleteRecursively()
     }
 
@@ -120,7 +134,7 @@ class DiskThumbCache(
     private fun allocated(length: Long): Long = (length + blockBytes - 1) / blockBytes * blockBytes
 
     private fun drop(rel: String) {
-        total -= index.remove(rel) ?: 0
+        total -= index.remove(rel)?.size ?: 0
         File(root, rel).delete()
     }
 
@@ -129,7 +143,7 @@ class DiskThumbCache(
         while (total > capBytes && it.hasNext()) {
             val eldest = it.next()
             it.remove()
-            total -= eldest.value
+            total -= eldest.value.size
             File(root, eldest.key).delete()
         }
     }
@@ -156,12 +170,12 @@ class DiskThumbCache(
             }
         }
         found.sortWith(compareBy<Triple<String, Long, Long>> { it.third }.thenBy { it.first })
-        found.forEach { (rel, size, _) -> index[rel] = size; total += size }
+        found.forEach { (rel, size, _) -> index[rel] = Stored(size, ++stamps); total += size }
         evict()
     }
 
     companion object {
-        /** Total disk budget for thumbnails (PM default; the owner may override this one constant). */
+        /** Total disk budget for thumbnails. */
         const val CAP_BYTES = 64L * 1024 * 1024
 
         /** Filesystem block size assumed for accounting (ext4/f2fs default). */
@@ -169,7 +183,10 @@ class DiskThumbCache(
 
         private val HASH = Regex("[0-9a-f]{64}")
 
-        fun relPath(key: ThumbKey, ext: String): String = "${sha256(key.scope)}/${sha256(cacheName(key))}.$ext"
+        fun relPath(key: ThumbKey, ext: String): String = "${keyPath(key)}.$ext"
+
+        /** [relPath] without the extension: the costly part, shared by every extension of a key. */
+        private fun keyPath(key: ThumbKey): String = "${sha256(key.scope)}/${sha256(cacheName(key))}"
 
         /** Unambiguous text form of every key field; only ever stored hashed. */
         fun cacheName(key: ThumbKey): String = buildString {
@@ -183,6 +200,6 @@ class DiskThumbCache(
         }
 
         fun sha256(text: String): String =
-            MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+            HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8)))
     }
 }

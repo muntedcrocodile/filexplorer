@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package dev.muntedcrocodile.filexplorer.jobs
+
+import dev.muntedcrocodile.filexplorer.fs.FileSystems
+import dev.muntedcrocodile.filexplorer.fs.FsError
+import dev.muntedcrocodile.filexplorer.fs.FsException
+import dev.muntedcrocodile.filexplorer.fs.Location
+import org.json.JSONArray
+import org.json.JSONObject
+
+/**
+ * Names the files a cancelled job may have left behind (ADR-0025). It reads only the names
+ * that workers journal before they touch storage: transfer receipts ("item<n>"), a delete's
+ * WebDAV isolation name and an archive's "pending" publication. It never changes storage.
+ * It lives here because the queue must also do this after a crash or while the worker is
+ * stuck, when no worker can answer.
+ */
+internal object Leftovers {
+    /** True or false when [name] in [dir] was looked up, null when nobody could tell. */
+    fun interface Lookup { fun exists(dir: Location, name: String): Boolean? }
+
+    /** For the owner thread, which must never wait for storage or a server. */
+    val UNKNOWN = Lookup { _, _ -> null }
+
+    /** For the unwinding worker only. A failed lookup never counts as absence. */
+    val STORAGE = Lookup { dir, name ->
+        try {
+            val fs = FileSystems.of(dir)
+            try {
+                fs.stat(fs.child(dir, name))
+                true
+            } catch (e: FsException) {
+                // In a folder that was renamed or unmounted every name is "not found", but the files still exist.
+                if (e.error == FsError.NOT_FOUND && fs.stat(dir).isDirectory) false else null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private val ITEM = Regex("item([0-9]+)")
+
+    fun find(spec: JSONObject, state: JSONObject, results: List<ItemResult>, lookup: Lookup): List<ItemResult> {
+        val told = results.filter { it.outcome == ItemOutcome.FAILED }
+        fun reported(name: String) = told.any { it.name == name || it.message?.contains(name) == true }
+        val found = ArrayList<ItemResult>()
+        // Unfamiliar or damaged state must not stop a cancellation. Skip only that part of it.
+        fun add(read: () -> Remains?) {
+            val remains = try { read() } catch (_: Exception) { null } ?: return
+            val named = remains.check(lookup) ?: return
+            if (!remains.ownNames().all { reported(it) }) found.add(named)
+        }
+        val indexes = state.keys().asSequence().mapNotNull { ITEM.matchEntire(it)?.groupValues?.get(1)?.toIntOrNull() }
+        for (i in indexes.toList().sorted()) add { transfer(state, i) }
+        add { archive(state) }
+        val deletion = try { isolation(spec, state, lookup) } catch (_: Exception) { null }
+        if (deletion != null && told.none { it.message?.contains(state.getJSONObject("isolation").getString("hidden")) == true })
+            found.add(deletion)
+        return found
+    }
+
+    private class Remains(
+        val label: String, val dir: Location?, val name: String, val stage: String?, val backup: String?,
+        /** Publication had started, so the final name and the backup may exist too. */
+        val publishing: Boolean,
+        /** The final name may be this job's own incomplete copy. */
+        val partial: Boolean, val restoring: Boolean,
+        /** Already has a FAILED result. Add only a name that is certainly still there. */
+        val decided: Boolean = false,
+    ) {
+        /** Random job-owned names. The final name alone could match any message. */
+        fun ownNames() = listOfNotNull(stage, backup)
+
+        private fun exists(name: String?, lookup: Lookup): Boolean? =
+            if (name == null) false else (if (dir == null) null else lookup.exists(dir, name)) ?: if (decided) false else null
+
+        fun check(lookup: Lookup): ItemResult? {
+            if (!publishing) {
+                // An aborted remote write can still become visible after a lookup misses it (ADR-0013).
+                if (stage == null || (exists(stage, lookup) == false && dir !is Location.Remote)) return null
+                return result("Check stage $stage.")
+            }
+            val staged = exists(stage, lookup)
+            val saved = exists(backup, lookup)
+            val final = exists(name, lookup)
+            val names = ArrayList<String>()
+            // Without a backup, the final name of a replacement is either the restored original
+            // or the complete new file. Without a stage, a new file is complete.
+            if (saved != false || (partial && staged != false && final != false)) names.add(name)
+            if (staged != false) names.add("stage $stage")
+            if (saved != false) names.add("backup $backup")
+            if (names.isEmpty()) return null
+            val original = when {
+                saved != false -> " The original may be in the backup."
+                restoring && final == true -> " The original is back in place."
+                else -> ""
+            }
+            return result("Check ${names.joinToString()}.$original")
+        }
+
+        private fun result(message: String) = ItemResult(label, ItemOutcome.FAILED, "Cancelled before it finished. $message")
+    }
+
+    private fun JSONObject.string(key: String) = (opt(key) as? String)?.takeIf { it.isNotEmpty() }
+    private fun JSONObject.location(key: String) = optJSONObject(key)?.let(Location::fromJson)
+
+    /** Path below the selected roots, as in the item's other results. */
+    private fun label(plan: JSONArray, index: Int): String {
+        val names = ArrayDeque<String>()
+        var i = index
+        while (i in 0 until plan.length() && names.size <= plan.length()) {
+            val entry = plan.getJSONObject(i)
+            names.addFirst(entry.getString("name"))
+            i = entry.getInt("parent")
+        }
+        return names.joinToString("/")
+    }
+
+    /**
+     * Without this receipt a file at the final name is someone else's, or a finished move. A
+     * document is created before the app can record it, so there the receipt may be missing.
+     */
+    private fun JSONObject.createdIn(dir: Location?) = has("created") || dir is Location.Document
+
+    private fun transfer(state: JSONObject, index: Int): Remains? {
+        val receipt = state.optJSONObject("item$index") ?: return null
+        val phase = receipt.optString("phase")
+        val publishing = phase == "publishing" || phase == "restoring"
+        if (!publishing && phase !in setOf("writing", "copied", "verified")) return null
+        // A decided item reported or removed its stage, except once publication had started.
+        val outcome = state.optJSONObject("outcomes")?.string(index.toString())
+        if (outcome != null && !(publishing && outcome == ItemOutcome.FAILED.name)) return null
+        val plan = state.getJSONArray("plan")
+        val parent = plan.getJSONObject(index).getInt("parent")
+        val dir = if (parent < 0) state.getJSONObject("destination").location("location")
+            else state.optJSONObject("item$parent")?.optJSONObject("final")?.location("location")
+        return Remains(label(plan, index), dir, receipt.getString("name"), receipt.string("stageName"),
+            receipt.string("backup").takeIf { publishing }, publishing,
+            partial = !receipt.has("replace") && receipt.createdIn(dir), restoring = phase == "restoring",
+            decided = outcome != null)
+    }
+
+    private fun archive(state: JSONObject): Remains? {
+        val pending = state.optJSONObject("pending") ?: return null
+        val stage = pending.string("temp") ?: return null
+        val name = pending.getString("name")
+        val publishing = pending.has("sealed")
+        val dir = pending.location("directory")
+        val backup = pending.string("backup")
+        return Remains(name, dir, name, stage, backup.takeIf { publishing }, publishing,
+            partial = backup == null && pending.createdIn(dir), restoring = false)
+    }
+
+    private fun isolation(spec: JSONObject, state: JSONObject, lookup: Lookup): ItemResult? {
+        val hidden = state.optJSONObject("isolation")?.string("hidden") ?: return null
+        val index = state.getString("deleting").toInt()
+        val plan = spec.getJSONArray("plan")
+        val original = Location.fromJson(plan.getJSONObject(index).getJSONObject("location")) as Location.Remote
+        val dir = original.copy(path = original.path.trimEnd('/').substringBeforeLast('/').ifEmpty { "/" })
+        if (lookup.exists(dir, hidden) == false) return null
+        return ItemResult(label(plan, index), ItemOutcome.FAILED,
+            "Cancelled during deletion. Check ${original.path} and $hidden.")
+    }
+}

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Terminal emulator (vendored Termux emulator/renderer, Apache-2.0), the PTY JNI
 // bridge and the Android terminal view used by local and SSH sessions.
 plugins { alias(libs.plugins.android.library) }

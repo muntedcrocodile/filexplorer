@@ -11,6 +11,9 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -21,6 +24,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -29,7 +34,6 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -47,21 +51,143 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.ui.CheckRow
+import dev.muntedcrocodile.filexplorer.ui.DialogBody
 import dev.muntedcrocodile.filexplorer.ui.Fx
+import dev.muntedcrocodile.filexplorer.ui.PromptGuard
+import dev.muntedcrocodile.filexplorer.ui.ReadInFront
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+/**
+ * Runs one attempt at a time for the screen; use from the main thread. Cancelling closes the attempt's
+ * sockets through [withRemoteCancellation]. A name lookup cannot be interrupted, so the attempt may still
+ * end later: its result is dropped, and the closed sockets keep it from connecting.
+ */
+internal class LatestAttempt(private val scope: CoroutineScope) {
+    private var current: Job? = null
+
+    /** Replaces an attempt that is still running. [finished] is only called for the newest, uncancelled one. */
+    fun <T> start(work: suspend () -> T, finished: (Result<T>) -> Unit) {
+        cancel()
+        val next = scope.launch(start = CoroutineStart.LAZY) {
+            val result = runCatching { work() }
+            if (current !== coroutineContext.job || !isActive) return@launch
+            current = null
+            finished(result)
+        }
+        current = next
+        next.start()
+    }
+
+    fun cancel() {
+        val running = current ?: return
+        current = null
+        running.cancel()
+    }
+}
+
+/** A failure to show above the list. [retryId] is the connection that Retry opens again. */
+internal data class ConnectionProblem(val text: String, val retryId: String? = null)
+
+/** What to say when [c] did not open, or null after the user's own cancel. */
+internal fun openProblem(c: Connection, error: Throwable): ConnectionProblem? = when {
+    isSignInCancelled(error) -> null
+    error is FsException -> ConnectionProblem("${c.label}: ${error.userMessage}", c.id)
+    error is CancellationException -> ConnectionProblem("${c.label}: The connection was interrupted. Try again.", c.id)
+    else -> ConnectionProblem("${c.label}: Could not connect. Check the connection's settings and try again.", c.id)
+}
+
+/** Our own checks and errors explain themselves. Anything else gets [fallback], not a system message. */
+internal fun formProblem(error: Throwable, fallback: String): String = when (error) {
+    is CancellationException -> fallback
+    is FsException -> error.userMessage
+    is IllegalArgumentException, is IllegalStateException -> error.message ?: fallback
+    else -> fallback
+}
+
+/** The connection that Save would store for the form's fields. */
+internal fun formConnection(c: Connection, port: String): Connection = c.copy(
+    port = port.trim().toIntOrNull() ?: c.protocol.defaultPort,
+    label = c.label.ifBlank { c.host }.trim(), host = c.host.trim(),
+)
+
+/** Whether leaving the editor would lose something: a setting, an accepted server key or a typed secret. */
+internal fun connectionFormChanged(initial: Connection, edited: Connection, typed: Secrets): Boolean =
+    edited != initial || !typed.isEmpty
+
+/** What the editor shows under "Test connection". */
+internal sealed interface TestState {
+    data object Idle : TestState
+    data object Running : TestState
+    /** Not a failure: the test was stopped or no longer applies. */
+    data class Note(val text: String) : TestState
+    data class Problem(val text: String) : TestState
+    data class Done(val report: Remote.TestReport) : TestState
+}
+
+/** A result for settings that have changed since proves nothing, and a server key accepted for them is not kept. */
+internal fun testFinished(result: Result<Remote.TestReport>, sameSettings: Boolean): TestState =
+    if (!sameSettings) TestState.Note("The settings changed during the test, so its result does not apply. Test again.")
+    else result.fold({ TestState.Done(it) }, { TestState.Problem(formProblem(it, "Could not test the connection. Try again.")) })
+
+/** The settings and secrets of one test. Its result says nothing about any others. */
+internal data class TestedForm(val settings: Connection, val typed: Secrets) {
+    /** The form after a server key accepted in the test was put into it. */
+    fun after(result: TestState): TestedForm =
+        (result as? TestState.Done)?.report?.acceptedHostKey?.let { copy(settings = settings.copy(hostKey = it)) } ?: this
+}
+
+/** What to show for the form [now]: the result of a test of other settings is hidden. */
+internal fun testShown(state: TestState, tested: TestedForm?, now: TestedForm): TestState = when (state) {
+    is TestState.Done, is TestState.Problem -> if (tested == now) state else TestState.Idle
+    else -> state
+}
+
+/** A new address or account stops a running test and clears an old result. */
+internal fun testAfterEndpointChange(state: TestState): TestState = when (state) {
+    TestState.Running -> TestState.Note("The test was stopped because the settings changed. Test again.")
+    is TestState.Note -> state
+    else -> TestState.Idle
+}
+
+internal fun protocolTag(p: Protocol): String = when (p) { Protocol.SFTP -> "SFTP"; Protocol.SMB -> "SMB"; Protocol.WEBDAV -> "WebDAV" }
+
+/** [shell] is [Remote.shellAvailability]: false after the server refused a terminal. */
+internal fun terminalNote(c: Connection, shell: Boolean?): String? = when {
+    !c.terminalCapable -> null
+    shell == false -> "Terminal not allowed by this server"
+    c.tmuxSession.isNotBlank() -> "Terminal: tmux session ${c.tmuxSession}"
+    else -> null
+}
+
+/** Always composed, because TalkBack may not read a live region that appears together with its text. */
+@Composable
+private fun Announced(content: @Composable ColumnScope.() -> Unit) =
+    Column(Modifier.fillMaxWidth().heightIn(min = 1.dp).semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
+        content = content)
 
 /**
  * Saved remote connections: open, add, edit, delete and test. Sign-in and trust questions appear
@@ -74,8 +200,28 @@ fun ConnectionsScreen(onOpen: (Location.Remote) -> Unit, onClose: () -> Unit) {
     var editing by remember { mutableStateOf<Connection?>(null) }
     var deleting by remember { mutableStateOf<Connection?>(null) }
     var opening by remember { mutableStateOf<String?>(null) }
-    var error by remember { mutableStateOf<String?>(null) }
+    var problem by remember { mutableStateOf<ConnectionProblem?>(null) }
     val scope = rememberCoroutineScope()
+    val attempt = remember(scope) { LatestAttempt(scope) }
+
+    fun stopOpening() {
+        attempt.cancel()
+        opening = null
+    }
+    fun open(c: Connection) {
+        problem = null
+        opening = c.id
+        attempt.start({ withContext(Dispatchers.IO) { withRemoteCancellation { Remote.startLocation(c.id) } } }) { result ->
+            opening = null
+            result.onSuccess { onOpen(it) }.onFailure { problem = openProblem(c, it) }
+        }
+    }
+    // A connection that opened behind the editor would close it and lose what was typed.
+    fun edit(c: Connection) {
+        stopOpening()
+        problem = null
+        editing = c
+    }
 
     editing?.let { c ->
         ConnectionEditor(c, isNew = Remote.store.get(c.id) == null, onDone = { editing = null })
@@ -86,20 +232,33 @@ fun ConnectionsScreen(onOpen: (Location.Remote) -> Unit, onClose: () -> Unit) {
     Column(Modifier.fillMaxSize().background(Fx.bg)) {
         Row(Modifier.fillMaxWidth().background(Fx.panel).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onClose) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Close", tint = Fx.fg) }
-            Text("Connections", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+            Text("Connections", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f).semantics { heading() })
             TextButton(onClick = {
-                editing = Connection(id = Remote.store.newId(), protocol = Protocol.SFTP, label = "", host = "")
+                edit(Connection(id = Remote.store.newId(), protocol = Protocol.SFTP, label = "", host = ""))
             }) {
                 Icon(Icons.Filled.Add, null, Modifier.size(16.dp)); Spacer(Modifier.size(4.dp)); Text("Add")
             }
         }
         HorizontalDivider(color = Fx.border)
-        (error ?: storageProblem)?.let {
+        storageProblem?.let {
             Text(it, color = Fx.danger, style = MaterialTheme.typography.bodyMedium,
-                modifier = Modifier.fillMaxWidth().background(Fx.panel2).clickable { error = null }.padding(12.dp))
+                modifier = Modifier.fillMaxWidth().background(Fx.panel2).semantics { liveRegion = LiveRegionMode.Polite }.padding(12.dp))
+        }
+        Announced {
+            problem?.let {
+                Text(it.text, color = Fx.danger, style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.fillMaxWidth().background(Fx.panel2).padding(12.dp))
+            }
+        }
+        problem?.let { shown ->
+            Row(Modifier.fillMaxWidth().background(Fx.panel2), horizontalArrangement = Arrangement.End) {
+                connections.firstOrNull { it.id == shown.retryId }?.let { c -> TextButton(onClick = { open(c) }) { Text("Retry") } }
+                TextButton(onClick = { problem = null }) { Text("Dismiss") }
+            }
         }
         if (connections.isEmpty()) {
-            Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+            // An unreadable list is not an empty one. The storage message above says what happened.
+            if (storageProblem == null) Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
                 Text("No saved connections yet.\nUse Add to connect to an SSH/SFTP server, a Windows file share (SMB) or a WebDAV folder.",
                     color = Fx.muted, style = MaterialTheme.typography.bodyMedium)
             }
@@ -107,23 +266,10 @@ fun ConnectionsScreen(onOpen: (Location.Remote) -> Unit, onClose: () -> Unit) {
         }
         LazyColumn(Modifier.fillMaxSize()) {
             items(connections.sortedBy { it.label.lowercase() }, key = { it.id }) { c ->
+                val connecting = opening == c.id
                 Row(
-                    Modifier.fillMaxWidth().clickable(enabled = opening == null) {
-                        opening = c.id
-                        error = null
-                        scope.launch {
-                            try {
-                                val loc = withContext(Dispatchers.IO) { withRemoteCancellation { Remote.startLocation(c.id) } }
-                                onOpen(loc)
-                            } catch (e: FsException) {
-                                error = "${c.label}: ${e.userMessage}"
-                            } catch (e: Exception) {
-                                error = "${c.label}: ${e.message ?: e.javaClass.simpleName}"
-                            } finally {
-                                opening = null
-                            }
-                        }
-                    }.padding(horizontal = 12.dp, vertical = 8.dp),
+                    Modifier.fillMaxWidth().clickable(enabled = !connecting, onClickLabel = "Connect") { open(c) }
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     ProtocolTag(c.protocol)
@@ -131,17 +277,19 @@ fun ConnectionsScreen(onOpen: (Location.Remote) -> Unit, onClose: () -> Unit) {
                     Column(Modifier.weight(1f)) {
                         Text(c.label, style = MaterialTheme.typography.bodyLarge)
                         Text(c.address, style = MaterialTheme.typography.bodySmall, color = Fx.muted)
-                        val term = when {
-                            !c.terminalCapable -> null
-                            Remote.shellAvailability(c.id) == false -> "terminal not allowed by this server"
-                            c.tmuxSession.isNotBlank() -> "terminal: tmux session ${c.tmuxSession}"
-                            else -> null
+                        terminalNote(c, Remote.shellAvailability(c.id))?.let {
+                            Text(it, style = MaterialTheme.typography.bodySmall, color = Fx.muted)
                         }
-                        term?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = Fx.muted) }
+                        if (connecting) Text("Connecting…", style = MaterialTheme.typography.bodySmall, color = Fx.focus,
+                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
                     }
-                    if (opening == c.id) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = Fx.focus)
-                    IconButton(onClick = { editing = c }) { Icon(Icons.Filled.Edit, "Edit ${c.label}", tint = Fx.muted) }
-                    IconButton(onClick = { deleting = c }) { Icon(Icons.Filled.Delete, "Delete ${c.label}", tint = Fx.muted) }
+                    if (connecting) {
+                        CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = Fx.focus)
+                        TextButton(onClick = { stopOpening() }) { Text("Cancel") }
+                    } else {
+                        IconButton(onClick = { edit(c) }) { Icon(Icons.Filled.Edit, "Edit ${c.label}", tint = Fx.muted) }
+                        IconButton(onClick = { deleting = c }) { Icon(Icons.Filled.Delete, "Delete ${c.label}", tint = Fx.muted) }
+                    }
                 }
                 HorizontalDivider(color = Fx.rowLine)
             }
@@ -149,16 +297,20 @@ fun ConnectionsScreen(onOpen: (Location.Remote) -> Unit, onClose: () -> Unit) {
     }
 
     deleting?.let { c ->
+        val answers = remember { PromptGuard<Connection>() }
         AlertDialog(
             onDismissRequest = { deleting = null },
-            title = { Text("Delete \"${c.label}\"?", style = MaterialTheme.typography.titleMedium) },
-            text = { Text("This removes the saved connection and any password or key saved for it on this device. Files on the server are not touched.",
-                style = MaterialTheme.typography.bodyMedium) },
-            confirmButton = { TextButton(onClick = { deleting = null
+            title = { ReadInFront(answers, c); Text("Delete \"${c.label}\"?", style = MaterialTheme.typography.titleMedium) },
+            text = { DialogBody { Text("This removes the saved connection and any password or key saved for it on this device. Files on the server are not touched.",
+                style = MaterialTheme.typography.bodyMedium) } },
+            confirmButton = { TextButton(onClick = { answers.answer(c) {
+                deleting = null
+                if (problem?.retryId == c.id) problem = null
                 scope.launch {
                     runCatching { withContext(Dispatchers.IO) { Remote.store.delete(c.id) } }
-                        .onFailure { error = "Could not delete the saved connection. Check device storage." }
-                } }) { Text("Delete", color = Fx.danger) } },
+                        .onFailure { problem = ConnectionProblem("Could not delete the saved connection. Check device storage.") }
+                }
+            } }) { Text("Delete", color = Fx.danger) } },
             dismissButton = { TextButton(onClick = { deleting = null }) { Text("Cancel") } },
             containerColor = Fx.panel,
         )
@@ -167,8 +319,7 @@ fun ConnectionsScreen(onOpen: (Location.Remote) -> Unit, onClose: () -> Unit) {
 
 @Composable
 private fun ProtocolTag(p: Protocol) {
-    val text = when (p) { Protocol.SFTP -> "SSH"; Protocol.SMB -> "SMB"; Protocol.WEBDAV -> "DAV" }
-    Text(text, style = MaterialTheme.typography.labelMedium, color = Fx.focus,
+    Text(protocolTag(p), style = MaterialTheme.typography.labelMedium, color = Fx.focus,
         modifier = Modifier.border(1.dp, Fx.border, MaterialTheme.shapes.extraSmall).padding(horizontal = 6.dp, vertical = 2.dp))
 }
 
@@ -191,21 +342,20 @@ private fun Field(
     )
 }
 
+/** A label over a group of fields. */
 @Composable
-private fun Check(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
-    Row(Modifier.fillMaxWidth().clickable { onChange(!checked) }, verticalAlignment = Alignment.CenterVertically) {
-        Checkbox(checked = checked, onCheckedChange = onChange)
-        Text(label, style = MaterialTheme.typography.bodyMedium)
-    }
-}
+private fun Section(text: String) =
+    Text(text, style = MaterialTheme.typography.labelLarge, color = Fx.muted, modifier = Modifier.semantics { heading() })
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun Choice(options: List<Pair<String, Boolean>>, onSelect: (Int) -> Unit) {
-    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+    // Wraps, because three types do not fit beside each other with a large font.
+    FlowRow(Modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         options.forEachIndexed { i, (label, selected) ->
             Text(label, style = MaterialTheme.typography.labelLarge, color = if (selected) Fx.accentFg else Fx.fg,
                 modifier = Modifier.background(if (selected) Fx.focus else Fx.panel2, MaterialTheme.shapes.small)
-                    .clickable { onSelect(i) }.padding(horizontal = 10.dp, vertical = 6.dp))
+                    .selectable(selected, role = Role.RadioButton) { onSelect(i) }.padding(horizontal = 10.dp, vertical = 6.dp))
         }
     }
 }
@@ -218,9 +368,11 @@ private fun ConnectionEditor(initial: Connection, isNew: Boolean, onDone: () -> 
     var privateKey by remember(initial.id) { mutableStateOf("") }
     var passphrase by remember(initial.id) { mutableStateOf("") }
     var problems by remember(initial.id) { mutableStateOf<List<String>>(emptyList()) }
-    var testJob by remember(initial.id) { mutableStateOf<Job?>(null) }
-    var testing by remember(initial.id) { mutableStateOf(false) }
-    var report by remember(initial.id) { mutableStateOf<Remote.TestReport?>(null) }
+    var fileProblem by remember(initial.id) { mutableStateOf<String?>(null) }
+    var test by remember(initial.id) { mutableStateOf<TestState>(TestState.Idle) }
+    var tested by remember(initial.id) { mutableStateOf<TestedForm?>(null) }
+    val testing = test == TestState.Running
+    var discarding by remember(initial.id) { mutableStateOf(false) }
     var stored by remember(initial.id) { mutableStateOf(Secrets()) }
     var revision by remember(initial.id) { mutableStateOf(0L) }
     var saveJob by remember(initial.id) { mutableStateOf<Job?>(null) }
@@ -228,36 +380,49 @@ private fun ConnectionEditor(initial: Connection, isNew: Boolean, onDone: () -> 
     LaunchedEffect(initial.id) {
         if (!isNew) runCatching { withContext(Dispatchers.IO) { Remote.store.secrets(initial) } }
             .onSuccess { stored = it }
-            .onFailure { problems = listOf(it.message ?: "Could not read credentials") }
+            .onFailure { problems = listOf(formProblem(it, "Could not read the saved password or key. Enter it again.")) }
     }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
-    fun cancelEditor() {
+    val tests = remember(scope) { LatestAttempt(scope) }
+    val scroll = rememberScrollState()
+
+    fun current(): Connection = formConnection(c, portText)
+    fun typedSecrets() = Secrets(
+        password = password.ifEmpty { null },
+        privateKey = privateKey.ifBlank { null },
+        passphrase = passphrase.ifEmpty { null },
+    )
+    fun form() = TestedForm(current(), typedSecrets())
+    fun leave() {
         saveJob?.cancel()
-        testJob?.cancel()
+        tests.cancel()
         onDone()
     }
-    BackHandler(onBack = ::cancelEditor)
+    fun close() {
+        if (connectionFormChanged(initial, current(), typedSecrets())) discarding = true else leave()
+    }
+    BackHandler(onBack = ::close)
 
-    fun current(): Connection = c.copy(port = portText.trim().toIntOrNull() ?: c.protocol.defaultPort, label = c.label.ifBlank { c.host }.trim(), host = c.host.trim())
     // Hints use raw equality so recomposition never parses a certificate on the UI thread.
     val known = if (current().fingerprint == initial.fingerprint && c.caCertificatePem == initial.caCertificatePem)
         stored else Secrets()
     fun changeCa(pem: String) {
         if (pem == c.caCertificatePem) return
         revision++
-        testJob?.cancel()
+        tests.cancel()
+        test = testAfterEndpointChange(test)
         password = ""
-        report = null
+        fileProblem = null
         c = c.copy(caCertificatePem = pem)
     }
     fun changeEndpoint(next: Connection, port: String = portText) {
         revision++
-        testJob?.cancel()
+        tests.cancel()
+        test = testAfterEndpointChange(test)
         password = ""
         privateKey = ""
         passphrase = ""
-        report = null
         c = next.copy(hostKey = null, caCertificatePem = "")
         portText = port
     }
@@ -265,6 +430,7 @@ private fun ConnectionEditor(initial: Connection, isNew: Boolean, onDone: () -> 
     fun load(uri: Uri?, certificate: Boolean) {
         if (uri == null) return
         val start = revision
+        fileProblem = null
         scope.launch {
             val result = runCatching {
                 withContext(Dispatchers.IO) {
@@ -276,24 +442,53 @@ private fun ConnectionEditor(initial: Connection, isNew: Boolean, onDone: () -> 
             result.onSuccess {
                 if (certificate) changeCa(it) else privateKey = it
             }.onFailure {
-                problems = listOf(if (certificate) "Cannot read this certificate. Select only PEM certificates up to 256 KiB."
-                    else "Cannot read this private key. Select a UTF-8 file up to 256 KiB.")
+                fileProblem = if (certificate) "Cannot read this certificate. Select only PEM certificates up to 256 KiB."
+                    else "Cannot read this private key. Select a UTF-8 file up to 256 KiB."
             }
         }
     }
     val pickKey = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { load(it, false) }
     val pickCa = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { load(it, true) }
 
-    fun typedSecrets() = Secrets(
-        password = password.ifEmpty { null },
-        privateKey = privateKey.ifBlank { null },
-        passphrase = passphrase.ifEmpty { null },
-    )
+    // The result sits below the button, so it can start outside the screen.
+    fun showTestResult() {
+        scope.launch {
+            repeat(2) { withFrameNanos { } } // the result has been laid out by the second frame
+            scroll.animateScrollTo(scroll.maxValue)
+        }
+    }
+    fun startTest() {
+        val started = form()
+        val (conn, input) = started
+        problems = emptyList()
+        test = TestState.Running
+        tests.start({
+            withContext(Dispatchers.IO) {
+                withRemoteCancellation {
+                    val errors = conn.validate()
+                    require(errors.isEmpty()) { errors.joinToString(". ") }
+                    Remote.test(conn, Remote.store.secretsForTest(initial.takeUnless { isNew }, conn, input))
+                }
+            }
+        }) { result ->
+            val ended = testFinished(result, sameSettings = form() == started)
+            (ended as? TestState.Done)?.report?.acceptedHostKey?.let { c = c.copy(hostKey = it) }
+            tested = started.after(ended)
+            test = ended
+            if (ended !is TestState.Note) showTestResult()
+        }
+    }
+    fun cancelTest() {
+        tests.cancel()
+        test = TestState.Note("Test cancelled.")
+        showTestResult()
+    }
 
     Column(Modifier.fillMaxSize().background(Fx.bg)) {
         Row(Modifier.fillMaxWidth().background(Fx.panel).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = ::cancelEditor) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Cancel", tint = Fx.fg) }
-            Text(if (isNew) "New connection" else "Edit ${initial.label}", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+            IconButton(onClick = ::close) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Close", tint = Fx.fg) }
+            Text(if (isNew) "New connection" else "Edit ${initial.label}", style = MaterialTheme.typography.titleMedium,
+                modifier = Modifier.weight(1f).semantics { heading() })
             TextButton(enabled = !saving && !testing, onClick = {
                 val conn = current()
                 val input = typedSecrets()
@@ -305,7 +500,8 @@ private fun ConnectionEditor(initial: Connection, isNew: Boolean, onDone: () -> 
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
-                        problems = listOf(e.message ?: "Could not save")
+                        problems = listOf(formProblem(e, "Could not save the connection. Check device storage and try again."))
+                        scope.launch { scroll.animateScrollTo(0) } // the reason is at the top of the form
                     } finally {
                         saveJob = null
                     }
@@ -313,14 +509,15 @@ private fun ConnectionEditor(initial: Connection, isNew: Boolean, onDone: () -> 
             }) { Text("Save") }
         }
         HorizontalDivider(color = Fx.border)
-        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (problems.isNotEmpty()) {
-                Text(problems.joinToString("\n"), color = Fx.danger, style = MaterialTheme.typography.bodyMedium)
+        Column(Modifier.fillMaxSize().verticalScroll(scroll).padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Announced {
+                if (problems.isNotEmpty()) Text(problems.joinToString("\n"), color = Fx.danger, style = MaterialTheme.typography.bodyMedium)
             }
-            Text("Type", style = MaterialTheme.typography.labelLarge, color = Fx.muted)
+            Section("Type")
             Choice(Protocol.entries.map { it.title to (it == c.protocol) }) { i ->
                 val p = Protocol.entries[i]
                 if (p != c.protocol) {
+                    fileProblem = null
                     changeEndpoint(c.copy(protocol = p))
                     if (portText.isBlank() || portText.toIntOrNull() in Protocol.entries.map { it.defaultPort }) portText = ""
                 }
@@ -332,7 +529,7 @@ private fun ConnectionEditor(initial: Connection, isNew: Boolean, onDone: () -> 
 
             when (c.protocol) {
                 Protocol.SFTP -> {
-                    Text("Sign in with", style = MaterialTheme.typography.labelLarge, color = Fx.muted)
+                    Section("Sign in with")
                     Choice(listOf("Password" to (c.sftpAuth == SftpAuth.PASSWORD), "Private key" to (c.sftpAuth == SftpAuth.KEY))) {
                         c = c.copy(sftpAuth = if (it == 0) SftpAuth.PASSWORD else SftpAuth.KEY)
                     }
@@ -340,14 +537,15 @@ private fun ConnectionEditor(initial: Connection, isNew: Boolean, onDone: () -> 
                         Field("Password", password, { password = it }, secret = true,
                             hint = if (known.password != null) "Leave empty to keep the current password" else "Leave empty to be asked when connecting")
                     } else {
-                        Field("Private key", privateKey, { privateKey = it }, multiline = true,
+                        Field("Private key", privateKey, { privateKey = it; fileProblem = null }, multiline = true,
                             hint = if (known.privateKey != null) "Leave empty to keep the current key" else "Paste an OpenSSH or PEM private key")
                         OutlinedButton(onClick = { pickKey.launch(arrayOf("*/*")) }) { Text("Load key from a file") }
+                        FileProblem(fileProblem)
                         Field("Key passphrase (if any)", passphrase, { passphrase = it }, secret = true,
                             hint = if (known.passphrase != null) "Leave empty to keep the current passphrase" else "Leave empty to be asked if needed")
                     }
                     val hk = c.hostKey
-                    Text("Server identity", style = MaterialTheme.typography.labelLarge, color = Fx.muted)
+                    Section("Server identity")
                     if (hk == null) {
                         Text("Not yet trusted. You will be shown the server's key fingerprint to check when you first connect.",
                             style = MaterialTheme.typography.bodySmall, color = Fx.muted)
@@ -366,8 +564,8 @@ private fun ConnectionEditor(initial: Connection, isNew: Boolean, onDone: () -> 
                         hint = if (known.password != null) "Leave empty to keep the current password" else "Leave empty to be asked when connecting")
                     Field("Share name", c.share, { changeEndpoint(c.copy(share = it.trim())) }, hint = "e.g. files")
                     Field("Domain or workgroup (optional)", c.domain, { changeEndpoint(c.copy(domain = it.trim())) })
-                    Check("Require signed traffic (protects against tampering)", c.smbRequireSigning) { c = c.copy(smbRequireSigning = it) }
-                    Check("Require encryption", c.smbRequireEncryption) { c = c.copy(smbRequireEncryption = it) }
+                    CheckRow("Require signed traffic (protects against tampering)", c.smbRequireSigning, Modifier.fillMaxWidth()) { c = c.copy(smbRequireSigning = it) }
+                    CheckRow("Require encryption", c.smbRequireEncryption, Modifier.fillMaxWidth()) { c = c.copy(smbRequireEncryption = it) }
                     Field("Start folder (optional)", c.startPath, { c = c.copy(startPath = it) }, hint = "folder inside the share, e.g. /photos")
                     Text("Windows file shares have no terminal and no Unix permissions or links.", style = MaterialTheme.typography.bodySmall, color = Fx.muted)
                 }
@@ -381,11 +579,12 @@ private fun ConnectionEditor(initial: Connection, isNew: Boolean, onDone: () -> 
                     Field("Private certificate authority (optional)", c.caCertificatePem, ::changeCa, multiline = true,
                         hint = "-----BEGIN CERTIFICATE----- … only if your server uses its own certificate authority")
                     OutlinedButton(onClick = { pickCa.launch(arrayOf("*/*")) }) { Text("Load certificate from a file") }
+                    FileProblem(fileProblem)
                     Text("WebDAV folders have no terminal.", style = MaterialTheme.typography.bodySmall, color = Fx.muted)
                 }
             }
 
-            Check("Remember password and key on this device (encrypted)", c.saveSecrets) { c = c.copy(saveSecrets = it) }
+            CheckRow("Remember password and key on this device (encrypted)", c.saveSecrets, Modifier.fillMaxWidth()) { c = c.copy(saveSecrets = it) }
             Text(
                 if (c.saveSecrets) "Saved with a key that never leaves this device. Not included in backups."
                 else "Asked once each time the app starts, and kept only in memory.",
@@ -393,51 +592,60 @@ private fun ConnectionEditor(initial: Connection, isNew: Boolean, onDone: () -> 
             )
 
             Row(verticalAlignment = Alignment.CenterVertically) {
-                OutlinedButton(enabled = !testing && !saving, onClick = {
-                    val conn = current()
-                    val start = revision
-                    val input = typedSecrets()
-                    problems = emptyList()
-                    testing = true
-                    report = null
-                    testJob = scope.launch {
-                        try {
-                            val r = withContext(Dispatchers.IO) {
-                                withRemoteCancellation {
-                                    val errors = conn.validate()
-                                    require(errors.isEmpty()) { errors.joinToString(". ") }
-                                    val secrets = Remote.store.secretsForTest(initial.takeUnless { isNew }, conn, input)
-                                    Remote.test(conn, secrets)
-                                }
-                            }
-                            if (revision == start && current() == conn) {
-                                r.acceptedHostKey?.let { c = c.copy(hostKey = it) }
-                                report = r
-                            }
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: Exception) {
-                            if (revision == start && current() == conn) problems = listOf(e.message ?: "Could not test connection")
-                        } finally {
-                            testing = false
-                        }
-                    }
-                }) { Text("Test connection") }
+                OutlinedButton(enabled = !saving, onClick = { if (testing) cancelTest() else startTest() }) {
+                    Text(if (testing) "Cancel test" else "Test connection")
+                }
                 if (testing) {
                     Spacer(Modifier.size(10.dp))
                     CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = Fx.focus)
                 }
             }
-            report?.let { r ->
-                val color: Color = if (r.ok) Fx.focus else Fx.danger
-                Column(Modifier.fillMaxWidth().background(Fx.panel2).padding(10.dp)) {
-                    Text(if (r.ok) "Connection works" else "Connection failed", color = color, style = MaterialTheme.typography.titleSmall)
-                    r.lines.forEach { Text(it, style = MaterialTheme.typography.bodySmall) }
-                    if (r.acceptedHostKey != null) Text("The server key you accepted will be saved with this connection.",
-                        style = MaterialTheme.typography.bodySmall, color = Fx.muted)
+            Announced {
+                when (val shown = testShown(test, tested, form())) {
+                    TestState.Idle -> {}
+                    TestState.Running -> Text("Testing…", style = MaterialTheme.typography.bodyMedium, color = Fx.muted)
+                    is TestState.Note -> Text(shown.text, style = MaterialTheme.typography.bodyMedium, color = Fx.muted)
+                    is TestState.Problem -> Text(shown.text, style = MaterialTheme.typography.bodyMedium, color = Fx.danger)
+                    is TestState.Done -> TestResult(shown.report)
                 }
             }
             Spacer(Modifier.size(24.dp))
         }
+    }
+
+    if (discarding) {
+        // A sign-in prompt of a running test can close above this question.
+        val question = remember { Any() }
+        val answers = remember { PromptGuard<Any>() }
+        AlertDialog(
+            onDismissRequest = { discarding = false },
+            title = { ReadInFront(answers, question); Text("Discard changes?", style = MaterialTheme.typography.titleMedium) },
+            text = {
+                DialogBody {
+                    Text(if (isNew) "This connection has not been saved." else "Your changes to this connection have not been saved.",
+                        style = MaterialTheme.typography.bodyMedium)
+                }
+            },
+            confirmButton = { TextButton(onClick = { answers.answer(question) { leave() } }) { Text("Discard", color = Fx.danger) } },
+            dismissButton = { TextButton(onClick = { discarding = false }) { Text("Keep editing") } },
+            containerColor = Fx.panel,
+        )
+    }
+}
+
+@Composable
+private fun FileProblem(text: String?) {
+    if (text != null) Text(text, color = Fx.danger, style = MaterialTheme.typography.bodyMedium,
+        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+}
+
+@Composable
+private fun TestResult(r: Remote.TestReport) {
+    val color: Color = if (r.ok) Fx.focus else Fx.danger
+    Column(Modifier.fillMaxWidth().background(Fx.panel2).padding(10.dp)) {
+        Text(if (r.ok) "Connection works" else "Connection failed", color = color, style = MaterialTheme.typography.titleSmall)
+        r.lines.forEach { Text(it, style = MaterialTheme.typography.bodySmall) }
+        if (r.acceptedHostKey != null) Text("The server key you accepted will be saved with this connection.",
+            style = MaterialTheme.typography.bodySmall, color = Fx.muted)
     }
 }

@@ -1,5 +1,13 @@
 [
   {
+    "name": "FileXplorer",
+    "summary": "AGPL 3.0 or later",
+    "files": [
+      "notices/AGPL-3.0.txt"
+    ],
+    "modules": []
+  },
+  {
     "name": "AndroidX",
     "summary": "Apache 2.0",
     "files": [
@@ -51,9 +59,10 @@
   },
   {
     "name": "Apache Commons Codec",
-    "summary": "Apache 2.0",
+    "summary": "Apache 2.0 • Intel CRC32C code (BSD)",
     "files": [
       "notices/commons-codec-NOTICE.txt",
+      "notices/commons-codec-CRC32C-NOTICE.txt",
       "terminal-notices/Apache-2.0.txt"
     ],
     "modules": [
@@ -105,9 +114,14 @@
   },
   {
     "name": "Bouncy Castle",
-    "summary": "MIT",
+    "summary": "MIT • modified • third-party notices",
     "files": [
-      "notices/BouncyCastle-LICENSE.txt"
+      "notices/BouncyCastle-LICENSE.txt",
+      "notices/BouncyCastle-Serpent-NOTICE.txt",
+      "notices/BouncyCastle-ports-NOTICE.txt",
+      "terminal-notices/Apache-2.0.txt",
+      "notices/LGPL-3.0.txt",
+      "notices/GPL-3.0.txt"
     ],
     "modules": [
       "org.bouncycastle:bcpkix-jdk18on",
@@ -290,10 +304,12 @@
   },
   {
     "name": "Sora Editor",
-    "summary": "LGPL 2.1 • unmodified",
+    "summary": "LGPL 2.1 or later • modified • third-party notices",
     "files": [
       "notices/sora-editor-NOTICE.txt",
-      "notices/sora-editor-LGPL-2.1.txt"
+      "notices/sora-editor-LGPL-2.1.txt",
+      "terminal-notices/Apache-2.0.txt",
+      "notices/vscode-LICENSE.txt"
     ],
     "modules": [
       "io.github.Rosemoe.sora-editor:editor"
@@ -301,9 +317,10 @@
   },
   {
     "name": "SSHJ",
-    "summary": "Apache 2.0",
+    "summary": "Apache 2.0 • jBCrypt (ISC)",
     "files": [
       "notices/sshj-NOTICE.txt",
+      "notices/sshj-BCrypt-LICENSE.txt",
       "terminal-notices/Apache-2.0.txt"
     ],
     "modules": [
@@ -340,10 +357,12 @@
   },
   {
     "name": "zip4j",
-    "summary": "Apache 2.0",
+    "summary": "Apache 2.0 • PBKDF2 code (LGPL 2.1 or later)",
     "files": [
       "notices/zip4j-NOTICE.txt",
-      "terminal-notices/Apache-2.0.txt"
+      "terminal-notices/Apache-2.0.txt",
+      "notices/zip4j-PBKDF2-NOTICE.txt",
+      "notices/sora-editor-LGPL-2.1.txt"
     ],
     "modules": [
       "net.lingala.zip4j:zip4j"
