@@ -102,4 +102,15 @@ class ConflictAnswersTest {
         assertFalse(answers.answer(only, ConflictDecision(ConflictChoice.CANCEL)))
         assertEquals(ConflictChoice.REPLACE, only.answer.getCompleted().choice)
     }
+
+    @Test fun aQuestionCanOnlyBePutOffOnceItCouldBeRead() = runBlocking {
+        val only = question()
+        assertFalse(answers.readable(only))
+        read(this, only)
+        assertTrue(answers.readable(only))
+        assertFalse(only.answer.isCompleted)
+        // The queue has not taken the answer yet, but there is nothing left to put off.
+        assertTrue(answers.answer(only, replace))
+        assertFalse(answers.readable(only))
+    }
 }

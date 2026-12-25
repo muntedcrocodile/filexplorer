@@ -69,7 +69,7 @@ as refined by [ADR-0018](adr/0018-bind-identity-where-available-and-recheck-the-
 
 - Multiple selection, copy, move, rename, confirmed permanent deletion, file/directory creation, checksums, opening, and sharing.
 - Queue inspectable jobs with progress, cancellation, recorded failures, and exact reporting of completed/partial work.
-- Resolve conflicts explicitly with replace, skip, or keep both. Never silently replace an existing file.
+- Resolve conflicts explicitly with replace (merge for two directories), skip, or keep both, or decide later: the job keeps waiting and Jobs in the bottom bar asks again. Never silently replace an existing file.
 - Cross-backend moves read back the destination and compare SHA-256 before deleting source items. Retain the source on mismatch or if it changed during copying. Ordinary copies check completion and byte count, with optional hash verification.
 - Attempt to preserve modification time and POSIX mode where supported, report metadata losses, and do not change ownership automatically. Offer SHA-256 and SHA-512 checksum actions.
 - Jobs have durable per-item checkpoints and phase journals, pause/resume controls, and automatic recovery of previously running work after restart, reboot, or network loss when Android permits execution and credentials are available.

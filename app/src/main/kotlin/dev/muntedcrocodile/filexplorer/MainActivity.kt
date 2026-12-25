@@ -20,6 +20,7 @@ import dev.muntedcrocodile.filexplorer.ui.FeatureScreens
 import dev.muntedcrocodile.filexplorer.ui.FxTheme
 import dev.muntedcrocodile.filexplorer.ui.Overlay
 import dev.muntedcrocodile.filexplorer.ui.Page
+import dev.muntedcrocodile.filexplorer.ui.answerConflict
 import dev.muntedcrocodile.filexplorer.ui.restoreRoute
 import dev.muntedcrocodile.filexplorer.ui.saveRoute
 import dev.muntedcrocodile.filexplorer.workspace.Tab
@@ -70,7 +71,7 @@ class MainActivity : ComponentActivity() {
 
     private fun handle(intent: Intent?) {
         when (intent?.getStringExtra(EXTRA_PAGE)) {
-            Page.JOBS.name -> showPage(Page.JOBS)
+            Page.JOBS.name -> { showPage(Page.JOBS); answerConflict() }
             Page.TERMINAL.name -> showRunningShell()
         }
     }

@@ -31,7 +31,7 @@ internal open class PromptGuard<T : Any> {
         read = asked
     }
 
-    fun readable(asked: T): Boolean = read === asked
+    open fun readable(asked: T): Boolean = read === asked
 
     /** Runs [give] if [asked] could be read. False if the answer was ignored. */
     fun answer(asked: T, give: () -> Unit): Boolean {
