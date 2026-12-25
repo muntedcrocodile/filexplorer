@@ -40,6 +40,12 @@ TRIGGERS = '''on:
         type: boolean
         default: false
 '''
+# A group name counts for the whole repository, so a group that releases share could be used by a
+# pull request, which runs its own copy of the workflow.
+CONCURRENCY = '''concurrency:
+  group: apk-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+'''
 
 
 # A value is plain or in single quotes. Lists and {} may be on one line only as they are used here.
@@ -177,6 +183,8 @@ def main_problems(text):
         return
     if top['on'].strip() != TRIGGERS.strip():
         yield 'the triggers changed; a tag or another event must never start a release'
+    if without_comments(top['concurrency']) != CONCURRENCY:
+        yield 'the concurrency group changed; only runs of one pull request may share a group'
     if top['permissions'].split() != ['permissions:', 'contents:', 'read']:
         yield 'the default token must be read-only'
 
@@ -189,6 +197,8 @@ def main_problems(text):
         granted = re.search(r'(?m)^    permissions:(.*\n(?:      .*\n)*)', without_comments(body))
         if (' '.join(granted[1].split()) if granted else None) != TOKENS.get(name) or body.lower().count('permissions:') > 1:
             yield f'unexpected token permissions in job {name}'
+        if re.search(r'(?im)^    concurrency *:', body):
+            yield f'job {name} must not use a concurrency group'
         if re.search(r'(?im)^    continue-on-error *:', body):
             yield f'job {name} may not fail quietly'
 
@@ -341,6 +351,11 @@ EDITS = {
         'the smoke job must require MinifiedCryptoTest'),
     'smoke tests that need not run': ('      - name: Require executed smoke tests\n',
                                       '      - name: Require executed smoke tests\n        if: failure()\n', 'the smoke job must require'),
+    'releases that wait in a group': ('  publish:\n', '  publish:\n    concurrency: publish\n', 'job publish must not use a concurrency group'),
+    'release build in a group': ('  release_build:\n', '  release_build:\n    concurrency:\n      group: a\n',
+                                 'job release_build must not use a concurrency group'),
+    'one group for every run': ("  group: apk-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}\n",
+                                '  group: apk\n', 'the concurrency group changed'),
     'action pinned by tag': (GRADLE, '      - uses: actions/checkout@v4\n' + GRADLE, 'not pinned'),
     'quoted action': (GRADLE, '      - "uses": actions/checkout@v4\n' + GRADLE, LAYOUT),
     'tag trigger': ('    branches: [main]\n', '    branches: [main]\n    tags: [v]\n', 'the triggers changed'),

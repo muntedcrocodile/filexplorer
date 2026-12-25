@@ -496,11 +496,8 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' && inputs.release && github.ref == 'refs/heads/main' &&
       needs.sign.result == 'success'
-    # One at a time, and none dropped. The version is checked again inside this queue, so an
-    # older release that arrives after a newer one is refused.
-    concurrency:
-      group: apk-publish-main
-      queue: max
+    # No concurrency group: a pull request can use the same name. draft-release.sh checks the
+    # version again and, once its draft is there, that it is the only one.
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:

@@ -53,10 +53,12 @@ for file in distribution/*; do
     -H 'Content-Type: application/octet-stream' --input "$file" > /dev/null
 done
 
-# Read back what GitHub holds. If the tag exists, GitHub ignores the target.
+# Read back what GitHub holds. If the tag exists, GitHub ignores the target. Another run can have
+# made a draft since the first check. Of two runs, at least the later one sees both drafts here.
+gh api --paginate "$releases?per_page=100" > "$work/releases.json"
 gh api "$releases/$id" > "$work/draft.json"
 gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$RELEASE_TAG" > "$work/tags.json"
-python3 "$tools/check_draft.py" "$work/draft.json" "$work/tags.json" "$RELEASE_TAG" "$commit" distribution
+python3 "$tools/check_draft.py" "$work/draft.json" "$work/tags.json" "$work/releases.json" "$RELEASE_TAG" "$commit" distribution
 
 tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}" <<SUMMARY
 ## Draft release $RELEASE_TAG

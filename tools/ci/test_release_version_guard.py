@@ -185,7 +185,8 @@ GH = r"""#!/bin/sh
 # Answers from files and logs every change. FAIL names the change that fails.
 change() { echo "$1" >> "$FAKE/log"; [ "$1" != "$FAIL" ]; }
 case "$*" in
-  *'releases?per_page=100') cat "$FAKE/releases.json" ;;
+  *'releases?per_page=100')
+    if grep -q create-draft "$FAKE/log"; then cat "$FAKE/releases-after.json"; else cat "$FAKE/releases.json"; fi ;;
   'api repos/owner/app/releases -f tag_name=v1.0.0 -f target_commitish='*' -F draft=true --jq .id')
     printf '%s\n' "$@" > "$FAKE/created"; change create-draft && echo 7 ;;
   'api --method POST https://uploads.github.com/repos/owner/app/releases/7/assets?name='*) change upload ;;
@@ -226,15 +227,17 @@ class ReleaseScriptsTest(RepositoryTest):
         (self.root / "CHANGELOG.md").unlink()
         self.assertEqual((1, "", []), self.script("choose-version.sh"))
 
-    def draft(self, **changes):
-        """What GitHub returns for a good draft, with changes."""
+    def draft(self, drafts=(7,), **changes):
+        """What GitHub returns for a good draft, with changes. DRAFTS are the ids of all drafts at the end."""
         assets = [{"name": path.name, "state": "uploaded",
                    "digest": "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()}
                   for path in (self.root / "distribution").iterdir()]
         (self.temp / "tags.json").write_text(json.dumps([{"ref": "refs/tags/v1.0.0-other"}]))
         (self.temp / "still-draft").write_text("true\n")
+        after = [[{"id": 1, "draft": False}], [{"id": number, "draft": True} for number in drafts]]
+        (self.temp / "releases-after.json").write_text("\n".join(map(json.dumps, after)))
         (self.temp / "draft.json").write_text(json.dumps({
-            "draft": True, "tag_name": "v1.0.0", "target_commitish": self.git("rev-parse", "HEAD"),
+            "id": 7, "draft": True, "tag_name": "v1.0.0", "target_commitish": self.git("rev-parse", "HEAD"),
             "assets": assets, **changes}))
         return assets
 
@@ -272,6 +275,14 @@ class ReleaseScriptsTest(RepositoryTest):
             (self.temp / "tags.json").write_text(json.dumps([{"ref": "refs/tags/v1.0.0"}]))
             self.assertEqual(removed, self.script("draft-release.sh")[::2])
             self.assertIn("Draft refused: tag v1.0.0 was created during this run", self.stderr)
+
+    def test_two_runs_cannot_both_leave_a_draft(self):
+        for drafts in ((7, 8), (8, 7), (8,), ()):
+            with self.subTest(drafts=drafts):
+                self.draft(drafts)
+                self.assertEqual((1, ["create-draft", "upload", "upload", "upload", "delete-draft"]),
+                                 self.script("draft-release.sh")[::2])
+                self.assertIn("Draft refused: it must be the only draft", self.stderr)
 
     def test_published_release_is_never_removed(self):
         self.draft(draft=False)
