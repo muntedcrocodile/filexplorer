@@ -203,6 +203,9 @@ class AliasedTransferTest {
 
     private val stillToMove = "which this job has not moved yet. Both files were kept."
 
+    /** The refused stage was in this source folder for a moment, so the job leaves the folder alone. */
+    private val folderChanged = "Source changed before copying. Source kept."
+
     @Test fun aLocalReplaceNeverDestroysAFileTheJobStillHasToMove() {
         val outer = Files.createDirectories(root.resolve("a/x"))
         val source = outer.resolve("x")
@@ -253,7 +256,8 @@ class AliasedTransferTest {
         val survivors = Files.walk(root.resolve("a")).use { it.toList() }.filter { it.fileName.toString() == "f" }
             .map { Files.readString(it) }.sorted()
         assertEquals(listOf("contents A", "contents C, longer"), survivors)
-        assertFalse(Files.exists(pending))
+        assertEquals("contents C, longer", Files.readString(pending))
+        assertEquals(folderChanged, job.last("x/sub/x").message)
     }
 
     /** The server and local storage have no identity in common, but the planned entry matches. */
@@ -278,19 +282,27 @@ class AliasedTransferTest {
             job.results.single { it.name == "x/f" })
     }
 
-    /** Lists folders first, so the inner f reaches the outer f before that is moved. */
+    /**
+     * Lists folders first, so the inner f reaches the outer f before that is moved. Names are in
+     * descending order, so x comes before c, c before b, and g before f.
+     */
     private inner class InnerFirst : TransferTestFs(root) {
         override fun list(dir: Location) = super.list(dir).let { listing ->
-            listing.copy(entries = listing.entries.sortedBy { it.type != EntryType.DIRECTORY })
+            listing.copy(entries = listing.entries.sortedByDescending { it.name }.sortedBy { it.type != EntryType.DIRECTORY })
         }
     }
 
-    /** Replaces everything, and runs [edit] once at the first question, when the plan is already saved. */
-    private fun replaceAfter(edit: () -> Unit): FakeJobContext {
+    /**
+     * Replaces everything, and runs [edit] once, when the plan is already saved: at the first
+     * question, or the first about [name].
+     */
+    private fun replaceAfter(name: String? = null, edit: () -> Unit): FakeJobContext {
         var edited = false
-        return FakeJobContext { _, _ ->
-            if (!edited) edit()
-            edited = true
+        return FakeJobContext { _, asked ->
+            if (!edited && (name == null || asked == name)) {
+                edited = true
+                edit()
+            }
             ConflictDecision(ConflictChoice.REPLACE, applyToAll = true)
         }
     }
@@ -301,7 +313,11 @@ class AliasedTransferTest {
         for (dest in listOf("top/a", "again/a")) for (swap in listOf(false, true)) {
             val outer = Files.createDirectories(root.resolve("top/a/x"))
             val (pending, incoming) = nested(outer.resolve("x"), "x")
-            val job = replaceAfter {
+            // The job asks about g after it has entered both x folders. A change to a source
+            // folder before that stops the job before it reaches f.
+            write(outer.resolve("x/g"), "outer g")
+            write(outer.resolve("x/x/g"), "inner g, longer")
+            val job = replaceAfter("g") {
                 // An editor either writes in place or puts a new file under the old name.
                 val target = if (swap) root.resolve("new") else pending
                 Files.writeString(target, "edited while the job waited")
@@ -322,7 +338,9 @@ class AliasedTransferTest {
         val folder = Files.createDirectories(outer.resolve("x/b"))
         write(folder.resolve("f"), "contents A")
         val incoming = write(Files.createDirectories(outer.resolve("x/x/b")).resolve("f"), "contents C, longer")
-        val job = replaceAfter {
+        // The job asks about c after it has entered both x folders, and before it reaches b.
+        for (path in listOf("x/c", "x/x/c")) Files.createDirectory(outer.resolve(path))
+        val job = replaceAfter("c") {
             // The old folder stays, so the new one can't get its inode.
             Files.move(folder, root.resolve("old"))
             write(Files.createDirectory(folder).resolve("f"), "put there while the job waited")
@@ -426,9 +444,8 @@ class AliasedTransferTest {
         assertEquals("contents A", Files.readString(first))
         assertEquals("The file to replace may be x/sub/x/${EitherForm.DECOMPOSED}, $stillToMove",
             job.last("x/${EitherForm.COMPOSED}").message)
-        // The file it would have destroyed was moved as asked.
-        assertFalse(Files.exists(pending))
-        assertEquals("contents C, longer", Files.readString(source.resolve("sub/x/sub/x/%D")))
+        assertEquals("contents C, longer", Files.readString(pending))
+        assertEquals(folderChanged, job.last("x/sub/x").message)
     }
 
     /** Documents identified by inode. A renamed document keeps its ID and reports its new name. */
