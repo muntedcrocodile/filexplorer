@@ -55,7 +55,7 @@ import dev.muntedcrocodile.filexplorer.ui.Fx
 import kotlin.math.min
 import kotlin.math.roundToInt
 
-/** Edge of the list-row thumbnail square (mock v1 List with listThumbs on). */
+/** Edge of the list-row thumbnail square. */
 val ListThumbSize: Dp = 36.dp
 
 /**
@@ -83,7 +83,7 @@ fun ThumbView(state: ThumbState, entry: Entry, modifier: Modifier = Modifier) {
     }
 }
 
-/** Folder tile content: the folder glyph (no thumbnail, no background), as in mock v1 FolderThumb. */
+/** Folder tile content: the folder glyph (no thumbnail, no background). */
 @Composable
 fun FolderGlyph(entry: Entry, modifier: Modifier = Modifier) {
     TypeIcon(entry, maxSize = 56.dp, fraction = 0.55f, showLabel = false, modifier = modifier.fillMaxSize())
@@ -92,7 +92,7 @@ fun FolderGlyph(entry: Entry, modifier: Modifier = Modifier) {
 /**
  * 36 dp rounded square for a list row's type-glyph column. Folders keep the folder glyph; files
  * render [thumb] (normally a [ThumbView], which shows the type icon when there is no preview).
- * Mock placement: 2 dp from the row top, 6 dp before the name.
+ * Placement: 2 dp from the row top, 6 dp before the name.
  */
 @Composable
 fun ListThumb(entry: Entry, thumb: @Composable (Entry, Modifier) -> Unit, modifier: Modifier = Modifier) {
@@ -104,7 +104,7 @@ fun ListThumb(entry: Entry, thumb: @Composable (Entry, Modifier) -> Unit, modifi
 
 /**
  * Type icon centred in the available box: the glyph is min([maxSize], [fraction] x shorter edge),
- * with the extension label under it when [showLabel] and the glyph is at least 26 dp (mock rule).
+ * with the extension label under it when [showLabel] and the glyph is at least 26 dp.
  */
 @Composable
 internal fun TypeIcon(entry: Entry, maxSize: Dp, fraction: Float, showLabel: Boolean, modifier: Modifier = Modifier) {
@@ -136,8 +136,7 @@ internal fun TypeIcon(entry: Entry, maxSize: Dp, fraction: Float, showLabel: Boo
     }
 }
 
-// Hues copied from the owner-approved mock v1 Thumb.tsx kindColor (the approved design), not new colours.
-/** Mock v1 kindColor: Fx tokens for folder, link, APK and other; the mock's approved hues for media and documents. */
+/** Fx tokens for folder, link, APK and other; the grid's own hues for media and documents. */
 internal fun kindColor(kind: FileKind): Color = when (kind) {
     FileKind.DIRECTORY -> Fx.accent
     FileKind.SYMLINK -> Fx.warn
@@ -151,7 +150,7 @@ internal fun kindColor(kind: FileKind): Color = when (kind) {
     FileKind.OTHER -> Fx.muted
 }
 
-/** Glyph paths in the mock's 48-unit viewBox, parsed once. */
+/** Glyph paths in a 48-unit viewBox, parsed once. */
 private object Glyphs {
     private fun p(d: String): Path = PathParser().parsePathString(d).toPath()
     val page by lazy { p("M14 6h13l9 9v27H14z") }
@@ -221,7 +220,7 @@ private fun DrawScope.drawGlyph(kind: FileKind, color: Color) {
     }
 }
 
-/** Mock v1 fx-shimmer: a soft highlight sweeping across the panel colour (Fx.panel2 as the highlight). */
+/** Loading shimmer: a soft highlight sweeping across the panel colour (Fx.panel2 as the highlight). */
 @Composable
 private fun LoadingThumb(entry: Entry, modifier: Modifier) {
     val transition = rememberInfiniteTransition(label = "thumb-shimmer")

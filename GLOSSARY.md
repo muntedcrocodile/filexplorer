@@ -4,6 +4,9 @@ FileXplorer is a technical file explorer for Android, including GrapheneOS. Its 
 
 ## Language
 
+Terms marked historical belong to the first version of the app and to superseded
+[decisions](docs/adr/README.md). Do not use them for current behaviour.
+
 **Directory**:
 A filesystem location containing entries for files and other directories.
 _Avoid_: Folder when naming filesystem concepts
@@ -16,15 +19,15 @@ _Avoid_: Directory revision, path equality
 An observed version of a directory's state, which may change when entries are created, removed or renamed.
 _Avoid_: Directory identity
 
-**Observed path**:
+**Observed path** (historical):
 A location address chosen for an operation using available observations without claiming stable object identity. A different object may occupy that address when the operation acts.
 _Avoid_: Directory identity, guaranteed same object
 
-**Observed path resolution**:
+**Observed path resolution** (historical):
 An explicitly accepted use of a path whose components may resolve through a replacement symbolic link when opened, despite earlier checks.
 _Avoid_: No-follow access, identity-bound access
 
-**Operation-scoped observed parent risk**:
+**Operation-scoped observed parent risk** (historical):
 An explicitly accepted possibility of parent substitution during one file operation,
 despite checking and retaining the available parent facts before and after its effect.
 _Avoid_: Directory identity, reusable parent binding, recursive consent
@@ -52,6 +55,18 @@ _Avoid_: Instantaneous shell state when only an earlier observation is available
 **Detailed listing**:
 A list of directory entries exposing the information expected from `ls -al`.
 _Avoid_: Gallery, grid
+
+**Grid view**:
+The per-tab alternative to the detailed listing, showing entries as square tiles in four columns with a caption below. A tab starts in list view.
+_Avoid_: Gallery, view preset
+
+**Thumbnail**:
+A small preview made from an entry's contents, or supplied by its document provider, shown on grid tiles and list rows. An entry with no preview shows its type icon instead.
+_Avoid_: Icon when referring to a content preview
+
+**Connection**:
+A saved description of a remote server: its protocol, address, account and trust settings, with passwords or keys saved only if the user chooses. It exists whether or not the app is signed in.
+_Avoid_: Session, tab
 
 **Document location**:
 A provider-backed location identified by a document URI, which may have no corresponding filesystem path.
@@ -81,8 +96,12 @@ _Avoid_: Closed session, replacement shell
 A queued or running file operation with inspectable progress and a recorded outcome, including completed items and failures.
 _Avoid_: Transaction when completion cannot be rolled back as a whole
 
+**Draft**:
+Unsaved editor text kept in the app's private storage, separate from the file being edited, so that it survives a crash or a closed app.
+_Avoid_: Saved copy, backup
+
 **Permanent deletion consent**:
-Explicit confirmation to delete an exact selection permanently, including any explicitly enumerated descendants. Identity-bound consent excludes replacement objects; observed-path consent accepts that a current occupant may differ from the earlier observation.
+Explicit confirmation to delete an exact selection permanently, including any explicitly enumerated descendants. Identity-bound consent excludes replacement objects.
 _Avoid_: Blanket recursive permission, trash operation
 
 **View settings**:

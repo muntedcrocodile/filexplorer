@@ -38,6 +38,7 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.referentialEqualityPolicy
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
@@ -89,7 +90,7 @@ import dev.muntedcrocodile.filexplorer.workspace.Strftime
 import dev.muntedcrocodile.filexplorer.workspace.ViewSettings
 import kotlin.math.ceil
 
-/** Approved grid constants (spec #15 settings table; not user settings in this milestone). */
+/** Grid constants; not user settings. */
 object GridSpec {
     const val COLUMNS = 4
     val gap = 2.dp
@@ -108,7 +109,7 @@ object GridSpec {
 }
 
 /**
- * The approved 4-column grid (mock v1 `Grid`). Header items from [header] come first and span the
+ * The 4-column grid. Header items from [header] come first and span the
  * full width; they are not selectable. Selection is the caller's per-tab set: tap opens (or toggles
  * while [selection] is non-empty), hold adds the item and starts a drag that selects the contiguous
  * range from it to the item under the finger over the selection that existed before the drag, with
@@ -161,12 +162,18 @@ fun FileGrid(
         }
     }
 
+    // Items read these through state, so a selection or settings change recomposes the visible
+    // tiles only. Captured directly they would replace the grid's content, and the grid would
+    // rebuild its key window and every item span up to the scroll position.
+    val latestDetails = rememberUpdatedState(onDetails)
+    val latestSettings = rememberUpdatedState(settings)
+    val latestSelection = remember { mutableStateOf(selection, referentialEqualityPolicy()) }.apply { value = selection }
+
     BoxWithConstraints(modifier) {
         val tileWidth = (maxWidth - GridSpec.outerPadding * 2 - GridSpec.gap * (GridSpec.COLUMNS - 1)) / GridSpec.COLUMNS
         val textWidthPx = with(density) { (tileWidth - GridSpec.tilePadding * 2 - GridSpec.captionPadding * 2).roundToPx() }.coerceAtLeast(1)
         val measurer = rememberTextMeasurer()
         val rows = ceil(entries.size / GridSpec.COLUMNS.toDouble()).toInt()
-        val selecting = selection.isNotEmpty()
         LazyVerticalGrid(
             columns = GridCells.Fixed(GridSpec.COLUMNS),
             state = state,
@@ -178,7 +185,7 @@ fun FileGrid(
             verticalArrangement = Arrangement.spacedBy(GridSpec.gap),
         ) {
             header()
-            itemsIndexed(entries, key = { _, e -> e.location.toJson().toString() }, contentType = { _, _ -> GridSpec.ENTRY_CONTENT_TYPE }) { i, e ->
+            itemsIndexed(entries, key = { _, e -> stableKey(e.location) }, contentType = { _, _ -> GridSpec.ENTRY_CONTENT_TYPE }) { i, e ->
                 val name = remember(e.name, e.isDirectory, textWidthPx, measurer) {
                     val style = GridSpec.nameStyle(e.isDirectory)
                     NameTruncation.truncate(visibleName(e.name), e.isDirectory) { text ->
@@ -186,10 +193,13 @@ fun FileGrid(
                             constraints = Constraints(maxWidth = textWidthPx)).hasVisualOverflow
                     }
                 }
+                val current = latestSettings.value
+                val selected = latestSelection.value
                 FileTile(
-                    entry = e, name = name, meta = remember(e, settings) { metaLine(e, settings) },
-                    index = i, selected = e.location in selection, selecting = selecting,
-                    onTap = { input.tap(e.location) }, onOpen = { onOpen(e) }, onToggle = { onToggle(e.location) }, onDetails = { onDetails(e) },
+                    entry = e, name = name, meta = remember(e, current) { metaLine(e, current) },
+                    index = i, selected = e.location in selected, selecting = selected.isNotEmpty(),
+                    onTap = { input.tap(e.location) }, onOpen = { latestOpen.value(e) },
+                    onToggle = { latestToggle.value(e.location) }, onDetails = { latestDetails.value(e) },
                     thumb = thumb,
                 )
             }
@@ -280,7 +290,7 @@ private fun FileTile(
             )
         }
         if (selecting) TileCheck(selected, entry, onToggle, Modifier.align(Alignment.TopStart).padding(4.dp))
-        // Invisible 32 dp hit area in the tile's top-right corner around the mock's 16x20 dp chip.
+        // Invisible 32 dp hit area in the tile's top-right corner around the 16x20 dp chip.
         Box(
             Modifier.align(Alignment.TopEnd).size(DETAILS_HIT_AREA)
                 .consumeDown()
@@ -298,10 +308,10 @@ private fun FileTile(
     }
 }
 
-/** Touch target of the tile's ⋮ button; the visible chip stays 16x20 dp as in mock v1. */
+/** Touch target of the tile's ⋮ button; the visible chip stays 16x20 dp. */
 private val DETAILS_HIT_AREA = 32.dp
 
-/** Mock v1 `Check`: shown only while selecting. */
+/** Checkbox, shown only while selecting. */
 @Composable
 private fun TileCheck(on: Boolean, entry: Entry, onToggle: () -> Unit, modifier: Modifier) {
     Box(
@@ -355,7 +365,7 @@ internal class GridInput(
     }
 
     /**
-     * Hold: add the item (never removes, as in mock v1) and anchor a drag over the current
+     * Hold: add the item (never removes) and anchor a drag over the current
      * selection. Nothing when [target] is no longer listed.
      */
     fun hold(target: Location) {
@@ -363,7 +373,8 @@ internal class GridInput(
         if (i < 0) return
         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
         val selected = target in selection
-        drag = Drag(target, if (selected) selection else selection + target, entries, i)
+        // Always a copy: the last drag's result reads through to its own base, and must not be extended again.
+        drag = Drag(target, selection + target, entries, i)
         dragging = true
         if (!selected) onToggle.value(target)
     }
@@ -394,7 +405,7 @@ internal class GridInput(
 }
 
 /**
- * One recogniser for the whole grid (mock v1 `usePress`): tap, hold, and hold-then-drag. Runs on
+ * One recogniser for the whole grid: tap, hold, and hold-then-drag. Runs on
  * the Main pass after tiles and the scroller, so a scroll or a tile control cancels it; once a hold
  * fires it consumes moves on the Initial pass so the grid does not scroll under the finger.
  */

@@ -121,6 +121,9 @@ class WebDavSession internal constructor(
 
         /** The platform trust store, plus [caPem] (if given) trusted for this connection only. */
         fun trustManager(caPem: String): X509TrustManager {
+            // Android builds even the platform trust manager on a BKS store, which only "BC" supplies.
+            // Wait for an SSH or SMB session that is replacing that provider, or replace it now.
+            Ssh.ensureCrypto()
             val system = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
                 .apply { init(null as KeyStore?) }.trustManagers.filterIsInstance<X509TrustManager>().first()
             if (caPem.isBlank()) return system
@@ -155,7 +158,8 @@ class WebDavSession internal constructor(
             var attempt = 0
             while (true) {
                 val pw = login.password(conn, retry = attempt > 0)
-                val auth = HttpAuth(conn.username, pw, base.host, base.port) { login.authenticated(conn) }
+                val auth = HttpAuth(conn.username, pw, base.host, base.port,
+                    onAuthenticated = { login.authenticated(conn) }, onSending = { login.sendingPassword(conn) })
                 val http = OkHttpClient.Builder()
                     .sslSocketFactory(ssl.socketFactory, tm)
                     .connectTimeout(15, TimeUnit.SECONDS)
@@ -915,7 +919,7 @@ internal fun webDavIsolationName(original: String) = webDavDeletePrefix(original
 internal fun webDavCapabilities() = Capabilities(
     write = true, rename = true, chmod = false, chown = false, symlink = false, hardlink = false,
     setModified = false, atomicReplace = false, nativeMove = true, localShell = false,
-    publishNoReplace = true, recoverableReplace = true,
+    publishNoReplace = true, recoverableReplace = true, unflushedWrites = true,
     note = "WebDAV needs strong ETags for safe file publication and deletion. Empty folders are moved before deletion.",
 )
 

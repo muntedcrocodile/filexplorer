@@ -2,7 +2,7 @@
 package dev.muntedcrocodile.filexplorer.ui.grid
 
 /**
- * Middle truncation for grid captions (spec #15: "Long names: Middle truncation (keep extension)").
+ * Middle truncation for grid captions, keeping the extension.
  * Pure: the caller supplies a [fits] predicate (a TextMeasurer check against the tile's text width
  * and 2 lines in the UI, a character budget in tests). Never splits a user-perceived character.
  */

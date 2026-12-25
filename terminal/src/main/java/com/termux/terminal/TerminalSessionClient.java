@@ -1,3 +1,4 @@
+// Modified by FileXplorer from termux-app v0.118.0 (Apache-2.0): reduced to an emulator-only interface without logging.
 package com.termux.terminal;
 
 /** FileXplorer adaptation: emulator-only client; no Termux process/session or logging.

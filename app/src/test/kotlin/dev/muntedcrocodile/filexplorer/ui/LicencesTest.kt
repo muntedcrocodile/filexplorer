@@ -19,6 +19,11 @@ class LicencesTest {
         }
     }
 
+    @Test fun theAppsOwnLicenceComesFirst() {
+        assertEquals("FileXplorer", licences.first().name)
+        assertEquals(File("../LICENSE").readText(), assets.resolve(licences.first().files.single()).readText())
+    }
+
     @Test fun everyBundledNoticeIsReachableFromAbout() {
         val referenced = licences.flatMap { it.files }.toSet()
         for (directory in listOf(assets.resolve("notices"), File("../terminal/src/main/assets/terminal-notices"))) {

@@ -1,0 +1,99 @@
+name: Bug report
+description: Something does not work as it should
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Is this a security problem?** Don't use this form. [Report it privately](https://github.com/muntedcrocodile/filexplorer/security/advisories/new).
+
+        Everything you write here is public. Remove host names, user names, private paths, passwords and keys.
+  - type: input
+    id: app-version
+    attributes:
+      label: App version
+      description: Open View → About & licences. Give the whole line, including the number in brackets.
+      placeholder: "FileXplorer 0.2.0-main.100000 (100000)"
+    validations:
+      required: true
+  - type: input
+    id: android
+    attributes:
+      label: Android version and ROM
+      description: For example "Android 16, stock" or "Android 16, LineageOS 23".
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: Device
+      description: Make and model.
+    validations:
+      required: true
+  - type: dropdown
+    id: storage
+    attributes:
+      label: Where were the files?
+      description: Choose all that apply. For a copy or move, include both ends.
+      multiple: true
+      options:
+        - Shared storage (internal)
+        - SD card or USB drive
+        - Other local path, such as the app home
+        - Document folder from another app
+        - Inside an archive
+        - SFTP or SSH server
+        - SMB server
+        - WebDAV server
+        - Not about files
+    validations:
+      required: true
+  - type: input
+    id: server
+    attributes:
+      label: Server or archive type
+      description: If it applies, the server software and version, or the archive format. Do not give the address.
+      placeholder: "Samba 4.20, or an encrypted 7z"
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Start from a new tab if you can. Say if it only happens sometimes.
+      placeholder: |
+        1. Open ...
+        2. Tap ...
+        3. See ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened instead?
+      description: Copy the exact message if there was one. You can add a screenshot here.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: |
+        Optional. With the app running and USB debugging on:
+        `adb logcat -d --pid=$(adb shell pidof dev.muntedcrocodile.filexplorer)`
+
+        **Read the log before you paste it. Remove host names, user names, paths and credentials.**
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before you send this
+      options:
+        - label: I use the latest release, or I have said why I cannot.
+          required: true
+        - label: I have removed host names, private paths and credentials.
+          required: true

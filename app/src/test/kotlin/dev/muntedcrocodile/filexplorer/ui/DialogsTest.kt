@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.ui
 
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.SaverScope
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FsError
@@ -14,6 +16,10 @@ import dev.muntedcrocodile.filexplorer.remote.Protocol
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.setMain
+import org.junit.After
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -81,17 +87,36 @@ class DialogsTest {
         return JobSnapshot(id, "transfer", "Copy $id", JobStatus.WAITING, question = q)
     }
 
+    @After fun showEveryQuestionAgain() = answerConflict(jobs = emptyList())
+
     @Test fun deferringOneQuestionShowsTheNextAndNeverAnswersIt() {
         val (a, b) = listOf(waiting("a"), waiting("b"))
         val jobs = listOf(a, b)
-        assertSame(a.question, conflictToShow(jobs, emptySet()))
-        assertSame(b.question, conflictToShow(jobs, setOf(a.question!!)))
-        assertNull(conflictToShow(jobs, setOf(a.question!!, b.question!!)))
+        assertSame(a.question, conflictToShow(jobs))
+        decideLater(a.question!!, jobs)
+        assertSame(b.question, conflictToShow(jobs))
+        decideLater(b.question!!, jobs)
+        assertNull(conflictToShow(jobs))
         // Progress updates copy the snapshot. The question stays put off, and its job's next one shows.
-        assertNull(conflictToShow(listOf(a.copy(itemsDone = 3)), setOf(a.question!!)))
+        assertNull(conflictToShow(listOf(a.copy(itemsDone = 3), b)))
         val next = waiting("a")
-        assertSame(next.question, conflictToShow(listOf(next), setOf(a.question!!)))
-        assertFalse(a.question!!.answer.isCompleted)
+        assertSame(next.question, conflictToShow(listOf(next, b)))
+        assertFalse(a.question!!.answer.isCompleted || b.question!!.answer.isCompleted)
+    }
+
+    @Test fun questionsPutOffCanBeReopenedAllAtOnceOrByJob() {
+        val (a, b) = listOf(waiting("a"), waiting("b"))
+        val jobs = listOf(a, b)
+        for (job in jobs) decideLater(job.question!!, jobs)
+        answerConflict("b", jobs)
+        assertSame(b.question, conflictToShow(jobs))
+        decideLater(b.question!!, jobs)
+        answerConflict("finished", jobs)
+        assertNull(conflictToShow(jobs))
+        answerConflict(jobs = jobs)
+        assertSame(a.question, conflictToShow(jobs))
+        decideLater(a.question!!, jobs)
+        assertSame(b.question, conflictToShow(jobs))
     }
 
     @Test fun onlyTwoRealDirectoriesMerge() {
@@ -205,5 +230,83 @@ class DialogsTest {
         assertEquals("\"a\" no longer exists. These are the last known values.", staleDetails("a", FsException(FsError.NOT_FOUND, "Not found: /a")))
         assertEquals("Could not refresh these details. Server gone. These are the last known values.",
             staleDetails("a", FsException(FsError.DISCONNECTED, "Server gone.")))
+    }
+
+    private val anything = object : SaverScope { override fun canBeSaved(value: Any) = true }
+
+    private fun <T : Any> saved(opening: String, value: T): Any =
+        with(inputSaver<T>(opening)) { anything.save(mutableStateOf(value)) }!!
+
+    @Test fun inputComesBackOnlyToTheDialogItWasTypedIn() {
+        assertEquals("0777", inputSaver<String>("a").restore(saved("a", "0777"))?.value)
+        assertEquals(false, inputSaver<Boolean>("a").restore(saved("a", false))?.value)
+        assertNull(inputSaver<String>("b").restore(saved("a", "0777")))
+        // Saved by a version that did not name the dialog.
+        assertNull(inputSaver<String>("a").restore(mutableStateOf("0777")))
+        assertNull(inputSaver<String>("a").restore("0777"))
+    }
+
+    @Test fun eachOpeningIsItsOwnEvenForTheSameItem() {
+        fun chmod(name: String) = DialogRequest.Chmod(listOf(Entry(Location.Local("/$name"), name, EntryType.FILE)), "tab")
+        val a = chmod("a")
+        val id = openingId(a)
+        assertEquals("recreating the activity keeps the input", id, openingId(a))
+        assertNotEquals(id, openingId(chmod("b")))
+        assertNotEquals(id, openingId(chmod("a")))
+    }
+
+    @Test fun aRestoredDialogContinuesTheOneThatWasOpen() {
+        try {
+            val open = DialogRequest.Create(here, "tab")
+            val id = openingId(open)
+            val route = saveRoute(Page.EXPLORE, null, open)
+            openingId(DialogRequest.Bookmark(other)) // Nothing of the old process is left.
+            restoreRoute(route)
+            assertEquals(open, AppState.dialog)
+            assertEquals(id, openingId(AppState.dialog!!))
+        } finally {
+            AppState.dialog = null
+        }
+    }
+
+    @Test fun aDialogSaysOneThingAtATime() {
+        assertNull(actionStatus(action))
+        assertEquals("bad name", actionStatus(action, "bad name")?.text)
+        rename { throw FsException(FsError.EXISTS, "Already exists") }
+        assertEquals("Already exists", actionStatus(action)?.text)
+        assertEquals("bad name", actionStatus(action, "bad name")?.text)
+        val gate = CompletableDeferred<Unit>()
+        rename { gate.await(); null }
+        assertTrue(actionStatus(action)!!.text.startsWith("Working…"))
+        gate.complete(Unit)
+        assertNull(actionStatus(action))
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun aDialogWithARunningOrFailedActionIsNotRestored() {
+        val open = DialogRequest.Create(here, "tab")
+        fun restored(): DialogRequest? {
+            val route = saveRoute(Page.EXPLORE, null, open)
+            AppState.dialog = null
+            restoreRoute(route)
+            return AppState.dialog.also { AppState.dialog = open }
+        }
+        Dispatchers.setMain(Dispatchers.Unconfined)
+        try {
+            AppState.dialog = open
+            val creating = actionOf(open)
+            val gate = CompletableDeferred<Unit>()
+            creating.run("Created", "Could not create \"a\"", {}) { gate.await(); throw FsException(FsError.EXISTS, "Already exists") }
+            assertTrue(creating.running)
+            assertNull(restored())
+            gate.complete(Unit)
+            assertNotNull(creating.error)
+            assertNull(restored())
+            creating.edited()
+            assertEquals(open, restored())
+        } finally {
+            AppState.dialog = null
+            Dispatchers.resetMain()
+        }
     }
 }

@@ -139,7 +139,7 @@ class SshShellTransport internal constructor(
          * sshd passes exec to the account shell. Use only single-quoted fixed syntax and
          * octal byte escapes there (also literal in fish and csh), then decode with /bin/sh.
          * The trailing dot preserves trailing newlines across command substitution.
-         * ADR-0010 helper deferred by PM decision (TD scope); see issue #3.
+         * The synchronized helper in ADR-0010 is not implemented.
          */
         fun command(conn: Connection, startPath: String?): String? {
             val dir = startPath?.takeIf { it.isNotEmpty() }
@@ -197,10 +197,9 @@ class SshShellTransport internal constructor(
         private fun unsupported(): Nothing = throw SocketException("Expected an unconnected SSH socket")
     }
 
-    // Host-key verification may wait on SSHJ's reader, independently of the login worker.
-    // Interrupt only the worker. SSHJ's reader stops silently when interrupted, without
-    // failing the key exchange, which leaves connect blocked. The tab's cancellation scope
-    // dismisses a reader-thread prompt instead, and the reader then fails the exchange.
+    // Every question, including the one about an unknown host key, waits on the login worker.
+    // Closing the tab interrupts it there. Never interrupt another thread: SSHJ's reader stops
+    // silently when interrupted, without failing the key exchange, which leaves connect blocked.
     private fun <T> prompt(block: () -> T): T {
         val caller = Thread.currentThread()
         synchronized(lock) {

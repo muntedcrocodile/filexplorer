@@ -5,7 +5,7 @@ import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import java.util.Locale
 
-/** Display-only file kind for type icons (mock v1 Thumb.tsx); not used to choose decoders. */
+/** Display-only file kind for type icons; not used to choose decoders. */
 internal enum class FileKind { DIRECTORY, SYMLINK, IMAGE, VIDEO, AUDIO, PDF, APK, ARCHIVE, TEXT, OTHER }
 
 internal object FileKinds {

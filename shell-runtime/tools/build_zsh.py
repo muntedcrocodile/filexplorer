@@ -35,6 +35,9 @@ NDK_VERSION = '29.0.14206865'
 NDK = SDK / 'ndk' / NDK_VERSION
 LLVM = NDK / 'toolchains/llvm/prebuilt/linux-x86_64'
 API = 35
+# ncurses compiles its prefix into the library as a terminfo search path. Keep it fixed so the
+# build directory stays out of the binary. The app sets TERMINFO, so nothing needs to exist here.
+PREFIX = '/nonexistent/filexplorer'
 
 ARCHIVES = {
     'zsh-5.9.2.tar.xz': (('https://www.zsh.org/pub/old/zsh-5.9.2.tar.xz',
@@ -151,7 +154,8 @@ def main():
     (BUILD / 'build.log').write_text('')
 
     tools = authored.host_tools(ntar, WORK)  # host tic + compiled authored terminfo
-    zs, ns, nb, prefix = WORK / 'zsh', WORK / 'ncurses', WORK / 'ncurses-build', WORK / 'prefix'
+    zs, ns, nb, dest = WORK / 'zsh', WORK / 'ncurses', WORK / 'ncurses-build', WORK / 'install'
+    installed = f'{dest}{PREFIX}'
     unpack(ztar, zs)
     unpack(ntar, ns)
     nb.mkdir()
@@ -160,7 +164,7 @@ def main():
     env = authored.build_environment(
         CC=str(LLVM / f'bin/{TARGET}{API}-clang'),
         AR=str(LLVM / 'bin/llvm-ar'), RANLIB=str(LLVM / 'bin/llvm-ranlib'))
-    run([ns / 'configure', f'--srcdir={ns}', f'--prefix={prefix}', f'--host={TARGET}',
+    run([ns / 'configure', f'--srcdir={ns}', f'--prefix={PREFIX}', f'--host={TARGET}',
          '--build=x86_64-pc-linux-gnu', '--with-termlib', '--without-shared', '--without-debug',
          '--without-progs', '--without-tests', '--without-ada', '--without-cxx', '--without-cxx-binding',
          '--without-manpages', '--disable-db-install', '--enable-widec',
@@ -168,16 +172,18 @@ def main():
          f'--with-tic-path={tools}/prefix/bin/tic', f'--with-infocmp-path={tools}/prefix/bin/infocmp',
          'CFLAGS=-O2 -fPIC'], nb, env)
     run(['make', '-j4'], nb, env)
-    run(['make', 'install.libs', 'install.includes'], nb, env)
+    run(['make', f'DESTDIR={dest}', 'install.libs', 'install.includes'], nb, env)
     ldflags = '-pie -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384'
     run([zs / 'configure', f'--host={TARGET}', '--build=x86_64-pc-linux-gnu',
          '--disable-dynamic', '--disable-dynamic-nss', '--disable-gdbm', '--disable-pcre',
          '--enable-multibyte', '--enable-etcdir=/nonexistent', '--enable-fndir=/nonexistent/functions',
-         f'CPPFLAGS=-I{prefix}/include -I{prefix}/include/ncursesw', f'LIBS={prefix}/lib/libtinfow.a',
+         f'CPPFLAGS=-I{installed}/include -I{installed}/include/ncursesw', f'LIBS={installed}/lib/libtinfow.a',
          'CFLAGS=-O2 -fPIE', f'LDFLAGS={ldflags}'], zs, env)
     select_modules(zs / 'config.modules')
     run(['make', '-j4'], zs, env)
 
+    if os.fsencode(WORK) in (zs / 'Src/zsh').read_bytes():
+        raise SystemExit(f'The build path {WORK} is compiled into zsh')
     stage = WORK / 'bundle'
     lib = stage / LIB
     lib.parent.mkdir(parents=True, exist_ok=True)

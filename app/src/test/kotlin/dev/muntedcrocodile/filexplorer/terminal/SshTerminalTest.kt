@@ -187,6 +187,8 @@ class SshTerminalTest {
         assertTrue(client.disconnected)
         assertFalse(client.opened)
         assertNull(error.value)
+        // The start thread reports the exit before it could set this.
+        Thread.getAllStackTraces().keys.filter { it.name == "fx-ssh-start" }.forEach { it.join(10000) }
         assertFalse(connected.value)
     }
 
@@ -254,6 +256,15 @@ class SshTerminalTest {
         assertFalse(connected.value)
     }
 
+    @Test fun invalidSavedSettingsKeepTheirAdvice() {
+        val old = conn.copy(username = "fixture", tmuxSession = "a:b")
+        val ssh = SshShellTransport(old.id, "/data", old.fingerprint, { old }, { credentials },
+            connect = { _, _, _ -> error("Unexpected connection") })
+        SshTransport(ssh, error, connected).start(80, 24, { _, _ -> }, ::exit)
+        exited.expect()
+        assertTrue(error.value!!.contains("tmux session name"))
+    }
+
     @Test fun connectedOnlyOnceTheServerStartedTheShell() {
         val client = FakeClient()
         val opening = CountDownLatch(1)
@@ -279,15 +290,6 @@ class SshTerminalTest {
         assertEquals("Could not connect", sshStatus("me@host", connected = false, exit = -1))
         assertEquals("Disconnected", sshStatus("me@host", connected = true, exit = -1))
         assertEquals("Remote shell exited with status 7", sshStatus("me@host", connected = true, exit = 7))
-    }
-
-    @Test fun invalidSavedSettingsKeepTheirAdvice() {
-        val old = conn.copy(username = "fixture", tmuxSession = "a:b")
-        val ssh = SshShellTransport(old.id, "/data", old.fingerprint, { old }, { credentials },
-            connect = { _, _, _ -> error("Unexpected connection") })
-        SshTransport(ssh, error, connected).start(80, 24, { _, _ -> }, ::exit)
-        exited.expect()
-        assertTrue(error.value!!.contains("tmux session name"))
     }
 
     @Test fun boundedInputRejectsWholeSubmissionBeforeLoginAndIgnoresLateWrites() {

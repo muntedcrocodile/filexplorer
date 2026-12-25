@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer
 
+import android.annotation.SuppressLint
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
@@ -26,6 +27,7 @@ import dev.muntedcrocodile.filexplorer.ui.Overlay
 import dev.muntedcrocodile.filexplorer.ui.Page
 import dev.muntedcrocodile.filexplorer.ui.PageShortcuts
 import dev.muntedcrocodile.filexplorer.ui.SHORTCUT_MODIFIERS
+import dev.muntedcrocodile.filexplorer.ui.answerConflict
 import dev.muntedcrocodile.filexplorer.ui.restoreRoute
 import dev.muntedcrocodile.filexplorer.ui.saveRoute
 import dev.muntedcrocodile.filexplorer.workspace.Tab
@@ -46,6 +48,7 @@ class MainActivity : ComponentActivity() {
     }
 
     /** Runs before any view, so the terminal and the editor never see a page shortcut. */
+    @SuppressLint("RestrictedApi") // Android's own public method. Only androidx's copy of it is restricted.
     override fun dispatchKeyEvent(event: KeyEvent): Boolean =
         pageShortcuts.onKey(event.action, event.keyCode, event.repeatCount, event.metaState) || super.dispatchKeyEvent(event)
 
@@ -88,7 +91,7 @@ class MainActivity : ComponentActivity() {
 
     private fun handle(intent: Intent?) {
         when (intent?.getStringExtra(EXTRA_PAGE)) {
-            Page.JOBS.name -> showPage(Page.JOBS)
+            Page.JOBS.name -> { showPage(Page.JOBS); answerConflict() }
             Page.TERMINAL.name -> showRunningShell()
         }
     }
@@ -146,14 +149,23 @@ internal fun tabWithShell(ws: WorkspaceState, sshAvailable: (Location.Remote) ->
     return tabs.firstOrNull { it.location is Location.Local } ?: tabs.firstOrNull()
 }
 
-/** Without a shell to show, the tap only brings the app forward. */
-private fun showRunningShell() {
-    val tab = tabWithShell(Workspace.state.value, FeatureScreens::terminalAvailable) { id ->
+private fun showRunningShell() = showShell(Workspace::activate) {
+    tabWithShell(Workspace.state.value, FeatureScreens::terminalAvailable) { id ->
         TabShells(
             local = TerminalRegistry.get(id)?.terminal?.isRunning == true,
             ssh = SshSessions.get(id)?.takeIf { it.terminal.isRunning }?.let { it.connectionId to it.fingerprint },
         )
-    } ?: return
-    Workspace.activate(tab.id) // First, so that the page is never composed for the previous tab.
+    }
+}
+
+/**
+ * Shows the terminal of [find]'s tab. Without one, or behind a screen that stays open, the tap only
+ * brings the app forward: Connections opens a server in the active tab, on the current page, so
+ * changing either one behind it would open the server in the wrong tab and start a shell there.
+ */
+internal fun showShell(activate: (String) -> Unit, find: () -> Tab?) {
+    if (AppState.overlays.any { kept(it) != null }) return
+    val tab = find() ?: return
+    activate(tab.id) // First, so that the page is never composed for the previous tab.
     showPage(Page.TERMINAL)
 }

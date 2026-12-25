@@ -1,0 +1,123 @@
+# Changelog
+
+Changes that a user of FileXplorer would notice. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+"Document folder" below means a folder you add through Android's folder picker, for example
+from another storage app.
+
+## [Unreleased]
+
+## [0.2.0]
+
+First public release: a file manager and terminal for Android 15 and later on 64-bit ARM
+devices. It needs no root.
+
+### Browsing
+
+- Lists with type and permissions, link count, owner, group, size, modification time and
+  link target. You choose the fields, the sort order, and the size and time formats, and can
+  save them as presets.
+- A grid view for each tab, with four columns.
+- Thumbnails for images, videos, PDFs, APKs, text files and audio cover art.
+- Tabs, two folders side by side, bookmarks, and a full path in which you can tap any folder.
+- Search by name, type, size, age and text inside files.
+- File details, permissions, links, and SHA-256 and SHA-512 checksums.
+
+### Storage
+
+- Shared storage and document folders.
+- SFTP, SMB 3 and WebDAV over HTTPS.
+- ZIP, 7z, TAR, TAR.GZ, TAR.XZ and TAR.BZ2 archives open like folders, including
+  password-protected ZIP and 7z. You can create ZIP, with AES-256 encryption if you want it,
+  TAR, TAR.GZ and TAR.XZ.
+
+### Copying, moving and deleting
+
+- File operations run as jobs. You can pause, resume or cancel them and see the result for
+  each item. Unfinished jobs are kept when the app stops.
+- Nothing is replaced without asking. You choose to replace, skip or keep both.
+- When a move has to copy a file, the copy is compared by SHA-256 before the original is
+  deleted.
+
+### Terminal
+
+- zsh in the current folder. The shell and the file list follow each other.
+- SSH terminals on SFTP connections, with tmux if you want it.
+- Extra keys for Esc, Tab, Ctrl, Alt, the arrows and more.
+
+### Editor
+
+- Syntax highlighting, find and replace with regular expressions, go to line and undo.
+- Keeps the encoding and line endings, saves drafts of unsaved work, and notices when the
+  file changes elsewhere.
+- Read-only viewers for large text files and binary files.
+
+### Privacy
+
+- No accounts, advertising, telemetry or crash reports. The app connects only to servers you
+  add.
+- Passwords and keys are saved only if you ask, and are encrypted on the device.
+
+### Known problems
+
+- Hard-linked files in TAR archives are not extracted to shared storage, document folders or
+  servers. The job can still say **Completed**. Open its results and look for skipped items
+  before you delete the archive.
+- If replacing a file is cancelled or interrupted, the original can be left under a hidden
+  name starting with `.fx-backup-`, or a copy under `.fx-stage-` or `.fxpart-`. Once the job
+  has ended, its failed items name them. Check them before you delete anything, because one
+  may be the only copy.
+- If storage runs out while a file is being replaced, the original can be left under a hidden
+  name starting with `.fx-backup-`, and the job does not tell you.
+- Android doesn't always report read errors from a failing SD card or USB drive. A copy
+  or archive can then say it completed while files are missing, so check the copy before you
+  erase the card.
+- If a server or storage app returns an old version of a file, a move can delete a newer
+  version. Copy instead of moving when something else may be changing the files.
+- After a move to a WebDAV server, or to some SFTP servers and document folders, the copy may
+  not be fully written to the drive yet. Eject a USB drive or SD card before you unplug it.
+- A file that changes while it is being archived can be stored with old and new parts mixed,
+  without an error. The job fails only if the file's size changes.
+- On some SFTP servers, including rclone's, copying, moving, saving or renaming a file can
+  overwrite an existing file with the same name, even one that FileXplorer didn't show. Check
+  the destination folder in another program first, and keep a backup of important files. On
+  other servers, such as SFTPGo, renaming a file can overwrite one that another program
+  creates at the same moment.
+- In the text editor, **Find** can hang on a regular expression with a very wide character
+  range, such as `[À-힣]`, unless **Match case** is on.
+
+### Known limits
+
+- There is no trash. Deleting is permanent. Deleting a folder on a WebDAV server or in a
+  document folder can also remove files that are not listed, or that are added while the
+  delete runs.
+- Without root, Android hides other apps' private files and some system folders. Without
+  all-files access it also hides other files in shared storage, and copies and archives leave
+  them out.
+- Files in document folders cannot be replaced or saved in place. The app offers to keep both
+  or save a new file.
+- If you choose **Replace** while moving a file from a server or a document folder, the file is
+  copied and the original stays where it was. The job's results say so. Delete the original
+  yourself once you have checked the copy.
+- Moving files within one server or one document folder copies them through the phone.
+  Moving folders that are in a document folder or on a WebDAV server leaves the empty source
+  folders.
+- An interrupted copy starts the unfinished file again. A paused copy can fail if the server
+  closes the connection in the meantime.
+- Android limits how long jobs may run in the background. A long job can pause until you open
+  the app and resume it.
+- You can open in, or share with, other apps up to 512 MiB of files in an hour. Files in
+  document folders do not count.
+- Copying or moving to, or saving on, SFTP servers needs the OpenSSH `posix-rename` extension. Writing
+  and deleting files over WebDAV needs strong ETags.
+- SMB 1 and 2, SMB guest access, WebDAV over plain HTTP, and SSH sign-in with a second factor
+  are not supported.
+- Thumbnails for images, videos and PDFs up to 25 MiB on servers cannot be turned off. They
+  download part or all of each file you scroll past, on mobile data too.
+- Archives cannot be changed once created. RAR and multi-part archives are not supported.
+- SSH terminals do not follow the file list, and Android may end them in the background. The
+  local shell does not save its history.
+
+[Unreleased]: https://github.com/muntedcrocodile/filexplorer/compare/v0.2.0...main
+[0.2.0]: https://github.com/muntedcrocodile/filexplorer/releases/tag/v0.2.0

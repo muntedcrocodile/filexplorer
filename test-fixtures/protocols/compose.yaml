@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 name: filexplorer-protocols
 x-image: &image
   image: local/filexplorer-protocols:v1-${FIXTURE_UID:-1000}-${FIXTURE_GID:-1000}

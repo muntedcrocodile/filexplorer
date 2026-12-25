@@ -54,14 +54,16 @@ object Ssh {
     /**
      * Android ships a stripped-down provider registered as "BC" that lacks algorithms sshj needs
      * (X25519, Ed25519, ...). Replace it with the full BouncyCastle provider and point sshj at it.
+     * WebDAV relies on the lock too: until the swap is done, its trust setup finds no "BC".
      */
     @Synchronized
     fun ensureCrypto() {
         if (cryptoReady) return
         val existing = Security.getProvider(BouncyCastleProvider.PROVIDER_NAME)
         if (existing == null || existing.javaClass != BouncyCastleProvider::class.java) {
+            val full = BouncyCastleProvider() // If this throws, Android's own provider stays.
             Security.removeProvider(BouncyCastleProvider.PROVIDER_NAME)
-            Security.addProvider(BouncyCastleProvider())
+            Security.addProvider(full)
         }
         SecurityUtils.setRegisterBouncyCastle(false)
         SecurityUtils.setSecurityProvider(BouncyCastleProvider.PROVIDER_NAME)
@@ -77,26 +79,19 @@ object Ssh {
 
     fun algorithm(key: PublicKey): String = KeyType.fromKey(key).toString()
 
-    private class Verifier(val conn: Connection, val creds: RemoteCredentials) : HostKeyVerifier {
-        private val cancellation = RemoteCancellation.current
-        private var pinned = conn.hostKey
-        var changed: TrustedHostKey? = null
-        var declined = false
+    /** Decides at once, on sshj's reader thread: the key exchange has 30 seconds in all. */
+    private class Verifier(val conn: Connection) : HostKeyVerifier {
+        /** The server's key when none is pinned. [connect] asks the user about it. */
+        @Volatile var unknown: TrustedHostKey? = null
+        @Volatile var changed: TrustedHostKey? = null
 
         override fun verify(hostname: String, port: Int, key: PublicKey): Boolean {
             val seen = TrustedHostKey(algorithm(key), fingerprint(key))
-            val trusted = pinned
-            if (trusted != null) {
-                if (trusted == seen) return true
-                changed = seen
-                return false
+            when (conn.hostKey) {
+                seen -> return true
+                null -> unknown = seen
+                else -> changed = seen
             }
-            val trust = { creds.trustNewHostKey(conn, seen) }
-            if (cancellation?.run(trust) ?: trust()) {
-                pinned = seen
-                return true
-            }
-            declined = true
             return false
         }
 
@@ -284,12 +279,21 @@ object Ssh {
         throw FsException(FsError.AUTH, "The server did not accept the user name or password.")
     }
 
-    /** Opens, verifies and authenticates an SSH connection. Throws [FsException] with a plain-language reason. */
+    /**
+     * Opens, verifies and authenticates an SSH connection. Throws [FsException] with a plain-language reason.
+     *
+     * No connection is open while the user checks an unknown key. sshj would fail the key exchange
+     * after 30 s, and a server drops a client that has not signed in (OpenSSH after 120 s). The first
+     * connection only learns the key. After the answer a second one must present that same key.
+     *
+     * Each connection fails if the server stops answering: 15 s to connect, 90 s of silence before its
+     * identification, 30 s for the key exchange and 30 s for each sign-in reply.
+     */
     fun connect(conn: Connection, creds: RemoteCredentials, socketFactory: SocketFactory? = null): SSHClient {
         ensureCrypto()
         val login = creds.forAttempt()
-        val verifier = Verifier(conn, login)
-        fun open(): SSHClient {
+        @Suppress("NAME_SHADOWING") // The second connection pins the accepted key.
+        fun open(conn: Connection, verifier: Verifier = Verifier(conn)): SSHClient {
             val client = SSHClient(config())
             if (socketFactory != null) client.socketFactory = socketFactory
             client.addHostKeyVerifier(verifier)
@@ -304,13 +308,23 @@ object Ssh {
                     val c = verifier.changed!!
                     throw FsException(FsError.AUTH, changedKeyText(conn.hostKey, c), e)
                 }
-                if (verifier.declined) throw FsException(FsError.AUTH, "You did not trust the server's identity, so the connection was not made.", e)
                 throw networkError(conn, e)
             }
             return client
         }
 
-        val client = open()
+        val first = Verifier(conn)
+        val client = try { open(conn, first) } catch (e: FsException) {
+            val seen = first.unknown ?: throw e
+            val trusted = try {
+                RemoteCancellation.current?.check()
+                login.trustNewHostKey(conn, seen)
+            } catch (failure: Exception) {
+                throw networkError(conn, failure)
+            }
+            if (!trusted) throw FsException(FsError.AUTH, "You did not trust the server's identity, so the connection was not made.", e)
+            open(conn.copy(hostKey = seen))
+        }
         try {
             when (conn.sftpAuth) {
                 SftpAuth.PASSWORD -> passwordLogin(conn, login, object : PasswordAuth {
