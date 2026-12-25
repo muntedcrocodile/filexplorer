@@ -85,12 +85,14 @@ class WebDavSession internal constructor(
         .addNetworkInterceptor { chain ->
             val request = chain.request()
             val response = chain.proceed(request)
+            // OkHttp repeats a request after "Retry-After: 0". For a mutation that is unsafe, and
+            // for any request it could send a wrong password a second time.
+            if (response.code == 503) return@addNetworkInterceptor response.newBuilder().removeHeader("Retry-After").build()
             if (!request.method.isMutation()) return@addNetworkInterceptor response
             // Inspect the actual wire request here, after preemptive authentication. OkHttp
             // can restore the original request (without Authorization) before authenticate().
             val sent = request.header("Authorization")
             when {
-                response.code == 503 -> response.newBuilder().removeHeader("Retry-After").build()
                 response.code == 401 && sent != null -> {
                     val stale = sent.startsWith("Digest ", true) && response.challenges().any {
                         it.scheme.equals("Digest", true) && it.authParams["stale"].equals("true", true)

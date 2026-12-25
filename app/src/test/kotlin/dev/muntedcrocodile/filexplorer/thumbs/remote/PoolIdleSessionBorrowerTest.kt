@@ -72,17 +72,20 @@ class PoolIdleSessionBorrowerTest {
     private val opened = AtomicInteger()
     private val sessions = mutableListOf<FakeSession>()
 
-    /** [request] stands for the request each file operation makes first. */
-    private inner class FakeSession(private val request: (String) -> Unit = {}) : ProtocolSession {
+    /** [lookup] stands for the request that looks a file up, [download] for the one that then opens it. */
+    private inner class FakeSession(
+        private val lookup: (String) -> Unit = {},
+        private val download: (String) -> Unit = {},
+    ) : ProtocolSession {
         @Volatile override var alive = true
         @Volatile var aborted = false
         val streams = mutableListOf<FakeStream>()
         private fun find(path: String): FakeFile {
-            request(path)
+            lookup(path)
             return files[path] ?: throw FsException(FsError.NOT_FOUND, "Not found: $path")
         }
         override fun openInput(path: String, offset: Long): InputStream =
-            find(path).open(offset).also { synchronized(streams) { streams += it } }
+            find(path).also { download(path) }.open(offset).also { synchronized(streams) { streams += it } }
         override fun abort() { aborted = true; close() }
         override fun close() { alive = false; synchronized(streams) { streams.forEach { it.close() } } }
         override fun list(path: String): List<RemoteStat> = emptyList()
@@ -158,6 +161,8 @@ class PoolIdleSessionBorrowerTest {
         @Volatile var password = "pw"
         /** Paths that need the password. */
         @Volatile var protects: (String) -> Boolean = { it.startsWith("/m") }
+        /** Paths that need the password only to download the file, not to look it up. */
+        @Volatile var protectsDownloads: (String) -> Boolean = { false }
         /** Paths it refuses to everyone, without asking for a password. */
         @Volatile var forbids: (String) -> Boolean = { false }
         /** Its answer to a wrong password; null drops the connection. */
@@ -177,13 +182,13 @@ class PoolIdleSessionBorrowerTest {
             val auth = HttpAuth(c.username, creds.password(c, retry = false), c.host, c.port,
                 onAuthenticated = { creds.authenticated(c) }, onSending = { creds.sendingPassword(c) })
             ask(auth, c, "/")
-            return FakeSession { path -> ask(auth, c, path) }
+            return FakeSession(lookup = { ask(auth, c, it) }, download = { if (protectsDownloads(it)) ask(auth, c, it, download = true) })
         }
 
-        private fun ask(auth: HttpAuth, c: Connection, path: String) {
+        private fun ask(auth: HttpAuth, c: Connection, path: String, download: Boolean = false) {
             val request = Request.Builder().url("https://${c.host}$path").build()
             fun send(): Int = try {
-                auth.intercept(httpChain(request) { answer(it, c, path) }).code
+                auth.intercept(httpChain(request) { answer(it, c, path, download) }).code
             } catch (e: IOException) {
                 throw FsException(FsError.DISCONNECTED, "The connection failed", e)
             }
@@ -193,10 +198,11 @@ class PoolIdleSessionBorrowerTest {
             when (code) {
                 401 -> throw FsException(FsError.AUTH, "HTTP 401")
                 403 -> throw FsException(FsError.ACCESS_DENIED, "HTTP 403")
+                429, 503 -> throw FsException(FsError.IO, "HTTP $code")
             }
         }
 
-        private fun answer(request: Request, c: Connection, path: String): Response {
+        private fun answer(request: Request, c: Connection, path: String, download: Boolean): Response {
             if (drops.getAndUpdate { maxOf(0, it - 1) } > 0) throw IOException("connection closed")
             val given = request.header("Authorization")
             val right = given == Credentials.basic(c.username, password, Charsets.UTF_8)
@@ -208,7 +214,7 @@ class PoolIdleSessionBorrowerTest {
             val code = when {
                 forbids(path) -> 403
                 given != null && !right -> toWrong ?: throw IOException("connection dropped")
-                given == null && protects(path) -> 401
+                given == null && (protects(path) || download) -> 401
                 path != "/" && files[path] == null -> 404
                 else -> 207
             }
@@ -892,8 +898,8 @@ class PoolIdleSessionBorrowerTest {
         assertEquals(1, dav.wrong.get())
     }
 
-    @Test fun aWrongWebDavPasswordAnsweredWith403OrADisconnectIsSentOnce() = runBlocking {
-        for ((status, error) in listOf(403 to FsError.ACCESS_DENIED, null to FsError.DISCONNECTED)) {
+    @Test fun aWrongWebDavPasswordAnsweredWithAnotherErrorOrADisconnectIsSentOnce() = runBlocking {
+        for ((status, error) in listOf(403 to FsError.ACCESS_DENIED, 429 to FsError.IO, 503 to FsError.IO, null to FsError.DISCONNECTED)) {
             signedInDav("stale $status")
             dav.toWrong = status
             val before = dav.wrong.get()
@@ -903,6 +909,53 @@ class PoolIdleSessionBorrowerTest {
             assertEquals("answer $status", 1, dav.wrong.get() - before)
         }
         assertNoPrompts()
+    }
+
+    /** Anyone may look files up, so the password first goes out in the tile's own fetch. */
+    @Test fun aWrongPasswordThatOnlyDownloadsAskForIsSentOnce() = runBlocking {
+        dav.protects = { false }
+        dav.protectsDownloads = { true }
+        for ((status, error) in listOf(401 to null, 403 to FsError.ACCESS_DENIED, 429 to FsError.IO, 503 to FsError.IO, null to FsError.DISCONNECTED)) {
+            signedInDav("stale $status")
+            dav.toWrong = status
+            val before = dav.wrong.get()
+            val f = fetcher(borrower())
+            val first = try { assertNull(f.fetch(davEntry("a.pdf"), 64)); null } catch (e: FsException) { e.error }
+            assertEquals("answer $status", error, first)
+            for (i in 1..25) assertNull(withTimeout(5000) { f.fetch(davEntry("t$i.pdf"), 64) })
+            assertEquals("answer $status", 1, dav.wrong.get() - before)
+        }
+        assertNoPrompts()
+    }
+
+    @Test fun aTileCancelledWhileItsDownloadSendsAWrongPasswordSendsItOnce() = runBlocking {
+        signedInDav("stale")
+        dav.protects = { false }
+        dav.protectsDownloads = { true }
+        val sent = CountDownLatch(1)
+        val answer = CountDownLatch(1)
+        holdPassword(sent, answer)
+        val f = fetcher(borrower())
+        val tile = async(Dispatchers.Default) { f.fetch(davEntry("a.pdf"), 64) }
+        assertTrue(sent.await(5, TimeUnit.SECONDS))
+        tile.cancel()
+        answer.countDown()
+        withTimeout(5000) { tile.join() }
+        for (i in 1..25) assertNull(withTimeout(5000) { f.fetch(davEntry("t$i.pdf"), 64) })
+        assertEquals(1, dav.wrong.get())
+    }
+
+    /** Once the server has accepted the password, a lost connection is opened again as before. */
+    @Test fun aRightPasswordThatOnlyDownloadsAskForSurvivesALostConnection() = runBlocking {
+        signedInDav()
+        dav.protects = { false }
+        dav.protectsDownloads = { true }
+        val f = fetcher(borrower())
+        assertEquals("pdf:100", f.fetch(davEntry("a.pdf"), 64))
+        dav.drops.set(1)
+        for (i in 1..5) assertEquals("pdf:100", withTimeout(5000) { f.fetch(davEntry("t$i.pdf"), 64) })
+        assertEquals(2, opened.get())
+        assertEquals(0, dav.wrong.get())
     }
 
     @Test fun aNewWebDavPasswordReplacesTheOneInTheRefusedSession() = runBlocking {

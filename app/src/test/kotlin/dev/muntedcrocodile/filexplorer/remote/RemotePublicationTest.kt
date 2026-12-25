@@ -520,6 +520,25 @@ class RemotePublicationTest {
         }
     }
 
+    /** OkHttp would repeat a read by itself and send the password again. */
+    @Test fun aReadAnsweredWith503SendsThePasswordOnce() {
+        for (method in listOf("PROPFIND", "GET")) {
+            requests.clear()
+            withServer({ req ->
+                when {
+                    req.method != method -> Reply(207, resource(req.path))
+                    req.headers.getFirst("Authorization") == null ->
+                        Reply(401, headers = mapOf("WWW-Authenticate" to """Basic realm="fixture""""))
+                    else -> Reply(503, headers = mapOf("Retry-After" to "0"))
+                }
+            }, tls = true) { session ->
+                val e = assertThrows(FsException::class.java) { session.openInput("/one", 0).close() }
+                assertEquals(FsError.IO, e.error)
+            }
+            assertEquals(method, 1, requests.count { it.headers.getFirst("Authorization") != null })
+        }
+    }
+
     @Test fun propfindFollowsOnlyOneSameOriginAddedSlash() {
         withServer({ req ->
             when (req.path) {
