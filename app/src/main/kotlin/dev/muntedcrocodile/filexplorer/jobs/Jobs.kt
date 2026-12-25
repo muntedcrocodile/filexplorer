@@ -17,11 +17,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
@@ -91,9 +93,12 @@ data class JobSnapshot(
     val skippedItems: Int = results.count { it.outcome == ItemOutcome.SKIPPED },
     /** Cancelled durably, but the worker is still cleaning up. Journalled as CANCELLED (ADR-0025). */
     val cancelling: Boolean = false,
+    /** With [cancelling]: stopped because it could not be saved, not by the user. Ends as FAILED. */
+    val failing: Boolean = false,
 )
 
 private const val CANCELLED_MESSAGE = "Cancelled. Completed items were kept."
+private const val UNSAVED_MESSAGE = "Could not save the job checkpoint."
 
 internal const val UNAVAILABLE_REMOTE = "Remote location unavailable. Check the connection and create a new plan."
 
@@ -294,6 +299,13 @@ internal class JobQueue(
         var cancelResult: MutableStateFlow<CancelStatus>? = null
         /** The worker checked storage itself and reported what remains. */
         var leftoversReported = false
+        /** Its record can't be written. Changes stay in memory until the final record is tried. */
+        var unsaved = false
+        /**
+         * The queue could not save the job, and the worker may not know yet. A worker saves before
+         * it changes a file, so its next save must stop it even though that one succeeds in memory.
+         */
+        var refuseSave = false
         var slot = false
         var interrupted = false
         var removed = false
@@ -429,63 +441,76 @@ internal class JobQueue(
             }
             task.cancelResult = result // answered by publish once the job has finished
             if (task.snapshot.status.finished) return@command
+            if (task.snapshot.cancelling) return@command // already stopping, because it could not be saved
             val worker = task.worker
             if (worker == null) return@command finishCancelled(task)
-            // Close connections the job is waiting on, except one that is replacing a file.
-            task.remote?.unwind()
-            worker.cancel()
-            task.interrupted = false
-            if (!commit(task, cancelIntent(task))) return@command
-            task.signOfLife()
-            task.deadline = scope.launch {
-                unwindLimit()
-                task.remote?.abort()
-                delay(abortMillis)
-                command {
-                    if (task.worker !== worker || !task.snapshot.cancelling) return@command
-                    finishCancelled(task)
-                    // The worker may never return. Other jobs must not wait for its slot.
-                    task.slot = false
-                }
-            }
+            stop(task, worker)
+            if (commit(task, cancelIntent(task))) task.signOfLife()
         }
         return result.asStateFlow()
+    }
+
+    /** Ends the job's work, then gives the worker a bounded time to put files back and report. */
+    private fun stop(task: Task, worker: Job) {
+        // Close connections the job is waiting on, except one that is replacing a file.
+        task.remote?.unwind()
+        worker.cancel()
+        task.interrupted = false
+        if (task.deadline != null) return
+        task.deadline = scope.launch {
+            unwindLimit()
+            task.remote?.abort()
+            delay(abortMillis)
+            command {
+                if (task.worker !== worker || !task.snapshot.cancelling) return@command
+                finishCancelled(task)
+                // The worker may never return. Other jobs must not wait for its slot.
+                task.slot = false
+            }
+        }
     }
 
     // The journal records this as CANCELLED, so a crash from here on can never resume the job.
     private fun cancelIntent(task: Task) = task.snapshot.copy(status = JobStatus.RUNNING, cancelling = true,
         finished = System.currentTimeMillis(), current = null, question = null, error = CANCELLED_MESSAGE)
 
-    /** Never looks at storage. Without the worker's own report, every journalled name may remain. */
+    /**
+     * Ends a job that was cancelled or could not be saved. Never looks at storage. Without the
+     * worker's own report, every journalled name may remain.
+     */
     private fun finishCancelled(task: Task) {
         if (!task.leftoversReported) {
             val leftovers = Leftovers.find(task.record.spec, task.record.state, task.snapshot.results, Leftovers.UNKNOWN)
             for (item in leftovers) {
                 if (!task.snapshot.cancelling) task.record.snapshot = cancelIntent(task)
                 task.record.stage(item = item)
-                if (!commit(task, task.snapshot)) return
+                commit(task, task.snapshot)
+                if (task.snapshot.status.finished) return // it could not be saved, and that has named the rest
             }
         }
-        finish(task, JobStatus.CANCELLED, cancelledMessage(task))
+        finish(task, if (task.snapshot.failing) JobStatus.FAILED else JobStatus.CANCELLED, stoppedMessage(task))
     }
 
-    private fun cancelledMessage(task: Task) =
-        if (task.snapshot.results.none { it.outcome == ItemOutcome.FAILED }) CANCELLED_MESSAGE
-        else "$CANCELLED_MESSAGE Check the failed items."
+    private fun stoppedMessage(task: Task, unsaved: Boolean = task.snapshot.failing): String {
+        val message = if (unsaved) UNSAVED_MESSAGE else CANCELLED_MESSAGE
+        return if (task.snapshot.results.none { it.outcome == ItemOutcome.FAILED }) message else "$message Check the failed items."
+    }
 
-    /** The process died while the worker cleaned up. Do no work, only name what may remain. */
+    /**
+     * The process died while the worker cleaned up, or could not save the job at all. Do no
+     * work, only name what may remain.
+     */
     private fun settleAfterCrash(task: Task) {
+        for (item in Leftovers.find(task.record.spec, task.record.state, task.snapshot.results, Leftovers.UNKNOWN)) {
+            task.record.stage(item = item)
+        }
+        task.record.snapshot = task.snapshot.copy(status = if (task.snapshot.failing) JobStatus.FAILED else JobStatus.CANCELLED,
+            cancelling = false, failing = false, current = null, error = stoppedMessage(task))
         try {
-            for (item in Leftovers.find(task.record.spec, task.record.state, task.snapshot.results, Leftovers.UNKNOWN)) {
-                task.record.stage(item = item)
-                journal.write(task.record)
-            }
-            task.record.snapshot = task.snapshot.copy(cancelling = false, error = cancelledMessage(task))
             journal.write(task.record)
         } catch (e: Exception) {
-            // The record on disk is still a cancelled one. The next start tries again.
-            Logger.getLogger("FXJobs").warning("Could not settle cancelled job ${task.snapshot.id}: ${e.javaClass.simpleName}")
-            task.record.snapshot = task.snapshot.copy(cancelling = false, error = cancelledMessage(task))
+            // The record on disk still can't resume. The next start tries again.
+            Logger.getLogger("FXJobs").warning("Could not settle stopped job ${task.snapshot.id}: ${e.javaClass.simpleName}")
         }
     }
 
@@ -507,34 +532,47 @@ internal class JobQueue(
 
     private fun commit(task: Task, next: JobSnapshot): Boolean {
         task.record.snapshot = next
-        return try {
+        if (task.unsaved && !next.status.finished) return true // in memory, until the final record
+        val saved = try {
             journal.write(task.record)
             true
         } catch (e: Exception) {
-            task.remote?.abort()
-            task.worker?.cancel()
-            task.record.snapshot = next.copy(status = JobStatus.FAILED, cancelling = false, finished = System.currentTimeMillis(),
-                question = null, current = null, error = "Could not save the job checkpoint")
-            try {
-                journal.write(task.record)
-            } catch (terminal: Exception) {
-                if (task.record.directorySyncPending) {
-                    task.record.snapshot = task.snapshot.copy(error = "Could not sync the replacement journal. Recovery is uncertain.")
-                    return false
-                }
-                if (task.record.recoveryUncertain) {
-                    task.record.snapshot = task.snapshot.copy(error = "Could not replace the damaged journal. Recovery still requires confirmation.")
-                    return false
-                }
-                runCatching { journal.retire(next.id) }.onFailure {
-                    task.record.snapshot = task.snapshot.copy(error = "Journal unavailable. An older checkpoint may remain on disk.")
-                }
-            }
+            saveFailed(task, next)
             false
-        } finally {
-            // Cancellation and failed writes can finish a job while its worker still uses resources.
-            if (task.snapshot.status.finished && task.worker == null) release(task)
         }
+        // Cancellation and failed writes can finish a job while its worker still uses resources.
+        if (task.worker == null) {
+            if (task.snapshot.status.finished) release(task) else if (!saved) finishCancelled(task)
+        }
+        return saved
+    }
+
+    /**
+     * The job must not go on without its record. Like a cancelled one, it first puts files back
+     * and names what remains (ADR-0025). It ends as FAILED, and then the save is tried once more.
+     */
+    private fun saveFailed(task: Task, next: JobSnapshot) {
+        val stopping = !next.status.finished
+        task.record.snapshot = next.copy(status = if (stopping) JobStatus.RUNNING else JobStatus.FAILED,
+            cancelling = stopping, failing = stopping, finished = System.currentTimeMillis(),
+            question = null, current = null, error = stoppedMessage(task, unsaved = true))
+        if (stopping) task.worker?.let {
+            stop(task, it)
+            task.refuseSave = true
+        }
+        try {
+            if (!task.unsaved) return journal.write(task.record)
+        } catch (_: Exception) {
+            task.unsaved = true
+        }
+        val warning = when {
+            task.record.directorySyncPending -> "Could not sync the replacement journal. Recovery is uncertain."
+            task.record.recoveryUncertain -> "Could not replace the damaged journal. Recovery still requires confirmation."
+            runCatching { journal.retire(next.id) }.isFailure -> "Journal unavailable. An older checkpoint may remain on disk."
+            else -> null
+        }
+        if (warning != null) task.record.snapshot = task.snapshot.copy(error = warning)
+        task.record.startOver()
     }
 
     private fun release(task: Task) {
@@ -546,7 +584,7 @@ internal class JobQueue(
     }
 
     private fun finish(task: Task, status: JobStatus, message: String?) {
-        commit(task, task.snapshot.copy(status = status, cancelling = false, finished = System.currentTimeMillis(),
+        commit(task, task.snapshot.copy(status = status, cancelling = false, failing = false, finished = System.currentTimeMillis(),
             current = null, question = null, error = message))
     }
 
@@ -685,7 +723,9 @@ internal class JobQueue(
             ctx.checkpoint()
             withRemoteCancellation(remote) {
                 val outcome = runCatching { kind.run(JSONObject(task.record.spec.toString()), ctx) }
-                if (cancelling.containsKey(ctx.id) || outcome.exceptionOrNull() is CancellationException) ctx.reportLeftovers()
+                // Cancelled by the user, or because the job could not be saved.
+                val stopped = cancelling.containsKey(ctx.id) || !currentCoroutineContext().isActive
+                if (stopped || outcome.exceptionOrNull() is CancellationException) ctx.reportLeftovers()
                 outcome.getOrThrow()
             }
             ctx.flushProgress()
@@ -756,7 +796,9 @@ internal class JobQueue(
         /** Runs last in the worker, while cleanup may still use fresh connections. */
         fun reportLeftovers() {
             try {
-                val results = previousResults // refused after an interruption, which resumes instead
+                // Refused after an interruption, which resumes instead. The worker has stopped, so
+                // nothing needs to stop it any more.
+                val results = onOwner { task.refuseSave = false; task.snapshot.results }
                 val found = Leftovers.find(task.record.spec, state, results, Leftovers.STORAGE)
                 found.forEach(::result)
                 onOwner { task.leftoversReported = true }
@@ -768,11 +810,12 @@ internal class JobQueue(
             }
         }
 
+        /** Throws once after a failed save, whoever made it. Then cleanup can save again, in memory. */
         private fun save(next: JobSnapshot) {
-            if (!this@JobQueue.commit(task, next)) {
-                publish()
-                throw CancellationException("Job checkpoint failed")
-            }
+            if (this@JobQueue.commit(task, next) && !task.refuseSave) return
+            task.refuseSave = false
+            publish()
+            throw CancellationException("Job checkpoint failed")
         }
 
         override suspend fun checkpoint() {
@@ -1107,6 +1150,8 @@ internal class JobRecord(
         require(encoded.length <= MAX_PAYLOAD_BYTES &&
             (encoded.length <= MAX_PAYLOAD_BYTES / 3 || encoded.toByteArray().size <= MAX_PAYLOAD_BYTES)
         ) { "Job payload exceeds journal limit" }
+        // The last change was never written, and a delta holds only the next one.
+        if ((edits != null || item != null) && (changes != null || pendingResult != null)) offset = 0L
         if (edits != null) {
             val detached = JSONObject(encoded).getJSONArray("changes")
             StateChanges.apply(state, detached)
@@ -1137,8 +1182,8 @@ internal class JobRecord(
         .put("offset", offset).put("changes", edits).put("result", item?.toJson())
 
     private fun metadata() = with(snapshot) {
-        // Earlier versions ignore "cancelling" and load a cancelled job, which never resumes.
-        JSONObject().put("status", if (cancelling) JobStatus.CANCELLED.name else status.name)
+        // Earlier versions ignore "cancelling" and load a finished job, which never resumes.
+        JSONObject().put("status", (if (!cancelling) status else if (failing) JobStatus.FAILED else JobStatus.CANCELLED).name)
             .put("cancelling", if (cancelling) true else null).put("finished", finished).put("recovered", recovered)
             .put("bytesDone", bytesDone).put("bytesTotal", bytesTotal)
             .put("itemsDone", itemsDone).put("itemsTotal", itemsTotal)
@@ -1173,6 +1218,14 @@ internal class JobRecord(
         val frame = frame(encoded.toByteArray())
         return if (full) HEADER.toByteArray() + frame else frame
     }
+
+    /** The next write is a full snapshot, which also replaces a record that was set aside. */
+    fun startOver() {
+        offset = 0L
+        startedOver = true
+    }
+
+    var startedOver = false
 
     private var baseBytes = 0L
     private var retryAt = 0L
@@ -1361,21 +1414,23 @@ internal class JobRecord(
         private fun metadata(rec: JSONObject, base: JobSnapshot): JobSnapshot {
             fun count(key: String) = number(rec, key)?.let { Math.toIntExact(it) }
             fun string(key: String) = if (rec.isNull(key)) null else rec.get(key) as String
+            val status = JobStatus.valueOf(rec.get("status") as String)
+            val cancelling = if (rec.has("cancelling")) rec.get("cancelling") as Boolean else false
             return base.copy(
-                status = JobStatus.valueOf(rec.get("status") as String),
+                status = status,
                 finished = number(rec, "finished"),
                 bytesDone = number(rec, "bytesDone") ?: 0L, bytesTotal = number(rec, "bytesTotal"),
                 itemsDone = count("itemsDone") ?: 0, itemsTotal = count("itemsTotal"),
                 current = string("current"), error = string("error"),
                 recovered = if (rec.has("recovered")) rec.get("recovered") as Boolean else false,
-                cancelling = if (rec.has("cancelling")) rec.get("cancelling") as Boolean else false,
+                cancelling = cancelling, failing = cancelling && status == JobStatus.FAILED,
             )
         }
 
         private fun base(file: File, rec: JSONObject): JobRecord {
             require(!rec.has("version") || rec.get("version") == 1)
             val id = rec.get("id") as String
-            require(UUID.fromString(id).toString() == id && file.name == "$id.json")
+            require(UUID.fromString(id).toString() == id && file.nameWithoutExtension == id)
             val results = rec.getJSONArray("results")
             val snapshot = JobSnapshot(
                 id, (rec.get("kind") as String).also { require(it.isNotBlank()) },
@@ -1433,6 +1488,11 @@ internal open class JobJournal(
         if (record.directorySyncPending) {
             sync(dir)
             record.replacementSynced()
+        }
+        if (record.startedOver) {
+            record.startedOver = false
+            // It could be saved after all. If this fails, [load] ignores the older copy.
+            runCatching { if (Files.deleteIfExists(File(dir, "${record.snapshot.id}.bad").toPath())) sync(dir) }
         }
     }
 
@@ -1521,7 +1581,10 @@ internal open class JobJournal(
         reapSnapshots(files)
         return files.mapNotNull { file ->
             // The quarantine file itself is the durable failure marker, even on a full disk.
-            if (file.extension == "bad") return@mapNotNull quarantined(file)
+            if (file.extension == "bad") {
+                if (File(dir, "${file.nameWithoutExtension}.json").exists()) return@mapNotNull null
+                return@mapNotNull quarantined(file)
+            }
             if (file.extension != "json") return@mapNotNull null
             try {
                 decode(file)
@@ -1541,6 +1604,12 @@ internal open class JobJournal(
         val id = file.nameWithoutExtension
         if (runCatching { UUID.fromString(id).toString() }.getOrNull() != id) return null
         val time = file.lastModified()
+        // Set aside because the job could not be saved. It never runs again, but it names its files.
+        val retired = try { JobRecord.decode(file) } catch (_: Exception) { null } catch (_: OutOfMemoryError) { null }
+        if (retired != null) return retired.apply {
+            snapshot = snapshot.copy(status = JobStatus.FAILED, cancelling = true, failing = true, finished = snapshot.finished ?: time)
+            startOver()
+        }
         return JobRecord(JobSnapshot(id, "journal", "Job recovery", JobStatus.FAILED,
             error = "Damaged or unsupported job record moved aside", created = time, finished = time))
     }

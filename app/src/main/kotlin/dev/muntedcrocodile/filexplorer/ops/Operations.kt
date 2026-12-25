@@ -26,6 +26,7 @@ import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
 import dev.muntedcrocodile.filexplorer.jobs.ItemResult
 import dev.muntedcrocodile.filexplorer.jobs.JobContext
 import dev.muntedcrocodile.filexplorer.jobs.JobKind
+import dev.muntedcrocodile.filexplorer.jobs.Leftovers
 import dev.muntedcrocodile.filexplorer.jobs.JobManager
 import dev.muntedcrocodile.filexplorer.jobs.Transfer
 import dev.muntedcrocodile.filexplorer.remote.Connection
@@ -129,7 +130,7 @@ private fun destinationFs(dest: Location, check: () -> Unit = {}): FileSystem {
     return if (dest is Location.Document) DocumentTransfer(fs, check) else fs
 }
 
-private fun Location.Document.isExternalStorage() =
+internal fun Location.Document.isExternalStorage() =
     treeUri.substringBefore("/tree/") == "content://com.android.externalstorage.documents"
 
 // ExternalStorageProvider IDs are paths. Keep stronger local evidence in
@@ -1119,7 +1120,13 @@ private class TransferRun(
         val note = if (outcome == Outcome.FAILED && destination.location is Location.Remote &&
             saved?.optString("phase") == "writing") {
             "Remote write unresolved. Check ${saved.getString("stageName")}. Source kept."
-        } else message
+        } else {
+            // A hidden backup may be the only copy of the original. Say where it is.
+            val backup = saved?.optString("backup").orEmpty()
+            val dir = if (parent == null) destination else directories[parent]
+            val place = if (backup.isEmpty() || message?.contains(backup) != true) "" else Leftovers.place(dir?.location, dir?.name)
+            if (place.isEmpty()) message else "${message?.trimEnd('.')}. Look$place."
+        }
         outcomes.put(key, outcome.name)
         job.commit(ItemResult(rel, outcome.result, note), listOf("outcomes", key), listOf("item$key"))
     }
