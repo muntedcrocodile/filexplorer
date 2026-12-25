@@ -11,6 +11,9 @@ from another storage app.
 First public release: a file manager and terminal for Android 15 and later on 64-bit ARM
 devices. It needs no root.
 
+**This is an alpha version.** It has been tested on few devices, and the full test on a phone has
+not finished yet. Keep backups of files that matter.
+
 ### Browsing
 
 - Lists with type and permissions, link count, owner, group, size, modification time and

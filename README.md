@@ -8,8 +8,9 @@ and inside archives, and open a real zsh shell in any local folder.
 It is free software, has no ads or tracking, and does not need root. It runs on Android 15
 or later, on 64-bit ARM phones and tablets. Get it with [Obtainium or as an APK](#install).
 
-This is an early version that has been tried on few devices. Keep a backup of files that
-matter, and read the [known limits](#known-limits) first.
+**This is an alpha version.** It has been tested on few devices, and the full test on a phone has
+not finished yet. Keep backups of files that matter, and read the
+[known limits](#known-limits) first.
 
 <!--
 Screenshots: remove this comment's markers once the files exist.
