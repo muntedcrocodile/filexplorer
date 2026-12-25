@@ -69,7 +69,7 @@ internal class RemoteCancellation(private val fence: Any = Any()) {
         callbacks.forEach { runCatching(it) }
     }
 
-    // SSHJ invokes the host-key verifier on its own reader thread.
+    // For blocking setup. Its questions and new sockets then end with this scope, not only the caller's.
     fun <T> run(block: () -> T): T {
         val old = current
         local.set(this)
