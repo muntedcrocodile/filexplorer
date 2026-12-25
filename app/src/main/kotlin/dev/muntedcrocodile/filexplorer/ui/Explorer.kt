@@ -86,6 +86,7 @@ import dev.muntedcrocodile.filexplorer.ui.grid.ListThumb
 import dev.muntedcrocodile.filexplorer.ui.grid.ListThumbSize
 import dev.muntedcrocodile.filexplorer.ui.grid.ThumbStatus
 import dev.muntedcrocodile.filexplorer.ui.grid.ThumbView
+import dev.muntedcrocodile.filexplorer.ui.grid.stableKey
 import dev.muntedcrocodile.filexplorer.workspace.Field
 import dev.muntedcrocodile.filexplorer.workspace.Format
 import dev.muntedcrocodile.filexplorer.workspace.SortKey
@@ -226,7 +227,7 @@ fun ExplorerPane(tabId: String, modifier: Modifier = Modifier, compactHeader: Bo
                 item(key = "..") { ParentRow(tabId, tab.location, path) }
                 if (error != null) item(key = "error") { ListingError(tabId, tab.location, error) }
                 else if (emptyText != null) item(key = "empty") { EmptyListing(emptyText) }
-                items(visible, key = { it.location.toJson().toString() }) { e ->
+                items(visible, key = { stableKey(it.location) }) { e ->
                     EntryRow(tabId, e, settings, e.location in selection, selection.isNotEmpty(), listThumbPx)
                 }
             }

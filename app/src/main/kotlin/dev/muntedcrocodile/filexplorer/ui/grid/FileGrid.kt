@@ -38,6 +38,7 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.referentialEqualityPolicy
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
@@ -161,12 +162,18 @@ fun FileGrid(
         }
     }
 
+    // Items read these through state, so a selection or settings change recomposes the visible
+    // tiles only. Captured directly they would replace the grid's content, and the grid would
+    // rebuild its key window and every item span up to the scroll position.
+    val latestDetails = rememberUpdatedState(onDetails)
+    val latestSettings = rememberUpdatedState(settings)
+    val latestSelection = remember { mutableStateOf(selection, referentialEqualityPolicy()) }.apply { value = selection }
+
     BoxWithConstraints(modifier) {
         val tileWidth = (maxWidth - GridSpec.outerPadding * 2 - GridSpec.gap * (GridSpec.COLUMNS - 1)) / GridSpec.COLUMNS
         val textWidthPx = with(density) { (tileWidth - GridSpec.tilePadding * 2 - GridSpec.captionPadding * 2).roundToPx() }.coerceAtLeast(1)
         val measurer = rememberTextMeasurer()
         val rows = ceil(entries.size / GridSpec.COLUMNS.toDouble()).toInt()
-        val selecting = selection.isNotEmpty()
         LazyVerticalGrid(
             columns = GridCells.Fixed(GridSpec.COLUMNS),
             state = state,
@@ -178,7 +185,7 @@ fun FileGrid(
             verticalArrangement = Arrangement.spacedBy(GridSpec.gap),
         ) {
             header()
-            itemsIndexed(entries, key = { _, e -> e.location.toJson().toString() }, contentType = { _, _ -> GridSpec.ENTRY_CONTENT_TYPE }) { i, e ->
+            itemsIndexed(entries, key = { _, e -> stableKey(e.location) }, contentType = { _, _ -> GridSpec.ENTRY_CONTENT_TYPE }) { i, e ->
                 val name = remember(e.name, e.isDirectory, textWidthPx, measurer) {
                     val style = GridSpec.nameStyle(e.isDirectory)
                     NameTruncation.truncate(visibleName(e.name), e.isDirectory) { text ->
@@ -186,10 +193,13 @@ fun FileGrid(
                             constraints = Constraints(maxWidth = textWidthPx)).hasVisualOverflow
                     }
                 }
+                val current = latestSettings.value
+                val selected = latestSelection.value
                 FileTile(
-                    entry = e, name = name, meta = remember(e, settings) { metaLine(e, settings) },
-                    index = i, selected = e.location in selection, selecting = selecting,
-                    onTap = { input.tap(e.location) }, onOpen = { onOpen(e) }, onToggle = { onToggle(e.location) }, onDetails = { onDetails(e) },
+                    entry = e, name = name, meta = remember(e, current) { metaLine(e, current) },
+                    index = i, selected = e.location in selected, selecting = selected.isNotEmpty(),
+                    onTap = { input.tap(e.location) }, onOpen = { latestOpen.value(e) },
+                    onToggle = { latestToggle.value(e.location) }, onDetails = { latestDetails.value(e) },
                     thumb = thumb,
                 )
             }
@@ -363,7 +373,8 @@ internal class GridInput(
         if (i < 0) return
         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
         val selected = target in selection
-        drag = Drag(target, if (selected) selection else selection + target, entries, i)
+        // Always a copy: the last drag's result reads through to its own base, and must not be extended again.
+        drag = Drag(target, selection + target, entries, i)
         dragging = true
         if (!selected) onToggle.value(target)
     }
