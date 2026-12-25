@@ -206,6 +206,8 @@ class TrimmedReceiptTest {
         assertEquals("retained", receipt.getString("phase"))
         assertEquals(setOf("name", "phase", "final", "hash", "nameUnsure"), receipt.fields())
         for (key in listOf("name", "final", "hash", "nameUnsure")) refuses(saved()) { it.remove(key) }
+        refuses(saved()) { it.put("nameUnsure", false) }
+        refuses(saved()) { it.put("phase", "published") }
         repeat(2) { assertTrue(run(saved())) }
         assertEquals(names, list(source))
         assertEquals(names, list(dest))

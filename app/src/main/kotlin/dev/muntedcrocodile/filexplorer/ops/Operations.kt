@@ -950,7 +950,9 @@ private fun JSONObject.ownedName(key: String, prefix: String): Boolean {
 }
 
 private fun JSONObject.validateReceipt(item: Item, dir: Location?, outcome: Any?, move: Boolean) {
-    keys().forEach { valid(it in setOf("name", "replace", "phase", "stageName", "backup", "stage", "hash", "created", "final", "distinct")) }
+    keys().forEach {
+        valid(it in setOf("name", "replace", "phase", "stageName", "backup", "stage", "hash", "created", "final", "distinct", "nameUnsure"))
+    }
     for (key in listOf("phase", "name", "stageName", "backup", "hash")) if (has(key)) valid(opt(key) is String)
     for (key in listOf("name", "stageName", "backup")) if (has(key)) validateName(getString(key))
     val phase = optString("phase")
@@ -981,6 +983,7 @@ private fun JSONObject.validateReceipt(item: Item, dir: Location?, outcome: Any?
     if (has("backup")) valid(has("replace") && ownedName("backup", ".fx-backup-"))
     // Written for a while by earlier versions, and no longer used.
     if (has("distinct")) valid(opt("distinct") == true && has("replace") && has("created"))
+    if (has("nameUnsure")) valid(opt("nameUnsure") == true && phase == "retained" && !has("replace"))
     if (has("stageName")) {
         valid(!folder && ownedName("stageName", ".fx-stage-"))
         valid(has("replace") == has("backup"))
@@ -996,7 +999,7 @@ private fun JSONObject.validateReceipt(item: Item, dir: Location?, outcome: Any?
         // Only a move or a document destination is looked at again after a file is done.
         "published" -> valid(has("final") || (trimmed && !move && dir !is Location.Document))
         "retained" -> valid(move && has("final") && outcome == "DONE" &&
-            (folder || (item.source.location !is Location.Local && (has("replace") || optBoolean("nameUnsure")))))
+            (folder || (item.source.location !is Location.Local && (has("replace") || has("nameUnsure")))))
         "deleting", "deleted" -> valid(move && (native || has("final")))
         else -> damaged()
     }
