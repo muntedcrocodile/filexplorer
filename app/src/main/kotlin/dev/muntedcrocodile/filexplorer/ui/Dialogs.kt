@@ -686,7 +686,7 @@ private fun TransferDialog(req: DialogRequest.Transfer, close: () -> Unit) {
                 }
                 DialogStatus(when (check) {
                     DestinationCheck.Choose -> notice("Choose a destination.")
-                    DestinationCheck.Unavailable -> problem("Remote location unavailable. Rebind the tab or bookmark before transferring.")
+                    DestinationCheck.Unavailable -> problem("Remote location unavailable. Choose \"Use current connection…\" in its tab or bookmark first.")
                     DestinationCheck.Checking -> notice("Checking destination…")
                     is DestinationCheck.Failed -> problem(check.reason)
                     is DestinationCheck.Ready -> null

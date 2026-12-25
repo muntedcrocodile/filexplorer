@@ -153,6 +153,19 @@ internal fun testFinished(result: Result<Remote.TestReport>, sameSettings: Boole
     if (!sameSettings) TestState.Note("The settings changed during the test, so its result does not apply. Test again.")
     else result.fold({ TestState.Done(it) }, { TestState.Problem(formProblem(it, "Could not test the connection. Try again.")) })
 
+/** The settings and secrets of one test. Its result says nothing about any others. */
+internal data class TestedForm(val settings: Connection, val typed: Secrets) {
+    /** The form after a server key accepted in the test was put into it. */
+    fun after(result: TestState): TestedForm =
+        (result as? TestState.Done)?.report?.acceptedHostKey?.let { copy(settings = settings.copy(hostKey = it)) } ?: this
+}
+
+/** What to show for the form [now]: the result of a test of other settings is hidden. */
+internal fun testShown(state: TestState, tested: TestedForm?, now: TestedForm): TestState = when (state) {
+    is TestState.Done, is TestState.Problem -> if (tested == now) state else TestState.Idle
+    else -> state
+}
+
 /** A new address or account stops a running test and clears an old result. */
 internal fun testAfterEndpointChange(state: TestState): TestState = when (state) {
     TestState.Running -> TestState.Note("The test was stopped because the settings changed. Test again.")
@@ -357,6 +370,7 @@ private fun ConnectionEditor(initial: Connection, isNew: Boolean, onDone: () -> 
     var problems by remember(initial.id) { mutableStateOf<List<String>>(emptyList()) }
     var fileProblem by remember(initial.id) { mutableStateOf<String?>(null) }
     var test by remember(initial.id) { mutableStateOf<TestState>(TestState.Idle) }
+    var tested by remember(initial.id) { mutableStateOf<TestedForm?>(null) }
     val testing = test == TestState.Running
     var discarding by remember(initial.id) { mutableStateOf(false) }
     var stored by remember(initial.id) { mutableStateOf(Secrets()) }
@@ -379,6 +393,7 @@ private fun ConnectionEditor(initial: Connection, isNew: Boolean, onDone: () -> 
         privateKey = privateKey.ifBlank { null },
         passphrase = passphrase.ifEmpty { null },
     )
+    fun form() = TestedForm(current(), typedSecrets())
     fun leave() {
         saveJob?.cancel()
         tests.cancel()
@@ -398,6 +413,7 @@ private fun ConnectionEditor(initial: Connection, isNew: Boolean, onDone: () -> 
         tests.cancel()
         test = testAfterEndpointChange(test)
         password = ""
+        fileProblem = null
         c = c.copy(caCertificatePem = pem)
     }
     fun changeEndpoint(next: Connection, port: String = portText) {
@@ -442,8 +458,8 @@ private fun ConnectionEditor(initial: Connection, isNew: Boolean, onDone: () -> 
         }
     }
     fun startTest() {
-        val conn = current()
-        val input = typedSecrets()
+        val started = form()
+        val (conn, input) = started
         problems = emptyList()
         test = TestState.Running
         tests.start({
@@ -455,8 +471,9 @@ private fun ConnectionEditor(initial: Connection, isNew: Boolean, onDone: () -> 
                 }
             }
         }) { result ->
-            val ended = testFinished(result, sameSettings = current() == conn && typedSecrets() == input)
+            val ended = testFinished(result, sameSettings = form() == started)
             (ended as? TestState.Done)?.report?.acceptedHostKey?.let { c = c.copy(hostKey = it) }
+            tested = started.after(ended)
             test = ended
             if (ended !is TestState.Note) showTestResult()
         }
@@ -520,7 +537,7 @@ private fun ConnectionEditor(initial: Connection, isNew: Boolean, onDone: () -> 
                         Field("Password", password, { password = it }, secret = true,
                             hint = if (known.password != null) "Leave empty to keep the current password" else "Leave empty to be asked when connecting")
                     } else {
-                        Field("Private key", privateKey, { privateKey = it }, multiline = true,
+                        Field("Private key", privateKey, { privateKey = it; fileProblem = null }, multiline = true,
                             hint = if (known.privateKey != null) "Leave empty to keep the current key" else "Paste an OpenSSH or PEM private key")
                         OutlinedButton(onClick = { pickKey.launch(arrayOf("*/*")) }) { Text("Load key from a file") }
                         FileProblem(fileProblem)
@@ -584,7 +601,7 @@ private fun ConnectionEditor(initial: Connection, isNew: Boolean, onDone: () -> 
                 }
             }
             Announced {
-                when (val shown = test) {
+                when (val shown = testShown(test, tested, form())) {
                     TestState.Idle -> {}
                     TestState.Running -> Text("Testing…", style = MaterialTheme.typography.bodyMedium, color = Fx.muted)
                     is TestState.Note -> Text(shown.text, style = MaterialTheme.typography.bodyMedium, color = Fx.muted)

@@ -50,6 +50,13 @@ sealed class PromptAnswer {
     data object TimedOut : PromptAnswer()
 }
 
+/** The typed answer. A question that was closed or that nobody answered ends the sign-in, each with its own reason. */
+internal fun PromptAnswer.typed(): PromptAnswer.Text = when (this) {
+    is PromptAnswer.Text -> this
+    PromptAnswer.TimedOut -> throw FsException(FsError.AUTH, "Sign-in was not answered in time. Try again.")
+    else -> throw FsException(FsError.AUTH, "Sign-in was cancelled", SignInCancelled())
+}
+
 /** Marks a sign-in that the user cancelled in the dialog. It carries nothing about the connection. */
 internal class SignInCancelled : Exception()
 
@@ -167,15 +174,8 @@ class InteractiveCredentials(private val store: ConnectionStore) : RemoteCredent
         original?.let { store.accept(c, it.revision, entered, optedIn) }
     }
 
-    private fun cancelled(): Nothing = throw FsException(FsError.AUTH, "Sign-in was cancelled", SignInCancelled())
-
-    private fun askText(make: (Long) -> RemotePrompt): PromptAnswer.Text {
-        return when (val a = RemotePrompts.ask(make(RemotePrompts.nextId()))) {
-            is PromptAnswer.Text -> a
-            PromptAnswer.TimedOut -> throw FsException(FsError.AUTH, "Sign-in was not answered in time. Try again.")
-            else -> cancelled()
-        }
-    }
+    private fun askText(make: (Long) -> RemotePrompt): PromptAnswer.Text =
+        RemotePrompts.ask(make(RemotePrompts.nextId())).typed()
 
     override fun password(c: Connection, retry: Boolean): String {
         val known = snapshot(c).secrets
