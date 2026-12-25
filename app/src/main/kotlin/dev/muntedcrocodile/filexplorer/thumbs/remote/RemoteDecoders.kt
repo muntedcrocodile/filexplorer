@@ -16,22 +16,24 @@ import java.nio.ByteBuffer
 /**
  * Platform decoders behind a seam so the remote pipeline is JVM-testable with fakes ([B] is the
  * bitmap type). Every decode obeys [Sampling]'s plan and pixel budget, as local decodes do.
- * Null = no preview.
  */
 interface RemoteDecoders<B : Any> {
     /** (width, height) of an encoded image without decoding pixels; null when unreadable. */
     fun imageSize(bytes: ByteArray): Pair<Int, Int>?
 
-    /** Decodes an in-memory image; [orientation] is an EXIF orientation (1-8) to apply. */
+    /** Decodes an in-memory image; [orientation] is an EXIF orientation (1-8) to apply. Null when it is broken. */
     fun decodeImage(bytes: ByteArray, px: Int, orientation: Int = 1): B?
 
-    /** Decodes a whole image staged in a private temp file (EXIF orientation applied by the platform). */
+    /** Decodes a whole image staged in a private temp file (EXIF orientation applied by the platform). Null when it is broken. */
     fun decodeImageFile(file: File, px: Int): B?
 
-    /** One representative frame, reading through [source] (ranged, capped). */
+    /**
+     * One representative frame, reading through [source] (ranged, capped). Null when there is none to show;
+     * throws for media the platform cannot read, and possibly after a read that [source] refused.
+     */
     fun videoFrame(source: BlockReader, px: Int): B?
 
-    /** First page of a PDF staged in a private temp file. */
+    /** First page of a PDF staged in a private temp file. Null when there is none to show; throws for a broken PDF. */
     fun pdfPage(file: File, px: Int): B?
 }
 
@@ -104,9 +106,6 @@ class AndroidRemoteDecoders(context: Context) : RemoteDecoders<Bitmap> {
             val params = MediaMetadataRetriever.BitmapParams().apply { preferredConfig = Bitmap.Config.RGB_565 }
             return r.getScaledFrameAtTime(-1, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, box, box, params)
                 ?.let { Sampling.fit(it, px) }
-        } catch (e: RuntimeException) {
-            // Unreadable media (or a read the BlockReader refused) surfaces as a RuntimeException.
-            return null
         } finally {
             runCatching { r.release() }
         }
