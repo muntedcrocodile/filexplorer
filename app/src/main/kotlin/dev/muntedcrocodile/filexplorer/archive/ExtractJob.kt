@@ -64,8 +64,12 @@ object ExtractJob : JobKind {
             if (copyRequests.isNotEmpty()) put("copyConsents", JSONArray((copyRequests + listOfNotNull(copyRequest)).map { it.consent() }))
         }
 
-    suspend fun submit(archive: Location, spec: JSONObject): String {
-        val id = JobManager.submit(kind, "Extract ${containerOf(archive).name}", spec)
+    suspend fun submit(archive: Location, spec: JSONObject, tabId: String? = null): String = submit(archive, spec, tabId) { id ->
+        JobManager.submit(kind, "Extract ${containerOf(archive).name}", spec, id)
+    }
+
+    internal suspend fun submit(archive: Location, spec: JSONObject, tabId: String?, enqueue: suspend (id: String) -> String): String {
+        val id = ArchiveAccess.start(tabId, emptyList(), spec, enqueue)
         withContext(Dispatchers.IO) { ArchiveStaging.claim(containerOf(archive), id) }
         return id
     }

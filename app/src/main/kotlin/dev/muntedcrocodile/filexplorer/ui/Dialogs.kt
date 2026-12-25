@@ -370,13 +370,16 @@ internal fun staleDetails(name: String, e: Exception): String =
     (if ((e as? FsException)?.error == FsError.NOT_FOUND) "\"${visibleName(name)}\" no longer exists."
     else "Could not refresh these details. ${failureText(e).trimEnd('.')}.") + " These are the last known values."
 
+internal suspend fun currentEntry(req: DialogRequest.Details): Entry =
+    fileIo { FileSystems.of(req.entry.location).stat(req.entry.location) }
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DetailsDialog(req: DialogRequest.Details, close: () -> Unit) {
     val context = LocalContext.current
     val read by produceState(req.entry to null as String?, req.entry) {
         value = try {
-            fileIo { FileSystems.of(req.entry.location).stat(req.entry.location) } to null
+            currentEntry(req) to null
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -627,6 +630,10 @@ internal fun destinationCheck(dest: Location, source: Location?, unavailable: Bo
     else -> result ?: DestinationCheck.Checking
 }
 
+internal suspend fun checkTransfer(req: DialogRequest.Transfer, dest: Location) {
+    Operations.checkDestination(req.items, dest)
+}
+
 @Composable
 private fun TransferDialog(req: DialogRequest.Transfer, close: () -> Unit) {
     val ws by Workspace.state.collectAsState()
@@ -650,7 +657,7 @@ private fun TransferDialog(req: DialogRequest.Transfer, close: () -> Unit) {
         val target = dest
         result = try {
             DestinationCheck.Ready(fileIo {
-                Operations.checkDestination(req.items, target)
+                checkTransfer(req, target)
                 FileSystems.of(target).capabilities(target).setModified
             })
         } catch (e: CancellationException) {
