@@ -212,7 +212,7 @@ private fun BottomBar(shortcuts: PageShortcuts, reachable: () -> Boolean, onTabs
         BarItem(">_", "Terminal", AppState.page == Page.TERMINAL, terminalAvailable,
             disabledReason = reason) { AppState.page = Page.TERMINAL },
         BarItem(if (waiting) "!" else "⇅", if (activeJobs > 0) "Jobs $activeJobs" else "Jobs", AppState.page == Page.JOBS,
-            highlight = waiting) { AppState.page = Page.JOBS },
+            highlight = waiting) { AppState.page = Page.JOBS; answerConflict() },
         BarItem("◫", "View", AppState.page == Page.VIEW) { AppState.page = Page.VIEW },
     )
     SideEffect { shortcuts.bar = ShownBar(items, reachable) }

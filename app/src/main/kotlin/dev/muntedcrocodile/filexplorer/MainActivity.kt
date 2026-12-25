@@ -4,12 +4,14 @@ package dev.muntedcrocodile.filexplorer
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.graphics.Color
 import android.os.Bundle
 import android.view.KeyEvent
 import android.view.KeyboardShortcutGroup
 import android.view.KeyboardShortcutInfo
 import android.view.Menu
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import dev.muntedcrocodile.filexplorer.fs.Location
@@ -24,6 +26,7 @@ import dev.muntedcrocodile.filexplorer.ui.Overlay
 import dev.muntedcrocodile.filexplorer.ui.Page
 import dev.muntedcrocodile.filexplorer.ui.PageShortcuts
 import dev.muntedcrocodile.filexplorer.ui.SHORTCUT_MODIFIERS
+import dev.muntedcrocodile.filexplorer.ui.answerConflict
 import dev.muntedcrocodile.filexplorer.ui.restoreRoute
 import dev.muntedcrocodile.filexplorer.ui.saveRoute
 import dev.muntedcrocodile.filexplorer.workspace.Tab
@@ -34,7 +37,9 @@ class MainActivity : ComponentActivity() {
     private val pageShortcuts = PageShortcuts()
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        enableEdgeToEdge()
+        // The app is always dark: light system-bar icons whatever the phone's theme.
+        val bars = SystemBarStyle.dark(Color.TRANSPARENT)
+        enableEdgeToEdge(bars, bars)
         super.onCreate(savedInstanceState)
         Workspace.load(this)
         savedInstanceState?.getString("route")?.let { restoreRoute(it) } ?: handle(intent)
@@ -84,7 +89,7 @@ class MainActivity : ComponentActivity() {
 
     private fun handle(intent: Intent?) {
         when (intent?.getStringExtra(EXTRA_PAGE)) {
-            Page.JOBS.name -> showPage(Page.JOBS)
+            Page.JOBS.name -> { showPage(Page.JOBS); answerConflict() }
             Page.TERMINAL.name -> showRunningShell()
         }
     }
