@@ -8,6 +8,13 @@ from another storage app.
 
 ## [Unreleased]
 
+### Fixed
+
+- Copy, Compress and checksums work again for files in an opened archive that has a
+  password, or that is on a server or in a document folder. If a job needs the archive's
+  password and doesn't have it, for example after the app restarted, it asks for it. If the
+  archive has changed or its copy is gone, the job says so and doesn't mix two versions.
+
 ## [0.2.0]
 
 First public release: a file manager and terminal for Android 15 and later on 64-bit ARM
