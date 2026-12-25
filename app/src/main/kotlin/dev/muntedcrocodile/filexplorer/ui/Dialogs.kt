@@ -168,9 +168,7 @@ private var latestOpening: DialogOpening? = null
 private fun opening(req: DialogRequest): DialogOpening = latestOpening?.takeIf { it.req === req }
     ?: DialogOpening(req, UUID.randomUUID().toString()).also { latestOpening = it }
 
-private fun actionOf(req: DialogRequest): DialogAction = opening(req).action
-
-internal fun isUnsettled(req: DialogRequest): Boolean = actionOf(req).unsettled
+internal fun actionOf(req: DialogRequest): DialogAction = opening(req).action
 
 /** Names the opening of [req]. What was typed is saved under this name and restored only for it. */
 internal fun openingId(req: DialogRequest): String = opening(req).id
@@ -539,8 +537,9 @@ private fun DeleteDialog(req: DialogRequest.Delete, close: () -> Unit) {
     var paths by remember(req) { mutableStateOf(emptyList<String>()) }
     var error by remember(req) { mutableStateOf<String?>(null) }
     var attempt by remember(req) { mutableIntStateOf(0) }
-    // Details can put this question where its own Delete button was.
-    val answers = remember { PromptGuard<DialogRequest.Delete>() }
+    // Details can put this question where its own Delete button was, and a tap repeated while the items
+    // are checked must not confirm a list that has only just appeared.
+    val answers = remember { PromptGuard<org.json.JSONObject>() }
     LaunchedEffect(req, attempt) {
         error = null
         try {
@@ -559,7 +558,7 @@ private fun DeleteDialog(req: DialogRequest.Delete, close: () -> Unit) {
     val mayExceedList = deleteMayExceedList(req.items) { Remote.store.get(it)?.protocol }
     val title = rememberTitle("Permanently delete ${Operations.describe(req.items.map { it.location })}?")
     AlertDialog(onDismissRequest = close,
-        title = { ReadInFront(answers, req); TitleText(title) },
+        title = { plan?.let { ReadInFront(answers, it) }; TitleText(title) },
         text = {
             DialogBody(title) {
                 Text("This cannot be undone: there is no trash." +
@@ -576,7 +575,7 @@ private fun DeleteDialog(req: DialogRequest.Delete, close: () -> Unit) {
         confirmButton = {
             TextButton(enabled = plan != null, onClick = {
                 val confirmed = plan ?: return@TextButton
-                answers.answer(req) {
+                answers.answer(confirmed) {
                     close(); AppState.clearSelection(req.tabId)
                     startFileJob("Delete") { Operations.delete(confirmed) }
                 }

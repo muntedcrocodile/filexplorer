@@ -16,6 +16,9 @@ import dev.muntedcrocodile.filexplorer.remote.Protocol
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Test
@@ -279,23 +282,31 @@ class DialogsTest {
         assertNull(actionStatus(action))
     }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     @Test fun aDialogWithARunningOrFailedActionIsNotRestored() {
-        assertFalse(action.unsettled)
-        val gate = CompletableDeferred<Unit>()
-        rename { gate.await(); throw FsException(FsError.EXISTS, "Already exists") }
-        assertTrue(action.unsettled)
-        gate.complete(Unit)
-        assertTrue(action.unsettled)
-        action.edited()
-        assertFalse(action.unsettled)
         val open = DialogRequest.Create(here, "tab")
+        fun restored(): DialogRequest? {
+            val route = saveRoute(Page.EXPLORE, null, open)
+            AppState.dialog = null
+            restoreRoute(route)
+            return AppState.dialog.also { AppState.dialog = open }
+        }
+        Dispatchers.setMain(Dispatchers.Unconfined)
         try {
-            restoreRoute(saveRoute(Page.EXPLORE, null, open, unsettled = true))
-            assertNull(AppState.dialog)
-            restoreRoute(saveRoute(Page.EXPLORE, null, open))
-            assertEquals(open, AppState.dialog)
+            AppState.dialog = open
+            val creating = actionOf(open)
+            val gate = CompletableDeferred<Unit>()
+            creating.run("Created", "Could not create \"a\"", {}) { gate.await(); throw FsException(FsError.EXISTS, "Already exists") }
+            assertTrue(creating.running)
+            assertNull(restored())
+            gate.complete(Unit)
+            assertNotNull(creating.error)
+            assertNull(restored())
+            creating.edited()
+            assertEquals(open, restored())
         } finally {
             AppState.dialog = null
+            Dispatchers.resetMain()
         }
     }
 }
