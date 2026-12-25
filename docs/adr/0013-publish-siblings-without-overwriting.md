@@ -326,13 +326,21 @@ version:
   was lost, the user is told its name. If the check failed, its error names the
   file, and the pool passes that error on even after Cancel.
 - If the check gave an answer, a remaining file never stops the operation. An
-  account that may create but not delete can still create, rename, copy, save and
-  restore files. A note names the test files: in the item's result for a
-  transfer, as a separate result for an archive job, and on screen otherwise.
-  Publication then uses RENAME, because a link needs its old name removed.
+  account that may create and rename but not delete can still create, rename,
+  copy or save a file under a new name, and restore an original. A note names the
+  test files: in the item's result for a transfer, as a separate result for an
+  archive job, and on screen otherwise. Publication then uses RENAME, because a
+  link needs its old name removed.
+- Replacing a file still fails on such an account, both when saving over it and
+  when copying with Replace. The new file is installed, but the backup of the
+  original can't be removed, so the operation reports an error that names the
+  backup. Each attempt can leave another backup.
 - Limit: a transfer keeps that note in memory until the item has a result. If the
   job stops during the upload, because of Cancel, an interruption or a crash,
   nothing names the test files. They are empty.
+- Limit: the first save in a folder runs two checks, one before it creates the
+  stage and one before publication. On screen the second note replaces the first,
+  so the first check's test files are named only briefly.
 - The answers hold for one folder, because one account can join different
   storage. They last as long as the connection. A transfer or archive job keeps
   them for the whole job instead, because it can need a new connection for every

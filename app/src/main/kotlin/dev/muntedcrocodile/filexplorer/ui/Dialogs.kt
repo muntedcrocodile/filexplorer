@@ -90,7 +90,9 @@ fun quick(scope: kotlinx.coroutines.CoroutineScope, refresh: Location?, success:
             }
         }
         Workspace.refreshShowing(refresh)
-        val message = (listOfNotNull(error ?: success) + notes).joinToString(". ")
+        val result = error ?: success
+        val message = if (notes.isEmpty()) result.orEmpty()
+            else (listOfNotNull(result?.trimEnd('.')) + notes).joinToString(". ")
         if (message.isNotEmpty()) AppState.show(message)
     }
 }
