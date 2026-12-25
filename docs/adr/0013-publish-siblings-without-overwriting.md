@@ -510,7 +510,8 @@ listing appears empty.
 
 For an explicit WebDAV folder delete the job journals the public path and
 exact random isolation name before MOVE. The last public PROPFIND must
-still match the checked modification time and ETag, including a weak ETag.
+still match the checked modification time and ETag, including a weak ETag
+or its strong form.
 Only a strong ETag can condition MOVE. Without one a concurrent writer
 can still replace the empty folder after that check and before isolation.
 If both paths appear absent on recovery, the MOVE may still be in flight.
