@@ -84,7 +84,7 @@ as refined by [ADR-0018](adr/0018-bind-identity-where-available-and-recheck-the-
 - Browse and extract ZIP, 7z, TAR, TAR.GZ, TAR.XZ, and TAR.BZ2.
 - Create ZIP, TAR, TAR.GZ, and TAR.XZ (not TAR.BZ2), read/write encrypted ZIP, and extract encrypted 7z.
 - Explicitly account for temporary downloads needed for remote/seek-dependent archive access.
-- Reject archive paths escaping the destination, including escapes through links. Do not create device/socket/FIFO entries; report skipped unsupported entries and enforce configurable expansion/count limits. Nested archives may be opened explicitly without automatic recursive extraction.
+- Reject archive paths escaping the destination, including escapes through links. Do not create device/socket/FIFO entries. Report every entry that is left out as failed, so that the job ends as completed with problems; only a conflict the user chose to skip counts as skipped. Extract a hard link as a copy of the file where the destination cannot link. Enforce configurable expansion/count limits. Nested archives may be opened explicitly without automatic recursive extraction.
 - RAR, multipart archives, direct modification of existing archives, and encrypted 7z creation are outside the agreed v1 scope.
 
 ## Editor

@@ -125,9 +125,6 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
   the destination folder in another program first, and keep a backup of important files. On
   other servers, such as SFTPGo, renaming a file can overwrite one that another program
   creates at the same moment.
-- Hard-linked files in TAR archives are not extracted to shared storage, folder-picker folders or
-  servers. The job can still say **Completed**. Open its results and look for skipped items
-  before you delete the archive.
 
 **Files**
 
@@ -170,6 +167,12 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
 
 - Archives are read-only once created. RAR is not supported, and new 7z archives cannot
   be created. An encrypted ZIP hides the contents of its files but not their names.
+- Symbolic links are not extracted to shared storage, folder-picker folders or servers. Links
+  that point outside the destination folder and special files, such as pipes, are never
+  extracted. The job then ends as **Completed with problems**, and its results name what is
+  missing, up to 400 items. Check them before you delete the archive.
+- A hard-linked file in a TAR archive becomes a separate copy where hard links are not possible,
+  so it takes up its full size again.
 
 ## Build from source
 

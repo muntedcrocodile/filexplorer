@@ -8,6 +8,20 @@ from another storage app.
 
 ## [Unreleased]
 
+### Changed
+
+- Hard-linked files in TAR archives are now extracted as separate copies to shared storage,
+  document folders and servers. Before, they were left out.
+
+### Fixed
+
+- Extracting or compressing now ends as **Completed with problems** when something was left out,
+  such as a link that the destination cannot store, a link that cannot be read, or a special
+  file. The job's results name what is missing. Before, the job could say **Completed**. Items
+  that you chose to skip do not count as problems.
+- Extracting a selected folder now also names the items in it that were left out because of an
+  unsafe name.
+
 ## [0.2.0]
 
 First public release: a file manager and terminal for Android 15 and later on 64-bit ARM
