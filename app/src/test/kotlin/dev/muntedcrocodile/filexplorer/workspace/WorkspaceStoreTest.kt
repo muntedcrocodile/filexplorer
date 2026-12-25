@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.workspace
 
+import dev.muntedcrocodile.filexplorer.fs.Entry
+import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.Listing
 import dev.muntedcrocodile.filexplorer.fs.Location
 import java.io.File
@@ -370,6 +372,24 @@ class WorkspaceStoreTest {
             store.consumedReveal(id, next)
             assertTrue(store.reveals.value.isEmpty())
         } finally { scope.cancel() }
+    }
+
+    @Test fun entriesSharingALocationAreShownOnceAndReported() = runBlocking {
+        val message = "Some entries have the same address and are shown once."
+        val first = Entry(Location.Local("/a/c\uFFFD"), "c\uFFFD", EntryType.FILE, size = 1)
+        val other = Entry(Location.Local("/a/d"), "d", EntryType.FILE)
+        for ((note, expected) in listOf(null to message, "Server note" to "Server note; $message",
+            "Partial folder." to "Partial folder. $message")) {
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            try {
+                val store = WorkspaceStore(scope) { _, _ -> Listing(listOf(first, other, first.copy(size = 2)), note = note) }
+                val id = store.openTab(a)
+                val dir = withTimeout(5000) { store.dirs.first { it[id]?.loading == false } }.getValue(id)
+                assertEquals(listOf(first, other), dir.entries)
+                assertFalse(dir.complete)
+                assertEquals(expected, dir.note)
+            } finally { scope.cancel() }
+        }
     }
 
     @Test fun numericRunsCompareWithoutOverflowOrLosingTies() {

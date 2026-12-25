@@ -6,6 +6,7 @@ import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.remote.Remote
+import dev.muntedcrocodile.filexplorer.remote.RemoteCancellation
 import dev.muntedcrocodile.filexplorer.remote.withRemoteCancellation
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -15,10 +16,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -82,7 +85,11 @@ data class JobSnapshot(
     val recovered: Boolean = false,
     /** Derived once from the immutable spec. Not part of the journal format. */
     val remoteBindings: List<Location.Remote> = emptyList(),
+    /** Cancelled durably, but the worker is still cleaning up. Journalled as CANCELLED (ADR-0025). */
+    val cancelling: Boolean = false,
 )
+
+private const val CANCELLED_MESSAGE = "Cancelled. Completed items were kept."
 
 internal const val UNAVAILABLE_REMOTE = "Remote location unavailable. Check the connection and create a new plan."
 
@@ -229,6 +236,9 @@ internal class JobQueue(
     private val foreground: JobForeground,
     private val app: () -> Context,
     private val owner: ExecutorService = Executors.newSingleThreadExecutor(),
+    /** How long a cancelled worker may clean up before its connections are closed, then to report. */
+    private val unwindLimit: suspend () -> Unit = { delay(30_000) },
+    private val abortMillis: Long = 5_000,
     private val matches: (Location.Remote) -> Boolean = { Remote.store.matches(it) },
 ) {
     private val journal by lazy(journalFactory)
@@ -251,6 +261,12 @@ internal class JobQueue(
         @Volatile var admission: ForegroundSession? = null
         var resumeFromCheckpoint = restored
         var worker: Job? = null
+        /** Created with [worker]. Volatile because the worker reads it at a checkpoint. */
+        @Volatile var remote: RemoteCancellation? = null
+        var deadline: Job? = null
+        var cancelResult: MutableStateFlow<CancelStatus>? = null
+        /** The worker checked storage itself and reported what remains. */
+        var leftoversReported = false
         var slot = false
         var interrupted = false
         var removed = false
@@ -266,6 +282,14 @@ internal class JobQueue(
         snapshots.value = tasks.values.filterNot { it.removed }.map {
             if (it.bindings.isEmpty()) it.snapshot else it.snapshot.copy(remoteBindings = it.bindings)
         }.sortedByDescending { it.created }
+        // Answer a cancellation only once the final status is visible.
+        for (task in tasks.values) {
+            val result = task.cancelResult ?: continue
+            if (!task.snapshot.status.finished) continue
+            task.cancelResult = null
+            result.value = if (task.snapshot.status == JobStatus.CANCELLED) CancelStatus.CANCELLED else CancelStatus.NOT_CANCELLED
+            cancelling.remove(task.snapshot.id, result)
+        }
     }
 
     fun start() = owner.execute {
@@ -278,6 +302,7 @@ internal class JobQueue(
             val s = record.snapshot
             val task = Task(record, restored = true)
             tasks[s.id] = task
+            if (s.cancelling) settleAfterCrash(task)
             if (s.status.finished) continue
             // Do not rewrite the verified prefix until an explicit Resume or Cancel.
             val restart = when {
@@ -318,7 +343,7 @@ internal class JobQueue(
 
     fun pause(id: String) = command {
         val task = tasks[id] ?: return@command
-        if (task.snapshot.status.finished || task.snapshot.status == JobStatus.PAUSED) return@command
+        if (task.snapshot.status.finished || task.snapshot.cancelling || task.snapshot.status == JobStatus.PAUSED) return@command
         task.runnable.value = false
         commit(task, task.snapshot.copy(status = JobStatus.PAUSED))
     }
@@ -349,7 +374,10 @@ internal class JobQueue(
         }
     }
 
-    /** CANCELLED acknowledges a durable terminal frame. The in-memory intent alone cannot survive a crash. */
+    /**
+     * CANCELLED acknowledges a durable terminal frame. A running worker first gets a durable
+     * intent, then a bounded time to put files back and report what remains (ADR-0025).
+     */
     fun cancel(id: String): StateFlow<CancelStatus> {
         val result = MutableStateFlow(CancelStatus.CANCELLING)
         synchronized(cancelling) {
@@ -357,15 +385,70 @@ internal class JobQueue(
         }
         command {
             val task = tasks[id]
-            if (task != null && !task.snapshot.status.finished) {
-                task.worker?.cancel()
-                finish(task, JobStatus.CANCELLED, "Cancelled. Completed items were kept.")
+            if (task == null) {
+                result.value = CancelStatus.NOT_CANCELLED
+                cancelling.remove(id, result)
+                return@command
             }
-            result.value = if (task?.snapshot?.status == JobStatus.CANCELLED) CancelStatus.CANCELLED
-                else CancelStatus.NOT_CANCELLED
-            cancelling.remove(id)
+            task.cancelResult = result // answered by publish once the job has finished
+            if (task.snapshot.status.finished) return@command
+            val worker = task.worker
+            if (worker == null) return@command finishCancelled(task)
+            // Close connections the job is waiting on, except one that is replacing a file.
+            task.remote?.unwind()
+            worker.cancel()
+            task.interrupted = false
+            if (!commit(task, cancelIntent(task))) return@command
+            task.deadline = scope.launch {
+                unwindLimit()
+                task.remote?.abort()
+                delay(abortMillis)
+                command {
+                    if (task.worker !== worker || !task.snapshot.cancelling) return@command
+                    finishCancelled(task)
+                    // The worker may never return. Other jobs must not wait for its slot.
+                    task.slot = false
+                }
+            }
         }
         return result.asStateFlow()
+    }
+
+    // The journal records this as CANCELLED, so a crash from here on can never resume the job.
+    private fun cancelIntent(task: Task) = task.snapshot.copy(status = JobStatus.RUNNING, cancelling = true,
+        finished = System.currentTimeMillis(), current = null, question = null, error = CANCELLED_MESSAGE)
+
+    /** Never looks at storage. Without the worker's own report, every journalled name may remain. */
+    private fun finishCancelled(task: Task) {
+        if (!task.leftoversReported) {
+            val leftovers = Leftovers.find(task.record.spec, task.record.state, task.snapshot.results, Leftovers.UNKNOWN)
+            for (item in leftovers) {
+                if (!task.snapshot.cancelling) task.record.snapshot = cancelIntent(task)
+                task.record.stage(item = item)
+                if (!commit(task, task.snapshot)) return
+            }
+        }
+        finish(task, JobStatus.CANCELLED, cancelledMessage(task))
+    }
+
+    private fun cancelledMessage(task: Task) =
+        if (task.snapshot.results.none { it.outcome == ItemOutcome.FAILED }) CANCELLED_MESSAGE
+        else "$CANCELLED_MESSAGE Check the failed items."
+
+    /** The process died while the worker cleaned up. Do no work, only name what may remain. */
+    private fun settleAfterCrash(task: Task) {
+        try {
+            for (item in Leftovers.find(task.record.spec, task.record.state, task.snapshot.results, Leftovers.UNKNOWN)) {
+                task.record.stage(item = item)
+                journal.write(task.record)
+            }
+            task.record.snapshot = task.snapshot.copy(cancelling = false, error = cancelledMessage(task))
+            journal.write(task.record)
+        } catch (e: Exception) {
+            // The record on disk is still a cancelled one. The next start tries again.
+            Logger.getLogger("FXJobs").warning("Could not settle cancelled job ${task.snapshot.id}: ${e.javaClass.simpleName}")
+            task.record.snapshot = task.snapshot.copy(cancelling = false, error = cancelledMessage(task))
+        }
     }
 
     fun clearFinished() = command { tasks.keys.toList().forEach(::removeFinished) }
@@ -390,8 +473,9 @@ internal class JobQueue(
             journal.write(task.record)
             true
         } catch (e: Exception) {
+            task.remote?.abort()
             task.worker?.cancel()
-            task.record.snapshot = next.copy(status = JobStatus.FAILED, finished = System.currentTimeMillis(),
+            task.record.snapshot = next.copy(status = JobStatus.FAILED, cancelling = false, finished = System.currentTimeMillis(),
                 question = null, current = null, error = "Could not save the job checkpoint")
             try {
                 journal.write(task.record)
@@ -424,7 +508,7 @@ internal class JobQueue(
     }
 
     private fun finish(task: Task, status: JobStatus, message: String?) {
-        commit(task, task.snapshot.copy(status = status, finished = System.currentTimeMillis(),
+        commit(task, task.snapshot.copy(status = status, cancelling = false, finished = System.currentTimeMillis(),
             current = null, question = null, error = message))
     }
 
@@ -493,7 +577,8 @@ internal class JobQueue(
         promoted = false
         for (task in tasks.values) {
             val s = task.snapshot
-            if (s.status.finished || (!task.slot && s.status != JobStatus.QUEUED && s.status != JobStatus.RUNNING)) continue
+            // A cancelled worker keeps cleaning up within its own deadline.
+            if (s.status.finished || s.cancelling || (!task.slot && s.status != JobStatus.QUEUED && s.status != JobStatus.RUNNING)) continue
             task.runnable.value = false
             task.interrupted = task.worker != null
             if (task.interrupted) task.resumeFromCheckpoint = true
@@ -504,9 +589,16 @@ internal class JobQueue(
 
     private fun launch(task: Task, kind: JobKind) {
         val ctx = ContextImpl(task)
+        val remote = RemoteCancellation()
+        task.remote = remote
+        task.leftoversReported = false
         val worker = scope.async(start = CoroutineStart.LAZY) {
             ctx.checkpoint()
-            withRemoteCancellation { kind.run(JSONObject(task.record.spec.toString()), ctx) }
+            withRemoteCancellation(remote) {
+                val outcome = runCatching { kind.run(JSONObject(task.record.spec.toString()), ctx) }
+                if (cancelling.containsKey(ctx.id) || outcome.exceptionOrNull() is CancellationException) ctx.reportLeftovers()
+                outcome.getOrThrow()
+            }
             ctx.flushProgress()
         }
         task.worker = worker
@@ -514,9 +606,12 @@ internal class JobQueue(
             command {
                 task.worker = null
                 task.slot = false
+                task.deadline?.cancel()
                 if (task.removed) tasks.remove(task.snapshot.id)
                 if (task.snapshot.status.finished) {
                     release(task)
+                } else if (task.snapshot.cancelling) {
+                    finishCancelled(task)
                 } else if (task.interrupted) {
                     task.interrupted = false
                 } else if (cause is FsException && cause.cause is InvalidCheckpoint) {
@@ -529,7 +624,7 @@ internal class JobQueue(
                     commit(task, task.snapshot.copy(status = JobStatus.PAUSED, recovered = false,
                         current = confirmable?.prompt ?: "Recovery uncertain. Check completed work before choosing Resume."))
                 } else if (cause is CancellationException) {
-                    finish(task, JobStatus.CANCELLED, "Cancelled. Completed items were kept.")
+                    finishCancelled(task)
                 } else if (cause != null) {
                     finish(task, JobStatus.FAILED, (cause as? FsException)?.userMessage ?: cause.message ?: cause.javaClass.simpleName)
                 } else {
@@ -562,6 +657,27 @@ internal class JobQueue(
             throw requireNotNull(e.cause)
         }
 
+        /** For steps that wait or continue the job. Saving state and results stays possible while cancelling. */
+        private fun <T> onActive(action: () -> T): T = onOwner {
+            if (task.snapshot.cancelling) throw CancellationException("Cancellation requested")
+            action()
+        }
+
+        /** Runs last in the worker, while cleanup may still use fresh connections. */
+        fun reportLeftovers() {
+            try {
+                val results = previousResults // refused after an interruption, which resumes instead
+                val found = Leftovers.find(task.record.spec, state, results, Leftovers.STORAGE)
+                found.forEach(::result)
+                onOwner { task.leftoversReported = true }
+            } catch (_: CancellationException) {
+                // Interrupted, or already finished without this worker.
+            } catch (e: Exception) {
+                // The owner names everything the journalled state mentions instead.
+                Logger.getLogger("FXJobs").warning("Could not check a cancelled job's files: ${e.javaClass.simpleName}")
+            }
+        }
+
         private fun save(next: JobSnapshot) {
             if (!this@JobQueue.commit(task, next)) {
                 publish()
@@ -583,7 +699,11 @@ internal class JobQueue(
                 task.runnable.first { it }
             }
             task.admission?.checkActive()
-            if (cancelling.containsKey(id)) throw CancellationException("Cancellation requested")
+            if (cancelling.containsKey(id)) {
+                // The owner may be busy. Start unwinding now, so that it cannot later abort the cleanup.
+                task.remote?.unwind()
+                throw CancellationException("Cancellation requested")
+            }
         }
 
         private var pendingProgress: ((JobSnapshot) -> JobSnapshot)? = null
@@ -632,7 +752,7 @@ internal class JobQueue(
             checkpoint()
             defaultDecision?.let { return it }
             val answer = CompletableDeferred<ConflictDecision>()
-            onOwner {
+            onActive {
                 task.runnable.value = false
                 task.slot = false
                 task.admission = null
@@ -644,7 +764,7 @@ internal class JobQueue(
             }
             val decision = answer.await()
             if (decision.choice == ConflictChoice.CANCEL) throw CancellationException("Cancelled at conflict")
-            onOwner {
+            onActive {
                 val paused = task.snapshot.status == JobStatus.PAUSED
                 save(task.snapshot.copy(status = if (paused) JobStatus.PAUSED else JobStatus.QUEUED, question = null))
                 schedule()
@@ -880,7 +1000,9 @@ internal class JobRecord(
         .put("offset", offset).put("changes", edits).put("result", item?.toJson())
 
     private fun metadata() = with(snapshot) {
-        JSONObject().put("status", status.name).put("finished", finished).put("recovered", recovered)
+        // Earlier versions ignore "cancelling" and load a cancelled job, which never resumes.
+        JSONObject().put("status", if (cancelling) JobStatus.CANCELLED.name else status.name)
+            .put("cancelling", if (cancelling) true else null).put("finished", finished).put("recovered", recovered)
             .put("bytesDone", bytesDone).put("bytesTotal", bytesTotal)
             .put("itemsDone", itemsDone).put("itemsTotal", itemsTotal)
             .put("current", current).put("error", error)
@@ -1093,6 +1215,7 @@ internal class JobRecord(
                 itemsDone = count("itemsDone") ?: 0, itemsTotal = count("itemsTotal"),
                 current = string("current"), error = string("error"),
                 recovered = if (rec.has("recovered")) rec.get("recovered") as Boolean else false,
+                cancelling = if (rec.has("cancelling")) rec.get("cancelling") as Boolean else false,
             )
         }
 

@@ -49,6 +49,19 @@ class SearchSessionTest {
         }
     }
 
+    @Test fun classThatFailsToLoadIsReportedNotThrown() = runBlocking {
+        Dispatchers.setMain(coroutineContext[kotlin.coroutines.ContinuationInterceptor] as kotlinx.coroutines.CoroutineDispatcher)
+        val session = SearchSession { flow { throw ExceptionInInitializerError(IllegalStateException("bad pattern")) } }
+        try {
+            session.start(SearchQuery(Location.Local("/"), "", content = "text"), ViewSettings())
+            withTimeout(5000) { while (session.running) delay(1) }
+            assertEquals("Search failed: bad pattern", session.status)
+        } finally {
+            session.close()
+            Dispatchers.resetMain()
+        }
+    }
+
     @Test fun catastrophicRegexFileIsReportedSkippedWithinTheBound() = runBlocking {
         Dispatchers.setMain(coroutineContext[kotlin.coroutines.ContinuationInterceptor] as kotlinx.coroutines.CoroutineDispatcher)
         FileSystems.register(JavaIoFileSystem)

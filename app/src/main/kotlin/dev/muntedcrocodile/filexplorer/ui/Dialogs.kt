@@ -34,9 +34,11 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
@@ -548,28 +550,33 @@ fun ConflictHost() {
     val jobs by JobManager.jobs.collectAsState()
     val q = jobs.firstNotNullOfOrNull { it.question } ?: return
     var all by remember(q) { mutableStateOf(false) }
+    val answers = remember { ConflictAnswers() }
+    fun answer(choice: ConflictChoice, forAll: Boolean = false) { answers.answer(q, ConflictDecision(choice, forAll)) }
     val s = Workspace.state.collectAsState().value.defaults
     fun describe(e: Entry?) = if (e == null) "unknown" else
         "${if (e.isDirectory) "folder" else Format.size(e.size, s.sizeFormat)} · modified ${Strftime.format(e.modified, s.timeFormat, s.utc)}"
     AlertDialog(onDismissRequest = {},
         title = { Text("\"${visibleName(q.incomingName)}\" already exists", fontSize = 14.sp) },
         text = {
+            // This dialog's own window, not the activity's. A prompt or another app in front takes its focus.
+            val inFront = LocalWindowInfo.current.isWindowFocused
+            LaunchedEffect(q, inFront) { if (inFront) answers.show(q, { withFrameNanos { } }) else answers.covered() }
             Column {
                 Text("Existing: ${describe(q.existing)}", fontSize = 11.sp)
                 Text("Incoming: ${describe(q.incoming)}", fontSize = 11.sp)
                 Text(q.existing.location.display, fontSize = 10.sp, color = Fx.muted)
                 if (q.existing.isDirectory && q.incoming?.isDirectory == true) Text("Replace merges the folders.", fontSize = 10.sp, color = Fx.muted)
-                Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(all, { all = it }); Text("Do this for all conflicts in this job", fontSize = 11.sp) }
+                Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(all, { if (answers.readable(q)) all = it }); Text("Do this for all conflicts in this job", fontSize = 11.sp) }
             }
         },
         confirmButton = {
             Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                TextButton({ q.answer.complete(ConflictDecision(ConflictChoice.REPLACE, all)) }) { Text("Replace", color = Fx.danger) }
-                TextButton({ q.answer.complete(ConflictDecision(ConflictChoice.KEEP_BOTH, all)) }) { Text("Keep both") }
-                TextButton({ q.answer.complete(ConflictDecision(ConflictChoice.SKIP, all)) }) { Text("Skip") }
+                TextButton({ answer(ConflictChoice.REPLACE, all) }) { Text("Replace", color = Fx.danger) }
+                TextButton({ answer(ConflictChoice.KEEP_BOTH, all) }) { Text("Keep both") }
+                TextButton({ answer(ConflictChoice.SKIP, all) }) { Text("Skip") }
             }
         },
-        dismissButton = { TextButton({ q.answer.complete(ConflictDecision(ConflictChoice.CANCEL)) }) { Text("Cancel job") } })
+        dismissButton = { TextButton({ answer(ConflictChoice.CANCEL) }) { Text("Cancel job") } })
 }
 
 @Composable

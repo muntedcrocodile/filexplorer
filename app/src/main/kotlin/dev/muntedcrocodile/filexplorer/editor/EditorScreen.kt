@@ -253,16 +253,13 @@ fun DraftsScreen(@Suppress("UNUSED_PARAMETER") onOpen: (Location) -> Unit, onClo
     var drafts by remember { mutableStateOf<List<Draft>?>(null) }
     var confirmDelete by remember { mutableStateOf<Draft?>(null) }
     val journal = remember { SaveJournal.of(context) }
+    val scope = rememberCoroutineScope()
     var revision by remember { mutableStateOf(0) }
     var pending by remember { mutableStateOf(emptyList<SaveJournal.Pending>()) }
     LaunchedEffect(revision) {
-        pending = withContext(Dispatchers.IO) {
-            journal.pendingLocations().mapNotNull { location ->
-                try { journal.pendingRow(location) } catch (_: Exception) { null }
-            }
-        }
-        val locations = pending.mapTo(hashSetOf()) { it.location }
-        drafts = withContext(Dispatchers.IO) { store.list().filterNot { it.location in locations } }
+        val recovery = withContext(Dispatchers.IO) { journal.recovery() }
+        pending = recovery.pending
+        drafts = recovery.drafts
     }
     BackHandler(onBack = onClose)
     Column(Modifier.fillMaxSize().background(Fx.bg).windowInsetsPadding(WindowInsets.safeDrawing)) {
@@ -300,8 +297,16 @@ fun DraftsScreen(@Suppress("UNUSED_PARAMETER") onOpen: (Location) -> Unit, onClo
             "The unsaved changes to ${d.fileName} will be deleted. The file itself is not changed.",
             listOf("Cancel", "Discard"), destructive = setOf(1),
             onChoice = { choice ->
-                if (choice == 1) { store.delete(d.key); drafts = drafts?.filter { it.key != d.key } }
                 confirmDelete = null
+                if (choice == 1) scope.launch {
+                    // An editor may have moved or replaced drafts since the list was read.
+                    try {
+                        withContext(Dispatchers.IO) { store.retire(d.location, d.id) }
+                    } catch (e: java.io.IOException) {
+                        toast(context, "Couldn't discard the draft. ${e.message}")
+                    }
+                    revision++
+                }
             },
             onDismiss = { confirmDelete = null },
         )

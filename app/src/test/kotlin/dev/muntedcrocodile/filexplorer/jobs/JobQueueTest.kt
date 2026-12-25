@@ -552,7 +552,7 @@ class JobQueueTest {
             starts.receive()
             val cancel = q.cancel(id)
             assertTrue(q.await(id, JobStatus.FAILED).error!!.contains("older checkpoint"))
-            assertEquals(CancelStatus.NOT_CANCELLED, cancel.value)
+            assertEquals(CancelStatus.NOT_CANCELLED, cancel.first { it != CancelStatus.CANCELLING }) // answered after the status is shown
             assertEquals(JobStatus.QUEUED, disk(id).snapshot.status)
             val runs = AtomicInteger()
             val writes = AtomicInteger()

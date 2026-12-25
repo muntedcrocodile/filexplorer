@@ -69,7 +69,10 @@ Cancellation registers an in-memory intent synchronously. The scheduler
 checks it before writing RUNNING and again when granting the worker a slot.
 The returned `StateFlow<CancelStatus>` lets the UI show “Cancelling…” while
 the request is CANCELLING. CANCELLED acknowledges a synced terminal frame.
-A failed or inapplicable request returns NOT_CANCELLED.
+A failed or inapplicable request returns NOT_CANCELLED. A running job first gets
+a durable CANCELLED frame marked `cancelling`, and its terminal frame follows when
+the worker has cleaned up. [ADR 0025](0025-let-a-cancelled-worker-roll-back.md)
+describes that phase.
 
 There is a crash window between tapping Cancel and the cancellation becoming
 durable. If the process dies in that window and leaves the previous active
