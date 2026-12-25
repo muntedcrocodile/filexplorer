@@ -15,7 +15,6 @@ import dev.muntedcrocodile.filexplorer.jobs.JobContext
 import dev.muntedcrocodile.filexplorer.jobs.JobKind
 import dev.muntedcrocodile.filexplorer.jobs.JobManager
 import dev.muntedcrocodile.filexplorer.jobs.Transfer
-import dev.muntedcrocodile.filexplorer.remote.SftpChecks
 import kotlinx.coroutines.CancellationException
 import org.json.JSONArray
 import org.json.JSONObject
@@ -72,7 +71,7 @@ object ExtractJob : JobKind {
 
     override suspend fun run(spec: JSONObject, ctx: JobContext) {
         val passwordRef = spec.optString("passwordRef").takeIf { it.isNotEmpty() }
-        SftpChecks.forJob { ArchivePasswords.withJob(ctx.id) { Run(spec, ctx, passwordRef).execute() } }
+        remoteArchiveJob(ctx) { ArchivePasswords.withJob(ctx.id) { Run(spec, ctx, passwordRef).execute() } }
     }
 
     override fun onTerminal(spec: JSONObject) {

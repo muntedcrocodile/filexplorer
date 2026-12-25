@@ -85,7 +85,7 @@ class SftpPublicationTransferTest {
         FileSystems.register(TransferTestFs(root))
         var cancelled = false
         val fs = object : SftpLikeFs() {
-            override fun checkNewFile(target: Location): String? { cancelled = true; return null }
+            override fun checkNewFile(target: Location) { cancelled = true }
         }.also(FileSystems::register)
         val state = JSONObject()
         val job = object : JobContext by FakeJobContext(state = state) {
@@ -103,7 +103,7 @@ class SftpPublicationTransferTest {
         FileSystems.register(TransferTestFs(root))
         val note = "Test files may remain: /d/.fx-probe-1"
         val fs = object : SftpLikeFs() {
-            override fun checkNewFile(target: Location): String? { RemoteNotes.tell(note); return null }
+            override fun checkNewFile(target: Location) = RemoteNotes.tell(note)
         }.also(FileSystems::register)
         val job = FakeJobContext()
         runBlocking { TransferJob.run(spec(source.loc(), fs.at(to)), job) }
@@ -117,7 +117,7 @@ class SftpPublicationTransferTest {
         var cancelled = false
         val note = "Test files may remain: /d/.fx-probe-1"
         val fs = object : SftpLikeFs() {
-            override fun checkNewFile(target: Location): String? { RemoteNotes.tell(note); cancelled = true; return null }
+            override fun checkNewFile(target: Location) { RemoteNotes.tell(note); cancelled = true }
         }.also(FileSystems::register)
         val results = FakeJobContext()
         val job = object : JobContext by results {

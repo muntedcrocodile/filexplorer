@@ -188,7 +188,7 @@ class SftpSession(private val conn: Connection, internal val client: SSHClient) 
         names.createFile(path)
     }
 
-    override fun checkNewFile(path: String): String? = run(path) { names.checkNewFile(path) }
+    override fun checkNewFile(path: String) = run(path) { names.checkNewFile(path) }
 
     override fun delete(path: String) = run(path) {
         if (path == "/") throw FsException(FsError.INVALID, "The server's root folder cannot be deleted")

@@ -31,6 +31,7 @@ import dev.muntedcrocodile.filexplorer.jobs.Transfer
 import dev.muntedcrocodile.filexplorer.remote.Connection
 import dev.muntedcrocodile.filexplorer.remote.Protocol
 import dev.muntedcrocodile.filexplorer.remote.Remote
+import dev.muntedcrocodile.filexplorer.remote.RemoteNotes
 import dev.muntedcrocodile.filexplorer.remote.RemotePaths
 import dev.muntedcrocodile.filexplorer.remote.SftpChecks
 import dev.muntedcrocodile.filexplorer.remote.WebDavCollections
@@ -533,12 +534,17 @@ object TransferJob : JobKind {
     override val kind = "ops.transfer"
 
     override suspend fun run(spec: JSONObject, ctx: JobContext) = try {
-        SftpChecks.forJob { runWithSync(spec, ctx) { target, parent -> syncLocalDestination(target, parent) } }
+        val notes = mutableListOf<String>()
+        RemoteNotes.to({ notes += it }) {
+            SftpChecks.forJob { runWithSync(spec, ctx, notes) { target, parent -> syncLocalDestination(target, parent) } }
+        }
     } finally {
         Workspace.refreshShowing(null)
     }
 
-    internal suspend fun runWithSync(spec: JSONObject, ctx: JobContext, sync: (Entry, Location) -> Unit) {
+    internal suspend fun runWithSync(
+        spec: JSONObject, ctx: JobContext, notes: MutableList<String> = mutableListOf(), sync: (Entry, Location) -> Unit,
+    ) {
         val sources = Operations.locations(spec.getJSONArray("sources"))
         val dest = Location.fromJson(spec.getJSONObject("dest"))
         val state = ctx.state
@@ -582,7 +588,7 @@ object TransferJob : JobKind {
         if (flagged) ctx.saveState(listOf(RESUME_CONFIRMATION), *rebound.toTypedArray())
         val missing = items.checkDocumentSources(ctx, deleting = false)
         items.checkDocumentDestinations(ctx, dest, targetFs)
-        TransferRun(spec, ctx, destination, targetFs, items, sync, replay, missing).run()
+        TransferRun(spec, ctx, destination, targetFs, items, sync, replay, missing, notes).run()
     }
 }
 
@@ -1011,7 +1017,9 @@ private class TransferRun(
     private val sync: (Entry, Location) -> Unit,
     private val replay: Boolean,
     /** Items whose SAF source was plainly deleted outside the app. Each fails alone. */
-    private val missing: Set<Item> = emptySet(),
+    private val missing: Set<Item>,
+    /** What the user must know about storage, until the next result tells it. */
+    private val notes: MutableList<String>,
 ) {
     private val move = spec.getBoolean("move")
     private val verify = move || spec.optBoolean("verify")
@@ -1029,8 +1037,6 @@ private class TransferRun(
     private val legacyIssues = if (legacy.isEmpty()) emptySet() else job.previousResults
         .filter { it.outcome != ItemOutcome.DONE }.mapTo(HashSet()) { it.name }
 
-    /** Notes about test files that a check left behind, until the item's result tells them. */
-    private val leftBehind = HashMap<String, String>()
     private var itemOnly = false
     private fun Item.bytes() = if (source.type == EntryType.FILE) source.size ?: 0L else 0L
     private val total = plan.sumOf { it.bytes() }
@@ -1121,8 +1127,9 @@ private class TransferRun(
                 message?.ifEmpty { null }).joinToString(" ")
         } else message
         outcomes.put(key, outcome.name)
-        val left = leftBehind.remove(key)
-        val told = if (left == null) note else listOfNotNull(note?.trimEnd('.')?.ifEmpty { null }, left).joinToString(". ")
+        val told = if (notes.isEmpty()) note
+            else (listOfNotNull(note?.trimEnd('.')?.ifEmpty { null }) + notes).joinToString(". ")
+        notes.clear()
         job.commit(ItemResult(rel, outcome.result, told), listOf("outcomes", key), listOf("item$key"))
     }
 
@@ -1624,10 +1631,12 @@ private class TransferRun(
                 if (src.type == EntryType.FILE && dir is Location.Remote) {
                     job.checkpoint()
                     targetParent(item)
-                    fs.checkNewFile(fs.child(dir, name))?.let { leftBehind[item.key] = it }
-                    // A Cancel during the check must not leave the name of a stage that never existed.
-                    try { job.checkpoint() } catch (e: CancellationException) {
-                        if (item.key !in leftBehind) throw e
+                    try {
+                        fs.checkNewFile(fs.child(dir, name))
+                        // A Cancel during the check must not leave the name of a stage that never existed.
+                        job.checkpoint()
+                    } catch (e: CancellationException) {
+                        if (notes.isEmpty()) throw e
                         throw FsException(FsError.CANCELLED, "Cancelled")
                     }
                 }

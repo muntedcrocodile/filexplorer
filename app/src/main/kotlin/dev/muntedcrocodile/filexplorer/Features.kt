@@ -13,5 +13,8 @@ object Features {
         dev.muntedcrocodile.filexplorer.ui.FeatureScreens.wireTerminal()
         dev.muntedcrocodile.filexplorer.archive.Archives.register(context)
         dev.muntedcrocodile.filexplorer.remote.Remote.register(context)
+        dev.muntedcrocodile.filexplorer.remote.RemoteNotes.fallback = {
+            dev.muntedcrocodile.filexplorer.ui.AppState.show(it)
+        }
     }
 }

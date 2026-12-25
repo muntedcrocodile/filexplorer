@@ -137,9 +137,8 @@ interface FileSystem {
     /**
      * Call before staging a file that will be published as [target]. Fails before anything is
      * written if the server could replace an existing file, or if that cannot be found out.
-     * Otherwise returns null, or what the user must know about files that the check left behind.
      */
-    fun checkNewFile(target: Location): String? = null
+    fun checkNewFile(target: Location) {}
     /**
      * Requests deletion of a file, link or empty directory. When [Capabilities.emptyOnlyDelete]
      * is false, SAF and WebDAV rely on listings. A recursive delete removes members

@@ -306,9 +306,10 @@ a directory cache: LSTAT reported a file made on the server as missing, and both
 RENAME and an exclusive OPEN then destroyed that file. So neither LSTAT nor an
 advertised extension shows that a name can be claimed.
 
-The first time a connection needs a new name in a folder, the app tries the requests on its
-own empty files, which get random `.fx-probe-` names in that folder. The result
-depends only on what the server did, never on its name or version:
+The first time a connection needs a new name in a folder, the app tries the
+requests on its own empty files, which get random `.fx-probe-` names in that
+folder. The result depends only on what the server did, never on its name or
+version:
 
 - A request counts as refused only if the server answered with a failure for a
   taken name and then accepted a free one. The status does not decide this.
@@ -322,12 +323,18 @@ depends only on what the server did, never on its name or version:
   only once such a check has ended, or after 3 seconds. The same applies to the
   placeholder below. Without this, cancelling could leave a file behind.
 - If a file may remain, because the server refused its removal or the connection
-  was lost, the message names it. The pool passes such an error on even after
-  Cancel. An account that may create but not delete can still create, rename and
-  copy files: the operation is done first, and the message says so. Publication
-  then uses RENAME, because a link needs its old name removed.
+  was lost, the user is told its name. If the check failed, its error names the
+  file, and the pool passes that error on even after Cancel.
+- If the check gave an answer, a remaining file never stops the operation. An
+  account that may create but not delete can still create, rename, copy, save and
+  restore files. A note names the test files: in the item's result for a
+  transfer, as a separate result for an archive job, and on screen otherwise.
+  Publication then uses RENAME, because a link needs its old name removed.
+- Limit: a transfer keeps that note in memory until the item has a result. If the
+  job stops during the upload, because of Cancel, an interruption or a crash,
+  nothing names the test files. They are empty.
 - The answers hold for one folder, because one account can join different
-  storage. They last as long as the connection. A transfer or extraction keeps
+  storage. They last as long as the connection. A transfer or archive job keeps
   them for the whole job instead, because it can need a new connection for every
   file. The first file in each folder then costs about 20 round trips.
 - Transfers and archive jobs run the checks before they name a stage, and

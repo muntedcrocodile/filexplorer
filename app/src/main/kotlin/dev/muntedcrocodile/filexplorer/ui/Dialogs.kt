@@ -51,6 +51,7 @@ import dev.muntedcrocodile.filexplorer.jobs.ConflictChoice
 import dev.muntedcrocodile.filexplorer.jobs.ConflictDecision
 import dev.muntedcrocodile.filexplorer.jobs.JobManager
 import dev.muntedcrocodile.filexplorer.ops.Operations
+import dev.muntedcrocodile.filexplorer.remote.RemoteNotes
 import dev.muntedcrocodile.filexplorer.workspace.Format
 import dev.muntedcrocodile.filexplorer.workspace.SizeFormat
 import dev.muntedcrocodile.filexplorer.workspace.Strftime
@@ -82,9 +83,15 @@ internal fun startFileJob(label: String, submit: suspend () -> String) {
 @Suppress("UNUSED_PARAMETER")
 fun quick(scope: kotlinx.coroutines.CoroutineScope, refresh: Location?, success: String? = null, block: () -> Unit) {
     actionScope.launch {
-        val error = fileIo { try { block(); null } catch (e: FsException) { e.userMessage } catch (e: Exception) { e.message ?: e.javaClass.simpleName } }
+        val notes = mutableListOf<String>()
+        val error = fileIo {
+            RemoteNotes.to({ notes += it }) {
+                try { block(); null } catch (e: FsException) { e.userMessage } catch (e: Exception) { e.message ?: e.javaClass.simpleName }
+            }
+        }
         Workspace.refreshShowing(refresh)
-        AppState.show(error ?: success ?: return@launch)
+        val message = (listOfNotNull(error ?: success) + notes).joinToString(". ")
+        if (message.isNotEmpty()) AppState.show(message)
     }
 }
 
