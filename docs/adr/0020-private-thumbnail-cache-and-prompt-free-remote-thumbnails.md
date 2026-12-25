@@ -23,7 +23,9 @@ stays private, bounded in memory and disk, and subordinate to user jobs.
   `cacheDir/thumbs/<sha256(scope)>/<sha256(key)>`. No names or paths appear on
   disk. Writes go to a temporary file, then rename. Truncated or corrupt files
   are misses and are deleted, but only if they are still the file that was
-  read. Entries with neither mtime nor version are memory-only.
+  read. Entries with neither mtime nor version are memory-only. At most 32
+  thumbnails wait to be written, because each keeps its bitmap in memory; during
+  fast scrolling the others are not stored and are made again when needed.
 - **Privacy.** The cache is app-private cache storage: `allowBackup=false`
   stays, and the FileProvider exposes only `cache/staged/`, never
   `cache/thumbs/`. Clear cache in View wipes it. A connection's thumbnails,
