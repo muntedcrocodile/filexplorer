@@ -84,6 +84,14 @@ devices. It needs no root.
   the destination folder in another program first, and keep a backup of important files. On
   other servers, such as SFTPGo, renaming a file can overwrite one that another program
   creates at the same moment.
+- Items cannot be copied out of an archive that has a password, is on a server, or is in a
+  document folder. The copy fails with "… is password protected" or "Copy … to app storage
+  before opening it", and **Retry** does not help. Use **Extract** instead. It writes into the
+  folder that holds the archive, by default into a new folder. If the archive has no password,
+  you can also copy it to the phone and open it there. Archives without a password on WebDAV
+  servers that supply strong ETags are not affected.
+- Extracting an archive is slow on an SFTP server or in a document folder. In tests it took
+  about 10 seconds per file, so 400 files took more than an hour. All files were complete.
 - In the text editor, **Find** can hang on a regular expression with a very wide character
   range, such as `[À-힣]`, unless **Match case** is on.
 
