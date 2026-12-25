@@ -28,11 +28,12 @@ import kotlin.concurrent.thread
 
 /**
  * A loopback SSH server that completes the key exchange (RFC 4253, curve25519-sha256) and
- * answers nothing after it. [hostKey] gets the number of the connection, from 1. A client that
- * then stays silent for [graceMillis] is dropped, as sshd's LoginGraceTime does. 0 = never.
+ * answers nothing after it. [hostKey] gets the number of the connection, from 1. The first
+ * connection is dropped once its client stays silent for [firstGraceMillis], as sshd's
+ * LoginGraceTime does. 0 = never. Later ones have no limit, so a slow machine can still sign in.
  */
 internal class FakeSshServer(
-    private val graceMillis: Int = 0,
+    private val firstGraceMillis: Int = 0,
     private val hostKey: (Int) -> KeyPair,
 ) : Closeable {
     companion object {
@@ -65,7 +66,7 @@ internal class FakeSshServer(
                 val number = accepted.incrementAndGet()
                 thread(name = "fake-sshd-$number", isDaemon = true) {
                     try {
-                        socket.use { serve(it, hostKey(number)) }
+                        socket.use { serve(it, hostKey(number), if (number == 1) firstGraceMillis else 0) }
                     } catch (_: IOException) {
                         // The client closed the connection, or the grace time ran out.
                     } catch (e: Exception) {
@@ -93,7 +94,7 @@ internal class FakeSshServer(
         sockets.forEach { it.close() }
     }
 
-    private fun serve(socket: Socket, key: KeyPair) {
+    private fun serve(socket: Socket, key: KeyPair, graceMillis: Int) {
         val input = DataInputStream(socket.getInputStream())
         val output = socket.getOutputStream()
         val version = "SSH-2.0-Fake"

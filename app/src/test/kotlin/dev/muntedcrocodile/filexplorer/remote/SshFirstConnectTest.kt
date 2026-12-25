@@ -61,7 +61,7 @@ class SshFirstConnectTest {
 
     /** sshd drops a client that has not signed in after LoginGraceTime. */
     @Test fun serverHangingUpDuringTheQuestionDoesNotLoseTheConnection() {
-        FakeSshServer(graceMillis = 500) { key }.use { server ->
+        FakeSshServer(firstGraceMillis = 500) { key }.use { server ->
             val credentials = Credentials(server) { server.awaitNoneOpen() }
             assertEquals(SIGN_IN, connect(server, credentials).message)
             assertEquals("Sign-in needs a live connection", 1, credentials.openAtSignIn)

@@ -62,6 +62,29 @@ class RemoteLifetimeTest {
         }
     }
 
+    @Test fun deletingTheConnectionEndsItsHostKeyQuestion() = runBlocking {
+        store.save(conn.copy(protocol = Protocol.SFTP, username = "me"))
+        val c = store.get(conn.id)!!
+        val pool = SessionPool(store::get, creds, scheduleReaper = false, opener = {
+            creds.trustNewHostKey(it, TrustedHostKey("ssh-ed25519", "abc"))
+            error("The question ended like an answered one")
+        })
+        store.onChanged = { old, _ -> if (old != null) pool.invalidate(old) }
+        try {
+            withTimeout(5000) {
+                val failure = async(Dispatchers.IO) {
+                    withRemoteCancellation {
+                        runCatching { pool.use(root.copy(fingerprint = c.fingerprint)) { fail("Unexpected session") } }.exceptionOrNull()
+                    }
+                }
+                RemotePrompts.pending.first { it.isNotEmpty() }
+                store.delete(c.id)
+                assertTrue(failure.await() is CancellationException)
+                assertTrue(RemotePrompts.pending.value.isEmpty())
+            }
+        } finally { pool.shutdown() }
+    }
+
     @Test fun concurrentTrustPromptsDoNotOverwriteTheFirstPin() = runBlocking {
         store.save(conn.copy(protocol = Protocol.SFTP, username = "me"))
         val c = store.get(conn.id)!!
