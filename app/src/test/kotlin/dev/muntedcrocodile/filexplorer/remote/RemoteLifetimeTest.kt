@@ -47,6 +47,21 @@ class RemoteLifetimeTest {
         }
     }
 
+    /** Getting the real fingerprint from the server's administrator can take any time. */
+    @Test fun hostKeyQuestionHasNoTimeLimit() = runBlocking {
+        for (answer in listOf(PromptAnswer.Accept, PromptAnswer.Cancel)) {
+            val question = RemotePrompt.TrustHostKey(RemotePrompts.nextId(), "label", conn.address, "ssh-ed25519", "abc")
+            withTimeout(5000) {
+                // With this limit any other question ends at once.
+                val reply = async(Dispatchers.IO) { withRemoteCancellation { RemotePrompts.ask(question, timeoutMinutes = 0) } }
+                assertEquals(question, RemotePrompts.pending.first { it.isNotEmpty() }.single())
+                RemotePrompts.answer(question.id, answer)
+                assertEquals(answer, reply.await())
+                assertTrue(RemotePrompts.pending.value.isEmpty())
+            }
+        }
+    }
+
     @Test fun concurrentTrustPromptsDoNotOverwriteTheFirstPin() = runBlocking {
         store.save(conn.copy(protocol = Protocol.SFTP, username = "me"))
         val c = store.get(conn.id)!!
