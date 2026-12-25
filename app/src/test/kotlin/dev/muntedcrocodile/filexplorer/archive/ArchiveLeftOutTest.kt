@@ -18,6 +18,7 @@ import dev.muntedcrocodile.filexplorer.jobs.JobForeground
 import dev.muntedcrocodile.filexplorer.jobs.JobJournal
 import dev.muntedcrocodile.filexplorer.jobs.JobKind
 import dev.muntedcrocodile.filexplorer.jobs.JobQueue
+import dev.muntedcrocodile.filexplorer.jobs.JobRecord
 import dev.muntedcrocodile.filexplorer.jobs.JobSnapshot
 import dev.muntedcrocodile.filexplorer.jobs.JobStatus
 import kotlinx.coroutines.CompletableDeferred
@@ -32,6 +33,7 @@ import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 import java.nio.file.Files
+import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
@@ -59,9 +61,11 @@ class ArchiveLeftOutTest {
     /**
      * Runs a job through the real queue, which decides its final status. At the first checkpoint where
      * [interruptAt] is true, the job is interrupted as if Android had stopped it, and then resumed.
+     * With [saved], the job was already in the journal when the app started.
      */
     private fun run(
-        kind: JobKind, spec: JSONObject, answer: ConflictDecision? = null, interruptAt: ((JSONObject) -> Boolean)? = null,
+        kind: JobKind, spec: JSONObject, answer: ConflictDecision? = null, saved: FakeJobContext? = null,
+        interruptAt: ((JSONObject) -> Boolean)? = null,
     ): JobSnapshot = runBlocking {
         val owner = Executors.newSingleThreadExecutor()
         val current = AtomicReference<ForegroundSession>()
@@ -93,8 +97,13 @@ class ArchiveLeftOutTest {
                 val journal = Files.createTempDirectory(root, "jobs").toFile()
                 val queue = JobQueue({ JobJournal(journal) }, mapOf(kind.kind to worker), foreground,
                     { error("No Android context") }, owner) { true }
+                saved?.let {
+                    val snapshot = JobSnapshot(UUID.randomUUID().toString(), kind.kind, "Job", JobStatus.RUNNING, results = it.results)
+                    JobJournal(journal).write(JobRecord(snapshot, spec, it.state))
+                }
                 queue.start()
-                val id = queue.submit(kind.kind, "Job", spec)
+                val id = if (saved == null) queue.submit(kind.kind, "Job", spec)
+                    else queue.jobs.first { it.isNotEmpty() }.single().id
                 suspend fun await(ready: (JobSnapshot) -> Boolean) =
                     queue.jobs.first { all -> all.any { it.id == id && ready(it) } }.single { it.id == id }
                 if (answer != null) await { it.question != null }.question!!.answer.complete(answer)
@@ -115,8 +124,9 @@ class ArchiveLeftOutTest {
 
     private fun assertLeftOut(job: JobSnapshot, name: String, reason: String) {
         assertEquals(job.results.toString(), JobStatus.COMPLETED_WITH_ISSUES, job.status)
-        val result = job.results.single { it.name == name }
-        assertEquals(ItemOutcome.FAILED, result.outcome)
+        // The job row counts these.
+        val result = job.results.single { it.outcome == ItemOutcome.FAILED }
+        assertEquals(name, result.name)
         assertTrue(result.message, reason in result.message.orEmpty())
     }
 
@@ -309,7 +319,7 @@ class ArchiveLeftOutTest {
         // As many as the Jobs page shows.
         assertEquals(500, ctx.results.size)
         val failed = ctx.results.filter { it.outcome == ItemOutcome.FAILED }.map { it.name }
-        assertEquals((0 until 400).map { "pipe$it" } + "…" + out.toString(), failed)
+        assertEquals((0 until 400).map { "pipe$it" } + "…", failed)
     }
 
     /** As 0.2.0 left it: what the job left out by itself is recorded as skipped. */
@@ -323,9 +333,36 @@ class ArchiveLeftOutTest {
         val state = JSONObject(first.state.toString()).put("skipped", 3).put("failed", 0).put("reported", 3)
         val resumed = FakeJobContext(recovered = true, state = state).apply { results += saved(first) }
         repeat(2) { runBlocking { ExtractJob.run(extractSpec(), resumed) } }
-        assertEquals(listOf("pipe", "pipe", out.toString()),
+        assertEquals(listOf("pipe", "pipe"),
             resumed.results.filter { it.outcome == ItemOutcome.FAILED }.map { it.name })
         assertEquals("0 extracted, 1 skipped, 2 failed (0 B)", resumed.results.last().message)
+    }
+
+    @Test fun aSummaryThatAnOlderVersionSavedIsNotRepeated() {
+        Files.createDirectory(out.resolve("folder"))
+        val pipe = ItemResult("pipe", ItemOutcome.SKIPPED, "Special files (devices, FIFOs, sockets) are never created")
+        val folder = ItemResult("folder", ItemOutcome.FAILED, "A directory with this name exists and cannot be replaced by a file")
+        fun summary(outcome: ItemOutcome, message: String) = ItemResult(out.toString(), outcome, message)
+        // What 0.2.0 recorded before it stopped, just before the job's status was saved.
+        for (before in listOf(
+            listOf(folder, summary(ItemOutcome.FAILED, "0 extracted, 1 failed (0 B)")),
+            listOf(pipe, folder, summary(ItemOutcome.FAILED, "0 extracted, 1 skipped, 1 failed (0 B)")),
+            listOf(pipe, summary(ItemOutcome.DONE, "0 extracted, 1 skipped (0 B)")),
+        )) {
+            tar { files, _ ->
+                if (pipe in before) files.fifo("pipe")
+                if (folder in before) files.file("folder", byteArrayOf())
+            }
+            val old = FakeJobContext()
+            runBlocking { ExtractJob.run(extractSpec(), old) }
+            old.state.put("skipped", if (pipe in before) 1 else 0).put("failed", if (folder in before) 1 else 0)
+            old.results.clear()
+            old.results += before
+            val job = run(ExtractJob, extractSpec(), saved = old)
+            assertEquals(JobStatus.COMPLETED_WITH_ISSUES, job.status)
+            val corrected = if (pipe in before) listOf(pipe.copy(outcome = ItemOutcome.FAILED)) else emptyList()
+            assertEquals(before + corrected, job.results.toList())
+        }
     }
 
     @Test fun compressionStartedByAnOlderVersionStillEndsWithProblems() {

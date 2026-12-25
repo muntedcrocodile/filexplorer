@@ -161,7 +161,7 @@ class ArchiveSafetyTest {
         val ctx = FakeJobContext()
         extract(ctx)
         assertEquals(setOf("escape/file", "link", "link2"),
-            ctx.results.filter { it.outcome == ItemOutcome.FAILED && it.name != out.toString() }.map { it.name }.toSet())
+            ctx.results.filter { it.outcome == ItemOutcome.FAILED }.map { it.name }.toSet())
         assertTrue(outside.toFile().list()!!.isEmpty())
         assertFalse(Files.isSymbolicLink(out.resolve("link")))
 
