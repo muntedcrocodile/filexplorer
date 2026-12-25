@@ -14,7 +14,7 @@ import org.json.JSONObject
 /**
  * Whether user jobs need a remote connection. While a connection is under pressure no thumbnail
  * fetch starts on it and in-flight fetches on it are abandoned, so thumbnails never delay,
- * block or reorder user jobs (spec #15, story 20).
+ * block or reorder user jobs (ADR-0020).
  */
 interface JobPressure {
     /** Emits true while a user job that touches [connectionId] is queued or running. */
@@ -25,7 +25,7 @@ interface JobPressure {
  * [JobPressure] from the job queue's snapshots (`JobManager.jobs`). [connectionsOf] names the
  * remote connections a job touches; null means unknown and counts as touching every connection
  * (never starve a job). The default is unknown: any queued or running job pauses all remote
- * thumbnails. After TD-9 adds `JobSnapshot.remoteBindings`, plug in
+ * thumbnails. To pause only the connections a job uses, pass
  * `connectionsOf = JobConnections.fromBindings { it.remoteBindings }`.
  */
 class SnapshotJobPressure(
@@ -52,7 +52,7 @@ class SnapshotJobPressure(
 object JobConnections {
     private const val MAX_DEPTH = 32
 
-    /** A [SnapshotJobPressure.connectionsOf] from a job's remote bindings (TD-9's `JobSnapshot.remoteBindings`). */
+    /** A [SnapshotJobPressure.connectionsOf] from a job's remote bindings (`JobSnapshot.remoteBindings`). */
     fun fromBindings(bindings: (JobSnapshot) -> List<Location.Remote>): (JobSnapshot) -> Set<String>? =
         { job -> bindings(job).mapTo(HashSet()) { it.connectionId } }
 

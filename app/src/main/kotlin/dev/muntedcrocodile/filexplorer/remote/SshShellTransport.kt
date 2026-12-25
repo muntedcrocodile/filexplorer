@@ -139,7 +139,7 @@ class SshShellTransport internal constructor(
          * sshd passes exec to the account shell. Use only single-quoted fixed syntax and
          * octal byte escapes there (also literal in fish and csh), then decode with /bin/sh.
          * The trailing dot preserves trailing newlines across command substitution.
-         * ADR-0010 helper deferred by PM decision (TD scope); see issue #3.
+         * The synchronized helper in ADR-0010 is not implemented.
          */
         fun command(conn: Connection, startPath: String?): String? {
             val dir = startPath?.takeIf { it.isNotEmpty() }

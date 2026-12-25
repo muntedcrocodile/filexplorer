@@ -11,7 +11,7 @@ import dev.muntedcrocodile.filexplorer.thumbs.SourcePlan
 import dev.muntedcrocodile.filexplorer.thumbs.ThumbKey
 
 /**
- * GV-4 remote thumbnails (SFTP, SMB, WebDAV). Android and session pieces sit behind [fetcher]'s
+ * Remote thumbnails (SFTP, SMB, WebDAV). Android and session pieces sit behind [fetcher]'s
  * seams. Self-limiting: a fetch waiting for its connection, for a user job or for a stalled
  * server must not hold one of the core's shared load permits, or local thumbnails would stall too.
  */
@@ -19,9 +19,9 @@ class RemoteThumbnailSource(
     private val fetcher: RemoteThumbFetcher<Bitmap>,
     /** Content version for the cache key: the server's etag when it reports one (WebDAV). */
     private val versionOf: (Entry) -> String? = { it.etag },
-    /** Durable note of cached scopes for the D-1 wipe at start; written before a fetch can cache. */
+    /** Durable note of cached scopes for the endpoint-change wipe at start; written before a fetch can cache. */
     private val scopes: RemoteThumbScopes? = null,
-    /** D-1: the location's fingerprint is the saved connection's current one. */
+    /** The location's fingerprint is the saved connection's current one. */
     private val matches: (Location.Remote) -> Boolean = { true },
     private val refresh: () -> Unit = {},
 ) : SelfLimitingThumbnailSource, RefreshableThumbnailSource {
@@ -56,7 +56,7 @@ class RemoteThumbnailSource(
 
     companion object {
         /**
-         * Connection id, endpoint fingerprint (D-1) and path. A changed endpoint never hits the
+         * Connection id, endpoint fingerprint and path. A changed endpoint never hits the
          * old endpoint's thumbnails, even before [RemoteThumbInvalidation] wipes them. The label is
          * display-only and not part of it.
          */

@@ -50,7 +50,7 @@ enum class SignInSession { NONE, NEW, REUSED }
 
 /** The session operations thumbnails need, as a seam over the store and a prompt-free pool. */
 interface ThumbSessions {
-    /** D-1: [location]'s fingerprint is present and equals the saved connection's current one. */
+    /** [location]'s fingerprint is present and equals the saved connection's current one. */
     fun matches(location: Location.Remote): Boolean
 
     /**
@@ -199,7 +199,7 @@ class PoolThumbSessions(
 }
 
 /**
- * Prompt-free borrowing for thumbnails (D-1 safe).
+ * Prompt-free borrowing for thumbnails.
  *
  * - A location with no fingerprint, or one that no longer matches the saved profile, gets null
  *   (Icon) without any network I/O; so does a connection with nothing usable saved

@@ -11,9 +11,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 
 /**
- * App start-up wiring for the thumbnail pipeline (spec #15, GV-5). Call once from
+ * App start-up wiring for the thumbnail pipeline. Call once from
  * `Application.onCreate` after `Remote.register` and `JobManager.start`. Construction does no
- * blocking I/O (the disk cache indexes lazily off the main thread); the D-1 invalidation watcher
+ * blocking I/O (the disk cache indexes lazily off the main thread); the invalidation watcher
  * and staging purge run on IO.
  */
 object ThumbnailStartup {
@@ -21,7 +21,7 @@ object ThumbnailStartup {
 
     private var started = false
 
-    /** Idempotent. Remote auth refusals are not forgotten on Refresh (PM ruling on #18). */
+    /** Idempotent. Remote auth refusals are not forgotten on Refresh (ADR-0020). */
     @Synchronized fun start(context: Context) {
         if (started) return
         started = true
@@ -41,7 +41,7 @@ object ThumbnailStartup {
 
     /**
      * Registers the sources in priority order (the first whose plan is not NotMine wins), then
-     * starts the D-1 watcher. Remote fetches pause only for jobs bound to their own connection.
+     * starts the invalidation watcher. Remote fetches pause only for jobs bound to their own connection.
      */
     internal fun wire(
         register: (ThumbnailSource) -> Unit,

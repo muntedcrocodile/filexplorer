@@ -271,7 +271,7 @@ internal class ArchivePublication(
                 }
                 fs is RemoteFileSystem -> fs.publisher(from, dest::rewalk) { publisher ->
                     publisher.publish(from, name) { created ->
-                        // TD-1 confirms this receipt on the session that performed the MOVE.
+                        // The publisher confirms this receipt on the session that performed the MOVE.
                         // It still needs a digest check before it becomes a completed output.
                         intent.put("created", created.receipt())
                         ctx.saveState()
@@ -283,7 +283,7 @@ internal class ArchivePublication(
                             create(intent, dir, name, "destination")
 
                         override fun delete(location: Location) {
-                            // TD-1 has checked its own copy. Check against the decoder's
+                            // The publisher has checked its own copy. Check against the decoder's
                             // digest too, while both documents still exist.
                             val result = dest.existing(parent, name) ?: conflict("Missing published document")
                             verifyFinal(intent, result)

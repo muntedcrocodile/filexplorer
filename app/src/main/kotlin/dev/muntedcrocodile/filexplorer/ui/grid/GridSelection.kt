@@ -7,7 +7,7 @@ import kotlin.math.min
 /** Where the grid placed its item [index] (headers included), in px. */
 data class TileBounds(val index: Int, val left: Int, val top: Int, val width: Int, val height: Int)
 
-/** Pure maths for grid drag-extend selection and edge autoscroll (spec #15, GV-3). */
+/** Pure maths for grid drag-extend selection and edge autoscroll. */
 object GridSelection {
     /** Contiguous entry-index range covered by a drag from [anchor] to [current], in either direction. */
     fun dragRange(anchor: Int, current: Int): IntRange = min(anchor, current)..max(anchor, current)

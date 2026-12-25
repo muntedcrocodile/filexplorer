@@ -27,7 +27,7 @@ class RemoteThumbnails private constructor(
     private val temp: PrivateTempFiles,
 ) {
     /**
-     * Starts the D-1 wipe: reconciles the disk cache against the saved connections first (deletes
+     * Starts the endpoint-change wipe: reconciles the disk cache against the saved connections first (deletes
      * and re-points the process missed), then follows changes; settings changes that need new
      * sessions stop in-flight reads. Also removes staging files a killed process left behind.
      * Everything runs off the main thread.
@@ -40,7 +40,8 @@ class RemoteThumbnails private constructor(
     companion object {
         /**
          * [connectionsOf] names the remote connections a job touches; the default (unknown) lets any
-         * queued or running job pause all remote thumbnails. After TD-9:
+         * queued or running job pause all remote thumbnails. To pause only the connections a job
+         * uses, pass
          * `connectionsOf = JobConnections.fromBindings { it.remoteBindings }`.
          */
         fun create(

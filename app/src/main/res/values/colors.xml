@@ -1,6 +1,6 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 <resources>
-    <!-- Ledger/Wrap tokens from the approved wrap-terminal reference. -->
+    <!-- Ledger/Wrap tokens from the wrap-terminal reference design. -->
     <color name="wrap_bg">#0f1418</color>
     <color name="wrap_panel">#161d23</color>
     <color name="wrap_accent">#059669</color>

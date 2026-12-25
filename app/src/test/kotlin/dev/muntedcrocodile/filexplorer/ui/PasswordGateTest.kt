@@ -18,7 +18,7 @@ import org.junit.After
 import org.junit.Assert.*
 import org.junit.Test
 
-/** C-8: a member pre-read, its password prompt and the retry stay bound to the tab's navigation. */
+/** A member pre-read, its password prompt and the retry stay bound to the tab's navigation. */
 class PasswordGateTest {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val store = WorkspaceStore(scope, homePath = { "/home" }) { _, _ -> Listing(emptyList()) }

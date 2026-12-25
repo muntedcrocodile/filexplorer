@@ -90,7 +90,7 @@ import dev.muntedcrocodile.filexplorer.workspace.Strftime
 import dev.muntedcrocodile.filexplorer.workspace.ViewSettings
 import kotlin.math.ceil
 
-/** Approved grid constants (spec #15 settings table; not user settings in this milestone). */
+/** Grid constants; not user settings. */
 object GridSpec {
     const val COLUMNS = 4
     val gap = 2.dp
@@ -109,7 +109,7 @@ object GridSpec {
 }
 
 /**
- * The approved 4-column grid (mock v1 `Grid`). Header items from [header] come first and span the
+ * The 4-column grid. Header items from [header] come first and span the
  * full width; they are not selectable. Selection is the caller's per-tab set: tap opens (or toggles
  * while [selection] is non-empty), hold adds the item and starts a drag that selects the contiguous
  * range from it to the item under the finger over the selection that existed before the drag, with
@@ -290,7 +290,7 @@ private fun FileTile(
             )
         }
         if (selecting) TileCheck(selected, entry, onToggle, Modifier.align(Alignment.TopStart).padding(4.dp))
-        // Invisible 32 dp hit area in the tile's top-right corner around the mock's 16x20 dp chip.
+        // Invisible 32 dp hit area in the tile's top-right corner around the 16x20 dp chip.
         Box(
             Modifier.align(Alignment.TopEnd).size(DETAILS_HIT_AREA)
                 .consumeDown()
@@ -308,10 +308,10 @@ private fun FileTile(
     }
 }
 
-/** Touch target of the tile's ⋮ button; the visible chip stays 16x20 dp as in mock v1. */
+/** Touch target of the tile's ⋮ button; the visible chip stays 16x20 dp. */
 private val DETAILS_HIT_AREA = 32.dp
 
-/** Mock v1 `Check`: shown only while selecting. */
+/** Checkbox, shown only while selecting. */
 @Composable
 private fun TileCheck(on: Boolean, entry: Entry, onToggle: () -> Unit, modifier: Modifier) {
     Box(
@@ -365,7 +365,7 @@ internal class GridInput(
     }
 
     /**
-     * Hold: add the item (never removes, as in mock v1) and anchor a drag over the current
+     * Hold: add the item (never removes) and anchor a drag over the current
      * selection. Nothing when [target] is no longer listed.
      */
     fun hold(target: Location) {
@@ -405,7 +405,7 @@ internal class GridInput(
 }
 
 /**
- * One recogniser for the whole grid (mock v1 `usePress`): tap, hold, and hold-then-drag. Runs on
+ * One recogniser for the whole grid: tap, hold, and hold-then-drag. Runs on
  * the Main pass after tiles and the scroller, so a scroll or a tile control cancels it; once a hold
  * fires it consumes moves on the Initial pass so the grid does not scroll under the finger.
  */

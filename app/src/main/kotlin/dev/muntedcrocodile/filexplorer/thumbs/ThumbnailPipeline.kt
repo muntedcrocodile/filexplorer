@@ -20,7 +20,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Optional marker for sources that bound their own loads (GV-4's remote fetch limiter). The core
+ * Optional marker for sources that bound their own loads (the remote fetch limiter). The core
  * then calls [ThumbnailSource.load] directly instead of queueing it behind the local limiter.
  */
 interface SelfLimitingThumbnailSource : ThumbnailSource

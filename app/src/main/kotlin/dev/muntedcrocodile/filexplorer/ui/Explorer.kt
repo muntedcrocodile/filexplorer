@@ -503,7 +503,7 @@ private fun EntryRow(tabId: String, e: Entry, s: ViewSettings, selected: Boolean
     ) {
         Checkbox(selected, onCheckedChange = { AppState.toggle(tabId, e.location) }, modifier = Modifier.size(28.dp),
             colors = CheckboxDefaults.colors(checkedColor = Fx.accent, uncheckedColor = Fx.border))
-        // Mock v1 List with list thumbnails: the type-glyph column becomes a 36 dp thumbnail square.
+        // With list thumbnails on, the type-glyph column becomes a 36 dp thumbnail square.
         ListThumb(e, thumb = { entry, m -> EntryThumb(entry, thumbPx, m) },
             modifier = Modifier.padding(top = 2.dp, end = 6.dp).clearAndSetSemantics {})
         Column(Modifier.weight(1f).padding(top = 4.dp)) {

@@ -561,7 +561,7 @@ object TransferJob : JobKind {
             val items = plan.items()
             val directory = Operations.checkDestination(items.filter { it.parent == null }.map { it.source }, dest, ctx::checkpoint, targetFs)
             if (items.any { aliases(it.source, directory) }) invalid("Cannot transfer a folder into itself")
-            // TD-0 outcomes and earlier done lists lack identity. Carry them as exclusions only.
+            // Outcomes and done lists from the oldest journals lack identity. Carry them as exclusions only.
             if (oldOutcomes.length() != 0) state.put("legacyOutcomes", oldOutcomes)
             state.put("plan", plan).put("destination", directory.snapshot())
             state.put("outcomes", JSONObject())

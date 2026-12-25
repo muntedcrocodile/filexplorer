@@ -143,7 +143,7 @@ internal class SaveJournal(
 
     fun pending(location: Location) = record(location).exists()
 
-    // A callback marker alone cannot prove TD-1's final destination check passed.
+    // A callback marker alone cannot prove the publisher's final destination check passed.
     fun unsavedDraft(location: Location): Draft? = drafts.find(location)
 
     fun pendingLocations(): List<Location> = directory.listFiles { f -> f.name.endsWith(".json") }.orEmpty()

@@ -175,7 +175,7 @@ class DiskThumbCache(
     }
 
     companion object {
-        /** Total disk budget for thumbnails (PM default; the owner may override this one constant). */
+        /** Total disk budget for thumbnails. */
         const val CAP_BYTES = 64L * 1024 * 1024
 
         /** Filesystem block size assumed for accounting (ext4/f2fs default). */

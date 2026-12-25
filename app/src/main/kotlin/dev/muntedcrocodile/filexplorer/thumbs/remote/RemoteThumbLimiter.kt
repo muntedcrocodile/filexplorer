@@ -5,7 +5,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 
 /**
- * App-wide admission for remote thumbnail fetches: at most [permits] at once (owner-approved 2).
+ * App-wide admission for remote thumbnail fetches: at most [permits] at once.
  * Waiters are served newest first (LIFO), so the tiles the user just scrolled to load before
  * ones that have scrolled away. Waiting is cancellable and a cancelled waiter never holds a permit.
  * Job priority is enforced by the caller through [JobPressure] (see [RemoteThumbFetcher]).

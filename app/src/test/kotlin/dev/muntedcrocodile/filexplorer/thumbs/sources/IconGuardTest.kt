@@ -116,7 +116,7 @@ class IconWalkTest {
     }
 
     @Test fun theBudgetIsForAllBitmapsTogether() {
-        // The reviewed attack: 31 layers that each pass on their own.
+        // A hostile icon: 31 layers that each pass on their own.
         val layers = (100 until 131).toList().toIntArray()
         for (id in layers) icons.bitmap(id, 512, 512)
         icons.xmlOf(1, *layers)

@@ -510,7 +510,7 @@ class PoolIdleSessionBorrowerTest {
     private fun slowFetcher(deadline: Long = 300) = RemoteThumbFetcher(RemoteThumbPolicy(), borrower(signInMillis = deadline), limiter,
         SnapshotJobPressure(jobs) { setOf(it.title) }, decoders, PrivateTempFiles(File(tmp.root, "thumbs-tmp")), deadlineMillis = deadline)
 
-    // ---- delta 1: the deadline covers connect, sign-in and open ----
+    // ---- the deadline covers connect, sign-in and open ----
 
     @Test fun aConnectStallingBeforeSignInIsAbortedByTheDeadline() = runBlocking {
         signedIn()
@@ -556,7 +556,7 @@ class PoolIdleSessionBorrowerTest {
         assertEquals(2, opened.get())
     }
 
-    // ---- delta 1: any failure once a secret went out is a refusal ----
+    // ---- any failure once a secret went out is a refusal ----
 
     @Test fun sshMaxAuthTriesDisconnectIsARefusal() = runBlocking {
         signedIn("stale")
@@ -703,7 +703,7 @@ class PoolIdleSessionBorrowerTest {
         assertEquals(2, opened.get())
     }
 
-    // ---- delta 2: sign-in sits outside the fetch slots, capped app-wide, keyed at its start ----
+    // ---- sign-in sits outside the fetch slots, capped app-wide, keyed at its start ----
 
     private fun saved(id: String) = profile.copy(id = id).also { store.save(it, Secrets(password = "pw")) }
     private fun reading(name: String) = files.getValue("/m/$name").reading.count == 0L
@@ -797,7 +797,7 @@ class PoolIdleSessionBorrowerTest {
         assertNoPrompts()
     }
 
-    // ---- follow-ups: inline re-sign-in and INVALID ----
+    // ---- inline re-sign-in and INVALID ----
 
     @Test fun aTileCancelledDuringAnInlineReSignInAfterTheSecretWentOutIsARefusal() = runBlocking {
         signedIn("pw")
@@ -1280,7 +1280,7 @@ class PoolIdleSessionBorrowerTest {
         assertEquals(listOf("new", "mid", "old"), order)
     }
 
-    // ---- delta 1 nit (b): only the current endpoint's scope is recorded ----
+    // ---- only the current endpoint's scope is recorded ----
 
     @Test fun aTileWithAnOutdatedFingerprintRecordsNoScope() = runBlocking {
         signedIn()
@@ -1388,7 +1388,7 @@ class RemoteThumbInvalidationTest {
         assertFalse(text.contains(a.fingerprint))
     }
 
-    // ---- delta 1 nit (c): a missing or unreadable record wipes every remote scope ----
+    // ---- a missing or unreadable record wipes every remote scope ----
 
     @Test fun aMissingRecordWipesEveryRemoteScopeOnce() = runBlocking {
         val first = invalidation(MutableStateFlow(listOf(a, b)), scopes()).start(this)
@@ -1421,7 +1421,7 @@ class RemoteThumbInvalidationTest {
         job.cancel()
     }
 
-    // ---- delta 1 nit (a): the start-up wipe deletes files even before the pipeline exists ----
+    // ---- the start-up wipe deletes files even before the pipeline exists ----
 
     @Test fun aWipeBeforeThePipelineExistsStillDeletesTheScope() = runBlocking {
         val root = tmp.newFolder("thumbs")

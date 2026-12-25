@@ -44,7 +44,7 @@ data class ViewSettings(
     }
 }
 
-/** Explorer layout for one tab (spec #15). Per tab only; the global default is always [LIST]. */
+/** Explorer layout for one tab. Per tab only; the global default is always [LIST]. */
 enum class ViewMode {
     LIST, GRID;
 
