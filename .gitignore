@@ -18,6 +18,8 @@ __pycache__/
 # Signing material and machine-local configuration never belong in source control.
 *.jks
 *.keystore
+*.p12
+*.pfx
 keystore.properties
 .env
 .env.*
