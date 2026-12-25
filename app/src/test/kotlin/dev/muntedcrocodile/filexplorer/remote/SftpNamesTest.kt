@@ -4,6 +4,7 @@ package dev.muntedcrocodile.filexplorer.remote
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
+import kotlinx.coroutines.runBlocking
 import net.schmizz.sshj.sftp.FileAttributes
 import net.schmizz.sshj.sftp.FileMode
 import net.schmizz.sshj.sftp.Response.StatusCode
@@ -329,14 +330,38 @@ class SftpNamesTest {
         }
     }
 
-    @Test fun theServerIsCheckedOncePerConnectionAndLeftClean() {
+    @Test fun aFolderIsCheckedOncePerConnectionAndLeftClean() {
         for (server in safe()) {
+            fun creates() = server.calls.count { it == "create" }
             server.names.requirePublishable("/d/one", null)
             assertEquals(emptyMap<String, String>(), server.texts())
-            val creates = server.calls.count { it == "create" }
-            assertTrue("$creates", creates > 0)
-            server.names.requirePublishable("/e/two", null)
-            assertEquals(creates, server.calls.count { it == "create" })
+            val once = creates()
+            assertTrue("$once", once > 0)
+            server.names.requirePublishable("/d/two", null)
+            assertEquals(once, creates())
+            // Another folder can be on other storage.
+            server.names.requirePublishable("/e/one", null)
+            assertEquals(2 * once, creates())
+        }
+    }
+
+    @Test fun aJobChecksAFolderOnceForAllItsConnections() {
+        val server = openSsh()
+        fun creates() = server.calls.count { it == "create" }
+        fun connection(profile: Any) = SftpNames(server, linksOffered = true, server.cancel, profile)
+        val profile = Any()
+        runBlocking {
+            SftpChecks.forJob {
+                connection(profile).requirePublishable("/d/one", null)
+                val once = creates()
+                connection(profile).requirePublishable("/d/two", null)
+                assertEquals("A new connection of the same job", once, creates())
+                connection(Any()).requirePublishable("/d/two", null)
+                assertEquals("Another server, or an edited connection", 2 * once, creates())
+            }
+            val before = creates()
+            SftpChecks.forJob { connection(profile).requirePublishable("/d/one", null) }
+            assertTrue("The next job checks again", creates() > before)
         }
     }
 

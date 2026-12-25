@@ -306,7 +306,7 @@ a directory cache: LSTAT reported a file made on the server as missing, and both
 RENAME and an exclusive OPEN then destroyed that file. So neither LSTAT nor an
 advertised extension shows that a name can be claimed.
 
-The first time a connection needs a new name, the app tries the requests on its
+The first time a connection needs a new name in a folder, the app tries the requests on its
 own empty files, which get random `.fx-probe-` names in that folder. The result
 depends only on what the server did, never on its name or version:
 
@@ -326,7 +326,11 @@ depends only on what the server did, never on its name or version:
   Cancel. An account that may create but not delete can still create, rename and
   copy files: the operation is done first, and the message says so. Publication
   then uses RENAME, because a link needs its old name removed.
-- Transfers and archive jobs run both checks before they name a stage, and
+- The answers hold for one folder, because one account can join different
+  storage. They last as long as the connection. A transfer or extraction keeps
+  them for the whole job instead, because it can need a new connection for every
+  file. The first file in each folder then costs about 20 round trips.
+- Transfers and archive jobs run the checks before they name a stage, and
   publication makes sure of them again before it moves an original.
 
 The results decide how the app names files:

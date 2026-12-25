@@ -4,11 +4,14 @@ package dev.muntedcrocodile.filexplorer.remote
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.asContextElement
+import kotlinx.coroutines.withContext
 import net.schmizz.sshj.sftp.FileAttributes
 import net.schmizz.sshj.sftp.FileMode
 import net.schmizz.sshj.sftp.Response.StatusCode
 import net.schmizz.sshj.sftp.SFTPException
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.concurrent.thread
 
 /** Single SFTP requests. Each throws what sshj throws, so a refusal and a lost reply stay distinct. */
@@ -63,6 +66,32 @@ internal class SftpCancel(private val graceMillis: Long = 3_000, private val clo
     }
 }
 
+/** What the checks showed in one folder. An answer is null until a check has given it. */
+internal class SftpFolder {
+    /** Whether the server refuses each request when the name is taken. */
+    @Volatile var refusesCreate: Boolean? = null
+    @Volatile var refusesRename: Boolean? = null
+    /** Whether a hard link works here, and only on a free name. */
+    @Volatile var linksSafely: Boolean? = null
+}
+
+/** Answers by folder, because one account can join different storage in one tree. */
+internal class SftpChecks {
+    private val folders = ConcurrentHashMap<Pair<Any, String>, SftpFolder>()
+
+    /** [profile] is the identity of the saved connection, which changes when the user edits it. */
+    fun folder(profile: Any, dir: String): SftpFolder = folders.getOrPut(profile to dir) { SftpFolder() }
+
+    companion object {
+        private val job = ThreadLocal<SftpChecks?>()
+        val current: SftpChecks? get() = job.get()
+
+        /** Keeps the answers for one job, which can need a new connection for every file. */
+        suspend fun <T> forJob(block: suspend () -> T): T =
+            withContext(job.asContextElement(SftpChecks())) { block() }
+    }
+}
+
 /**
  * Gives files their names on one SFTP connection without replacing what already has the name.
  *
@@ -73,12 +102,11 @@ internal class SftpCancel(private val graceMillis: Long = 3_000, private val clo
  */
 internal class SftpNames(
     private val server: SftpRequests, private val linksOffered: Boolean, private val cancel: SftpCancel = SftpCancel {},
+    private val profile: Any = Any(),
 ) {
-    /** Whether the server refuses each request when the name is taken. Null until a check has shown it. */
-    private var refusesCreate: Boolean? = null
-    private var refusesRename: Boolean? = null
-    /** Whether a hard link works here, and only on a free name. */
-    private var linksSafely: Boolean? = null
+    /** Outside a job the answers last as long as this connection. */
+    private val own = SftpChecks()
+    private fun folder(path: String) = (SftpChecks.current ?: own).folder(profile, RemotePaths.parent(path) ?: "/")
 
     /** Test files that may remain and that nobody has been told about yet, and what went wrong. */
     private val remaining = mutableListOf<String>()
@@ -197,30 +225,38 @@ internal class SftpNames(
         }
     }
 
-    private fun refusesCreate(path: String): Boolean = refusesCreate ?: tryOut(path) { name ->
-        val one = name()
-        server.create(one)
-        refused({ server.create(one) }, onFreeName = { server.create(name()) }).also { refusesCreate = it }
+    private fun refusesCreate(path: String): Boolean {
+        val folder = folder(path)
+        return folder.refusesCreate ?: tryOut(path) { name ->
+            val one = name()
+            server.create(one)
+            refused({ server.create(one) }, onFreeName = { server.create(name()) }).also { folder.refusesCreate = it }
+        }
     }
 
     /** Tries links on the same files, because publication needs both answers. */
-    private fun refusesRename(path: String): Boolean = refusesRename ?: tryOut(path) { name ->
-        val one = name()
-        server.create(one)
-        val two = name()
-        server.create(two)
-        if (linksOffered) linksSafely = try {
-            refused({ server.link(one, two) }, onFreeName = { server.link(one, name()) })
-        } catch (e: SFTPException) {
-            if (e.unanswered) throw e
-            false // Offered, but not possible here. RENAME will do.
+    private fun refusesRename(path: String): Boolean {
+        val folder = folder(path)
+        return folder.refusesRename ?: tryOut(path) { name ->
+            val one = name()
+            server.create(one)
+            val two = name()
+            server.create(two)
+            if (linksOffered) folder.linksSafely = try {
+                refused({ server.link(one, two) }, onFreeName = { server.link(one, name()) })
+            } catch (e: SFTPException) {
+                if (e.unanswered) throw e
+                false // Offered, but not possible here. RENAME will do.
+            }
+            refused({ server.rename(one, two) }, onFreeName = { server.rename(one, name()) }).also { folder.refusesRename = it }
         }
-        refused({ server.rename(one, two) }, onFreeName = { server.rename(one, name()) }).also { refusesRename = it }
     }
 
     private fun linksSafely(path: String): Boolean {
-        if (linksOffered && linksSafely == null) refusesRename(path)
-        return linksSafely == true
+        if (!linksOffered) return false
+        val folder = folder(path)
+        if (folder.linksSafely == null) refusesRename(path)
+        return folder.linksSafely == true
     }
 
     /**
@@ -258,7 +294,7 @@ internal class SftpNames(
                     val failure = removalFailure(name) ?: continue
                     connected = failure is SFTPException && !failure.unanswered
                     // Publishing by link would leave every stage behind.
-                    if (connected) linksSafely = false
+                    if (connected) folder(path).linksSafely = false
                     if (problem == null) problem = Ssh.sftpError(name, failure)
                 }
                 remaining += name

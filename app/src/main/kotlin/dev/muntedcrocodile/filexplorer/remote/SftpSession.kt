@@ -44,7 +44,7 @@ class SftpSession(private val conn: Connection, internal val client: SSHClient) 
         override fun rename(from: String, to: String) = sftp.rename(from, to, emptySet<RenameFlags>())
         override fun link(existing: String, path: String) = extended("hardlink@openssh.com", existing, path)
         override fun remove(path: String) = sftp.rm(path)
-    }, hardlinkSupported, cancel)
+    }, hardlinkSupported, cancel, conn.sessionGeneration)
 
     /** The folder SFTP starts in for this account (usually the home folder). */
     fun home(): String = run("/") { RemotePaths.normalize(sftp.canonicalize(".")) }

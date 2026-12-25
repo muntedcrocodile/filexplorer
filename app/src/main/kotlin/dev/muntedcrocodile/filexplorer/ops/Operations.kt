@@ -32,6 +32,7 @@ import dev.muntedcrocodile.filexplorer.remote.Connection
 import dev.muntedcrocodile.filexplorer.remote.Protocol
 import dev.muntedcrocodile.filexplorer.remote.Remote
 import dev.muntedcrocodile.filexplorer.remote.RemotePaths
+import dev.muntedcrocodile.filexplorer.remote.SftpChecks
 import dev.muntedcrocodile.filexplorer.remote.WebDavCollections
 import dev.muntedcrocodile.filexplorer.remote.WebDavSession
 import dev.muntedcrocodile.filexplorer.remote.webDavDeletePrefix
@@ -532,7 +533,7 @@ object TransferJob : JobKind {
     override val kind = "ops.transfer"
 
     override suspend fun run(spec: JSONObject, ctx: JobContext) = try {
-        runWithSync(spec, ctx) { target, parent -> syncLocalDestination(target, parent) }
+        SftpChecks.forJob { runWithSync(spec, ctx) { target, parent -> syncLocalDestination(target, parent) } }
     } finally {
         Workspace.refreshShowing(null)
     }
