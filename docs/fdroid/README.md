@@ -73,7 +73,7 @@ service. F-Droid lists permissions to users, and reviewers may ask about them:
   another app. The reason is declared in the
   [manifest](../../app/src/main/AndroidManifest.xml).
 - `FOREGROUND_SERVICE_DATA_SYNC`: file jobs.
-- `WAKE_LOCK`: requested but not used yet.
+- `WAKE_LOCK`: keeps the processor awake while a file job is working.
 
 ### Anti-features
 
