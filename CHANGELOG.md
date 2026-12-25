@@ -8,8 +8,19 @@ from another storage app.
 
 ## [Unreleased]
 
+### Changed
+
+- Hard-linked files in TAR archives are now extracted as separate copies to shared storage,
+  document folders and servers. Before, they were left out.
+
 ### Fixed
 
+- Extracting or compressing now ends as **Completed with problems** when something was left out,
+  such as a link that the destination cannot store, a link that cannot be read, or a special
+  file. The job's results name what is missing. Before, the job could say **Completed**. Items
+  that you chose to skip do not count as problems.
+- Extracting a selected folder now also names the items in it that were left out because of an
+  unsafe name.
 - In the text editor, **Find** no longer hangs on a regular expression with a very wide character
   range, such as `[À-힣]`, or on a few rare Cyrillic letters. It asks you to turn on
   **Match case** instead.
