@@ -1040,8 +1040,8 @@ class RemoteFixtureTest {
                 }
                 for ((path, text) in after) {
                     if (hidden(path) == null && text !in job.files.values) faults += "PARTIAL $path"
-                    // A second copy of a file that stayed in its place may remain without a message.
-                    val spare = after.any { it.value == text && hidden(it.key) == null }
+                    // A spare copy of a source that is still in its place may remain without a message.
+                    val spare = hidden(path)?.startsWith(".fx-stage-") == true && after.any { it.value == text && job.isSource(it.key) }
                     if (hidden(path) != null && !named(path) && !spare) faults += "NOT NAMED $path"
                 }
                 val complete = job.incoming.all { after[it.key] == it.value } && after.keys.none { hidden(it) != null }

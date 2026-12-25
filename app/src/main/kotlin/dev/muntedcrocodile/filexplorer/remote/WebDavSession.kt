@@ -87,6 +87,8 @@ class WebDavSession internal constructor(
         .addNetworkInterceptor(auth)
         .addNetworkInterceptor { chain ->
             val request = chain.request()
+            // An upload sends its headers first. TCP would hold back its contents until the server confirms them.
+            chain.connection()?.socket()?.tcpNoDelay = true
             val response = chain.proceed(request)
             chain.connection()?.let { answered[it] = clock() }
             // OkHttp repeats a request after "Retry-After: 0". For a mutation that is unsafe, and
@@ -552,6 +554,8 @@ class WebDavSession internal constructor(
             override fun contentType() = OCTETS
             override fun isOneShot() = true
             override fun writeTo(sink: BufferedSink) {
+                // Send the headers now. The server must not see an idle connection while the source is read.
+                sink.flush()
                 // Only OkHttp may complete the request body, after the callback returns.
                 val stream = object : FilterOutputStream(sink.outputStream()) {
                     override fun write(b: ByteArray, off: Int, len: Int) = out.write(b, off, len)
@@ -597,7 +601,10 @@ class WebDavSession internal constructor(
         val body = object : RequestBody() {
             override fun contentType() = OCTETS
             override fun isOneShot() = true
-            override fun writeTo(sink: BufferedSink) { sink.writeAll(pipe.source) }
+            override fun writeTo(sink: BufferedSink) {
+                sink.flush() // as in put
+                sink.writeAll(pipe.source)
+            }
         }
         val req = Request.Builder().url(url(path)).put(body).build()
         val result = CompletableFuture<Unit>()

@@ -51,17 +51,25 @@ class WebDavIdleTest {
         }
 
         private fun serve(socket: Socket, number: Int) {
-            socket.soTimeout = idleMillis
             val input = socket.getInputStream()
             while (true) {
+                socket.soTimeout = idleMillis
                 val (method, path) = try { line(input) } catch (_: SocketTimeoutException) { null }?.split(' ') ?: return
                 val headers = generateSequence { line(input)?.ifEmpty { null } }.toList()
+                socket.soTimeout = 30_000 // once a request has begun, its contents may take longer
                 val length = headers.firstOrNull { it.startsWith("Content-Length:", true) }?.substringAfter(':')?.trim()?.toInt() ?: 0
                 input.readNBytes(length)
+                if (headers.any { it.equals("Transfer-Encoding: chunked", true) }) {
+                    while (true) {
+                        val size = line(input)!!.toInt(16)
+                        input.readNBytes(size + 2)
+                        if (size == 0) break
+                    }
+                }
                 requests += "$number $method"
                 if (!answers) return
                 val (status, body) = when (method) {
-                    "MKCOL" -> "201 Created" to ""
+                    "MKCOL", "PUT" -> "201 Created" to ""
                     "GET" -> "200 OK" to "contents"
                     else -> "207 Multi-Status" to """<multistatus xmlns="DAV:"><response><href>$path</href><propstat><prop><resourcetype/>
                         <getcontentlength>8</getcontentlength></prop><status>HTTP/1.1 200 OK</status></propstat></response></multistatus>"""
@@ -89,6 +97,23 @@ class WebDavIdleTest {
             s.mkdir("/c")
         }
         assertEquals("Only a pause costs a new connection", listOf("1 MKCOL", "1 MKCOL", "2 MKCOL"), server.requests)
+    }
+
+    /** The source of a copy can be slow, or the job can be paused before the first byte. */
+    private fun slowUpload(upload: (WebDavSession) -> Unit) = ClosingServer(idleMillis = 2_000).use { server ->
+        session(server) { s ->
+            s.mkdir("/a")
+            upload(s)
+        }
+        assertEquals(listOf("1 MKCOL", "1 PUT"), server.requests)
+    }
+
+    @Test fun anUploadBeginsBeforeItsContentsAreReady() = slowUpload { s ->
+        s.writeWithReceipt("/file") { Thread.sleep(3_000); it.write(1) }
+    }
+
+    @Test fun anOpenedUploadBeginsBeforeItsContentsAreReady() = slowUpload { s ->
+        s.openOutput("/file", append = false).use { Thread.sleep(3_000); it.write(1) }
     }
 
     @Test fun timeThatPassedWhileThePhoneSleptCounts() = ClosingServer(idleMillis = 30_000).use { server ->
