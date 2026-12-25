@@ -106,7 +106,7 @@
   },
   {
     "name": "Bouncy Castle",
-    "summary": "MIT • third-party notices",
+    "summary": "MIT • modified • third-party notices",
     "files": [
       "notices/BouncyCastle-LICENSE.txt",
       "notices/BouncyCastle-Serpent-NOTICE.txt",

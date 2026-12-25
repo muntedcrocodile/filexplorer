@@ -1,4 +1,4 @@
-# App third-party components (editor)
+# App third-party components
 
 - **[Sora Editor 0.23.6](https://github.com/Rosemoe/sora-editor/tree/b1777d0d465b42515739ffe529b4ec1634ac2175)**
   (`io.github.Rosemoe.sora-editor:editor`, Maven Central) provides rendering,
@@ -17,6 +17,17 @@
   Its transitive dependencies are AndroidX Annotation/Collection (Apache-2.0) and the
   Kotlin stdlib (Apache-2.0). The `language-textmate` module and its grammars are **not** used;
   syntax highlighting is FileXplorer's own lexer (`editor/Syntax.kt`).
+- **[Bouncy Castle 1.86](https://github.com/bcgit/bc-java)** (`org.bouncycastle:bcprov-jdk18on`,
+  `bcpkix-jdk18on` and `bcutil-jdk18on`, MIT) provides the cryptography for SFTP and SMB. The app
+  contains a modified `bcprov`. On 2026-12-25 FileXplorer left out six parts that it does not use:
+  - PhotonBeetle, Elephant, GIFT-COFB, Kupyna (DSTU 7564) and Streebog (GOST R 34.11-2012), because
+    we found no licence for the code that they follow.
+  - ZUC, because the code that it follows has no licence that we can use.
+
+  The build removes them from the library. Everything else in Bouncy Castle is unchanged. About includes
+  its [licence](src/main/assets/notices/BouncyCastle-LICENSE.txt) and the
+  [notices for code by other authors](src/main/assets/notices/BouncyCastle-ports-NOTICE.txt). See
+  [The modified Bouncy Castle](../docs/development.md#the-modified-bouncy-castle).
 - **RE2/J** `com.google.re2j:re2j` 1.8 (BSD-3-Clause) — linear-time regular expressions for the
   editor's find/replace (already an app dependency).
 - **org.json** `org.json:json` 20250517 (public domain) — test-only (host JVM unit tests replace Android's stub).

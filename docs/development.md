@@ -59,6 +59,49 @@ APK. Release verification checks the finished APK, and you can check any APK you
 python3 tools/ci/verify_sora_numbers.py app/build/outputs/apk/debug/app-debug.apk
 ```
 
+## The modified Bouncy Castle
+
+FileXplorer leaves six parts out of Bouncy Castle's provider library, `bcprov`. The app uses none of
+them. For PhotonBeetle, Elephant, GIFT-COFB, Kupyna and Streebog we found no licence for the code
+that they follow. The code that ZUC follows has no licence that we can use. The classes of each part are
+listed in [bouncy-castle-removed.txt](../buildSrc/src/main/resources/bouncy-castle-removed.txt).
+
+After Gradle has verified the downloaded library, `StripBouncyCastle` in `buildSrc` removes the classes
+and the library's signature, which no longer matches. In `:app`, the changed library is the only one
+that Gradle can offer as a JAR, so unit tests, debug builds and release builds all get it.
+
+Some names stay behind. None of the app's code reaches them:
+
+- The provider still registers Streebog, and asking for it gives `NoSuchAlgorithmException`.
+- `BcDefaultDigestProvider` in `bcpkix` can still create the two Streebog digests, which gives
+  `NoClassDefFoundError`. Its helper classes stay, because without them none of its other digests would
+  work. R8 has a `-dontwarn` rule for exactly these two digests, so it reports any other use.
+- `ecgost12/KeyFactorySpi` has to stay: the provider creates it when it starts.
+
+`assemble` also runs `verify<Variant>BouncyCastle`, which searches the finished APK. It looks for the
+names of the six parts in any package, and for the number tables that their code needs, which stay
+the same when a class gets another name. Kupyna and GIFT-COFB share their tables with ciphers that we
+do ship, so only names can find those two. Release verification runs the same check, and you can check
+any APK yourself:
+
+```bash
+python3 tools/ci/verify_bouncy_castle.py app/build/outputs/apk/debug/app-debug.apk
+```
+
+The build fails if the downloaded library is not the reviewed one. After a Bouncy Castle update:
+
+1. Look for the six parts under new names or in new places, also in `bcpkix` and `bcutil`. Compare the
+   list of classes with the old version, and correct `bouncy-castle-removed.txt`.
+2. Look for new code that follows a source outside Bouncy Castle, and check its licence. Add a notice to
+   [BouncyCastle-ports-NOTICE.txt](../app/src/main/assets/notices/BouncyCastle-ports-NOTICE.txt), or add
+   a part to the list and to `verify_bouncy_castle.py`.
+3. Update the SHA-256 in
+   [StripBouncyCastle.java](../buildSrc/src/main/java/dev/muntedcrocodile/filexplorer/buildlogic/StripBouncyCastle.java)
+   and the version in the notices, then run the unit tests, which include `BouncyCastleTest`.
+
+To put a part back, delete its section from the list and correct the notices. For Streebog, delete the
+two `-dontwarn` rules as well.
+
 ## Commands
 
 ```bash

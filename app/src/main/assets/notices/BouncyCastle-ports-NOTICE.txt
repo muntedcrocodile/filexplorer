@@ -1,6 +1,16 @@
-Bouncy Castle contains code based on work by other authors. Most of it was
-translated from C, C++ or Python to Java, and all of it was changed. The authors
-and licences of the original code are listed here.
+FileXplorer contains a modified Bouncy Castle 1.86. On 2026-12-25 FileXplorer
+left these six parts out of its provider library:
+
+- PhotonBeetle, Elephant, GIFT-COFB, Kupyna (DSTU 7564) and Streebog
+  (GOST R 34.11-2012). We found no licence for the code that they follow.
+- ZUC. The code that it follows has no licence that we can use.
+
+The library's signature is left out too, because it no longer matches. Everything
+else in Bouncy Castle is unchanged.
+
+The rest of Bouncy Castle contains code based on work by other authors. Most of
+it was translated from C, C++ or Python to Java, and all of it was changed. The
+authors and licences of the original code are listed here.
 
 ============================================================================
 Apache License 2.0
