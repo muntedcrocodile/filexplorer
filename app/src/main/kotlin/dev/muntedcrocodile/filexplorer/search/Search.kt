@@ -2,11 +2,14 @@
 package dev.muntedcrocodile.filexplorer.search
 
 import com.google.re2j.Pattern
+import dev.muntedcrocodile.filexplorer.editor.SearchPatternException
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.fs.THE_SERVER
+import dev.muntedcrocodile.filexplorer.fs.errorText
 import java.io.IOException
 import java.io.InputStream
 import java.nio.ByteBuffer
@@ -38,17 +41,24 @@ data class SearchQuery(
     val content: String? = null,
     val contentRegex: Boolean = false,
     /** Content search reads at most this many bytes per file. */
-    val contentByteLimit: Long = 8L * 1024 * 1024,
+    val contentByteLimit: Long = Search.CONTENT_LIMIT,
 )
 
 sealed interface SearchEvent {
     data class Match(val entry: Entry, val relative: String, val parent: Location, val line: String? = null) : SearchEvent
-    data class Progress(val visited: Int, val current: String) : SearchEvent
+    /** [matches] so far, including those past the limit, which are only counted. */
+    data class Progress(val visited: Int, val current: String, val matches: Int) : SearchEvent
     data class Problem(val location: Location, val message: String) : SearchEvent
+    /** Nothing was found in the part of [location] that was read, and there is more of it. */
+    data class CutShort(val location: Location) : SearchEvent
     data class Finished(val visited: Int, val matches: Int, val bytesRead: Long) : SearchEvent
 }
 
 object Search {
+    /** Bytes read of each file in a content search. [CONTENT_LIMIT_TEXT] is what the user is told. */
+    const val CONTENT_LIMIT = 8L * 1024 * 1024
+    const val CONTENT_LIMIT_TEXT = "8 MiB"
+
     /** Compiles the name matcher; throws IllegalArgumentException for an invalid pattern. */
     fun nameMatcher(q: SearchQuery): (String) -> Boolean {
         val match = nameMatch(q)
@@ -75,6 +85,9 @@ object Search {
         }
     }
 
+    /** The most matches a search sends. It counts the rest, so its total is exact. */
+    const val MAX_MATCHES = 5_000
+
     /** Streams results; cancel by cancelling the collecting coroutine. Symlinks and archives are not followed. */
     fun run(
         q: SearchQuery, regexBudgetNanos: Long = REGEX_BUDGET_NANOS, nameBudgetNanos: Long = NAME_BUDGET_NANOS,
@@ -91,13 +104,17 @@ object Search {
         while (queue.isNotEmpty()) {
             currentCoroutineContext().ensureActive()
             val (dir, rel, depth) = queue.removeFirst()
-            val entries = try { fs.list(dir).entries } catch (e: FsException) {
+            val listing = try { fs.list(dir) } catch (e: FsException) {
                 emit(SearchEvent.Problem(dir, e.userMessage)); continue
+            } catch (e: IOException) {
+                currentCoroutineContext().ensureActive()
+                emit(SearchEvent.Problem(dir, problemText(e, dir))); continue
             }
-            for (e in entries.sortedBy { it.name }) {
+            if (!listing.complete) emit(SearchEvent.Problem(dir, listing.note ?: "Some entries could not be read."))
+            for (e in listing.entries.sortedBy { it.name }) {
                 currentCoroutineContext().ensureActive()
                 visited++
-                if (visited % 200 == 0) emit(SearchEvent.Progress(visited, dir.display))
+                if (visited % 200 == 0) emit(SearchEvent.Progress(visited, dir.display, matches))
                 if (!q.includeHidden && e.isHidden) continue
                 val childRel = if (rel.isEmpty()) e.name else "$rel/${e.name}"
                 if (e.type == EntryType.DIRECTORY && depth + 1 < q.maxDepth) queue.add(Triple(e.location, childRel, depth + 1))
@@ -117,22 +134,25 @@ object Search {
                     } catch (x: IOException) {
                         // Failed while being read: this file only. Stop can also surface as an IOException.
                         currentCoroutineContext().ensureActive()
-                        emit(SearchEvent.Problem(e.location, x.message ?: "Could not read the file")); continue
+                        emit(SearchEvent.Problem(e.location, problemText(x, e.location))); continue
                     }
                     bytesRead += result.read
                     // Skipped, never "no match": the summary counts it.
                     if (result.timedOut) emit(SearchEvent.Problem(e.location, TIMED_OUT))
+                    if (result.truncated) emit(SearchEvent.CutShort(e.location))
                     val hit = result.hit ?: continue
-                    matches++
-                    emit(SearchEvent.Match(e, childRel, dir, hit))
+                    if (++matches <= MAX_MATCHES) emit(SearchEvent.Match(e, childRel, dir, hit))
                 } else {
-                    matches++
-                    emit(SearchEvent.Match(e, childRel, dir))
+                    if (++matches <= MAX_MATCHES) emit(SearchEvent.Match(e, childRel, dir))
                 }
             }
         }
         emit(SearchEvent.Finished(visited, matches, bytesRead))
     }
+
+    /** What to tell the user about [e], which happened at [location]. */
+    internal fun problemText(e: Throwable, location: Location): String =
+        errorText(e, location.name, if (location is Location.Remote) THE_SERVER else null)
 
     private fun passesFilters(e: Entry, q: SearchQuery): Boolean {
         when (q.type) {
@@ -155,7 +175,7 @@ object Search {
     internal const val BINARY_PREFIX = 8_192
 
     /** [SearchEvent.Problem] message for a file skipped because its regex ran out of time. */
-    const val TIMED_OUT = "search timed out"
+    const val TIMED_OUT = "This took too long to search, so it was skipped."
 
     /**
      * Regex time per file before it is skipped as timed out, a backstop behind Stop. RE2/J's time is
@@ -171,7 +191,8 @@ object Search {
      */
     internal const val NAME_BUDGET_NANOS = 5_000_000_000L
 
-    internal data class Grep(val hit: String?, val read: Long, val timedOut: Boolean = false)
+    /** [truncated] when nothing was found up to the limit and the file goes on. */
+    internal data class Grep(val hit: String?, val read: Long, val timedOut: Boolean = false, val truncated: Boolean = false)
 
     /** Stop and time limits for one file or name, checked before and, through [Checked], inside each match. */
     internal class Guard(val isActive: () -> Boolean = { true }, val budgetNanos: Long = REGEX_BUDGET_NANOS) {
@@ -290,7 +311,8 @@ object Search {
                 decoder.flush(chars)
                 feed()?.let { return Grep(it, read) }
                 if (line.isNotEmpty()) test(lineEnd = true)?.let { return Grep(it, read) }
-                return Grep(null, read)
+                // A file that ends exactly at the limit was read whole.
+                return Grep(null, read, truncated = !eof && stream.read(ByteArray(1), 0, 1) > 0)
             } catch (_: TimedOut) {
                 return Grep(null, read, timedOut = true)
             }
@@ -344,7 +366,7 @@ internal sealed class ContentMatch {
             if (regex) {
                 RegexMatch(Patterns.compile(text, caseSensitive), Patterns.compileBeforeCut(text, caseSensitive))
             } else {
-                require(text.length <= MAX_LITERAL) { "Containing text is limited to $MAX_LITERAL characters" }
+                if (text.length > MAX_LITERAL) throw SearchPatternException("Containing text is limited to $MAX_LITERAL characters.")
                 Literal(text, !caseSensitive)
             }
     }

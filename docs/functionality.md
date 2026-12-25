@@ -78,6 +78,8 @@ as refined by [ADR-0018](adr/0018-bind-identity-where-available-and-recheck-the-
 - Bind operations to identity wherever the backend gives evidence (inode or file ID, ETag, endpoint identity). Otherwise act on the chosen address after the strongest available re-check (type, size, modification time or ETag) immediately before the effect. Never silently overwrite. On SFTP, refuse known symlinks and non-regular files at the pre-check and disclose that a path component can change between the re-check and the open. Use every available check, never invent identity/durability or silently downgrade after a failed strong check. Moves retain their sources when required durability proof is missing; unknown outcomes are not replayed.
 - Preserve symbolic links as links during recursive copies rather than following them; fail explicitly when the destination cannot represent them. Normally copy hard-linked files independently unless explicitly creating a hard link.
 - Search recursively by filename, including hidden entries, with literal/glob/regex matching, metadata filters, optional text-content search, cancellation, streamed results, and complete location addresses. Do not follow links or recursively search archive contents by default; disclose remote-content download costs.
+- Say which places a search could not read, and how many files were searched only in their first 8 MiB. List the first 5,000 matches and count the rest.
+- Keep each tab's last search, in memory only, until a new search in that tab, the tab closes or its connection changes. Across all tabs, drop the oldest searches once they hold more than 10,000 matches.
 
 ## Archives
 
