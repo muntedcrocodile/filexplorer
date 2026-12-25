@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package dev.muntedcrocodile.filexplorer.ui
+
+import androidx.compose.foundation.text.TextAutoSize
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.fs.visibleName
+
+// What the frame around every screen says and where it puts messages, apart from the drawing in AppRoot.
+
+/** Spoken name of an explorer pane; it changes with the folder, so opening one is announced. */
+internal fun folderPaneTitle(location: Location) = "Folder ${visibleName(location.name)}"
+
+/** Spoken name of a full-screen view. */
+internal fun overlayPaneTitle(overlay: Overlay): String = when (overlay) {
+    is Overlay.Editor -> "File ${visibleName(overlay.location.name)}"
+    is Overlay.Search -> "Search"
+    is Overlay.Locations -> "Locations & access"
+    is Overlay.Connections -> "Connections"
+    is Overlay.Drafts -> "Unsaved changes"
+    is Overlay.About -> "About FileXplorer"
+}
+
+/** Spoken label of a bottom-bar item: the text, plus what only its colour or glyph shows. */
+internal fun navDescription(label: String, needsChoice: Boolean, enabled: Boolean, disabledReason: String?) = buildString {
+    append(label)
+    if (needsChoice) append(", needs your choice")
+    if (!enabled) append(", unavailable: ").append(disabledReason ?: "no shell for this location")
+}
+
+/** Spoken label of a row in the tabs drawer, without the marker glyphs; [tabState] says what those mean. */
+internal fun tabDescription(position: Int, name: String, address: String, unavailable: Boolean, shell: String?) =
+    listOfNotNull("$position. $name", address, "Unavailable".takeIf { unavailable },
+        if (shell == "Shell in $address") "Shell here" else shell).joinToString(", ")
+
+/** The active tab is already spoken as selected. */
+internal fun tabState(active: Boolean, split: Boolean): String? = if (split && !active) "Shown beside the active tab" else null
+
+/**
+ * Shown when the explorer waited for the shell to go to [path] and the shell did not. It does not say
+ * where the explorer is: a `cd` typed meanwhile moves both.
+ */
+internal fun shellStayedMessage(path: String?) = "The shell did not change to " +
+    (path?.let { "\"${visibleName(it)}\"" } ?: "the new location") + "."
+
+/**
+ * Lets a bottom-bar label shrink rather than be cut once the user's font is larger than the default.
+ * Even the smallest step is drawn larger at 2x than the label is at 1x.
+ */
+internal fun navLabelAutoSize(fontScale: Float): TextAutoSize? =
+    if (fontScale > 1f) TextAutoSize.StepBased(minFontSize = 6.sp, maxFontSize = 9.sp) else null
+
+/**
+ * Space to leave below a message so that it does not cover the bottom bar ([bottomBar] is its measured
+ * height, 0 behind a full-screen view). A selection bar is drawn inside the explorer pane, so its height
+ * is only estimated from [line], one line of text at the user's font size. At a large font on a narrow
+ * screen that bar can be taller, and a message can still cover its buttons.
+ */
+internal fun messageLift(bottomBar: Dp, selecting: Boolean, line: Dp, fontScale: Float): Dp {
+    // The message keeps a 12 dp margin of its own.
+    val aboveBar = (bottomBar - 12.dp).coerceAtLeast(48.dp)
+    if (!selecting) return aboveBar
+    return aboveBar + line * (if (fontScale <= 1.15f) 1 else 3) + 12.dp
+}
+
+/** Shown after a saved connection changed or was deleted, which ends the shells in [tabs]. */
+internal fun endedShellsMessage(tabs: List<String>): String {
+    val names = tabs.joinToString(", ") { "\"${visibleName(it)}\"" }
+    return if (tabs.size == 1) "The shell in $names was ended because its connection changed."
+        else "The shells in $names were ended because their connection changed."
+}
