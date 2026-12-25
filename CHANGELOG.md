@@ -77,8 +77,8 @@ devices. It needs no root.
   version. Copy instead of moving when something else may be changing the files.
 - After a move to a WebDAV server, or to some SFTP servers and document folders, the copy may
   not be fully written to the drive yet. Eject a USB drive or SD card before you unplug it.
-- A file that changes while it is being added to a ZIP can be stored incomplete, without an
-  error.
+- A file that changes while it is being archived can be stored with old and new parts mixed,
+  without an error. The job fails only if the file's size changes.
 - On some SFTP servers, including rclone's, copying, moving, saving or renaming a file can
   overwrite an existing file with the same name, even one that FileXplorer didn't show. Check
   the destination folder in another program first, and keep a backup of important files. On
