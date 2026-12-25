@@ -26,6 +26,8 @@ from another storage app.
   or renaming a file could overwrite one that FileXplorer didn't show. FileXplorer now tries out
   what the server refuses, with its own empty files, and uses only requests that protect
   existing files.
+- If storage runs out while a file is being replaced, FileXplorer now puts the original back, or
+  tells you the name and folder of its backup, even after a restart.
 
 ### Changed
 
