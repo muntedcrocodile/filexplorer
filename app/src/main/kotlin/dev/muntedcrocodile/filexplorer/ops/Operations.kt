@@ -36,7 +36,6 @@ import dev.muntedcrocodile.filexplorer.remote.WebDavCollections
 import dev.muntedcrocodile.filexplorer.remote.WebDavSession
 import dev.muntedcrocodile.filexplorer.remote.webDavDeletePrefix
 import dev.muntedcrocodile.filexplorer.remote.webDavIsolationName
-import dev.muntedcrocodile.filexplorer.workspace.Workspace
 import java.io.File
 import java.io.IOException
 import java.security.MessageDigest
@@ -396,11 +395,7 @@ private fun Item.reconcileDelete(isolation: JSONObject?): ItemResult {
 object DeleteJob : JobKind {
     override val kind = "ops.delete"
 
-    override suspend fun run(spec: JSONObject, ctx: JobContext) = try {
-        execute(spec, ctx)
-    } finally {
-        Workspace.refreshShowing(null)
-    }
+    override suspend fun run(spec: JSONObject, ctx: JobContext) = execute(spec, ctx)
 
     private suspend fun execute(spec: JSONObject, ctx: JobContext) {
         val items = (spec.optJSONArray("plan") ?: invalid("Confirm deletion again. No saved plan."))
@@ -469,6 +464,7 @@ object DeleteJob : JobKind {
 
 object ChecksumJob : JobKind {
     override val kind = "ops.checksum"
+    override val changesFiles get() = false
 
     override suspend fun run(spec: JSONObject, ctx: JobContext) {
         val targets = Operations.locations(spec.getJSONArray("targets"))
@@ -531,11 +527,8 @@ object ChecksumJob : JobKind {
 object TransferJob : JobKind {
     override val kind = "ops.transfer"
 
-    override suspend fun run(spec: JSONObject, ctx: JobContext) = try {
+    override suspend fun run(spec: JSONObject, ctx: JobContext) =
         runWithSync(spec, ctx) { target, parent -> syncLocalDestination(target, parent) }
-    } finally {
-        Workspace.refreshShowing(null)
-    }
 
     internal suspend fun runWithSync(spec: JSONObject, ctx: JobContext, sync: (Entry, Location) -> Unit) {
         val sources = Operations.locations(spec.getJSONArray("sources"))

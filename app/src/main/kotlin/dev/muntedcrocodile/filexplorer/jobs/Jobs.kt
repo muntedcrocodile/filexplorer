@@ -8,6 +8,7 @@ import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.remote.Remote
 import dev.muntedcrocodile.filexplorer.remote.RemoteCancellation
 import dev.muntedcrocodile.filexplorer.remote.withRemoteCancellation
+import dev.muntedcrocodile.filexplorer.workspace.Workspace
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -167,9 +168,20 @@ internal const val RESUME_CONFIRMATION = "resumeConfirmation"
 /** A kind of job. [run] must be restartable from [JobContext.state]. */
 interface JobKind {
     val kind: String
+    /** False for a job that only reads. */
+    val changesFiles: Boolean get() = true
     suspend fun run(spec: JSONObject, ctx: JobContext)
     /** Release job-scoped resources after the final worker exits, including cancellation before launch. */
     fun onTerminal(spec: JSONObject) = Unit
+}
+
+/** Runs [refresh] however a run of [job] ends: a failed or cancelled one may have changed files too. */
+internal class RefreshingJob(private val job: JobKind, private val refresh: () -> Unit) : JobKind by job {
+    override suspend fun run(spec: JSONObject, ctx: JobContext) = try {
+        job.run(spec, ctx)
+    } finally {
+        refresh()
+    }
 }
 
 /** The journal directory and its contents are first touched on the queue thread. */
@@ -179,7 +191,9 @@ object JobManager {
     val jobs get() = queue.jobs
     val loaded: StateFlow<Boolean> get() = queue.loaded
 
-    fun register(kind: JobKind) { kinds[kind.kind] = kind }
+    fun register(kind: JobKind) {
+        kinds[kind.kind] = if (kind.changesFiles) RefreshingJob(kind) { Workspace.refreshShowing(null) } else kind
+    }
 
     @Synchronized
     fun start(context: Context) {
