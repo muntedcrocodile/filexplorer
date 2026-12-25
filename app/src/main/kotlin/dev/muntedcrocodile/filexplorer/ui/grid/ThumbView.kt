@@ -50,6 +50,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
+import dev.muntedcrocodile.filexplorer.fs.visibleName
 import dev.muntedcrocodile.filexplorer.thumbs.ThumbState
 import dev.muntedcrocodile.filexplorer.ui.Fx
 import kotlin.math.min
@@ -110,7 +111,7 @@ fun ListThumb(entry: Entry, thumb: @Composable (Entry, Modifier) -> Unit, modifi
 internal fun TypeIcon(entry: Entry, maxSize: Dp, fraction: Float, showLabel: Boolean, modifier: Modifier = Modifier) {
     val kind = remember(entry) { FileKinds.of(entry) }
     val color = kindColor(kind)
-    val label = if (showLabel) remember(entry, kind) { FileKinds.label(entry, kind).uppercase() } else ""
+    val label = if (showLabel) remember(entry, kind) { visibleName(FileKinds.label(entry, kind).uppercase()) } else ""
     Layout(
         modifier = modifier,
         content = {

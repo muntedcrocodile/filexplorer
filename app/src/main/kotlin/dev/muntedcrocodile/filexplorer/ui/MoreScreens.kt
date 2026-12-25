@@ -47,6 +47,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import dev.muntedcrocodile.filexplorer.fs.DocumentFileSystem
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.fs.visibleName
+import dev.muntedcrocodile.filexplorer.fs.visibleText
 import dev.muntedcrocodile.filexplorer.remote.withRemoteCancellation
 import dev.muntedcrocodile.filexplorer.search.MatchMode
 import dev.muntedcrocodile.filexplorer.search.Search
@@ -127,7 +128,7 @@ internal class SearchSession(
                         if (generation != current) return@collect
                         when (ev) {
                             is SearchEvent.Match -> if (results.size < 5000) results.add(ev)
-                            is SearchEvent.Progress -> status = "Searching… ${ev.visited} checked · ${ev.current}"
+                            is SearchEvent.Progress -> status = "Searching… ${ev.visited} checked · ${visibleName(ev.current)}"
                             is SearchEvent.Problem -> if (ev.message == Search.TIMED_OUT) timedOut++ else unreadable++
                             is SearchEvent.Finished -> status = "Finished: ${ev.visited} checked, ${ev.matches} found" +
                                 (if (ev.bytesRead > 0) ", ${Format.size(ev.bytesRead, s.sizeFormat)} of content read" else "") +
@@ -139,7 +140,7 @@ internal class SearchSession(
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
-                if (generation == current) status = "Search failed: ${e.message}"
+                if (generation == current) status = visibleText("Search failed: ${e.message}")
             } catch (e: LinkageError) {
                 // A class that fails to initialise must not take the app down.
                 if (generation == current) status = "Search failed: ${generateSequence<Throwable>(e) { it.cause }.last().let { it.message ?: it.toString() }}"
@@ -185,7 +186,7 @@ fun SearchScreen(route: Overlay.Search, onClose: () -> Unit) {
         LazyColumn(Modifier.weight(1f)) {
             item(key = "form") {
                 Column(Modifier.padding(horizontal = 8.dp)) {
-                    Text("In ${root.display} (recursive; links and archives are not followed)", color = Fx.muted, fontSize = 10.sp)
+                    Text("In ${visibleName(root.display)} (recursive; links and archives are not followed)", color = Fx.muted, fontSize = 10.sp)
                     OutlinedTextField(pattern, { pattern = it }, singleLine = true, label = { Text("Name") }, modifier = Modifier.fillMaxWidth())
                     FlowRow(verticalArrangement = Arrangement.Center) {
                         MatchMode.entries.forEach { m -> Row(verticalAlignment = Alignment.CenterVertically) { RadioButton(mode == m, { mode = m }); Text(m.label, fontSize = 11.sp) } }
@@ -213,7 +214,7 @@ fun SearchScreen(route: Overlay.Search, onClose: () -> Unit) {
                     else Workspace.navigate(tabId, m.parent, reveal = m.entry.location)
                 }.padding(horizontal = 8.dp, vertical = 4.dp)) {
                     Text(visibleName(m.entry.name) + if (m.entry.isDirectory) "/" else "", color = if (m.entry.isDirectory) Fx.accent else Fx.fg, fontSize = 12.sp)
-                    Text(m.entry.location.display, color = Fx.muted, fontSize = 9.sp)
+                    Text(visibleName(m.entry.location.display), color = Fx.muted, fontSize = 9.sp)
                     m.line?.let { Text(it, color = Fx.warn, fontSize = 10.sp, maxLines = 2) }
                 }
             }
@@ -267,7 +268,7 @@ fun LocationsScreen(tabId: String, pickTree: (String) -> Unit, onClose: () -> Un
             trees.forEach { uri ->
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f).clickable { go(DocumentFileSystem.rootOf(uri)) }.padding(vertical = 4.dp)) {
-                        Text(Uri.decode(uri.lastPathSegment ?: uri.toString()), fontSize = 12.sp, color = Fx.accent)
+                        Text(visibleName(Uri.decode(uri.lastPathSegment ?: uri.toString())), fontSize = 12.sp, color = Fx.accent)
                         Text(uri.toString(), fontSize = 9.sp, color = Fx.muted)
                     }
                     BarButton("Revoke", Fx.danger) { Permissions.revoke(context, uri) }
@@ -280,8 +281,8 @@ fun LocationsScreen(tabId: String, pickTree: (String) -> Unit, onClose: () -> Un
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         if (unavailable(b.location)) {
-                            Text(b.name, color = Fx.fg, fontSize = 11.sp)
-                            Text(b.location.display, color = Fx.muted, fontSize = 9.sp)
+                            Text(visibleName(b.name), color = Fx.fg, fontSize = 11.sp)
+                            Text(visibleName(b.location.display), color = Fx.muted, fontSize = 9.sp)
                             RebindLocation(b.location) { Workspace.rebindBookmark(b, it) }
                         } else LocationRow(b.name, b.location.display) { go(b.location) }
                     }
@@ -300,8 +301,8 @@ fun LocationsScreen(tabId: String, pickTree: (String) -> Unit, onClose: () -> Un
 @Composable
 private fun LocationRow(label: String, detail: String, onClick: () -> Unit) {
     Column(Modifier.fillMaxWidth().clickable(onClick = onClick).padding(vertical = 4.dp)) {
-        Text(label, fontSize = 12.sp, color = Fx.accent)
-        Text(detail, fontSize = 9.sp, color = Fx.muted)
+        Text(visibleName(label), fontSize = 12.sp, color = Fx.accent)
+        Text(visibleName(detail), fontSize = 9.sp, color = Fx.muted)
     }
 }
 

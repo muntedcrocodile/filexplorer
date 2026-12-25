@@ -32,8 +32,8 @@ internal fun navDescription(label: String, needsChoice: Boolean, enabled: Boolea
 
 /** Spoken label of a row in the tabs drawer, without the marker glyphs; [tabState] says what those mean. */
 internal fun tabDescription(position: Int, name: String, address: String, unavailable: Boolean, shell: String?) =
-    listOfNotNull("$position. $name", address, "Unavailable".takeIf { unavailable },
-        if (shell == "Shell in $address") "Shell here" else shell).joinToString(", ")
+    listOfNotNull("$position. ${visibleName(name)}", visibleName(address), "Unavailable".takeIf { unavailable },
+        if (shell == "Shell in $address") "Shell here" else shell?.let(::visibleName)).joinToString(", ")
 
 /** The active tab is already spoken as selected. */
 internal fun tabState(active: Boolean, split: Boolean): String? = if (split && !active) "Shown beside the active tab" else null

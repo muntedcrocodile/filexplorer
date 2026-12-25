@@ -9,6 +9,7 @@ import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.fs.sameValidator
 import dev.muntedcrocodile.filexplorer.fs.validateName
+import dev.muntedcrocodile.filexplorer.fs.visibleName
 import dev.muntedcrocodile.filexplorer.remote.Protocol
 import dev.muntedcrocodile.filexplorer.remote.Remote
 import dev.muntedcrocodile.filexplorer.remote.RemoteFileSystem
@@ -293,18 +294,18 @@ internal class SaveJournal(
             fs.matches(destination, incoming.size, incoming.sha256)
         val message = when {
             committed -> "The interrupted save completed." +
-                (backup?.let { " Backup kept at ${it.location.display}." } ?: "")
+                (backup?.let { " Backup kept at ${visibleName(it.location.display)}." } ?: "")
             original == null -> "The new file could not be confirmed."
             destination == null && backup == null -> "The original and backup are missing."
             destination == null && backup != null ->
                 throw IOException("Use Unsaved changes to confirm restoration of $backupName. The draft and $stageName were kept.")
-            backup != null -> "An interrupted save left a backup at ${backup.location.display}. Both files were kept."
+            backup != null -> "An interrupted save left a backup at ${visibleName(backup.location.display)}. Both files were kept."
             else -> null
         }
         // A staged file can still be the only copy of the edit. Keep it and name it.
         val leftover = staged?.let {
             val verified = it.version() == incoming.entry?.version() && fs.matches(it, incoming.size, incoming.sha256)
-            if (verified) "Edited copy kept at ${it.location.display}." else "Check unverified file ${it.location.display}."
+            if (verified) "Edited copy kept at ${visibleName(it.location.display)}." else "Check unverified file ${visibleName(it.location.display)}."
         }
         if (committed && json.has("generation")) {
             recordCompletion(location)

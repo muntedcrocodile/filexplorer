@@ -19,6 +19,7 @@ import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.fs.visibleName
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
@@ -267,6 +268,6 @@ object Opener {
         "Choose a regular file in shared storage. Links, private files and changed entries can't be shared.")
 }
 
-internal fun openChooserTitle(name: String) = "Open $name with"
+internal fun openChooserTitle(name: String) = "Open ${visibleName(name)} with"
 
-internal fun shareChooserTitle(names: List<String>) = if (names.size == 1) "Share ${names[0]}" else "Share ${names.size} files"
+internal fun shareChooserTitle(names: List<String>) = if (names.size == 1) "Share ${visibleName(names[0])}" else "Share ${names.size} files"

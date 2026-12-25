@@ -63,6 +63,8 @@ import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.validateName
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.fs.visibleName
+import dev.muntedcrocodile.filexplorer.fs.visibleText
 import dev.muntedcrocodile.filexplorer.ui.Fx
 import dev.muntedcrocodile.filexplorer.ui.PromptGuard
 import dev.muntedcrocodile.filexplorer.ui.ReadInFront
@@ -87,8 +89,8 @@ private fun NewlineStyle.sora() = when (this) { NewlineStyle.LF -> LineSeparator
 
 private fun errorText(e: Throwable): String {
     val detail = (e as? FsException)?.userMessage ?: e.message ?: e.javaClass.simpleName
-    val syncFailure = e.cause as? DestinationSyncException ?: return detail
-    return "$detail. ${syncFailure.message}"
+    val syncFailure = e.cause as? DestinationSyncException ?: return visibleText(detail)
+    return visibleText("$detail. ${syncFailure.message}")
 }
 
 /** Draft deletion suspends too. Only the final check on Main may authorize closing. */
@@ -281,7 +283,7 @@ private class EditSession(
         val draft = withContext(Dispatchers.IO) { journal.unsavedDraft(location) } ?: return
         if (writeBlocker() != null) return
         val changedSince = draft.baseline == null || baseline?.let { !Documents.sameVersion(draft.baseline, it) } == true
-        val text = "Changes to ${location.name} from ${formatTime(draft.savedAt)} were not saved before the editor closed." +
+        val text = "Changes to ${visibleName(location.name)} from ${formatTime(draft.savedAt)} were not saved before the editor closed." +
             if (changedSince) "\n\nThe file has changed since then. If you restore and save, you'll be asked before it is overwritten." else ""
         when (choose("Restore unsaved changes?", text, listOf("Discard", "Not now", "Restore"), destructive = setOf(0))) {
             0 -> { claim.adopt(draft); deleteDraft() }
@@ -412,11 +414,11 @@ private class EditSession(
                     // Never read an unbounded file to prove a conflict. Offer the conflict
                     // choices that need no check: reload it, or keep the edits in a new file.
                     when (choose("File changed elsewhere",
-                        "${location.name} changed since it was opened and is too large to check before replacing it. " +
+                        "${visibleName(location.name)} changed since it was opened and is too large to check before replacing it. " +
                             "Reload it and lose your edits, or save your edits as a new file?",
                         listOf("Cancel", "Reload", "Save as…"), destructive = setOf(1))) {
                         2 -> return saveAs(snapshot, text, enc, bytes, recovery,
-                            "${location.name} changed elsewhere, so it stays unchanged. Save your edits as a new file in")
+                            "${visibleName(location.name)} changed elsewhere, so it stays unchanged. Save your edits as a new file in")
                         1 -> { reload(); return false }
                         else -> return false
                     }
@@ -432,7 +434,7 @@ private class EditSession(
                 val approved = when {
                     observed == null -> {
                         if (choose("File no longer exists",
-                                "${location.name} was deleted or moved. Create a new file at ${location.display}?",
+                                "${visibleName(location.name)} was deleted or moved. Create a new file at ${visibleName(location.display)}?",
                                 listOf("Cancel", "Save")) != 1) return false
                         null
                     }
@@ -440,7 +442,7 @@ private class EditSession(
                         if (loaded.entry != null) loaded else observed
                     else -> {
                         when (choose("File changed elsewhere",
-                            "${location.name} changed since it was opened. Overwrite this version, or reload it and lose your edits?",
+                            "${visibleName(location.name)} changed since it was opened. Overwrite this version, or reload it and lose your edits?",
                             listOf("Cancel", "Reload", "Overwrite"), destructive = setOf(1, 2))) {
                             2 -> observed
                             1 -> { reload(); return false }
@@ -449,7 +451,7 @@ private class EditSession(
                     }
                 }
                 if (approved != null && !nonAtomicAccepted) {
-                    if (choose("Save ${location.name}?", "The original will move to a backup before the new file takes its place. A concurrent change may escape the final check. An interruption can leave both files for recovery.",
+                    if (choose("Save ${visibleName(location.name)}?", "The original will move to a backup before the new file takes its place. A concurrent change may escape the final check. An interruption can leave both files for recovery.",
                             listOf("Cancel", "Save")) != 1) return false
                     nonAtomicAccepted = true
                 }
@@ -466,7 +468,7 @@ private class EditSession(
                 baseline = out.baseline
                 newlines = withContext(Dispatchers.Default) { TextCodec.newlines(text) }
                 val current = markSaved(snapshot)
-                toast(context, if (current) "Saved ${location.name}" else "Newer changes are still unsaved")
+                toast(context, if (current) "Saved ${visibleName(location.name)}" else "Newer changes are still unsaved")
                 return current
             }
         } catch (e: CancellationException) {
@@ -474,7 +476,7 @@ private class EditSession(
         } catch (e: Exception) {
             coroutineContext.ensureActive()
             writeDraft()
-            tell("Couldn't save", "Saving ${location.name} failed. ${errorText(e)}. Your edits remain here. Reopen to check for an interrupted save.")
+            tell("Couldn't save", "Saving ${visibleName(location.name)} failed. ${errorText(e)}. Your edits remain here. Reopen to check for an interrupted save.")
             return false
         }
     }
@@ -499,7 +501,7 @@ private class EditSession(
         val answer = CompletableDeferred<String?>()
         val guard = PromptGuard<Any>()
         dialog = {
-            NumberDialog("Save as…", "New file name", "$reason ${parent.display}.",
+            NumberDialog("Save as…", "New file name", "$reason ${visibleName(parent.display)}.",
                 onValue = { name ->
                     try { validateName(name); answer.complete(name); null }
                     catch (e: FsException) { e.userMessage }
@@ -513,8 +515,8 @@ private class EditSession(
         val current = markSaved(snapshot)
         if (current) {
             onReplaced(Opened.Text(target, text, enc, TextCodec.newlines(text), saved))
-            toast(context, "Saved ${target.display}")
-        } else tell("Copy saved", "Saved ${target.display}. Newer changes are still open here.")
+            toast(context, "Saved ${visibleName(target.display)}")
+        } else tell("Copy saved", "Saved ${visibleName(target.display)}. Newer changes are still open here.")
         return current
     }
 
@@ -552,7 +554,7 @@ private class EditSession(
         }
         if (busy != null || dialog != null) return
         if (!dirty) { onClose(); return }
-        when (choose("Save changes?", "Your changes to ${location.name} haven't been saved.", listOf("Cancel", "Discard", "Save"), destructive = setOf(1))) {
+        when (choose("Save changes?", "Your changes to ${visibleName(location.name)} haven't been saved.", listOf("Cancel", "Discard", "Save"), destructive = setOf(1))) {
             2 -> if (save()) onClose()
             1 -> draftTransition.run {
                 val revision = changes

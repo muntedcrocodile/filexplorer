@@ -47,6 +47,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.muntedcrocodile.filexplorer.editor.EditorSettings
 import dev.muntedcrocodile.filexplorer.editor.Opener
+import dev.muntedcrocodile.filexplorer.fs.visibleName
+import dev.muntedcrocodile.filexplorer.fs.visibleText
 import dev.muntedcrocodile.filexplorer.jobs.CancelStatus
 import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
 import dev.muntedcrocodile.filexplorer.jobs.ItemResult
@@ -95,7 +97,7 @@ fun JobsScreen(modifier: Modifier = Modifier) {
 }
 
 /** One item result in an open job. */
-internal fun resultText(r: ItemResult) = "${r.outcome.name.lowercase()}  ${r.name}" + (r.message?.let { "\n    $it" } ?: "")
+internal fun resultText(r: ItemResult) = "${r.outcome.name.lowercase()}  ${visibleName(r.name)}" + (r.message?.let { "\n    ${visibleText(it)}" } ?: "")
 
 @Composable
 private fun JobRow(j: JobSnapshot, open: Boolean, toggle: () -> Unit) {
@@ -116,7 +118,7 @@ private fun JobRow(j: JobSnapshot, open: Boolean, toggle: () -> Unit) {
     val failures = j.results.count { it.outcome == ItemOutcome.FAILED }
     val skipped = j.results.count { it.outcome == ItemOutcome.SKIPPED }
     Column(Modifier.fillMaxWidth().clickable(onClick = toggle).padding(horizontal = 8.dp, vertical = 6.dp)) {
-        Text(j.title, color = Fx.fg, fontSize = 12.sp)
+        Text(visibleName(j.title), color = Fx.fg, fontSize = 12.sp)
         val statusText = if (cancelling) "Cancelling…" else when (j.status) {
             JobStatus.QUEUED -> "Queued"; JobStatus.RUNNING -> "Running"; JobStatus.PAUSED -> "Paused"
             JobStatus.WAITING -> "Waiting for your choice"; JobStatus.COMPLETED -> "Completed"
@@ -133,7 +135,7 @@ private fun JobRow(j: JobSnapshot, open: Boolean, toggle: () -> Unit) {
         Text(progress.joinToString(" · "), color = color, fontSize = 10.sp)
         // The unavailable note is dropped once the connection matches again; confirmations stay.
         (if (stale.isEmpty()) withoutRemoteNote(j.current) else j.current)?.let {
-            Text(it, color = Fx.muted, fontSize = 10.sp, maxLines = if (j.status == JobStatus.PAUSED) 3 else 1)
+            Text(visibleText(it), color = Fx.muted, fontSize = 10.sp, maxLines = if (j.status == JobStatus.PAUSED) 3 else 1)
         }
         if (!j.status.finished) {
             val frac = j.bytesTotal?.takeIf { it > 0 }?.let { j.bytesDone.toFloat() / it }
@@ -148,7 +150,7 @@ private fun JobRow(j: JobSnapshot, open: Boolean, toggle: () -> Unit) {
                 BarButton("Cancel", Fx.danger) { AppState.cancelJob(j.id) }
             }
         } else {
-            j.error?.let { Text(it, color = Fx.danger, fontSize = 10.sp) }
+            j.error?.let { Text(visibleText(it), color = Fx.danger, fontSize = 10.sp) }
         }
         if (open) {
             if (j.results.isEmpty()) Text("No item results yet", color = Fx.muted, fontSize = 10.sp)
@@ -191,7 +193,7 @@ fun ViewScreen(modifier: Modifier = Modifier) {
             verticalAlignment = Alignment.CenterVertically) {
             Switch(tabOnly, null, colors = SwitchDefaults.colors(checkedTrackColor = Fx.accent))
             Spacer(Modifier.width(8.dp))
-            Text(if (tabOnly) "Editing this tab only (${tab?.location?.name ?: ""})" else "Editing defaults for all tabs", fontSize = 11.sp, maxLines = 1)
+            Text(if (tabOnly) "Editing this tab only (${visibleName(tab?.location?.name ?: "")})" else "Editing defaults for all tabs", fontSize = 11.sp, maxLines = 1)
         }
 
         SectionTitle("Sizes")

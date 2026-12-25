@@ -72,6 +72,7 @@ import dev.muntedcrocodile.filexplorer.fs.Listing
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.fs.validateName
 import dev.muntedcrocodile.filexplorer.fs.visibleName
+import dev.muntedcrocodile.filexplorer.fs.visibleText
 import dev.muntedcrocodile.filexplorer.jobs.ConflictChoice
 import dev.muntedcrocodile.filexplorer.jobs.ConflictDecision
 import dev.muntedcrocodile.filexplorer.jobs.ConflictQuestion
@@ -291,7 +292,7 @@ internal fun actionStatus(action: DialogAction, inputProblem: String? = null): S
  */
 @Composable
 private fun DialogStatus(status: Status?) {
-    Text(status?.text.orEmpty(), fontSize = 11.sp, color = status?.color ?: Fx.muted,
+    Text(visibleText(status?.text.orEmpty()), fontSize = 11.sp, color = status?.color ?: Fx.muted,
         modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }.then(if (status == null) Modifier.size(1.dp) else Modifier))
 }
 
@@ -388,7 +389,7 @@ private fun DetailsDialog(req: DialogRequest.Details, close: () -> Unit) {
     fun t(v: Long?) = if (v == null) "not reported" else Strftime.format(v, s.timeFormat, s.utc) + if (s.utc) " UTC" else ""
     val rows = buildList {
         add("Name" to visibleName(e.name))
-        add("Address" to e.location.display)
+        add("Address" to visibleName(e.location.display))
         add("Type" to e.type.name.lowercase().replace('_', ' '))
         add("Size" to (e.size?.let { "${Format.size(it, SizeFormat.EXACT)} bytes (${Format.size(it, s.sizeFormat)})" } ?: "not reported"))
         add("Mode" to (e.mode?.let { "${Format.mode(e.type, it)} (${Format.octal(it)})" } ?: "not reported"))
@@ -463,7 +464,7 @@ private fun CreateDialog(req: DialogRequest.Create, close: () -> Unit) {
     val ready = name.isNotEmpty() && nameProblem(name) == null && !action.running
     fun confirm() {
         val (newName, asFolder) = name to folder
-        action.run("Created \"$newName\"", "Could not create \"$newName\"", close) {
+        action.run("Created \"${visibleName(newName)}\"", "Could not create \"${visibleName(newName)}\"", close) {
             changeIn(req.dir) {
                 val fs = FileSystems.of(req.dir)
                 if (asFolder) fs.createDirectory(req.dir, newName) else fs.createFile(req.dir, newName)
@@ -471,7 +472,7 @@ private fun CreateDialog(req: DialogRequest.Create, close: () -> Unit) {
             null
         }
     }
-    val title = rememberTitle("New in ${req.dir.name}")
+    val title = rememberTitle("New in ${visibleName(req.dir.name)}")
     AlertDialog(onDismissRequest = close,
         title = { TitleText(title) },
         text = {
@@ -499,7 +500,7 @@ private fun RenameDialog(req: DialogRequest.Rename, close: () -> Unit) {
     val ready = name.isNotEmpty() && name != req.entry.name && nameProblem(name) == null && !action.running
     fun confirm() {
         val newName = name
-        action.run("Renamed to \"$newName\"", "Could not rename \"${visibleName(req.entry.name)}\"",
+        action.run("Renamed to \"${visibleName(newName)}\"", "Could not rename \"${visibleName(req.entry.name)}\"",
             { close(); AppState.clearSelection(req.tabId) }) {
             changeIn(parent) { FileSystems.of(req.entry.location).rename(req.entry.location, newName) }
             null
@@ -556,7 +557,7 @@ private fun DeleteDialog(req: DialogRequest.Delete, close: () -> Unit) {
         }
     }
     val mayExceedList = deleteMayExceedList(req.items) { Remote.store.get(it)?.protocol }
-    val title = rememberTitle("Permanently delete ${Operations.describe(req.items.map { it.location })}?")
+    val title = rememberTitle("Permanently delete ${visibleName(Operations.describe(req.items.map { it.location }))}?")
     AlertDialog(onDismissRequest = close,
         title = { plan?.let { ReadInFront(answers, it) }; TitleText(title) },
         text = {
@@ -602,7 +603,7 @@ internal fun transferDestinations(ws: WorkspaceState, owner: String): List<Pair<
     return buildList {
         ws.tab(peer)?.let { add("Other pane" to it.location) }
         ws.tabs.filter { it.id != owner }.forEach { add("Tab" to it.location) }
-        ws.bookmarks.forEach { add("Bookmark ${it.name}" to it.location) }
+        ws.bookmarks.forEach { add("Bookmark ${visibleName(it.name)}" to it.location) }
     }.distinctBy { it.second }.filter { it.second != ws.tab(owner)?.location }
 }
 
@@ -663,7 +664,7 @@ private fun TransferDialog(req: DialogRequest.Transfer, close: () -> Unit) {
         FolderPicker(req, if (stale) Workspace.home else dest, onPick = { dest = it; picking = false }, onCancel = { picking = false })
         return
     }
-    val title = rememberTitle("${if (req.move) "Move" else "Copy"} ${Operations.describe(req.items.map { it.location })}")
+    val title = rememberTitle("${if (req.move) "Move" else "Copy"} ${visibleName(Operations.describe(req.items.map { it.location }))}")
     AlertDialog(onDismissRequest = close,
         title = { TitleText(title) },
         text = {
@@ -676,12 +677,12 @@ private fun TransferDialog(req: DialogRequest.Transfer, close: () -> Unit) {
                         ChoiceRow(dest == loc, { dest = loc }, Modifier.fillMaxWidth(), available) {
                             Column {
                                 Text(if (available) label else "$label · unavailable", fontSize = 10.sp, color = if (available) Fx.muted else Fx.warn)
-                                Text(loc.display, fontSize = 11.sp)
+                                Text(visibleName(loc.display), fontSize = 11.sp)
                             }
                         }
                     }
                     ChoiceRow(browsed, { picking = true }, Modifier.fillMaxWidth()) {
-                        Column { Text("Browse…", fontSize = 11.sp, color = Fx.accent); if (browsed) Text(dest.display, fontSize = 11.sp) }
+                        Column { Text("Browse…", fontSize = 11.sp, color = Fx.accent); if (browsed) Text(visibleName(dest.display), fontSize = 11.sp) }
                     }
                 }
                 DialogStatus(when (check) {
@@ -749,7 +750,7 @@ private fun FolderPicker(req: DialogRequest, start: Location, onPick: (Location)
         text = {
             Column {
                 // A long address must leave room for the folders at large font sizes.
-                Text(current.display, fontSize = 11.sp, color = Fx.accent, modifier = Modifier.heightIn(max = 96.dp).verticalScroll(rememberScrollState()))
+                Text(visibleName(current.display), fontSize = 11.sp, color = Fx.accent, modifier = Modifier.heightIn(max = 96.dp).verticalScroll(rememberScrollState()))
                 // The status keeps its place below the list, so rows do not move under a finger.
                 LazyColumn(Modifier.weight(1f, fill = false).heightIn(max = 380.dp)) {
                     if (parent != null) item { PickerRow("../", Fx.accent) { current = parent } }
@@ -797,7 +798,7 @@ private fun ChmodDialog(req: DialogRequest.Chmod, close: () -> Unit) {
         value = fileIo { runCatching { FileSystems.of(first.location).capabilities(first.location) }.getOrNull() }
     }
     val bits = listOf("Owner" to listOf(0x100, 0x80, 0x40), "Group" to listOf(0x20, 0x10, 0x8), "Others" to listOf(0x4, 0x2, 0x1))
-    val title = rememberTitle("Permissions: ${Operations.describe(req.items.map { it.location })}")
+    val title = rememberTitle("Permissions: ${visibleName(Operations.describe(req.items.map { it.location }))}")
     AlertDialog(onDismissRequest = close, title = { TitleText(title) },
         text = {
             DialogBody(title) {
@@ -898,7 +899,7 @@ private fun LinkDialog(req: DialogRequest.Link, close: () -> Unit) {
         text = {
             DialogBody {
                 DialogStatus(if (supported) null else warning("This location cannot store ${if (req.hard) "hard" else "symbolic"} links. ${caps?.note ?: ""}"))
-                Text("In ${dir.display}", fontSize = 10.sp, color = Fx.muted)
+                Text("In ${visibleName(dir.display)}", fontSize = 10.sp, color = Fx.muted)
                 OutlinedTextField(name, { name = it; action.edited() }, singleLine = true, readOnly = action.running, label = { Text("Link name") })
                 if (!req.hard) OutlinedTextField(target, { target = it; action.edited() }, singleLine = true, readOnly = action.running, label = { Text("Target (stored as typed)") })
                 DialogStatus(actionStatus(action, nameProblem(name)))
@@ -907,7 +908,7 @@ private fun LinkDialog(req: DialogRequest.Link, close: () -> Unit) {
         confirmButton = {
             TextButton(onClick = {
                 val (newName, linkTarget) = name to target
-                action.run("Link created", "Could not create the link \"$newName\"", close) {
+                action.run("Link created", "Could not create the link \"${visibleName(newName)}\"", close) {
                     changeIn(dir) {
                         val fs = FileSystems.of(dir)
                         if (req.hard) fs.createHardLink(dir, newName, req.target.location) else fs.createSymlink(dir, newName, linkTarget)
@@ -941,7 +942,7 @@ private fun BookmarkDialog(req: DialogRequest.Bookmark, close: () -> Unit) {
     AlertDialog(onDismissRequest = close, title = { Text("Bookmark", fontSize = 14.sp) },
         text = {
             DialogBody {
-                Text(req.location.display, fontSize = 10.sp, color = Fx.muted)
+                Text(visibleName(req.location.display), fontSize = 10.sp, color = Fx.muted)
                 OutlinedTextField(name, { name = it }, singleLine = true, label = { Text("Name") },
                     keyboardOptions = doneKey, keyboardActions = confirmOnDone(name.isNotBlank(), ::confirm))
             }
@@ -1004,7 +1005,7 @@ fun ConflictHost() {
                 DialogBody(title) {
                     Text("Existing: ${describe(q.existing)}", fontSize = 11.sp)
                     Text("Incoming: ${describe(q.incoming)}", fontSize = 11.sp)
-                    Text(q.existing.location.display, fontSize = 10.sp, color = Fx.muted)
+                    Text(visibleName(q.existing.location.display), fontSize = 10.sp, color = Fx.muted)
                     CheckRow("Do this for all conflicts in this job", all) { if (answers.readable(q)) answerAll = if (it) q else null }
                     DialogStatus(if (merge && all) problem("Merge also replaces every file in this job that already exists.") else null)
                 }
@@ -1040,6 +1041,6 @@ fun ToastHost() {
     }
     val shape = if (msg == null) Modifier.size(1.dp) else Modifier.padding(12.dp).background(Fx.panel2, RoundedCornerShape(8.dp))
         .clickable(onClickLabel = "Dismiss") { AppState.toast = null }.padding(horizontal = 12.dp, vertical = 8.dp)
-    Text(msg.orEmpty(), color = Fx.fg, fontSize = 12.sp, fontWeight = FontWeight.Medium,
+    Text(visibleText(msg.orEmpty()), color = Fx.fg, fontSize = 12.sp, fontWeight = FontWeight.Medium,
         modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }.then(shape))
 }

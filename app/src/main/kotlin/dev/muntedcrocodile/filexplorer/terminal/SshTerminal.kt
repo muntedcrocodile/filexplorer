@@ -23,6 +23,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.fs.visibleName
+import dev.muntedcrocodile.filexplorer.fs.visibleText
 import dev.muntedcrocodile.filexplorer.remote.Remote
 import dev.muntedcrocodile.filexplorer.remote.Ssh
 import dev.muntedcrocodile.filexplorer.remote.SshShellTransport
@@ -142,10 +144,10 @@ fun SshTerminalPane(tabId: String, location: Location.Remote, modifier: Modifier
     val exit by session.exitCode.collectAsState()
     val connected by session.connected.collectAsState()
     Column(modifier.background(Fx.bg).imePadding()) {
-        Text("SSH ${location.label} · Start folder: ${session.startPath} · not synchronised with the explorer",
+        Text("SSH ${location.label} · Start folder: ${visibleName(session.startPath.toString())} · not synchronised with the explorer",
             color = Fx.muted, fontSize = 10.sp, maxLines = 1,
             modifier = Modifier.fillMaxWidth().background(Fx.panel2).padding(horizontal = 8.dp, vertical = 3.dp))
-        error?.let { Text(it, color = Fx.danger, fontSize = 11.sp, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }.padding(horizontal = 8.dp, vertical = 3.dp)) }
+        error?.let { Text(visibleText(it), color = Fx.danger, fontSize = 11.sp, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }.padding(horizontal = 8.dp, vertical = 3.dp)) }
         sshStatus(location.label, connected, exit)?.let { status ->
             Row(Modifier.fillMaxWidth().background(Fx.panel).semantics { liveRegion = LiveRegionMode.Polite }.padding(horizontal = 8.dp, vertical = 3.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text(status, color = if (exit == null) Fx.muted else Fx.warn, fontSize = 11.sp, modifier = Modifier.weight(1f))

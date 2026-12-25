@@ -59,6 +59,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.muntedcrocodile.filexplorer.fs.visibleName
 import dev.muntedcrocodile.filexplorer.jobs.JobManager
 import dev.muntedcrocodile.filexplorer.workspace.SaveStatus
 import dev.muntedcrocodile.filexplorer.workspace.Tab
@@ -274,14 +275,14 @@ private fun TabsDrawer(onDone: () -> Unit) {
                     }
                     .padding(horizontal = 10.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
-                        Text("${i + 1}. ${t.location.name}" + if (isActive) "  ●" else if (isSplit) "  ◐" else "",
+                        Text("${i + 1}. ${visibleName(t.location.name)}" + if (isActive) "  ●" else if (isSplit) "  ◐" else "",
                             color = if (isActive) Fx.accent else Fx.fg, fontSize = 12.sp, fontWeight = if (isActive) FontWeight.Bold else FontWeight.Normal)
-                        Text(t.location.display, color = Fx.muted, fontSize = 9.sp, maxLines = 2)
+                        Text(visibleName(t.location.display), color = Fx.muted, fontSize = 9.sp, maxLines = 2)
                         if (missing) Text("Unavailable", color = Fx.warn, fontSize = 10.sp)
-                        if (term != null) Text(term, color = Fx.muted, fontSize = 9.sp)
+                        if (term != null) Text(visibleName(term), color = Fx.muted, fontSize = 9.sp)
                     }
                     Box(Modifier.size(32.dp).clickable(role = Role.Button) { CloseTab.request(t.id) }
-                        .semantics { contentDescription = "Close tab ${t.location.name}" }, contentAlignment = Alignment.Center) {
+                        .semantics { contentDescription = "Close tab ${visibleName(t.location.name)}" }, contentAlignment = Alignment.Center) {
                         Icon(Icons.Default.Close, null, tint = Fx.muted, modifier = Modifier.size(16.dp))
                     }
                 }

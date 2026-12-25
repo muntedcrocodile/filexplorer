@@ -77,6 +77,7 @@ import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.fs.visibleName
+import dev.muntedcrocodile.filexplorer.fs.visibleText
 import dev.muntedcrocodile.filexplorer.workspace.DirState
 import dev.muntedcrocodile.filexplorer.thumbs.Thumbnails
 import dev.muntedcrocodile.filexplorer.thumbs.rememberThumbnail
@@ -117,7 +118,7 @@ fun ExplorerPane(tabId: String, modifier: Modifier = Modifier, compactHeader: Bo
             Integration.cancelAdmission(tabId)
         }
         Column(modifier.padding(8.dp)) {
-            Text(tab.location.display, color = Fx.muted, fontSize = 11.sp)
+            Text(visibleName(tab.location.display), color = Fx.muted, fontSize = 11.sp)
             RebindLocation(tab.location) { Workspace.rebind(tabId, tab.location, it) }
             if (tab.back.isNotEmpty()) BarButton("Back") { Workspace.back(tabId) }
             BarButton("Locations…") { AppState.push(Overlay.Locations(tabId)) }
@@ -275,7 +276,7 @@ private fun ListingError(tabId: String, location: Location, error: dev.muntedcro
         Text(when {
             password != null -> if (password.wrongPassword) "Wrong password for this archive" else "This archive is encrypted"
             copy != null -> "This archive must be copied to the device before it can be browsed"
-            else -> error.userMessage
+            else -> visibleText(error.userMessage)
         }, color = if (password != null || copy != null) Fx.warn else Fx.danger, fontSize = 12.sp)
         if (password != null) BarButton("Enter password") { AppState.dialog = DialogRequest.ArchivePassword(password.container, password.wrongPassword, tabId) }
         if (copy != null) BarButton("Copy and open…") { Workspace.ticket(tabId)?.let { AppState.dialog = DialogRequest.ArchiveCopy(copy, tabId, location, it) } }
@@ -369,7 +370,7 @@ private fun PathBar(tabId: String, location: Location, bookmarked: Boolean, canB
             }
         }
         // Exact address first: every segment navigates to that ancestor.
-        FlowRow(Modifier.fillMaxWidth().semantics { contentDescription = "Location ${location.display}" }) {
+        FlowRow(Modifier.fillMaxWidth().semantics { contentDescription = "Location ${visibleName(location.display)}" }) {
             crumbs.forEachIndexed { i, (loc, label) ->
                 val current = i == crumbs.lastIndex
                 val sep = when {
@@ -385,7 +386,7 @@ private fun PathBar(tabId: String, location: Location, bookmarked: Boolean, canB
             }
         }
         if (location !is Location.Local) {
-            Text(location.display, color = Fx.muted, fontSize = 9.sp, modifier = Modifier.padding(top = 1.dp))
+            Text(visibleName(location.display), color = Fx.muted, fontSize = 9.sp, modifier = Modifier.padding(top = 1.dp))
         }
     }
 }
@@ -459,10 +460,10 @@ private fun ParentRow(tabId: String, location: Location, path: PathInfo) {
     }
     if (parent != null) {
         Row(Modifier.fillMaxWidth().background(Color(0x12059669)).clickable { Workspace.navigate(tabId, parent) }
-            .semantics { contentDescription = "Parent folder ${parent.display}" }.padding(horizontal = 8.dp, vertical = 5.dp)) {
+            .semantics { contentDescription = "Parent folder ${visibleName(parent.display)}" }.padding(horizontal = 8.dp, vertical = 5.dp)) {
             Text("../", color = Fx.accent, fontSize = 12.sp, fontWeight = FontWeight.Bold)
             Spacer(Modifier.width(8.dp))
-            Text(parent.display, color = Fx.muted, fontSize = 9.sp, modifier = Modifier.weight(1f))
+            Text(visibleName(parent.display), color = Fx.muted, fontSize = 9.sp, modifier = Modifier.weight(1f))
         }
     } else {
         val (text, action) = when (location) {
@@ -525,7 +526,7 @@ private fun EntryRow(tabId: String, e: Entry, s: ViewSettings, selected: Boolean
             if (meta.isNotEmpty()) Text(meta.joinToString("  ") { it.replace(' ', '\u00A0') }, color = Fx.muted, fontSize = 10.sp, lineHeight = 13.sp)
         }
         Box(Modifier.size(28.dp).clickable { AppState.dialog = DialogRequest.Details(e, tabId) }
-            .semantics { contentDescription = "Details and actions for ${e.name}" }, contentAlignment = Alignment.Center) {
+            .semantics { contentDescription = "Details and actions for ${visibleName(e.name)}" }, contentAlignment = Alignment.Center) {
             Text("⋮", color = Fx.muted, fontSize = 14.sp)
         }
     }

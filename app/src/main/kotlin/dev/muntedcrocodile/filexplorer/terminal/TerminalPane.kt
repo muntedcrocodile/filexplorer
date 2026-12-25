@@ -45,6 +45,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import dev.muntedcrocodile.filexplorer.NotificationPermission
+import dev.muntedcrocodile.filexplorer.fs.visibleName
 import kotlinx.coroutines.flow.filterNotNull
 
 private val Bg = Color(TerminalTheme.BG)
@@ -82,12 +83,12 @@ fun TerminalPane(tabId: String, startDir: String, onCwdChanged: (String) -> Unit
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                cwd ?: if (exitCode != null) "Shell stopped" else if (cdError != null) startDir else "Starting shell…", color = Muted, fontSize = 10.sp, fontFamily = FontFamily.Monospace,
+                visibleName(cwd ?: if (exitCode != null) "Shell stopped" else if (cdError != null) startDir else "Starting shell…"), color = Muted, fontSize = 10.sp, fontFamily = FontFamily.Monospace,
                 maxLines = 1, overflow = TextOverflow.StartEllipsis, modifier = Modifier.weight(1f),
             )
         }
-        pending?.let { Banner("Waiting for an idle prompt to cd to $it — typing still goes to the running program", Warn) }
-        cdError?.let { Banner("Directory sync failed: $it", Danger) }
+        pending?.let { Banner("Waiting for an idle prompt to cd to ${visibleName(it)} — typing still goes to the running program", Warn) }
+        cdError?.let { Banner("Directory sync failed: ${visibleName(it)}", Danger) }
         exitCode?.let { code ->
             Banner(
                 when (code) {

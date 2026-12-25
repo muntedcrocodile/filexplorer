@@ -39,7 +39,7 @@ internal fun jobNotices(jobs: List<JobSnapshot>, unseen: Set<String> = emptySet(
             2 -> " (1 more job)"
             else -> " (${active.size - 1} more jobs)"
         }
-        JobNotice("FileXplorer jobs", "$status$more · ${first.title}",
+        JobNotice("FileXplorer jobs", "$status$more · ${visibleName(first.title)}",
             first.bytesTotal?.takeIf { it > 0 }?.let { (first.bytesDone * 100 / it).toInt() })
     }
     val waiting = jobs.filter { it.question != null }
@@ -66,7 +66,7 @@ internal fun jobNotices(jobs: List<JobSnapshot>, unseen: Set<String> = emptySet(
 /** One line for each job, reason first because job titles can be long. */
 private fun notice(jobs: List<JobSnapshot>, title: String, reason: (JobSnapshot) -> String): JobNotice? {
     if (jobs.isEmpty()) return null
-    val lines = jobs.take(MAX_LINES).map { "${reason(it)} · ${it.title}" }
+    val lines = jobs.take(MAX_LINES).map { visibleName("${reason(it)} · ${it.title}") }
     val rest = jobs.size - lines.size
     return JobNotice(title, (lines + listOfNotNull("$rest more".takeIf { rest > 0 })).joinToString("\n"))
 }

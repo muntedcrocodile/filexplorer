@@ -40,6 +40,8 @@ import androidx.compose.ui.unit.dp
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.fs.validateName
+import dev.muntedcrocodile.filexplorer.fs.visibleName
+import dev.muntedcrocodile.filexplorer.fs.visibleText
 import dev.muntedcrocodile.filexplorer.ui.Fx
 import dev.muntedcrocodile.filexplorer.ui.PromptGuard
 import dev.muntedcrocodile.filexplorer.ui.ReadInFront
@@ -81,7 +83,7 @@ private fun Line(text: String, color: Color = Fx.fg) = Text(text, style = Materi
 private fun Muted(text: String) = Text(text, style = MaterialTheme.typography.bodySmall, color = Fx.muted)
 
 @Composable
-private fun Error(text: String) = Text(text, style = MaterialTheme.typography.bodyMedium, color = Fx.danger)
+private fun Error(text: String) = Text(visibleText(text), style = MaterialTheme.typography.bodyMedium, color = Fx.danger)
 
 @Composable
 private fun Action(label: String, enabled: Boolean = true, onClick: () -> Unit) =
@@ -144,7 +146,7 @@ fun ArchivePasswordDialog(
 ) {
     var password by remember { mutableStateOf("") }
     FxDialog(
-        title = "Password for ${container.name}",
+        title = "Password for ${visibleName(container.name)}",
         onDismiss = onDismiss,
         confirm = {
             Action("Open", enabled = password.isNotEmpty()) {
@@ -182,7 +184,7 @@ fun ArchiveJobPasswordHost() {
         }
     }
     FxDialog(
-        title = "Resume extraction of " + prompt.container.name,
+        title = "Resume extraction of " + visibleName(prompt.container.name),
         onDismiss = ::cancel,
         confirm = {
             Action("Resume", enabled = password.isNotEmpty()) {
@@ -245,14 +247,14 @@ fun StagingConsentDialog(request: ArchiveStaging.Request, onReady: () -> Unit, o
                 throw e
             } catch (e: Throwable) {
                 copying = false
-                error = ArchiveErrors.passwordNeeded(e)?.let { "${it.container.name} is password protected; open it and enter the password first" }
+                error = ArchiveErrors.passwordNeeded(e)?.let { "${visibleName(it.container.name)} is password protected; open it and enter the password first" }
                     ?: messageOf(e)
             }
         }
     }
 
     FxDialog(
-        title = "Copy ${current.name} to open it?",
+        title = "Copy ${visibleName(current.name)} to open it?",
         onDismiss = ::cancel,
         confirm = { if (!copying) Action(if (error != null) "Try again" else "Copy and open") { answers.answer(asked) { start() } } },
         dismiss = { Action("Cancel", onClick = ::cancel) },
@@ -260,7 +262,7 @@ fun StagingConsentDialog(request: ArchiveStaging.Request, onReady: () -> Unit, o
         ReadInFront(answers, asked)
         Line("This archive can't be read where it is. FileXplorer needs to copy it into its own storage first.")
         Line("Size: ${current.sizeBytes?.let { formatBytes(it) } ?: "unknown"}")
-        Muted("From: ${current.source}")
+        Muted("From: ${visibleName(current.source)}")
         Muted(if (current.ticket == null) "The copy is cached while the original is unchanged."
             else "This storage cannot confirm changes. A new request will require a fresh copy.")
         if (copying) {
@@ -427,10 +429,10 @@ fun ExtractDialog(
     }
 
     FxDialog(
-        title = "Extract ${container.name}",
+        title = "Extract ${visibleName(container.name)}",
         onDismiss = { submission.cancel(onDismiss) },
         confirm = {
-            Action(when { outerCopy != null -> "Copy " + outerCopy.name; staging != null -> "Copy and extract"; else -> "Extract" },
+            Action(when { outerCopy != null -> "Copy " + visibleName(outerCopy.name); staging != null -> "Copy and extract"; else -> "Extract" },
                 enabled = !loading && !busy && loadError == null) { answers.answer(asked) { start() } }
         },
         dismiss = { Action("Cancel", enabled = !submission.committing) { submission.cancel(onDismiss) } },
@@ -449,11 +451,11 @@ fun ExtractDialog(
                 info?.unsafeMembers?.takeIf { it > 0 }?.let { Muted("$it item(s) with unsafe names will be skipped.") }
                 copied?.let { Muted("Copied " + formatBytes(it)) }
                 staging?.let {
-                    Line("${it.source} will first be copied into app storage (${it.sizeBytes?.let(::formatBytes) ?: "size unknown"}).", Fx.warn)
+                    Line("${visibleName(it.source)} will first be copied into app storage (${it.sizeBytes?.let(::formatBytes) ?: "size unknown"}).", Fx.warn)
                 }
             }
         }
-        Muted("Destination: ${defaultDestination.display}")
+        Muted("Destination: ${visibleName(defaultDestination.display)}")
         Choice(newDir, "Into a new directory") { newDir = true }
         if (newDir) Field(dirName, { dirName = it }, "Directory name")
         Choice(!newDir, "Directly here") { newDir = false }
@@ -520,8 +522,8 @@ fun CreateArchiveDialog(sources: List<Location>, destinationDir: Location, onDis
         confirm = { Action("Create", enabled = !busy) { start() } },
         dismiss = { Action("Cancel", enabled = !submission.committing) { submission.cancel(onDismiss) } },
     ) {
-        Line(if (sources.size == 1) sources[0].name else "${sources.size} items")
-        Muted("In: ${destinationDir.display}")
+        Line(if (sources.size == 1) visibleName(sources[0].name) else "${sources.size} items")
+        Muted("In: ${visibleName(destinationDir.display)}")
         Field(name, { name = it }, "File name")
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             ArchiveFormat.creatable.forEach { f -> Chip(f.label, f == format) { choose(f) } }

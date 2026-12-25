@@ -26,6 +26,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
+import dev.muntedcrocodile.filexplorer.fs.visibleName
 import dev.muntedcrocodile.filexplorer.ui.CheckRow
 import dev.muntedcrocodile.filexplorer.ui.DialogBody
 import dev.muntedcrocodile.filexplorer.ui.Fx
@@ -50,7 +51,7 @@ fun RemotePromptHost() {
             prompt,
             title = "Password for ${prompt.connectionName}",
             body = (if (prompt.retry) "The server did not accept that password. Try again.\n" else "") +
-                "Sign in to ${prompt.address} as ${prompt.username}.",
+                "Sign in to ${visibleName(prompt.address)} as ${prompt.username}.",
             label = "Password", multiline = false,
         )
         is RemotePrompt.KeyPassphrase -> SecretDialog(
@@ -64,7 +65,7 @@ fun RemotePromptHost() {
             prompt,
             title = "Private key for ${prompt.connectionName}",
             body = (if (prompt.retry) "That key could not be used. Paste an OpenSSH or PEM private key.\n" else "") +
-                "Paste the private key used to sign in to ${prompt.address}.",
+                "Paste the private key used to sign in to ${visibleName(prompt.address)}.",
             label = "Private key", multiline = true,
         )
     }
@@ -128,7 +129,7 @@ private fun TrustDialog(prompt: RemotePrompt.TrustHostKey) {
         text = {
             PromptBody {
                 Text(
-                    "This is the first connection to ${prompt.address}. Check that the server's key fingerprint below " +
+                    "This is the first connection to ${visibleName(prompt.address)}. Check that the server's key fingerprint below " +
                         "matches the one the server's administrator gave you.",
                     style = MaterialTheme.typography.bodyMedium, color = Fx.muted,
                 )

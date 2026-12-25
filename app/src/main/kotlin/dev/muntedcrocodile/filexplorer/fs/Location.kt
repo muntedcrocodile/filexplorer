@@ -91,18 +91,28 @@ fun validateName(name: String) {
     }
 }
 
-/** Display form of a name: control characters are shown as escapes, the original stays untouched for operations. */
+/**
+ * Display form of a name: control characters and characters that change text direction are shown as
+ * escapes, the original stays untouched for operations.
+ */
 fun visibleName(name: String): String {
-    if (name.none { it.isISOControl() || it == ' ' || it == ' ' }) return name
+    if (name.none(::isHidden)) return name
     val sb = StringBuilder()
     for (ch in name) {
         when {
             ch == '\n' -> sb.append("\\n")
             ch == '\t' -> sb.append("\\t")
             ch == '\r' -> sb.append("\\r")
-            ch.isISOControl() || ch == ' ' || ch == ' ' -> sb.append("\\u%04x".format(ch.code))
+            isHidden(ch) -> sb.append("\\u%04x".format(ch.code))
             else -> sb.append(ch)
         }
     }
     return sb.toString()
 }
+
+/** [visibleName] for a message that can hold names, for example an error. Its line breaks stay. */
+fun visibleText(text: String): String = text.split('\n').joinToString("\n", transform = ::visibleName)
+
+/** Not joiners: Persian and emoji names need them, and they do not reorder text. */
+private fun isHidden(ch: Char) = ch.isISOControl() || ch == '\u2028' || ch == '\u2029' ||
+    ch in '\u202a'..'\u202e' || ch in '\u2066'..'\u2069' || ch == '\u200e' || ch == '\u200f' || ch == '\u061c'
