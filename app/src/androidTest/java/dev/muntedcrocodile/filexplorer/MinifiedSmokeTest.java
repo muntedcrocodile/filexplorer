@@ -33,6 +33,7 @@ import java.util.List;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
 import java.util.regex.Pattern;
 
 import static org.junit.Assert.*;
@@ -121,7 +122,7 @@ public final class MinifiedSmokeTest {
         assertTrue("Could not click " + label, node.performAction(AccessibilityNodeInfo.ACTION_CLICK));
     }
 
-    /** Fills the text field with this label, scrolling to it first. */
+    /** Fills the text field with this label, scrolling to it first, and waits until it shows the text. */
     private void type(String label, String text) {
         long deadline = SystemClock.elapsedRealtime() + 30_000;
         do {
@@ -132,6 +133,8 @@ public final class MinifiedSmokeTest {
                 Bundle value = new Bundle();
                 value.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text);
                 assertTrue("Could not type into " + label, field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, value));
+                AccessibilityNodeInfo typed = field;
+                awaitChange(typed, () -> text.contentEquals(String.valueOf(typed.getText())), text + " in field " + label);
                 return;
             }
             AccessibilityNodeInfo list = root == null ? null : scrollable(root);
@@ -141,12 +144,26 @@ public final class MinifiedSmokeTest {
         throw timedOut("field " + label);
     }
 
-    /** Selects the radio button in front of this label. */
+    /** Selects the radio button in front of this label, and waits until it shows as selected. */
     private void choose(String label) {
         await(label, true);
         AccessibilityNodeInfo[] last = new AccessibilityNodeInfo[1];
         assertTrue("No radio button for " + label, radioBefore(ui.getRootInActiveWindow(), label, last) && last[0] != null);
         assertTrue("Could not choose " + label, last[0].performAction(AccessibilityNodeInfo.ACTION_CLICK));
+        awaitChange(last[0], last[0]::isChecked, label + " to be selected");
+    }
+
+    /**
+     * Waits until a control shows what was just done to it. Until the page is drawn again, its buttons
+     * still use what it showed before, so a search started too early looks for the old name.
+     */
+    private void awaitChange(AccessibilityNodeInfo node, BooleanSupplier shown, String what) {
+        long deadline = SystemClock.elapsedRealtime() + 30_000;
+        do {
+            if (node.refresh() && shown.getAsBoolean()) return;
+            SystemClock.sleep(50);
+        } while (SystemClock.elapsedRealtime() < deadline);
+        throw timedOut(what);
     }
 
     /** Leaves the last checkable node before the label in {@code last}. */
