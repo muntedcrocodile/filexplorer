@@ -36,7 +36,11 @@ out below.
 - SFTP refuses known symlinks and non-regular files at the pre-check. SFTP v3
   has no no-follow or regular-file-only open, so a path component can still
   change between the re-check and the open. Disclose this residual race in
-  place of a no-follow guarantee. This keeps the disclosure from
+  place of a no-follow guarantee. Changes of mode, owner and time also refuse
+  known symlinks. They use `lsetstat@openssh.com`, which does not follow one
+  that appears after the check. Where a server lacks it, or cannot make the
+  change that way, the same race remains. Links in parent folders are followed
+  in either case. This keeps the disclosure from
   [ADR-0009](0009-permit-explicit-sftp-path-resolution-risk.md) without its
   consent mode.
 

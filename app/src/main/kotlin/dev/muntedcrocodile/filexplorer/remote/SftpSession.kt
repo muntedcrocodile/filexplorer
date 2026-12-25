@@ -259,18 +259,78 @@ class SftpSession(private val conn: Connection, internal val client: SSHClient) 
     }
 
     override fun setModified(path: String, millis: Long): Boolean = run(path) {
-        val a = sftp.stat(path)
-        val atime = if (a.has(FileAttributes.Flag.ACMODTIME)) a.atime else millis / 1000
-        sftp.setattr(path, FileAttributes.Builder().withAtimeMtime(atime, millis / 1000).build())
+        change(path, FileAttributes.Flag.ACMODTIME) { now ->
+            val atime = if (now.has(FileAttributes.Flag.ACMODTIME)) now.atime else millis / 1000
+            withAtimeMtime(atime, millis / 1000)
+        }
         true
     }
 
-    override fun setMode(path: String, mode: Int) = run(path) { sftp.chmod(path, mode and 0xfff) }
+    override fun setMode(path: String, mode: Int) = run(path) {
+        change(path, FileAttributes.Flag.MODE) { withPermissions(mode and 0xfff) }
+    }
 
     override fun setOwner(path: String, uid: Int?, gid: Int?) = run(path) {
         if (uid == null && gid == null) return@run
-        val a = sftp.stat(path)
-        sftp.setattr(path, FileAttributes.Builder().withUIDGID(uid ?: a.uid, gid ?: a.gid).build())
+        change(path, FileAttributes.Flag.UIDGID) { now -> withUIDGID(uid ?: now.uid, gid ?: now.gid) }
+    }
+
+    private val lsetstatSupported = sftp.sftpEngine.supportsServerExtension("lsetstat", "openssh.com")
+    /** What this server could change only with SETSTAT, although it offers lsetstat@openssh.com. */
+    private val lsetstatRefused = EnumSet.noneOf(FileAttributes.Flag::class.java)
+
+    /**
+     * Changes [kind] of the entry at [path], and never of a file that a link there points to (ADR-0018).
+     * SETSTAT follows a link that appears after the check. lsetstat@openssh.com does not.
+     */
+    private fun change(path: String, kind: FileAttributes.Flag, set: FileAttributes.Builder.(FileAttributes) -> Unit) {
+        fun changed() = FileAttributes.Builder().apply { set(lstatUnlinked(path)) }.build()
+        val offered = lsetstatSupported && kind !in lsetstatRefused
+        if (offered) {
+            val attributes = changed()
+            try {
+                return lsetstat(path, attributes)
+            } catch (e: SFTPException) {
+                if (!lsetstatUnavailable(path, e.statusCode)) throw e
+            }
+        }
+        sftp.setattr(path, changed())
+        // The same change worked this way, so the other request was at fault and not the change.
+        if (offered) lsetstatRefused.add(kind)
+    }
+
+    private fun lstatUnlinked(path: String): FileAttributes {
+        val now = sftp.lstat(path)
+        val type = if (now.has(FileAttributes.Flag.MODE)) now.type else FileMode.Type.UNKNOWN
+        if (type == FileMode.Type.SYMLINK) throw FsException(FsError.UNSUPPORTED,
+            "\"${RemotePaths.name(path)}\" is a link. The change would go to the file it points to, so nothing was changed.")
+        if (type == FileMode.Type.UNKNOWN) throw FsException(FsError.UNSUPPORTED,
+            "The server did not say whether \"${RemotePaths.name(path)}\" is a link, so nothing was changed.")
+        return now
+    }
+
+    private fun lsetstat(path: String, attributes: FileAttributes) {
+        val engine = sftp.sftpEngine
+        val request = engine.newExtendedRequest("lsetstat@openssh.com").putString(path, engine.subsystem.remoteCharset)
+            .putFileAttributes(attributes)
+        engine.request(request).retrieve(engine.timeoutMs.toLong(), TimeUnit.MILLISECONDS).ensureStatusPacketIsOK()
+    }
+
+    /**
+     * OpenSSH answers FAILURE for every mode change if its C library has no such call (glibc before 2.32)
+     * or needs a /proc that is missing, as in a chroot. A disk error looks the same, but then SETSTAT fails
+     * too. PERMISSION_DENIED is usually about the change. OpenSSH before 8.6 also sends it for a request
+     * that its administrator turned off, and then for one that changes nothing as well.
+     */
+    private fun lsetstatUnavailable(path: String, answer: Response.StatusCode): Boolean = when (answer) {
+        Response.StatusCode.OP_UNSUPPORTED, Response.StatusCode.FAILURE -> true
+        Response.StatusCode.PERMISSION_DENIED -> try {
+            lsetstat(path, FileAttributes.EMPTY)
+            false
+        } catch (e: SFTPException) {
+            e.statusCode == Response.StatusCode.PERMISSION_DENIED
+        }
+        else -> false
     }
 
     override fun symlink(path: String, target: String) = run(path) {
@@ -311,7 +371,7 @@ class SftpSession(private val conn: Connection, internal val client: SSHClient) 
         try {
             stream.use(write)
             if (original != null) run(path) {
-                sftp.chmod(temp, original.mode.permissionsMask and 0xfff)
+                change(temp, FileAttributes.Flag.MODE) { withPermissions(original.mode.permissionsMask and 0xfff) }
                 requireRegular(sftp.lstat(path), original)
             }
         } catch (failure: Throwable) {
