@@ -22,11 +22,13 @@ import dev.muntedcrocodile.filexplorer.search.SearchEvent
 import dev.muntedcrocodile.filexplorer.search.SearchQuery
 import dev.muntedcrocodile.filexplorer.ui.Overlay
 import dev.muntedcrocodile.filexplorer.ui.SearchSession
+import dev.muntedcrocodile.filexplorer.ui.accountText
 import dev.muntedcrocodile.filexplorer.ui.changeEach
 import dev.muntedcrocodile.filexplorer.ui.endedShellsMessage
 import dev.muntedcrocodile.filexplorer.ui.folderPaneTitle
 import dev.muntedcrocodile.filexplorer.ui.grid.metaLine
 import dev.muntedcrocodile.filexplorer.ui.grid.tileDescription
+import dev.muntedcrocodile.filexplorer.ui.metaText
 import dev.muntedcrocodile.filexplorer.ui.overlayPaneTitle
 import dev.muntedcrocodile.filexplorer.ui.resultText
 import dev.muntedcrocodile.filexplorer.ui.shellStayedMessage
@@ -34,6 +36,7 @@ import dev.muntedcrocodile.filexplorer.ui.staleDetails
 import dev.muntedcrocodile.filexplorer.ui.tabDescription
 import dev.muntedcrocodile.filexplorer.ui.transferDestinations
 import dev.muntedcrocodile.filexplorer.workspace.Bookmark
+import dev.muntedcrocodile.filexplorer.workspace.Field
 import dev.muntedcrocodile.filexplorer.workspace.ViewSettings
 import dev.muntedcrocodile.filexplorer.workspace.WorkspaceState
 import kotlinx.coroutines.CompletableDeferred
@@ -124,6 +127,18 @@ class VisibleNamesTest {
         assertEquals("\u2192 /to/$shown", metaLine(link, ViewSettings()))
         val at = Location.Local("/data/$raw")
         assertEquals(listOf("Bookmark $shown" to at), transferDestinations(WorkspaceState(bookmarks = listOf(Bookmark(raw, at))), "none"))
+    }
+
+    /** They share a line with the link target, which an unescaped one would reverse. */
+    @Test fun ownerAndGroupAreEscaped() {
+        val link = Entry(Location.Local("/a"), "a", EntryType.SYMLINK, owner = "me\u202E", group = "us\u2067", linkTarget = "/to/$raw")
+        val fields = setOf(Field.OWNER, Field.GROUP, Field.TARGET)
+        assertEquals("me\\u202e  us\\u2067  \u2192\u00A0/to/$shown\u00A0(broken)", metaText(link, ViewSettings(fields = fields)))
+        assertEquals("1  2", metaText(link.copy(owner = null, group = null, uid = 1, gid = 2, linkTarget = null), ViewSettings(fields = fields)))
+        assertEquals("me\\u202e (1)", accountText("me\u202E", 1))
+        assertEquals("me\\u202e", accountText("me\u202E", null))
+        assertEquals("unresolved (1)", accountText(null, 1))
+        assertEquals("not reported", accountText(null, null))
     }
 
     @Test fun choosersShowTheName() {

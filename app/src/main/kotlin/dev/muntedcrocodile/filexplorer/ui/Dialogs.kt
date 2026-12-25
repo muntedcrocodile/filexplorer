@@ -366,6 +366,12 @@ internal fun entryNotes(e: Entry): Pair<String, String>? {
     return words.filter { it.first in e.synthetic }.joinToString(", ") { it.second }.takeIf { it.isNotEmpty() }?.let { title to it }
 }
 
+/** An owner or group in Details. The name can come from an archive or a server. */
+internal fun accountText(name: String?, id: Int?): String {
+    val shown = name?.let(::visibleName)
+    return if (id != null) "${shown ?: "unresolved"} ($id)" else shown ?: "not reported"
+}
+
 /** Said above details that are only what the listing showed, because reading them again failed. */
 internal fun staleDetails(name: String, e: Exception): String =
     (if ((e as? FsException)?.error == FsError.NOT_FOUND) "\"${visibleName(name)}\" no longer exists."
@@ -394,8 +400,8 @@ private fun DetailsDialog(req: DialogRequest.Details, close: () -> Unit) {
         add("Size" to (e.size?.let { "${Format.size(it, SizeFormat.EXACT)} bytes (${Format.size(it, s.sizeFormat)})" } ?: "not reported"))
         add("Mode" to (e.mode?.let { "${Format.mode(e.type, it)} (${Format.octal(it)})" } ?: "not reported"))
         add("Links" to (e.links?.toString() ?: "not reported"))
-        add("Owner" to (if (e.uid != null) "${e.owner ?: "unresolved"} (${e.uid})" else e.owner ?: "not reported"))
-        add("Group" to (if (e.gid != null) "${e.group ?: "unresolved"} (${e.gid})" else e.group ?: "not reported"))
+        add("Owner" to accountText(e.owner, e.uid))
+        add("Group" to accountText(e.group, e.gid))
         add("Modified" to t(e.modified))
         add("Accessed" to t(e.accessed))
         add("Changed" to t(e.changed))
@@ -403,7 +409,7 @@ private fun DetailsDialog(req: DialogRequest.Details, close: () -> Unit) {
         add("Device" to (e.device?.let { "$it (major ${(it shr 8) and 0xfff}, minor ${(it and 0xff) or ((it shr 12) and 0xfff00)})" } ?: "not reported"))
         add("Blocks" to (e.blocks?.let { "$it × 512 B = ${Format.size(it * 512, s.sizeFormat)}" } ?: "not reported"))
         e.linkTarget?.let { add("Link target" to visibleName(it) + if (e.targetType == null) " (does not resolve)" else " (${e.targetType?.name?.lowercase()})") }
-        e.mimeType?.let { add("MIME type" to it) }
+        e.mimeType?.let { add("MIME type" to visibleName(it)) }
         entryNotes(e)?.let { add(it) }
     }
     val entryParent = if (Integration.looksLikeArchive(e)) rememberParent(e.location) else null

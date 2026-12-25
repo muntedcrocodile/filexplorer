@@ -479,6 +479,16 @@ private fun ParentRow(tabId: String, location: Location, path: PathInfo) {
     }
 }
 
+/** The line under a name in the list. An archive or a server chooses the owner, group and link target. */
+internal fun metaText(e: Entry, s: ViewSettings): String = buildList {
+    if (Field.MODE in s.fields && (e.mode != null || e.location is Location.Local)) add(Format.mode(e.type, e.mode))
+    if (Field.LINKS in s.fields && e.links != null) add("${e.links}")
+    if (Field.OWNER in s.fields && (e.owner != null || e.uid != null)) add(e.owner?.let(::visibleName) ?: e.uid.toString())
+    if (Field.GROUP in s.fields && (e.group != null || e.gid != null)) add(e.group?.let(::visibleName) ?: e.gid.toString())
+    if (Field.MODIFIED in s.fields) add(Strftime.format(e.modified, s.timeFormat, s.utc))
+    if (Field.TARGET in s.fields && e.linkTarget != null) add("→ " + visibleName(e.linkTarget) + if (e.targetType == null) " (broken)" else "")
+}.joinToString("  ") { it.replace(' ', '\u00A0') }
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun EntryRow(tabId: String, e: Entry, s: ViewSettings, selected: Boolean, selecting: Boolean, thumbPx: Int) {
@@ -515,15 +525,8 @@ private fun EntryRow(tabId: String, e: Entry, s: ViewSettings, selected: Boolean
                     Text(Format.size(e.size, s.sizeFormat), color = Fx.fg, fontSize = 11.sp, textAlign = TextAlign.End, modifier = Modifier.padding(start = 8.dp))
                 }
             }
-            val meta = buildList {
-                if (Field.MODE in s.fields && (e.mode != null || e.location is Location.Local)) add(Format.mode(e.type, e.mode))
-                if (Field.LINKS in s.fields && e.links != null) add("${e.links}")
-                if (Field.OWNER in s.fields && (e.owner != null || e.uid != null)) add(e.owner ?: e.uid.toString())
-                if (Field.GROUP in s.fields && (e.group != null || e.gid != null)) add(e.group ?: e.gid.toString())
-                if (Field.MODIFIED in s.fields) add(Strftime.format(e.modified, s.timeFormat, s.utc))
-                if (Field.TARGET in s.fields && e.linkTarget != null) add("→ " + visibleName(e.linkTarget) + if (e.targetType == null) " (broken)" else "")
-            }
-            if (meta.isNotEmpty()) Text(meta.joinToString("  ") { it.replace(' ', '\u00A0') }, color = Fx.muted, fontSize = 10.sp, lineHeight = 13.sp)
+            val meta = metaText(e, s)
+            if (meta.isNotEmpty()) Text(meta, color = Fx.muted, fontSize = 10.sp, lineHeight = 13.sp)
         }
         Box(Modifier.size(28.dp).clickable { AppState.dialog = DialogRequest.Details(e, tabId) }
             .semantics { contentDescription = "Details and actions for ${visibleName(e.name)}" }, contentAlignment = Alignment.Center) {
