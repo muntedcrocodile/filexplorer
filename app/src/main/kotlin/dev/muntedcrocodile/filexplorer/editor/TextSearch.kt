@@ -3,7 +3,7 @@ package dev.muntedcrocodile.filexplorer.editor
 
 import com.google.re2j.Matcher
 import com.google.re2j.Pattern
-import com.google.re2j.PatternSyntaxException
+import dev.muntedcrocodile.filexplorer.search.ContentMatch
 import dev.muntedcrocodile.filexplorer.search.Patterns
 
 data class SearchQuery(
@@ -38,7 +38,7 @@ class SearchPatternException(message: String) : IllegalArgumentException(message
 /**
  * Literal and regular-expression find/replace. Uses RE2/J, which matches in linear time
  * (no catastrophic backtracking); a deadline additionally bounds work on huge texts.
- * RE2 syntax has no backreferences or lookaround. [Patterns.translate] adapts it, as in file search.
+ * RE2 syntax has no backreferences or lookaround. [Patterns.compile] adapts it and limits its size, as in file search.
  */
 object TextSearch {
     const val MAX_MATCHES = 100_000
@@ -53,16 +53,15 @@ object TextSearch {
 
     fun compile(q: SearchQuery): Pattern {
         if (q.text.isEmpty()) throw SearchPatternException("Enter something to find")
-        if (q.regex) Patterns.checkCase(q.text, q.matchCase) else if (!q.matchCase) Patterns.checkPlainFolding(q.text)
-        var body = if (q.regex) Patterns.translate(q.text) else Pattern.quote(q.text)
+        if (q.regex) return Patterns.compile(q.text, q.matchCase, multiline = true, wholeWord = q.wholeWord)
+        if (q.text.length > ContentMatch.MAX_LITERAL) throw SearchPatternException("Text to find is limited to ${ContentMatch.MAX_LITERAL} characters")
+        if (!q.matchCase) Patterns.checkPlainFolding(q.text)
+        var body = Pattern.quote(q.text)
         if (q.wholeWord) body = "\\b(?:$body)\\b"
-        val flags = Pattern.MULTILINE or (if (q.matchCase) 0 else Pattern.CASE_INSENSITIVE)
-        return try { Pattern.compile(body, flags) } catch (e: PatternSyntaxException) {
-            throw SearchPatternException("Invalid pattern: ${e.description}" +
-                if (q.text.contains("(?=") || q.text.contains("(?!") || q.text.contains("(?<") || Regex("""\\[1-9]""").containsMatchIn(q.text))
-                    " (lookaround and backreferences aren't supported)" else "")
-        }
+        return Pattern.compile(body, if (q.matchCase) 0 else Pattern.CASE_INSENSITIVE)
     }
+
+    private fun Matcher.findFrom(at: Int) = Patterns.bounded { find(at) }
 
     fun findAll(text: CharSequence, q: SearchQuery, timeoutMs: Long = DEFAULT_TIMEOUT_MS): SearchResult {
         val pattern = compile(q)
@@ -71,7 +70,7 @@ object TextSearch {
         var count = 0
         var truncated = false
         var from = 0
-        while (from <= text.length && m.find(from)) {
+        while (from <= text.length && m.findFrom(from)) {
             if (count == MAX_MATCHES) { truncated = true; break }
             if (count == ranges.size) ranges = ranges.copyOf(ranges.size * 2)
             ranges[count++] = (m.start().toLong() shl 32) or m.end().toLong()
@@ -85,7 +84,7 @@ object TextSearch {
                       checkActive: () -> Unit = {}): String? {
         val deadline = Deadline(text, DEFAULT_TIMEOUT_MS, checkActive)
         val m = compile(q).matcher(deadline)
-        if (!m.find(start) || m.start() != start || m.end() != end) return null
+        if (!m.findFrom(start) || m.start() != start || m.end() != end) return null
         val room = limit - (text.length - (end - start))
         return if (q.regex) expand(m, replacement, room, deadline) else replacement.also { checkRoom(0, it.length, room) }
     }
@@ -100,7 +99,7 @@ object TextSearch {
         var last = 0
         var count = 0
         var from = 0
-        while (from <= text.length && m.find(from)) {
+        while (from <= text.length && m.findFrom(from)) {
             checkRoom(sb.length, m.start() - last, maxChars)
             sb.append(text, last, m.start())
             val value = if (q.regex) expand(m, replacement, maxChars - sb.length, deadline) else replacement

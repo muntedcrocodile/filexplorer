@@ -15,7 +15,7 @@ internal object Patterns {
     /** Most RE2/J instructions in one pattern. Each char of text costs up to one step per instruction. */
     const val MAX_PROGRAM = 4_000
 
-    /** Upper bound on what the repeat counts may expand to, checked before compiling. */
+    /** Upper bound on the length, and on what the repeat counts may expand to, checked before compiling. */
     private const val MAX_EXPANSION = 50_000L
 
     /** Most groups in one pattern. RE2/J recurses into nested ones. */
@@ -23,6 +23,7 @@ internal object Patterns {
 
     const val TOO_LARGE = "This pattern is too large. Use fewer groups or smaller repeat counts."
     const val NEEDS_MATCH_CASE = "This pattern can't ignore case. Turn on Match case."
+    const val NEEDS_NO_FLAG = "This pattern can't ignore case. Turn on Match case and remove (?i)."
 
     private const val UNSUPPORTED = " (lookaround and backreferences aren't supported)"
     private val unsupported = Regex("""\(\?<?[=!]""")
@@ -37,11 +38,14 @@ internal object Patterns {
     private val wordCategories = listOf("L", "M", "Nd", "Nl", "Pc")
     private val word = wordCategories.joinToString("") { "\\p{$it}" }
 
-    fun compile(text: String, caseSensitive: Boolean): Pattern {
+    /** The user's regex [text]. In the editor, `^` and `$` also match at each line, and it can ask for a [wholeWord]. */
+    fun compile(text: String, caseSensitive: Boolean, multiline: Boolean = false, wholeWord: Boolean = false): Pattern {
         if (text.count { it == '(' } > MAX_GROUPS) throw SearchPatternException(TOO_LARGE)
         checkExpansion(text)
-        checkCase(text, caseSensitive)
-        val pattern = build(translate(text), caseSensitive)
+        val flag = ignoresCase.containsMatchIn(text)
+        if (flag || !caseSensitive) checkFolding(text, if (flag) NEEDS_NO_FLAG else NEEDS_MATCH_CASE)
+        val body = translate(text)
+        val pattern = build(if (wholeWord) "\\b(?:$body)\\b" else body, caseSensitive, multiline)
         if (pattern.programSize() > MAX_PROGRAM) throw SearchPatternException(TOO_LARGE)
         return pattern
     }
@@ -150,9 +154,9 @@ internal object Patterns {
     fun <T> bounded(block: () -> T): T =
         try { block() } catch (_: StackOverflowError) { throw SearchPatternException(TOO_LARGE) }
 
-    private fun build(text: String, caseSensitive: Boolean): Pattern = bounded {
-        try { Pattern.compile(text, if (caseSensitive) 0 else Pattern.CASE_INSENSITIVE) } catch (e: PatternSyntaxException) {
-            // The editor's wording.
+    private fun build(text: String, caseSensitive: Boolean, multiline: Boolean = false): Pattern = bounded {
+        val flags = (if (caseSensitive) 0 else Pattern.CASE_INSENSITIVE) or (if (multiline) Pattern.MULTILINE else 0)
+        try { Pattern.compile(text, flags) } catch (e: PatternSyntaxException) {
             throw SearchPatternException("Invalid pattern: ${e.description}" + if (unsupported.containsMatchIn(text)) UNSUPPORTED else "")
         }
     }
@@ -164,6 +168,7 @@ internal object Patterns {
     private fun checkExpansion(text: String) {
         var single = 1L
         var size = text.length.toLong()
+        if (size > MAX_EXPANSION) throw SearchPatternException(TOO_LARGE) // compiling takes time quadratic in the length
         for (m in counted.findAll(text)) {
             // Larger counts are not repeats: RE2/J refuses them.
             val count = m.groupValues.drop(1).mapNotNull { it.toLongOrNull() }.maxOrNull()?.takeIf { it in 2..1000 } ?: continue
@@ -171,11 +176,6 @@ internal object Patterns {
             if (text.startsWith(")", at - 1) || text.startsWith("\\E", at - 2)) size *= count else single = maxOf(single, count)
             if (size * single > MAX_EXPANSION) throw SearchPatternException(TOO_LARGE)
         }
-    }
-
-    /** [checkFolding] for a regex that ignores case, as a whole or from a flag such as `(?i)` on. */
-    fun checkCase(text: String, caseSensitive: Boolean) {
-        if (!caseSensitive || ignoresCase.containsMatchIn(text)) checkFolding(text)
     }
 
     /** [checkFolding] for plain text, where `-` and `\x` mean nothing special. */
@@ -189,7 +189,7 @@ internal object Patterns {
      * these letters have a variant that does not lead back. Lets some harmless patterns fail too, such
      * as one with these letters quoted as escapes. The smoke test checks that Android has no others.
      */
-    fun checkFolding(text: String) {
+    private fun checkFolding(text: String, message: String) {
         val chars = ArrayList<Int>() // -1 for a - that may form a range
         var i = 0
         while (i < text.length) {
@@ -215,7 +215,7 @@ internal object Patterns {
             val high = if (chars[k + 1] < 0) '-'.code else chars[k + 1]
             chars[k] < 0 && low <= oneWay.last && high >= oneWay.first
         }
-        if (endless) throw SearchPatternException(NEEDS_MATCH_CASE)
+        if (endless) throw SearchPatternException(message)
     }
 
     /**

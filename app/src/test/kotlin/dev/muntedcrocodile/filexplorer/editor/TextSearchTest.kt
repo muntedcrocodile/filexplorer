@@ -93,15 +93,15 @@ class TextSearchTest {
 
     /** RE2/J never returns from ignoring the case of U+1C80 to U+1C88, alone or in a range. */
     @Test(timeout = 60_000) fun patternsThatWouldHangAskForMatchCase() {
-        fun refused(q: SearchQuery) {
+        fun refused(q: SearchQuery, message: String = Patterns.NEEDS_MATCH_CASE) {
             val e = assertThrows("$q", SearchPatternException::class.java) { TextSearch.findAll("abc", q) }
-            assertEquals("$q", Patterns.NEEDS_MATCH_CASE, e.message)
+            assertEquals("$q", message, e.message)
         }
         for (regex in listOf("[À-힣]", "[^a-\\x{ffff}]", "x\\x{1c80}", "\\Q\u1c85\\E", "(a|[\\x80-\u1c80]+)")) {
             refused(SearchQuery(regex, regex = true))
             refused(SearchQuery(regex, regex = true, wholeWord = true))
-            refused(SearchQuery("(?i)$regex", regex = true, matchCase = true))
-            refused(SearchQuery("(?m-s:a)(?si:$regex)", regex = true, matchCase = true))
+            refused(SearchQuery("(?i)$regex", regex = true, matchCase = true), Patterns.NEEDS_NO_FLAG)
+            refused(SearchQuery("(?m-s:a)(?si:$regex)", regex = true, matchCase = true), Patterns.NEEDS_NO_FLAG)
             TextSearch.findAll("abc", SearchQuery(regex, regex = true, matchCase = true))
         }
         for (c in 0x1c80..0x1c88) {
