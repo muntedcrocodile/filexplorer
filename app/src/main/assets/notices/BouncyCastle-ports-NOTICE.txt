@@ -1,6 +1,6 @@
-Bouncy Castle contains Java ports of code by other authors. Bouncy Castle
-translated the code from C to Java and changed it. The authors and licences of
-the original code are listed here.
+Bouncy Castle contains code based on work by other authors. Most of it was
+translated from C, C++ or Python to Java, and all of it was changed. The authors
+and licences of the original code are listed here.
 
 ============================================================================
 Apache License 2.0
@@ -120,6 +120,23 @@ BearSSL AES code, by way of the SPHINCS+ reference code
   Original:  https://bearssl.org/
   Copyright (c) 2016 Thomas Pornin <pornin@bolet.org>
 
+Kalyna (DSTU 7624)
+  Java code: org.bouncycastle.crypto.engines.DSTU7624Engine
+  Original:  https://github.com/rkiyanchuk/kalyna
+  Copyright (c) 2019 Ruslan Kiyanchuk, Ruslan Mordvinov, Roman Oliynykov
+
+Romulus
+  Java code: org.bouncycastle.crypto.engines.RomulusEngine and
+             org.bouncycastle.crypto.digests.RomulusDigest
+  Original:  https://github.com/romulusae/romulus
+  Copyright (c) 2019 romulusae
+
+Haraka
+  Java code: org.bouncycastle.crypto.digests.HarakaBase, Haraka256Digest and
+             Haraka512Digest
+  Original:  https://github.com/kste/haraka
+  Copyright (c) 2016 kste
+
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
 in the Software without restriction, including without limitation the rights
@@ -178,3 +195,113 @@ PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
 LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
 NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+============================================================================
+GNU General Public License, version 3
+============================================================================
+
+The licence text is in notices/GPL-3.0.txt.
+
+Sparkle (Schwaemm and Esch)
+  Java code: org.bouncycastle.crypto.engines.SparkleEngine and
+             org.bouncycastle.crypto.digests.SparkleDigest
+  Original:  https://github.com/cryptolu/sparkle
+  Copyright (C) 2019-2021 University of Luxembourg <http://www.uni.lu/>
+  License: GPLv3 (see LICENSE file), other licenses available upon request.
+
+  The Java source is in the Bouncy Castle source:
+  https://github.com/bcgit/bc-java
+
+============================================================================
+Cryptix General License
+============================================================================
+
+Twofish
+  Java code: org.bouncycastle.crypto.engines.TwofishEngine
+  Original:  the Java reference code by Raif S. Naffah, from
+             https://www.schneier.com/academic/twofish/download/
+  Copyright (c) 1997, 1998 Systemics Ltd on behalf of
+  the Cryptix Development Team. All rights reserved.
+
+Copyright (c) 1995-2005 The Cryptix Foundation Limited.
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+  1. Redistributions of source code must retain the copyright notice,
+     this list of conditions and the following disclaimer.
+  2. Redistributions in binary form must reproduce the above copyright
+     notice, this list of conditions and the following disclaimer in
+     the documentation and/or other materials provided with the
+     distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE CRYPTIX FOUNDATION LIMITED AND
+CONTRIBUTORS ``AS IS'' AND ANY EXPRESS OR IMPLIED WARRANTIES,
+INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
+IN NO EVENT SHALL THE CRYPTIX FOUNDATION LIMITED OR CONTRIBUTORS BE
+LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR
+BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY,
+WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE
+OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN
+IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+============================================================================
+Brian Gladman's AES licence
+============================================================================
+
+AES helper functions
+  Java code: org.bouncycastle.crypto.engines.AESEngine, AESFastEngine and
+             AESLightEngine
+  Original:  https://github.com/BrianGladman/aes
+
+Copyright (c) 1998-2018, Brian Gladman, Worcester, UK. All rights reserved.
+
+The redistribution and use of this software (with or without changes)
+is allowed without the payment of fees or royalties provided that:
+
+  source code distributions include the above copyright notice, this
+  list of conditions and the following disclaimer;
+
+  binary distributions include the above copyright notice, this list
+  of conditions and the following disclaimer in their documentation.
+
+This software is provided 'as is' with no explicit or implied warranties
+in respect of its operation, including, but not limited to, correctness
+and fitness for purpose.
+
+============================================================================
+UTF-8 conversion licence
+============================================================================
+
+UTF-8 conversion
+  Java code: org.bouncycastle.util.encoders.UTF8
+  Original:  https://github.com/BobSteagall/CppCon2018
+
+Copyright (c) 2018 Robert N. Steagall and KEWB Computing
+All rights reserved.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
+associated documentation files (the "Software"), to deal with the Software without restriction,
+including without limitation the rights to use, copy, modify, merge, publish, distribute,
+sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+ 1. Redistributions of source code must retain the above copyright notice, this list of conditions
+    and the following disclaimers.
+ 2. Redistributions in binary form must reproduce the above copyright notice, this list of
+    conditions and the following disclaimers in the documentation and/or other materials provided
+    with the distribution.
+ 3. Neither the names of the copyright holder, nor the names of its contributors may be used
+    to endorse or promote products derived from this Software without specific prior written
+    permission.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT
+NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT. IN NO EVENT SHALL THE CONTRIBUTORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS WITH THE SOFTWARE.
