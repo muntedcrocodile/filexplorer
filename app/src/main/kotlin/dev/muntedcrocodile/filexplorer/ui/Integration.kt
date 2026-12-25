@@ -6,6 +6,7 @@ import android.webkit.MimeTypeMap
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.remote.Remote
 import dev.muntedcrocodile.filexplorer.remote.withRemoteCancellation
 import dev.muntedcrocodile.filexplorer.workspace.Workspace
 import dev.muntedcrocodile.filexplorer.workspace.WorkspaceStore
@@ -184,12 +185,16 @@ object Integration {
         }
     }
 
-    /** Local directory a shell can start in, or null with the reason the terminal is unavailable. */
+    /**
+     * Local directory a shell can start in, or null with the reason the terminal is unavailable.
+     * For a remote location the reason applies only when [FeatureScreens.terminalAvailable] is false.
+     */
     fun shellDirectory(location: Location): Pair<String?, String?> = when (location) {
         is Location.Local -> location.path to null
         is Location.Document -> null to "Document-provider folders have no filesystem path a shell could use"
         is Location.Archive -> null to "Archive contents are not a directory a shell can enter"
-        is Location.Remote -> null to "Terminal for this connection is not available"
+        is Location.Remote -> null to (Remote.shellUnavailableReason(location.connectionId)
+            ?: "This connection has changed. Confirm its address first.")
     }
 
     fun parentOrNull(location: Location): Location? = runCatching { FileSystems.of(location).parent(location) }.getOrNull()

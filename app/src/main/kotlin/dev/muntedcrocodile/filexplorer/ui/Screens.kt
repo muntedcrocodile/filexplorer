@@ -172,10 +172,12 @@ private fun JobRow(j: JobSnapshot, open: Boolean, toggle: () -> Unit) {
 fun ViewScreen(modifier: Modifier = Modifier) {
     val ws by Workspace.state.collectAsState()
     val tab = ws.activeTab
-    var tabOnly by rememberSaveable(tab?.id) { mutableStateOf(tab?.overrides?.isEmpty == false) }
+    // Explore can give a tab its own settings, or take them away, while this page is left.
+    val ownSettings = tab?.overrides?.isEmpty == false
+    var tabOnly by rememberSavedFor("${tab?.id} $ownSettings", shown = "${tab?.id}") { ownSettings }
     val current: ViewSettings = if (tabOnly && tab != null) ws.settingsFor(tab) else ws.defaults
     fun apply(next: ViewSettings) { if (tabOnly && tab != null) Workspace.setTabSettings(tab.id, next) else Workspace.setDefaults(next) }
-    var format by rememberSaveable(tab?.id, tabOnly, current.timeFormat) { mutableStateOf(current.timeFormat) }
+    var format by rememberSavedFor("${tab?.id} $tabOnly ${current.timeFormat}") { current.timeFormat }
     val formatError = Strftime.validate(format)
     var presetName by rememberSaveable { mutableStateOf("") }
     val context = LocalContext.current
