@@ -1069,11 +1069,23 @@ class RemoteFixtureTest {
     }
 
     /** Runs the delete job for [folder]. [planned] runs between the user's confirmation and the job. */
-    private fun deleteJob(folder: Location.Remote, planned: () -> Unit = {}): Pair<FakeJobContext, Throwable?> {
-        val spec = runBlocking { Operations.prepareDelete(listOf(FileSystems.of(folder).stat(folder))) }
-        planned()
+    private fun deleteJob(folder: Location.Remote, planned: () -> Unit = {}): Deleted {
         val ctx = FakeJobContext(id = folder.connectionId)
-        return ctx to runCatching { runBlocking { DeleteJob.run(spec, ctx) } }.exceptionOrNull()
+        val failure = runCatching {
+            val spec = runBlocking { Operations.prepareDelete(listOf(FileSystems.of(folder).stat(folder))) }
+            planned()
+            runBlocking { DeleteJob.run(spec, ctx) }
+        }.exceptionOrNull()
+        return Deleted(ctx.results.map { "${it.name}: ${it.outcome} ${it.message}" } + listOfNotNull(failure?.toString()),
+            done = failure == null && ctx.results.all { it.outcome == ItemOutcome.DONE })
+    }
+
+    private class Deleted(val messages: List<String>, val done: Boolean) {
+        /**
+         * Apache ends idle connections early when it stops a worker process, which happens after many tests at
+         * once. A job that this stopped is run again.
+         */
+        val cut = messages.any { "The connection to localhost failed" in it }
     }
 
     private fun File.names() = walkTopDown().drop(1).map { it.relativeTo(this).path }.toList()
@@ -1085,13 +1097,12 @@ class RemoteFixtureTest {
         val slow = { name: String ->
             val random = java.util.Random(name.hashCode().toLong())
             Interceptor { chain ->
-                Thread.sleep(random.nextInt(300).toLong())
-                chain.proceed(chain.request())
+                chain.proceed(chain.request()).also { Thread.sleep(random.nextInt(300).toLong()) }
             }
         }
         webDavFolders(slow) { folder, _ ->
-            val failures = atOnce(cases, threads = 20) { (depth, n) ->
-                val dir = folder("depth$depth-$n")
+            fun run(depth: Int, n: Int, tries: Int = 3): String? {
+                val dir = folder("depth$depth-$n-$tries")
                 val files = onServer(dir)
                 var inner = files
                 repeat(depth) {
@@ -1099,12 +1110,15 @@ class RemoteFixtureTest {
                     File(inner, "file.txt").old("file")
                 }
                 files.walkBottomUp().filter { it.isDirectory }.forEach { it.setLastModified(1_600_000_000_000) }
-                val (ctx, failure) = deleteJob(dir.copy(path = "${dir.path}/level0"))
-                val problems = ctx.results.filter { it.outcome != ItemOutcome.DONE }.map { "${it.name}: ${it.message}" }
+                val job = deleteJob(dir.copy(path = "${dir.path}/level0"))
                 val left = files.names()
-                if (failure == null && problems.isEmpty() && left.isEmpty()) null
-                else "depth $depth, number $n: ${failure ?: ""} $problems, left: $left"
+                return when {
+                    job.done && left.isEmpty() -> null
+                    job.cut && tries > 1 -> run(depth, n, tries - 1)
+                    else -> "depth $depth, number $n: ${job.messages}, left: $left"
+                }
             }
+            val failures = atOnce(cases, threads = 20) { (depth, n) -> run(depth, n) }
             println("NESTED ${cases.size} deletes, ${failures.size} incomplete")
             assertEquals(failures.joinToString("\n"), 0, failures.size)
         }
@@ -1114,7 +1128,7 @@ class RemoteFixtureTest {
      * Another program adds something just before request number [at] of a delete job. It goes into the
      * folder, also when the job has given it a private name, or into a new folder with the old name
      * ([recreate]). With [timeBack] the program also puts the folder's time back, so its tag stays the same.
-     * With [hold] a second passes before the last look at the folder, so its tag has become strong.
+     * With [hold] a second passes before the job looks at the folder again, so its tag has become strong.
      */
     private class Added(val at: Int, val what: String, val recreate: Boolean, val timeBack: Boolean, val hold: Boolean) : Interceptor {
         val requests = AtomicInteger()
@@ -1122,18 +1136,21 @@ class RemoteFixtureTest {
         @Volatile var folder: File? = null
         @Volatile var method: String? = null
         private var held = false
-        private var named = false
+
+        /** The same case for another try. */
+        fun again() = Added(at, what, recreate, timeBack, hold)
 
         override fun intercept(chain: Interceptor.Chain): okhttp3.Response {
             val folder = folder ?: return chain.proceed(chain.request())
             val request = chain.request()
-            if (hold && named && !held && request.header("Depth") == "1") {
+            if (requests.incrementAndGet() == at) add(folder, request.method)
+            val response = chain.proceed(request)
+            // First the job checks that the private name is free. The folder was seen before that.
+            if (hold && !held && PRIVATE in request.url.encodedPath) {
                 held = true
                 Thread.sleep(1_200)
             }
-            if (PRIVATE in request.url.encodedPath) named = true
-            if (requests.incrementAndGet() == at) add(folder, request.method)
-            return chain.proceed(request)
+            return response
         }
 
         private fun add(folder: File, before: String) {
@@ -1164,26 +1181,25 @@ class RemoteFixtureTest {
         val programs = ConcurrentHashMap<String, Added>()
         webDavFolders(programs::getValue) { folder, _ ->
             val numbers = AtomicInteger()
-            fun run(added: Added): String? {
+            fun run(added: Added, tries: Int = 3): String? {
                 val id = "added${numbers.incrementAndGet()}".also { programs[it] = added }
                 val dir = folder(id)
                 val root = onServer(dir)
                 val target = File(root, "x")
                 File(target, "a.txt").old("a")
                 target.setLastModified(1_600_000_000_000)
-                val (ctx, failure) = deleteJob(dir.copy(path = "${dir.path}/x")) { added.folder = target }
-                val messages = ctx.results.map { "${it.name}: ${it.outcome} ${it.message}" } + listOfNotNull(failure?.toString())
-                val done = failure == null && ctx.results.last().outcome == ItemOutcome.DONE
+                val job = deleteJob(dir.copy(path = "${dir.path}/x")) { added.folder = target }
                 val left = root.names()
                 val kept = left.singleOrNull { it.endsWith(if (added.what == "a folder with a file") "/late/more" else "/late") }
                 val fault = when {
-                    added.method == null -> if (done && left.isEmpty()) null else "NOT DELETED"
+                    added.method == null -> if (job.done && left.isEmpty()) null else "NOT DELETED"
                     kept == null -> "LOST"
-                    !kept.startsWith("x/") && messages.none { kept.substringBefore('/') in it } -> "NOT NAMED"
-                    done && !added.recreate -> "FALSE SUCCESS"
+                    !kept.startsWith("x/") && job.messages.none { kept.substringBefore('/') in it } -> "NOT NAMED"
+                    job.done && !added.recreate -> "FALSE SUCCESS"
                     else -> null
                 }
-                return fault?.let { "$it\n  messages: $messages\n  left: $left" }
+                if (job.cut && (fault == null || fault == "NOT DELETED") && tries > 1) return run(added.again(), tries - 1)
+                return fault?.let { "$it\n  messages: ${job.messages}\n  left: $left" }
             }
             val cases = listOf(false, true).flatMap { hold ->
                 val whole = Added(Int.MAX_VALUE, "", recreate = false, timeBack = false, hold)

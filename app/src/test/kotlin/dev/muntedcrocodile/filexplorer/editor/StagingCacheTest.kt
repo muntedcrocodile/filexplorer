@@ -261,8 +261,12 @@ class StagingCacheTest {
             val mtime = java.nio.file.Files.getLastModifiedTime(tar)
             val replacement = root.resolve("new.tar")
             TarFixtures.write(replacement) { it.file("other.txt", "after!".toByteArray()) }
-            java.nio.file.Files.write(tar, java.nio.file.Files.readAllBytes(replacement))
-            java.nio.file.Files.setLastModifiedTime(tar, mtime)
+            // File times move in steps of some milliseconds. Two writes in one step look the same.
+            val changed = java.nio.file.Files.getAttribute(tar, "unix:ctime")
+            do {
+                java.nio.file.Files.write(tar, java.nio.file.Files.readAllBytes(replacement))
+                java.nio.file.Files.setLastModifiedTime(tar, mtime)
+            } while (java.nio.file.Files.getAttribute(tar, "unix:ctime") == changed)
             val after = archive.open(tar.loc()).use { it.generation }
             assertEquals(version.container!!.copy(changedNanos = after.changedNanos), after)
             assertNotEquals(version.container, after)
