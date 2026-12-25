@@ -142,8 +142,6 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
 - Android limits how long background transfers may run. A long job can pause until you
   open the app and resume it.
 - Without root, the app cannot see other apps' private data or change a local file's owner.
-- In the text editor, **Find** can hang on a regular expression with a very wide character
-  range, such as `[À-힣]`, unless **Match case** is on.
 - With very large text (2x) and the phone held sideways, the question about a file that
   already exists shows only its title and buttons. The details of the two files, the path and
   **Do this for all conflicts in this job** cannot be scrolled into view. Turn the phone
