@@ -25,7 +25,7 @@ SECRETS = ['FILEXPLORER_KEYSTORE_BASE64', 'FILEXPLORER_KEYSTORE_PASSWORD']
 JOBS = ['changes', 'build', 'integration', 'smoke', 'checks', 'version', 'release_build', 'sign', 'publish', 'cleanup']
 TOKENS = {'sign': '{}', 'publish': 'contents: write', 'cleanup': 'actions: write'}
 # The sign job and the values at the top of the workflow that it uses, exactly as reviewed.
-SIGN_SHA256 = 'ad61e9179f8905fc71e8317813fc4cb7b39b0fc41554fc9ef00996d9f3e40409'
+SIGN_SHA256 = '295d95b3a275b89e2cc431a1b5740df652b70730e814ae211a74499cdb6ad63b'
 # The text of the checks job, the one check that a pull request must pass.
 CHECKS_SHA256 = '2dae07a3d966f9d1b8fba7bed6601bec8640ab08a85609e204c6ccda91021f7b'
 SIGN_ACTIONS = ['actions/download-artifact', 'actions/upload-artifact']

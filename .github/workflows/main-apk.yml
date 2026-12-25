@@ -431,10 +431,14 @@ jobs:
           [[ "$status" -eq 1 ]] || fail 'The manifest has a line that is not expected.'
           refused='android:(debuggable|version[A-Z][A-Za-z]*)\(|\(0x0101(000f|0576|021b|021c)\)'
           [[ ! "$rest" =~ $refused ]] || fail 'The manifest is debuggable or sets a version twice.'
-          # aapt prints the raw copy of a text value and aapt2 the one that Android uses.
+          # aapt ends a text at a NUL character. aapt2 prints attributes in full.
+          full="$(inspect aapt2 xmltree --file AndroidManifest.xml app.apk | tr '\0' '\1')" || fail 'aapt2 cannot read the manifest.'
+          [[ "$full" != *$'\1'* ]] || fail 'The manifest has a NUL character.'
+          # aapt prints the raw copy of a text value and aapt2 the one that Android uses. aapt2
+          # finds the two elements by their full names.
           badging="$(inspect aapt2 badging app.apk)" || fail 'aapt2 cannot read the APK.'
           expected="package: name='$APPLICATION_ID' versionCode='$VERSION_CODE' versionName='$VERSION_NAME' "
-          [[ "$badging" == "$expected"* ]] || fail "The APK is not $APPLICATION_ID $VERSION_NAME ($VERSION_CODE)."
+          [[ "$badging" == "$expected"*$'\napplication: '* ]] || fail "The APK is not $APPLICATION_ID $VERSION_NAME ($VERSION_CODE)."
       - name: Sign the APK
         shell: bash
         env:
