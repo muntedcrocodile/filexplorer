@@ -3,6 +3,7 @@ package dev.muntedcrocodile.filexplorer.ui
 
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.SaverScope
+import androidx.compose.ui.unit.dp
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FsError
@@ -325,5 +326,12 @@ class DialogsTest {
             AppState.dialog = null
             Dispatchers.resetMain()
         }
+    }
+
+    @Test fun aLowWindowWithLargeTextMovesTheTitleIntoTheBody() {
+        assertTrue("Landscape at the largest font size", tooLowForTitle(360.dp, 2f))
+        assertTrue(tooLowForTitle(412.dp, 1.5f))
+        assertFalse("Landscape at the normal font size", tooLowForTitle(360.dp, 1f))
+        assertFalse("Portrait at the largest font size", tooLowForTitle(640.dp, 2f))
     }
 }

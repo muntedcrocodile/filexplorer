@@ -28,6 +28,8 @@ from another storage app.
   existing files.
 - If storage runs out while a file is being replaced, FileXplorer now puts the original back, or
   tells you the name and folder of its backup, even after a restart.
+- With very large text and the phone held sideways, the question about a file that already exists
+  showed only its title and buttons. The rest can now be scrolled into view.
 
 ### Changed
 
