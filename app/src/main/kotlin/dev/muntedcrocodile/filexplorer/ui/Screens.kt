@@ -49,6 +49,7 @@ import dev.muntedcrocodile.filexplorer.editor.EditorSettings
 import dev.muntedcrocodile.filexplorer.editor.Opener
 import dev.muntedcrocodile.filexplorer.jobs.CancelStatus
 import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
+import dev.muntedcrocodile.filexplorer.jobs.ItemResult
 import dev.muntedcrocodile.filexplorer.jobs.JobManager
 import dev.muntedcrocodile.filexplorer.jobs.JobSnapshot
 import dev.muntedcrocodile.filexplorer.jobs.JobStatus
@@ -92,6 +93,9 @@ fun JobsScreen(modifier: Modifier = Modifier) {
         }
     }
 }
+
+/** One item result in an open job. */
+internal fun resultText(r: ItemResult) = "${r.outcome.name.lowercase()}  ${r.name}" + (r.message?.let { "\n    $it" } ?: "")
 
 @Composable
 private fun JobRow(j: JobSnapshot, open: Boolean, toggle: () -> Unit) {
@@ -151,7 +155,7 @@ private fun JobRow(j: JobSnapshot, open: Boolean, toggle: () -> Unit) {
             val clipboard = LocalContext.current.getSystemService(android.content.ClipboardManager::class.java)
             j.results.takeLast(500).forEach { r ->
                 val c = when (r.outcome) { ItemOutcome.DONE -> Fx.accent; ItemOutcome.SKIPPED -> Fx.warn; ItemOutcome.FAILED -> Fx.danger }
-                Text("${r.outcome.name.lowercase()}  ${r.name}" + (r.message?.let { "\n    $it" } ?: ""), color = c, fontSize = 10.sp,
+                Text(resultText(r), color = c, fontSize = 10.sp,
                     modifier = Modifier.clickable {
                         clipboard.setPrimaryClip(android.content.ClipData.newPlainText("result", r.message ?: r.name))
                         AppState.show("Copied")

@@ -125,7 +125,7 @@ object Opener {
             clipData = ClipData.newRawUri(name, uri)
             if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        start(context, Intent.createChooser(intent, "Open $name with").apply {
+        start(context, Intent.createChooser(intent, openChooserTitle(name)).apply {
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         })
@@ -149,7 +149,7 @@ object Opener {
         intent.type = type
         intent.clipData = clip
         intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        val chooser = Intent.createChooser(intent, if (uris.size == 1) "Share ${names[0]}" else "Share ${uris.size} files").apply {
+        val chooser = Intent.createChooser(intent, shareChooserTitle(names)).apply {
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
@@ -266,3 +266,7 @@ object Opener {
     private fun denyLocal(): Nothing = throw FsException(FsError.ACCESS_DENIED,
         "Choose a regular file in shared storage. Links, private files and changed entries can't be shared.")
 }
+
+internal fun openChooserTitle(name: String) = "Open $name with"
+
+internal fun shareChooserTitle(names: List<String>) = if (names.size == 1) "Share ${names[0]}" else "Share ${names.size} files"
