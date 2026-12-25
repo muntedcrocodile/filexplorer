@@ -10,7 +10,7 @@ A superseded record is kept to show what changed.
 | [0003](0003-synchronize-tab-location-across-shell-capabilities.md) | Synchronize a shared tab location across shell capabilities | Superseded by 0005 |
 | [0004](0004-recover-jobs-from-validated-durable-checkpoints.md) | Recover jobs from validated durable checkpoints | Accepted; partly implemented |
 | [0005](0005-require-genuine-live-shells.md) | Require genuine live shells and disable unavailable terminals | Accepted |
-| [0006](0006-bind-output-to-chosen-directory-identity.md) | Bind output to the chosen directory identity | Accepted; refined by 0018 |
+| [0006](0006-bind-output-to-chosen-directory-identity.md) | Bind output to the chosen directory identity | Accepted; partly superseded by 0018 |
 | [0007](0007-package-foss-zsh-for-native-synchronization.md) | Package FOSS zsh for native synchronization | Accepted |
 | [0008](0008-offer-explicit-observed-path-operations.md) | Offer explicit observed-path operations alongside strong defaults | Superseded by 0012 |
 | [0009](0009-permit-explicit-sftp-path-resolution-risk.md) | Permit explicitly disclosed SFTP path resolution for regular-file IO | Superseded by 0012 |
