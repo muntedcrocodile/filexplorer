@@ -121,6 +121,9 @@ class WebDavSession internal constructor(
 
         /** The platform trust store, plus [caPem] (if given) trusted for this connection only. */
         fun trustManager(caPem: String): X509TrustManager {
+            // Android builds even the platform trust manager on a BKS store, which only "BC" supplies.
+            // Wait for an SSH or SMB session that is replacing that provider, or replace it now.
+            Ssh.ensureCrypto()
             val system = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
                 .apply { init(null as KeyStore?) }.trustManagers.filterIsInstance<X509TrustManager>().first()
             if (caPem.isBlank()) return system

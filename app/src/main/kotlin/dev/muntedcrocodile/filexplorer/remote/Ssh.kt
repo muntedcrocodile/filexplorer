@@ -45,14 +45,16 @@ object Ssh {
     /**
      * Android ships a stripped-down provider registered as "BC" that lacks algorithms sshj needs
      * (X25519, Ed25519, ...). Replace it with the full BouncyCastle provider and point sshj at it.
+     * WebDAV relies on the lock too: until the swap is done, its trust setup finds no "BC".
      */
     @Synchronized
     fun ensureCrypto() {
         if (cryptoReady) return
         val existing = Security.getProvider(BouncyCastleProvider.PROVIDER_NAME)
         if (existing == null || existing.javaClass != BouncyCastleProvider::class.java) {
+            val full = BouncyCastleProvider() // If this throws, Android's own provider stays.
             Security.removeProvider(BouncyCastleProvider.PROVIDER_NAME)
-            Security.addProvider(BouncyCastleProvider())
+            Security.addProvider(full)
         }
         SecurityUtils.setRegisterBouncyCastle(false)
         SecurityUtils.setSecurityProvider(BouncyCastleProvider.PROVIDER_NAME)
