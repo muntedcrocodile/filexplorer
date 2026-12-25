@@ -155,6 +155,10 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
   again or reports it as failed, and keeps the original.
 - If you choose **Replace** while moving a file from a server or a folder-picker folder, the
   original is kept. The job's results say so.
+- Moving a folder that is on a WebDAV server or in a folder-picker folder leaves the source
+  folders there. The job can still end as **Completed**, and its results say "Source folder
+  kept". Files that were skipped or kept are still in those folders, so delete a folder
+  yourself only after checking that it is empty.
 - Copying or moving to another kind of storage can lose permissions, ownership and
   modification times. Shared storage has no Unix permissions or links.
 - Files in folders from the folder picker cannot be replaced or saved in place. Keep both, or
@@ -177,9 +181,11 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
 - If the password of an SFTP connection is not saved, and a tab opens its folder and its
   terminal at the same time, the app can ask for the password twice. The terminal then says
   "Credentials changed. Sign in again." and "Could not connect". Tap **Reconnect**.
-- Deleting a folder on a WebDAV server such as Apache can end as **Completed with problems**
-  and leave one or more empty folders, with the message "Folder changed before deletion". The
-  files in them are already deleted. Delete the folder again to remove the rest.
+- On a WebDAV server such as Apache, the app can refuse to delete a folder that it listed
+  within about a second of a change in it, for example a folder you just made or copied a file
+  into. The message starts with "Nothing was deleted. Item changed." Nothing is lost.
+  **Retry** doesn't help: close the message, tap **Refresh** and delete the folder again. A
+  copy or move of a folder can also fail if you start it that soon. Start it again.
 - If an SFTP server stops answering on an open connection, the app says "The server refused to
   do this" after a while. Check the server and the network, then try again.
 - To make thumbnails, the app reads the images, videos and PDFs you scroll past in a
