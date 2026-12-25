@@ -50,9 +50,17 @@ class RemoteThumbFetcherTest {
     private class Decoders(var exifSize: Pair<Int, Int>? = null) : RemoteDecoders<String> {
         val staged = Collections.synchronizedList(mutableListOf<File>())
         override fun imageSize(bytes: ByteArray) = exifSize
-        override fun decodeImage(bytes: ByteArray, px: Int, orientation: Int) = "image:${bytes.size}:o$orientation"
-        override fun decodeImageFile(file: File, px: Int): String { staged += file; return "file:${file.length()}" }
+        /** Pictures up to this many bytes are broken. */
+        var brokenUpTo = 0
+        var videoFailure: RuntimeException? = null
+        override fun decodeImage(bytes: ByteArray, px: Int, orientation: Int) =
+            if (bytes.size <= brokenUpTo) null else "image:${bytes.size}:o$orientation"
+        override fun decodeImageFile(file: File, px: Int): String? {
+            staged += file
+            return if (file.length() <= brokenUpTo) null else "file:${file.length()}"
+        }
         override fun videoFrame(source: BlockReader, px: Int): String? {
+            videoFailure?.let { throw it }
             val buf = ByteArray(100)
             return if (source.readAt(source.size - 100, buf, 0, 100) == 100) "video:${buf.last()}" else null
         }
@@ -95,6 +103,26 @@ class RemoteThumbFetcherTest {
         // The head stream is continued, not re-read.
         assertEquals(listOf(0L), file("c1", "p.jpg").opened)
         assertTrue(decoders.staged.none { it.exists() })
+    }
+
+    /** As for local files: the tile is marked as failed, and the status line counts it. */
+    @Test fun aBrokenPictureOrVideoFails() = runBlocking {
+        decoders.brokenUpTo = 200_000
+        for (size in listOf(14, 200_000)) { // read whole with the head, and staged in a file
+            try { fetcher().fetch(put("c1", "p$size.png", bytes(size)), 128); fail() } catch (ex: ThumbFetchException) {
+                assertEquals(RemoteThumbFetcher.BROKEN, ex.message)
+            }
+        }
+        decoders.videoFailure = IllegalArgumentException("setDataSource failed")
+        try { fetcher().fetch(put("c1", "v.mp4", bytes(500)), 128); fail() } catch (ex: IllegalArgumentException) { /* Failed */ }
+        assertEquals(0, limiter.active)
+    }
+
+    @Test fun aBrokenEmbeddedThumbnailFallsBackToThePicture() = runBlocking {
+        decoders.exifSize = 200 to 150
+        decoders.brokenUpTo = Jpeg.THUMB.size
+        val data = Jpeg.file(tail = 200_000)
+        assertEquals("file:${data.size}", fetcher().fetch(put("c1", "p.jpg", data), 128))
     }
 
     @Test fun serverSendingMoreThanReportedFails() = runBlocking {
