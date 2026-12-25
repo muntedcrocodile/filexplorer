@@ -55,6 +55,8 @@ Both weaknesses are in 0.2.0.
   copy is gone, the job says so and doesn't mix two versions.
 - Extracting an archive to a server or a document folder takes less time per file, most of all
   on a slow connection and in deep folders.
+- Extracting to, and creating an archive on, a WebDAV server that doesn't return an ETag after an
+  upload, such as Apache, now works. Before, the job stopped with "Cannot verify staged upload".
 - A finished extraction no longer shows fewer items than its total, such as "400/409 items",
   when nothing is missing.
 - A folder no longer says "Empty folder" when it was listed only in part or needs all-files
