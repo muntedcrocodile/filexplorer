@@ -10,6 +10,7 @@ import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
+import dev.muntedcrocodile.filexplorer.jobs.JobContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
@@ -77,6 +78,37 @@ class SftpPublicationTransferTest {
         assertEquals(fs.refusal, result.message)
         assertEquals(emptyList<String>(), names(to))
         assertEquals("contents", Files.readString(source))
+    }
+
+    @Test fun cancelDuringTheCheckLeavesNoStageToLookFor() {
+        FileSystems.register(TransferTestFs(root))
+        var cancelled = false
+        val fs = object : SftpLikeFs() {
+            override fun checkNewFile(target: Location): String? { cancelled = true; return null }
+        }.also(FileSystems::register)
+        val state = JSONObject()
+        val job = object : JobContext by FakeJobContext(state = state) {
+            override suspend fun checkpoint() { if (cancelled) throw CancellationException("Cancellation requested") }
+        }
+        assertThrows(CancellationException::class.java) {
+            runBlocking { TransferJob.run(spec(source.loc(), fs.at(to)), job) }
+        }
+        assertTrue(cancelled)
+        assertFalse("$state", ".fx-stage-" in state.toString())
+        assertEquals(emptyList<String>(), names(to))
+    }
+
+    @Test fun aCopyNamesFilesThatTheCheckCouldNotRemove() {
+        FileSystems.register(TransferTestFs(root))
+        val note = "Test files may remain: /d/.fx-probe-1"
+        val fs = object : SftpLikeFs() {
+            override fun checkNewFile(target: Location): String? = note
+        }.also(FileSystems::register)
+        val job = FakeJobContext()
+        runBlocking { TransferJob.run(spec(source.loc(), fs.at(to)), job) }
+        val result = job.results.first { note in it.message.orEmpty() }
+        assertEquals(ItemOutcome.DONE, result.outcome)
+        assertEquals("contents", Files.readString(target))
     }
 
     @Test fun aFailedStageKeepsTheReasonInItsResult() {

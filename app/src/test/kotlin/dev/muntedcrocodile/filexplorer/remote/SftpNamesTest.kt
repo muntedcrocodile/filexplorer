@@ -26,6 +26,11 @@ class SftpNamesTest {
     private class Server(
         val links: Links, val renameReplaces: Boolean, val createReplaces: Boolean = false,
         graceMillis: Long = 60_000,
+        /** What the server answers when the name is taken. */
+        val taken: StatusCode = StatusCode.FAILURE,
+        /** link() makes a second name for what a symbolic link points to, not for the link. */
+        val linkFollows: Boolean = false,
+        val linkReplaces: Boolean = false,
     ) : SftpRequests {
         val files = sortedMapOf<String, Node>()
         val calls = mutableListOf<String>()
@@ -55,20 +60,22 @@ class SftpNamesTest {
         }
         override fun create(path: String) {
             call("create")
-            if (path in files && !createReplaces) refuse()
+            if (path in files && !createReplaces) refuse(taken)
             files[path] = Node("", time = 9)
         }
         override fun rename(from: String, to: String) {
             call("rename")
             val node = files[from] ?: refuse(StatusCode.NO_SUCH_FILE)
-            if (to in files && (!renameReplaces || node.type == FileMode.Type.DIRECTORY)) refuse()
+            if (to in files && (!renameReplaces || node.type == FileMode.Type.DIRECTORY)) refuse(taken)
             files[to] = files.remove(from)!!
         }
         override fun link(existing: String, path: String) {
             call("link")
             if (links == Links.UNSUPPORTED) refuse(StatusCode.OP_UNSUPPORTED)
-            if (links != Links.WORK || path in files) refuse()
-            files[path] = files.getValue(existing)
+            if (links != Links.WORK) refuse()
+            if (path in files && !linkReplaces) refuse(taken)
+            val node = files.getValue(existing)
+            files[path] = if (linkFollows && node.type == FileMode.Type.SYMLINK) files.getValue(node.text) else node
         }
         override fun remove(path: String) {
             call("remove")
@@ -137,6 +144,98 @@ class SftpNamesTest {
         fails(FsError.UNSUPPORTED) { server.names.publish("/d/stage", "/d/target") }
         fails(FsError.UNSUPPORTED) { server.names.rename("/d/stage", "/d/target") }
         assertEquals(before, server.texts())
+    }
+
+    @Test fun aSymbolicLinkIsNeverPublishedByHardLink() {
+        for (follows in listOf(true, false)) {
+            val server = Server(Links.WORK, renameReplaces = false, linkFollows = follows)
+            server.files["/d/a.txt"] = Node("contents")
+            server.files["/d/stage"] = Node("/d/a.txt", FileMode.Type.SYMLINK)
+            server.names.requirePublishable("/d/link", "/d/stage")
+            server.names.publish("/d/stage", "/d/link")
+            assertEquals(mapOf("/d/a.txt" to "contents", "/d/link" to "/d/a.txt"), server.texts())
+            assertEquals(FileMode.Type.SYMLINK, server.files.getValue("/d/link").type)
+            assertFalse("Only a link guarantees the name", server.names.guaranteed)
+        }
+    }
+
+    @Test fun aHardLinkIsNotTrustedWhereItReplacesFiles() {
+        for (renameReplaces in listOf(true, false)) {
+            val server = Server(Links.WORK, renameReplaces, linkReplaces = true)
+            server.files["/d/stage"] = Node("new")
+            server.files["/d/target"] = Node("theirs")
+            server.hidden += "/d/target"
+            assertThrows(Exception::class.java) { server.names.publish("/d/stage", "/d/target") }
+            assertEquals(mapOf("/d/stage" to "new", "/d/target" to "theirs"), server.texts())
+
+            server.names.publish("/d/stage", "/d/free")
+            assertEquals(mapOf("/d/free" to "new", "/d/target" to "theirs"), server.texts())
+            assertFalse(server.names.guaranteed)
+        }
+    }
+
+    /** An account that may create and rename, but not overwrite. */
+    @Test fun aTakenNameMayBeRefusedForLackOfPermission() {
+        for (reason in listOf(StatusCode.PERMISSION_DENIED, StatusCode.WRITE_PROTECT, StatusCode.FILE_ALREADY_EXISTS))
+            for (links in Links.entries) {
+                fun server() = Server(links, renameReplaces = false, taken = reason)
+                server().run {
+                    names.createFile("/d/new")
+                    assertEquals("$reason $links", mapOf("/d/new" to ""), texts())
+                }
+                server().run {
+                    files["/d/mine"] = Node("mine")
+                    names.rename("/d/mine", "/d/name")
+                    assertEquals("$reason $links", mapOf("/d/name" to "mine"), texts())
+                }
+                server().run {
+                    files["/d/stage"] = Node("new")
+                    names.requirePublishable("/d/target", "/d/stage")
+                    names.publish("/d/stage", "/d/target")
+                    assertEquals("$reason $links", mapOf("/d/target" to "new"), texts())
+                }
+                server().run {
+                    files["/d/stage"] = Node("new")
+                    files["/d/target"] = Node("theirs")
+                    assertThrows(Exception::class.java) { names.publish("/d/stage", "/d/target") }
+                    assertThrows(Exception::class.java) { names.createFile("/d/target") }
+                    assertEquals("$reason $links", mapOf("/d/stage" to "new", "/d/target" to "theirs"), texts())
+                }
+            }
+    }
+
+    /** The files stay, but the user's own operation is done and only the message names them. */
+    @Test fun anAccountThatMayNotDeleteCanStillCreateAndRename() {
+        for (i in safe().indices) {
+            fun server() = safe()[i].apply {
+                onRequest = { name, _ -> if (name == "remove") throw SFTPException(StatusCode.PERMISSION_DENIED, "no") }
+            }
+            server().run {
+                val error = fails(FsError.ACCESS_DENIED) { names.createFile("/d/new") }
+                assertEquals("", texts()["/d/new"])
+                assertTrue(error.message, "Created /d/new" in error.message!!)
+                assertNamed(error, files.keys)
+                names.createFile("/d/other")
+                assertEquals("", texts()["/d/other"])
+            }
+            server().run {
+                files["/d/mine"] = Node("mine")
+                val error = fails(FsError.ACCESS_DENIED) { names.rename("/d/mine", "/d/name") }
+                assertEquals("mine", texts()["/d/name"])
+                assertFalse("/d/mine" in files)
+                assertNamed(error, files.keys)
+            }
+            server().run {
+                val note = names.checkNewFile("/d/target")
+                assertTrue("$note", files.isNotEmpty() && files.keys.all { it in note.orEmpty() })
+                assertEquals("Told once", null, names.checkNewFile("/d/target"))
+                // A link would need the stage's own name removed afterwards.
+                val left = texts()
+                files["/d/stage"] = Node("new")
+                names.publish("/d/stage", "/d/target")
+                assertEquals(left + ("/d/target" to "new"), texts())
+            }
+        }
     }
 
     @Test fun onlyAWorkingLinkGuaranteesTheName() {
@@ -327,20 +426,16 @@ class SftpNamesTest {
         }
     }
 
-    @Test fun aTestFileThatCannotBeRemovedIsNamed() {
-        for (server in all()) {
-            server.onRequest = { name, _ -> if (name == "remove") throw SFTPException(StatusCode.PERMISSION_DENIED, "no") }
-            val error = runCatching { server.names.checkNewFile("/d/target") }.exceptionOrNull()
-            assertTrue("${server.links}", server.files.isNotEmpty())
-            assertNamed(error, server.files.keys)
-            assertEquals(FsError.ACCESS_DENIED, (error as FsException).error)
-
-            // The check itself was conclusive. Another one would only leave more files.
+    @Test fun aRefusalStillNamesATestFileThatCannotBeRemoved() {
+        val server = rclone()
+        server.onRequest = { name, _ -> if (name == "remove") throw SFTPException(StatusCode.PERMISSION_DENIED, "no") }
+        for (attempt in listOf<() -> Unit>({ server.names.createFile("/d/target") }, { server.names.checkNewFile("/d/target") })) {
             val left = server.texts()
-            val again = runCatching { server.names.checkNewFile("/d/target") }.exceptionOrNull()
-            assertEquals(if (server.createReplaces) FsError.UNSUPPORTED else null, (again as FsException?)?.error)
-            assertEquals(left, server.texts())
+            val error = fails(FsError.UNSUPPORTED, attempt)
+            if (left.isEmpty()) assertNamed(error, server.files.keys)
+            else assertEquals("The result holds, and another check would leave more files", left, server.texts())
         }
+        assertEquals(1, server.files.size)
     }
 
     @Test fun aConnectionLostDuringTheCheckNamesWhatMayRemain() {
