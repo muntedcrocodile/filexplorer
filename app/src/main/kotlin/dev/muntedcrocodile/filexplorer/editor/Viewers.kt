@@ -29,6 +29,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -47,35 +48,72 @@ import dev.muntedcrocodile.filexplorer.fs.FileSystem
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.remote.withRemoteCancellation
 import dev.muntedcrocodile.filexplorer.ui.Fx
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-private fun describe(e: Throwable): String = (e as? FsException)?.userMessage ?: e.message ?: e.javaClass.simpleName
+/** The banner text for a failed read, shown with Retry. */
+internal fun readFailure(e: Throwable): String = listOfNotNull(
+    "Could not read part of the file. The file was not changed.",
+    ((e as? FsException)?.userMessage ?: e.message)?.takeIf { it.isNotBlank() },
+).joinToString(" ")
 
-/** Fixed-size blocks read on demand and kept in a small LRU cache, so memory stays bounded. */
-private class BlockCache(private val fs: FileSystem, private val location: Location, private val scope: CoroutineScope) {
+/** [block]'s failure as a value. Only the caller's own cancellation is thrown: a read that was
+ * cancelled from elsewhere, such as a dropped connection, is a failure to show. */
+private suspend inline fun <T> asResult(block: () -> T): Result<T> = try {
+    Result.success(block())
+} catch (e: Throwable) {
+    currentCoroutineContext().ensureActive()
+    Result.failure(e)
+}
+
+/**
+ * Fixed-size blocks read on demand and kept in a small LRU cache, so memory stays bounded.
+ * Reads run under the cache's own supervisor. A failed one must never reach [parent]: that is the
+ * composition's scope, and a failure there stops the whole UI. Leaving [parent] or [close] cancels them.
+ */
+internal class BlockCache(parent: CoroutineScope, private val read: (index: Long) -> ByteArray) {
+    private val scope = CoroutineScope(SupervisorJob(parent.coroutineContext[Job]) + Dispatchers.IO)
     private val map = object : LinkedHashMap<Long, Deferred<ByteArray>>(16, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, Deferred<ByteArray>>) = size > MAX_BLOCKS
     }
 
-    fun block(index: Long): Deferred<ByteArray> = synchronized(map) {
-        map.getOrPut(index) {
-            scope.async(Dispatchers.IO) { fs.openInput(location, index * BLOCK).use { Documents.readUpTo(it, BLOCK.toLong()) } }
+    /** The block, or why it could not be read. A failed block is read again the next time it is asked for. */
+    suspend fun block(index: Long): Result<ByteArray> {
+        val pending = synchronized(map) {
+            // isCancelled is also true for a read that failed.
+            map[index]?.takeUnless { it.isCancelled }
+                ?: scope.async { withRemoteCancellation { read(index) } }.also { map[index] = it }
         }
+        return asResult { pending.await() }.also { if (it.isFailure) scope.ensureActive() }
     }
 
-    fun forget(index: Long) = synchronized(map) { map.remove(index) }
+    fun close() = scope.cancel()
 
     companion object {
         const val BLOCK = 64 * 1024
         const val MAX_BLOCKS = 16
     }
+}
+
+/** Blocks the hex viewer could not read, with the banner text. Their rows stay blank until Retry. */
+internal data class UnreadBlocks(private val reasons: Map<Long, String> = emptyMap(), val attempt: Int = 0) {
+    val message: String? get() = reasons.values.lastOrNull()
+    operator fun contains(block: Long) = block in reasons
+    fun failed(block: Long, reason: String) = copy(reasons = reasons + (block to reason))
+    /** A new [attempt] makes every row on screen ask for its block again. */
+    fun retry() = UnreadBlocks(attempt = attempt + 1)
 }
 
 /** Read-only hex dump of a binary file: offset, hex bytes and printable ASCII. */
@@ -89,7 +127,13 @@ internal fun HexViewer(location: Location, size: Long?, onClose: () -> Unit) {
         UnknownHexViewer(location, fs, onClose)
         return
     }
-    val cache = remember(location) { BlockCache(fs, location, scope) }
+    val cache = remember(fs, location) {
+        BlockCache(scope) { index ->
+            fs.openInput(location, index * BlockCache.BLOCK).use { Documents.readUpTo(it, BlockCache.BLOCK.toLong()) }
+        }
+    }
+    DisposableEffect(cache) { onDispose { cache.close() } }
+    var unread by remember(cache) { mutableStateOf(UnreadBlocks()) }
     val listState = rememberLazyListState()
     var menu by remember { mutableStateOf(false) }
     var goTo by remember { mutableStateOf(false) }
@@ -103,6 +147,7 @@ internal fun HexViewer(location: Location, size: Long?, onClose: () -> Unit) {
                 DropdownMenuItem(text = { Text("Go to offset…") }, onClick = { menu = false; goTo = true })
             }
         }
+        unread.message?.let { Banner(it, Fx.danger, "Retry") { unread = unread.retry() } }
         BoxWithConstraints(Modifier.fillMaxSize()) {
             val fontSize = 12.sp
             val charWidth = with(LocalDensity.current) { (fontSize.toPx() * 0.6f).toDp() }
@@ -122,17 +167,16 @@ internal fun HexViewer(location: Location, size: Long?, onClose: () -> Unit) {
                     LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
                         items(rows, key = { it }) { row ->
                             val offset = row.toLong() * perRow
-                            val line by produceState<String?>(null, row, perRow) {
+                            val line by produceState<String?>(null, cache, row, perRow, unread.attempt) {
                                 val blockIndex = offset / BlockCache.BLOCK
-                                value = try {
-                                    val block = cache.block(blockIndex).await()
-                                    val from = (offset - blockIndex * BlockCache.BLOCK).toInt()
-                                    val count = minOf(perRow, block.size - from).coerceAtLeast(0)
-                                    HexFormat.row(offset, block, from, count, digits, perRow)
-                                } catch (e: Exception) {
-                                    cache.forget(blockIndex)
-                                    "Couldn't read at offset $offset: ${describe(e)}"
-                                }
+                                value = if (blockIndex in unread) null else cache.block(blockIndex).fold(
+                                    onSuccess = { block ->
+                                        val from = (offset - blockIndex * BlockCache.BLOCK).toInt()
+                                        val count = minOf(perRow, block.size - from).coerceAtLeast(0)
+                                        HexFormat.row(offset, block, from, count, digits, perRow)
+                                    },
+                                    onFailure = { unread = unread.failed(blockIndex, readFailure(it)); null },
+                                )
                             }
                             Text(line ?: "", style = style, maxLines = 1, overflow = TextOverflow.Clip, modifier = Modifier.padding(horizontal = 8.dp))
                         }
@@ -178,27 +222,35 @@ private fun UnknownHexViewer(location: Location, fs: FileSystem, onClose: () -> 
     var page by remember(location) { mutableStateOf<HexPage?>(null) }
     var loading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    var retry by remember { mutableStateOf<Long?>(null) }
     var goTo by remember { mutableStateOf(false) }
     val perRow = 8
 
     fun load(target: Long) {
         if (loading) return
         loading = true
+        error = null
+        retry = null
         scope.launch {
             try {
-                val next = withContext(Dispatchers.IO) {
-                    HexPage.load(target) { offset, length ->
-                        fs.openInput(location, offset).use { Documents.readUpTo(it, length.toLong()) }
+                asResult {
+                    withContext(Dispatchers.IO) {
+                        withRemoteCancellation {
+                            HexPage.load(target) { offset, length ->
+                                fs.openInput(location, offset).use { Documents.readUpTo(it, length.toLong()) }
+                            }
+                        }
                     }
+                }.onSuccess { next ->
+                    if (next == null) error = "Offset outside the file"
+                    else {
+                        page = next
+                        list.scrollToItem(((target - next.start) / perRow).toInt())
+                    }
+                }.onFailure {
+                    error = readFailure(it)
+                    retry = target
                 }
-                if (next == null) error = "Offset outside the file"
-                else {
-                    page = next
-                    error = null
-                    list.scrollToItem(((target - next.start) / perRow).toInt())
-                }
-            } catch (e: Exception) {
-                error = "Couldn't read the file: ${describe(e)}"
             } finally { loading = false }
         }
     }
@@ -209,7 +261,9 @@ private fun UnknownHexViewer(location: Location, fs: FileSystem, onClose: () -> 
             TextButton(onClick = { goTo = true }, enabled = !loading) { Text("Go to offset…") }
         }
         if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
-        error?.let { Banner(it, Fx.danger) }
+        error?.let { message ->
+            Banner(message, Fx.danger, if (retry != null) "Retry" else null) { retry?.let { load(it) } }
+        }
         LazyColumn(state = list, modifier = Modifier.weight(1f).fillMaxWidth()) {
             if (p != null) items((p.count + perRow - 1) / perRow) { row ->
                 val from = row * perRow
@@ -254,19 +308,29 @@ internal fun LargeTextViewer(location: Location, size: Long?, initialEncoding: T
     var page by remember { mutableStateOf<TextPage?>(null) }
     var loading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    var last by remember { mutableStateOf<((() -> Unit) -> TextPage)?>(null) }
+    var reading by remember { mutableStateOf<Job?>(null) }
     var menu by remember { mutableStateOf(false) }
     var goTo by remember { mutableStateOf(false) }
     var pickEncoding by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
 
     fun load(block: (() -> Unit) -> TextPage) {
+        // A slow read must not replace the page, or the encoding, that was asked for after it.
+        reading?.cancel()
         loading = true
-        scope.launch {
+        error = null
+        last = block
+        reading = scope.launch {
             try {
-                page = withContext(Dispatchers.IO) { block { ensureActive() } }
-                error = null
-                listState.scrollToItem(0)
-            } catch (e: Exception) { error = "Couldn't read the file: ${describe(e)}" } finally { loading = false }
+                asResult {
+                    withContext(Dispatchers.IO) { withRemoteCancellation { block { ensureActive() } } }
+                }.onSuccess {
+                    page = it
+                    error = null
+                    listState.scrollToItem(0)
+                }.onFailure { error = readFailure(it) }
+            } finally { if (isActive) loading = false }
         }
     }
     LaunchedEffect(pager) { load { pager.pageAt(page?.start ?: 0, checkActive = it) } }
@@ -280,7 +344,7 @@ internal fun LargeTextViewer(location: Location, size: Long?, initialEncoding: T
             }
         }
         if (loading) LinearProgressIndicator(Modifier.fillMaxWidth(), color = Fx.accent, trackColor = Fx.panel2)
-        error?.let { Banner(it, Fx.danger) }
+        error?.let { message -> Banner(message, Fx.danger, "Retry") { last?.let { load(it) } } }
         val p = page
         LazyColumn(state = listState, modifier = Modifier.weight(1f).fillMaxWidth()) {
             if (p != null) itemsIndexed(p.rows) { _, row ->
