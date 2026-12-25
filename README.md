@@ -144,6 +144,10 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
 - Without root, the app cannot see other apps' private data or change a local file's owner.
 - In the text editor, **Find** can hang on a regular expression with a very wide character
   range, such as `[À-힣]`, unless **Match case** is on.
+- With very large text (2x) and the phone held sideways, the question about a file that
+  already exists shows only its title and buttons. The details of the two files, the path and
+  **Do this for all conflicts in this job** cannot be scrolled into view. Turn the phone
+  upright before you answer.
 - Other apps cannot open a file in FileXplorer through "Open with" or "Share".
 
 **Servers**
@@ -173,6 +177,14 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
   missing, up to 400 items. Check them before you delete the archive.
 - A hard-linked file in a TAR archive becomes a separate copy where hard links are not possible,
   so it takes up its full size again.
+- Items cannot be copied out of an archive that has a password, is on a server, or is in a
+  folder-picker folder. The copy fails with "… is password protected" or "Copy … to app storage
+  before opening it", and **Retry** does not help. Use **Extract** instead. It writes into the
+  folder that holds the archive, by default into a new folder. If the archive has no password,
+  you can also copy it to the phone and open it there. Archives without a password on WebDAV
+  servers that supply strong ETags are not affected.
+- Extracting an archive is slow on an SFTP server or in a folder-picker folder. In tests it took
+  about 10 seconds per file, so 400 files took more than an hour. All files were complete.
 
 ## Build from source
 
