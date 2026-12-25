@@ -116,10 +116,12 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
     private val listener = object : TerminalViewListener({ session?.isRunning == true }) {
         override fun onScreenUpdated() = this@TerminalView.onScreenUpdated()
         override fun onCopyToClipboard(text: String) = copyToClipboard(text)
-        // The input connection and the selection belong to the old emulator.
+        // The input connection, the selection and what the screen reader has read belong to the old emulator.
         override fun onEmulatorReplaced() {
             resetInput()
             clearSelection()
+            restartAnnouncer()
+            resetReading()
         }
         override fun onStopped() {
             stopFling()

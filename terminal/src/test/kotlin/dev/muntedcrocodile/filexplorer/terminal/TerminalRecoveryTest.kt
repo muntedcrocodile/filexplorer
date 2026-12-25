@@ -118,6 +118,29 @@ class TerminalRecoveryTest {
         assertSame(session.emulator, replaced[1])
     }
 
+    /** Does what the view does for its announcer. Without the restart, the notice is lost behind the full-screen program. */
+    @Test fun restartedAnnouncerSaysTheNoticeAndWhatFollows() {
+        val announcer = OutputAnnouncer().apply { start(session.emulator) }
+        session.addListener(object : TerminalSession.Listener {
+            override fun onBell() { throw IllegalStateException() }
+            override fun onScreenUpdated() {
+                val emulator = session.emulator
+                announcer.onOutput(emulator, emulator.scrollCounter)
+                emulator.clearScrollCounter()
+            }
+            override fun onEmulatorReplaced() = announcer.start(session.emulator)
+        })
+        fun heard(output: String): String? {
+            program.output(output)
+            announcer.collect(session.emulator)
+            return announcer.take()
+        }
+        assertEquals("before", heard("before\r\n"))
+        assertNull(heard("\u001b[?1049htext"))
+        assertEquals(NOTICE, heard("\u0007"))
+        assertEquals("after", heard("after\r\n"))
+    }
+
     @Test fun appNoticesSurviveAnEmulatorThatThrows() {
         session.addListener(object : TerminalSession.Listener {
             override fun onBell() { throw IllegalStateException() }
