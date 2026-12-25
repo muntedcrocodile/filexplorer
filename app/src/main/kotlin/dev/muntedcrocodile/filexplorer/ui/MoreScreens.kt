@@ -239,6 +239,8 @@ fun LocationsScreen(tabId: String, pickTree: (String) -> Unit, onClose: () -> Un
             .onFailure { AppState.show("Could not read persisted folder permissions") }.getOrDefault(emptyList())
     }
     val allFiles = remember(refresh) { Permissions.hasAllFiles() }
+    var revoking by rememberSaveable { mutableStateOf<Uri?>(null) }
+    revoking?.let { tree -> RevokeDialog(tree) { revoking = null } }
     fun go(l: Location) { onClose(); Workspace.navigate(tabId, l) }
     Column(Modifier.fillMaxSize().background(Fx.bg)) {
         OverlayHeader("Locations & access", onClose)
@@ -270,7 +272,7 @@ fun LocationsScreen(tabId: String, pickTree: (String) -> Unit, onClose: () -> Un
                         Text(Uri.decode(uri.lastPathSegment ?: uri.toString()), fontSize = 12.sp, color = Fx.accent)
                         Text(uri.toString(), fontSize = 9.sp, color = Fx.muted)
                     }
-                    BarButton("Revoke", Fx.danger) { Permissions.revoke(context, uri) }
+                    BarButton("Revoke", Fx.danger) { revoking = uri }
                 }
             }
 

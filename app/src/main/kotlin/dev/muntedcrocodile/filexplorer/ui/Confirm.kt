@@ -6,6 +6,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.sp
 import dev.muntedcrocodile.filexplorer.fs.visibleName
@@ -36,13 +37,16 @@ internal fun clearFinishedQuestion(jobs: List<JobSnapshot>): Confirmation? = job
     }
 }.let { if (it) Confirmation("Clear finished jobs?", "Their results are deleted; files are not affected.", "Clear") else null }
 
-/** Asks [question]. [onClose] runs for both answers, before [onConfirm]. */
+/** Asks [question]. [onClose] runs for both answers, before [onConfirm]. The second half of a double tap answers nothing. */
 @Composable
 internal fun ConfirmDialog(question: Confirmation, onClose: () -> Unit, onConfirm: () -> Unit) {
-    AlertDialog(onDismissRequest = onClose, title = { Text(question.title, fontSize = 14.sp) },
+    val asked = remember(question) { Any() }
+    val answers = remember { PromptGuard<Any>() }
+    val cancel: () -> Unit = { answers.answer(asked, onClose) }
+    AlertDialog(onDismissRequest = cancel, title = { ReadInFront(answers, asked); Text(question.title, fontSize = 14.sp) },
         text = question.text?.let { { DialogBody { Text(it, fontSize = 12.sp) } } },
-        confirmButton = { TextButton({ onClose(); onConfirm() }) { Text(question.action, color = Fx.dangerText) } },
-        dismissButton = { TextButton(onClose) { Text("Cancel") } })
+        confirmButton = { TextButton({ answers.answer(asked) { onClose(); onConfirm() } }) { Text(question.action, color = Fx.dangerText) } },
+        dismissButton = { TextButton(cancel) { Text("Cancel") } })
 }
 
 /** Asks before the access the user gave to the document folder [tree] is revoked. */

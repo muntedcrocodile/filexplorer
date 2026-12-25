@@ -376,7 +376,7 @@ fun ViewScreen(modifier: Modifier = Modifier) {
                     val before = archiveUsage()
                     dev.muntedcrocodile.filexplorer.archive.ArchiveStaging.clear()
                     val after = archiveUsage()
-                    clearedMessage(before, after, after, "in use", current.sizeFormat)
+                    clearedMessage(before, after, after, "needed", current.sizeFormat)
                 } catch (_: Exception) {
                     CLEAR_FAILED
                 }
