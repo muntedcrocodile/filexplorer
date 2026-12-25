@@ -1,3 +1,4 @@
+// Modified by FileXplorer from termux-app v0.118.0 (Apache-2.0): limits combining characters; copies cells in one pass.
 package com.termux.terminal;
 
 import java.util.Arrays;
