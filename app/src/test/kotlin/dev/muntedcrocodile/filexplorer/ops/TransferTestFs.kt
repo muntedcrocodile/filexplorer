@@ -75,3 +75,57 @@ internal class PathAddressedFs(val id: String = java.util.UUID.randomUUID().toSt
         super<FileSystem>.writeWithReceipt(location, write)
     override fun localPath(location: Location): String? = null
 }
+
+/**
+ * SFTP-like storage: whole-second times and neither validators nor identity. Only the last
+ * path component is looked up without following links, so a symlinked parent gives one file
+ * two addresses. Several instances over one directory act as profiles or protocols.
+ */
+internal open class SftpLikeFs(
+    private val times: Boolean = true, val id: String = java.util.UUID.randomUUID().toString(),
+) : FileSystem by JavaIoFileSystem {
+    fun at(path: Path) = Location.Remote(id, path.toString())
+    private fun local(location: Location) = Location.Local((location as Location.Remote).path)
+    private fun remote(location: Location) = Location.Remote(id, (location as Location.Local).path)
+    private fun Entry.addressed() = copy(location = remote(location), device = null, inode = null,
+        modified = modified?.let { it / 1000 * 1000 })
+    private val caps = Capabilities(write = true, rename = true, chmod = true, setModified = times,
+        emptyOnlyDelete = true, publishNoReplace = true, recoverableReplace = true)
+    private val publisher = SiblingPublisher(caps, { stat(it) }, move = { e, name -> rename(e.location, name) },
+        remove = { delete(it.location) }, open = { openInput(it) })
+    override fun handles(location: Location) = location is Location.Remote && location.connectionId == id
+    override fun capabilities(location: Location) = caps
+    override fun stat(location: Location) = JavaIoFileSystem.stat(local(location)).addressed()
+    override fun list(dir: Location) = JavaIoFileSystem.list(local(dir)).let { listing ->
+        listing.copy(entries = listing.entries.map { it.addressed() })
+    }
+    override fun parent(location: Location) = JavaIoFileSystem.parent(local(location))?.let(::remote)
+    override fun child(dir: Location, name: String) = remote(JavaIoFileSystem.child(local(dir), name))
+    override fun openInput(location: Location, offset: Long) = JavaIoFileSystem.openInput(local(location), offset)
+    override fun openOutput(location: Location) = JavaIoFileSystem.openOutput(local(location))
+    override fun createDirectory(dir: Location, name: String) = remote(JavaIoFileSystem.createDirectory(local(dir), name))
+    override fun createFile(dir: Location, name: String) = remote(JavaIoFileSystem.createFile(local(dir), name))
+    override fun delete(location: Location) = JavaIoFileSystem.delete(local(location))
+    /** SFTP has nothing to bind a deletion to, so it compares every reported field. */
+    override fun deleteObserved(expected: Entry) {
+        check(stat(expected.location) == expected) { "Changed before deletion" }
+        delete(expected.location)
+    }
+    override fun rename(location: Location, newName: String) = remote(JavaIoFileSystem.rename(local(location), newName))
+    override fun publishNoReplace(staged: Location, newName: String) = publisher.publish(staged, newName)
+    override fun publishNoReplace(staged: Location, newName: String, onCreated: (Entry) -> Unit) =
+        publisher.publish(staged, newName, onCreated = onCreated)
+    override fun restoreBackupExclusive(backup: Entry, name: String) {
+        publisher.publish(backup.location, name, expected = backup)
+    }
+    override fun replaceRecoverably(
+        staged: Location, expected: Entry, backupName: String, expectedStage: Entry?,
+        verifyOriginal: PublicationVerifier?, verifyPublished: PublicationVerifier?,
+        beforeRollback: (() -> Unit)?, onCommitted: ((Entry) -> Unit)?,
+    ) = publisher.replace(staged, expected, backupName, expectedStage, verifyOriginal, verifyPublished, beforeRollback, onCommitted)
+    override fun setModified(location: Location, millis: Long) = JavaIoFileSystem.setModified(local(location), millis)
+    override fun setMode(location: Location, mode: Int) = JavaIoFileSystem.setMode(local(location), mode)
+    override fun writeWithReceipt(location: Location, write: (java.io.OutputStream) -> Unit) =
+        super<FileSystem>.writeWithReceipt(location, write)
+    override fun localPath(location: Location): String? = null
+}

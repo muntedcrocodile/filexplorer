@@ -47,6 +47,10 @@ class ConnectionStore(dir: File, secretDir: File, private val cipher: SecretCiph
         }
     }
 
+    /**
+     * Called after a change is published, without the store lock: disposing of old sessions can wait
+     * on a server. Calls for different changes can overlap, so act only on the old profile's sessions.
+     */
     @Volatile var onChanged: (Connection?, Connection?) -> Unit = { _, _ -> }
     fun get(id: String): Connection? = connections.value.firstOrNull { it.id == id }
     fun newId(): String = UUID.randomUUID().toString().replace("-", "").take(16)
@@ -58,11 +62,16 @@ class ConnectionStore(dir: File, secretDir: File, private val cipher: SecretCiph
         ?: throw FsException(FsError.AUTH, "The connection changed. Open it again.")
 
     /** Explicitly supplied secrets are new input. A copied profile cannot carry old trust to a new address. */
-    @Synchronized fun save(connection: Connection, secrets: Secrets? = null) {
-        val old = get(connection.id)
-        val changed = old != null && old.fingerprint != connection.fingerprint
-        val safe = if (changed) connection.copy(hostKey = null, caCertificatePem = "") else connection
-        saveProfile(old, safe, secrets)
+    fun save(connection: Connection, secrets: Secrets? = null) {
+        val old: Connection?
+        val saved: Connection
+        synchronized(this) {
+            old = get(connection.id)
+            val changed = old != null && old.fingerprint != connection.fingerprint
+            val safe = if (changed) connection.copy(hostKey = null, caCertificatePem = "") else connection
+            saved = saveProfile(old, safe, secrets)
+        }
+        onChanged(old, saved)
     }
 
     internal suspend fun saveFromEditor(initial: Connection?, edited: Connection, typed: Secrets) =
@@ -77,12 +86,16 @@ class ConnectionStore(dir: File, secretDir: File, private val cipher: SecretCiph
     }
 
     /** Editor has already cleared trust on address edits. Accept only the exact original profile. */
-    @Synchronized internal fun saveEdit(initial: Connection?, edited: Connection, typed: Secrets) {
-        require(get(edited.id) === initial) { "The saved connection changed. Reopen the editor." }
-        saveProfile(initial, edited, typed)
+    internal fun saveEdit(initial: Connection?, edited: Connection, typed: Secrets) {
+        val saved = synchronized(this) {
+            require(get(edited.id) === initial) { "The saved connection changed. Reopen the editor." }
+            saveProfile(initial, edited, typed)
+        }
+        onChanged(initial, saved)
     }
 
-    private fun saveProfile(old: Connection?, input: Connection, typed: Secrets?) {
+    /** Call with the store locked. The caller reports the change after unlocking. */
+    private fun saveProfile(old: Connection?, input: Connection, typed: Secrets?): Connection {
         val errors = input.validate()
         require(errors.isEmpty()) { errors.joinToString(". ") }
         // Give each edit a fresh snapshot for outstanding trust prompts, even if the
@@ -101,13 +114,16 @@ class ConnectionStore(dir: File, secretDir: File, private val cipher: SecretCiph
         val session = (previous?.secrets ?: saved).merge(entered)
         val memoryOnly = if (conn.saveSecrets) previous?.memoryOnly?.without(entered) ?: Secrets() else session
         commit(conn, saved, session, memoryOnly)
-        onChanged(old, conn)
+        return conn
     }
 
-    @Synchronized fun delete(id: String) {
-        val old = get(id) ?: return
-        persist(connections.value - old, blobs - id)
-        memory.remove(id)
+    fun delete(id: String) {
+        val old = synchronized(this) {
+            val current = get(id) ?: return
+            persist(connections.value - current, blobs - id)
+            memory.remove(id)
+            current
+        }
         onChanged(old, null)
     }
 
@@ -168,11 +184,13 @@ class ConnectionStore(dir: File, secretDir: File, private val cipher: SecretCiph
     }
 
     /** Reference comparison also rejects an edit away and back while the question was visible. */
-    @Synchronized internal fun trust(expected: Connection, key: TrustedHostKey): Boolean {
+    internal fun trust(expected: Connection, key: TrustedHostKey): Boolean {
         RemoteCancellation.current?.check()
-        if (expected.hostKey != null || get(expected.id) !== expected) return false
         val updated = expected.copy(hostKey = key).inheritSessions(expected)
-        persist(connections.value.map { if (it.id == expected.id) updated else it }, blobs)
+        synchronized(this) {
+            if (expected.hostKey != null || get(expected.id) !== expected) return false
+            persist(connections.value.map { if (it.id == expected.id) updated else it }, blobs)
+        }
         onChanged(expected, updated)
         return true
     }

@@ -9,6 +9,7 @@ import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.remote.Remote
 import dev.muntedcrocodile.filexplorer.remote.withRemoteCancellation
 import dev.muntedcrocodile.filexplorer.workspace.Workspace
+import dev.muntedcrocodile.filexplorer.workspace.WorkspaceState
 import dev.muntedcrocodile.filexplorer.workspace.WorkspaceStore
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelChildren
@@ -25,20 +26,29 @@ internal fun mayNeedPassword(entry: Entry): Boolean {
 /** What a member read may do once its pre-read returns. */
 internal sealed interface PasswordGate {
     data object Run : PasswordGate
-    /** The tab navigated or closed, or another view opened, during the read: nothing opens and nothing is asked. */
+    /** During the read the tab navigated or closed, or the user went to another page, tab or view:
+     * nothing opens and nothing is asked. */
     data object Stale : PasswordGate
     class Ask(val needed: dev.muntedcrocodile.filexplorer.archive.PasswordNeeded) : PasswordGate
 }
 
-/** Whether the view on top is still the one a read started over. Compared by identity: the same
- * file closed and opened again is another editor. */
-internal fun sameView(started: Overlay?, now: Overlay?): Boolean = started === now
+/** What is in front of the user: the page, the overlay over it, and whether the tab is on screen. */
+internal class FrontView(private val page: Page, private val overlay: Overlay?, private val tabShown: Boolean) {
+    /** Overlays are compared by identity: the same file closed and opened again is another editor. */
+    fun isStill(started: FrontView): Boolean =
+        page == started.page && overlay === started.overlay && (tabShown || !started.tabShown)
+
+    companion object {
+        fun of(state: WorkspaceState, tabId: String) = FrontView(AppState.page, AppState.overlays.lastOrNull(),
+            tabShown = tabId == state.active || tabId == state.split)
+    }
+}
 
 /** Pre-reads the [entries] that may need a password with [read], then re-checks [ticket] and that
- * [top] is still the view the user [started] from. */
+ * the user still has the view in [front] that the read [started] from. */
 internal suspend fun passwordGate(
     store: WorkspaceStore, ticket: WorkspaceStore.Ticket, entries: List<Entry>,
-    started: Overlay? = null, top: () -> Overlay? = { started }, read: suspend (Entry) -> Throwable?,
+    started: FrontView, front: () -> FrontView, read: suspend (Entry) -> Throwable?,
 ): PasswordGate {
     var needed: dev.muntedcrocodile.filexplorer.archive.PasswordNeeded? = null
     for (entry in entries) {
@@ -46,7 +56,7 @@ internal suspend fun passwordGate(
         needed = read(entry)?.let { dev.muntedcrocodile.filexplorer.archive.ArchiveErrors.passwordNeeded(it) } ?: continue
         break
     }
-    if (!store.current(ticket) || !sameView(started, top())) return PasswordGate.Stale
+    if (!store.current(ticket) || !front().isStill(started)) return PasswordGate.Stale
     return needed?.let { PasswordGate.Ask(it) } ?: PasswordGate.Run
 }
 
@@ -91,15 +101,15 @@ object Integration {
      * Runs [action] once [entries] can be read in the tab's scope. When one needs a password the
      * prompt opens instead; submitting retries under the same [ticket] (a wrong password asks
      * again), and Cancel leaves everything as it was. A tab that navigated or closed gets nothing,
-     * and neither does a read that ends after another view opened over the one it [started] from.
+     * and neither does a read that ends after the user left the view it [started] from.
      */
     private fun withPassword(
         tabId: String, entries: List<Entry>, ticket: WorkspaceStore.Ticket?,
-        started: Overlay? = AppState.overlays.lastOrNull(), action: suspend () -> Unit,
+        started: FrontView = FrontView.of(Workspace.state.value, tabId), action: suspend () -> Unit,
     ) {
         if (ticket == null) return
         scope.launch {
-            val gate = passwordGate(Workspace, ticket, entries, started, { AppState.overlays.lastOrNull() }) { entry ->
+            val gate = passwordGate(Workspace, ticket, entries, started, { FrontView.of(Workspace.state.value, tabId) }) { entry ->
                 inTab(tabId) {
                     fileIo { runCatching { FileSystems.of(entry.location).openInput(entry.location, 0).use { it.read() } }.exceptionOrNull() }
                 }

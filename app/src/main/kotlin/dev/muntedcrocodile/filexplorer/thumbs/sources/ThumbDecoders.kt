@@ -157,7 +157,7 @@ class AndroidThumbDecoders(context: Context) : ThumbDecoders {
         /** Embedded cover art larger than this is not decoded. */
         const val MAX_EMBEDDED_PICTURE_BYTES = 16 * 1024 * 1024
 
-        /** Monospace text tile on the Ledger panel, as in the mock's text tile. */
+        /** Monospace text tile on the Ledger panel. */
         fun renderTextTile(lines: List<String>, px: Int): Bitmap {
             val out = Bitmap.createBitmap(px, px, Bitmap.Config.RGB_565)
             val canvas = Canvas(out)

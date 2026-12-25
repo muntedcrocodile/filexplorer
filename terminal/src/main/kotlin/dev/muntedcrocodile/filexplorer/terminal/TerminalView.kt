@@ -7,6 +7,8 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Rect
 import android.graphics.Typeface
+import android.os.Bundle
+import android.os.SystemClock
 import android.text.InputType
 import android.text.Selection
 import android.util.AttributeSet
@@ -21,6 +23,10 @@ import android.view.MenuItem
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityManager
+import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
@@ -41,6 +47,9 @@ import kotlin.math.roundToInt
  * Gestures: drag/fling scrolls the scrollback (or sends wheel/arrow events to full-screen
  * programs), pinch changes the font size, tap focuses and shows the keyboard, long-press
  * selects (drag to extend, then Copy/Paste from the floating toolbar).
+ *
+ * Screen readers get the visible text, actions for the gestures and announcements of new
+ * output. All of that is read from the emulator's screen, and only while a service is on.
  */
 class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeSet? = null) : View(context, attrs) {
 
@@ -87,8 +96,11 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
     private var selecting = false
     private var selAnchorX = 0; private var selAnchorY = 0
     private var selX = 0; private var selY = 0
-    private var hasSelection = false
+    /** The screen those coordinates were taken from. On any other screen they would point at other text. */
+    private var selectionScreen: SelectionScreen? = null
+    private val hasSelection get() = selectionScreen?.isCurrent(emulator) == true
     private var draggingSelection = false
+    private var dragCancelled = false
     private var actionMode: ActionMode? = null
 
     private var inputConnection: TerminalInputConnection? = null
@@ -107,6 +119,13 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
     private val listener = object : TerminalViewListener({ session?.isRunning == true }) {
         override fun onScreenUpdated() = this@TerminalView.onScreenUpdated()
         override fun onCopyToClipboard(text: String) = copyToClipboard(text)
+        // The input connection, the selection and what the screen reader has read belong to the old emulator.
+        override fun onEmulatorReplaced() {
+            resetInput()
+            clearSelection()
+            restartAnnouncer()
+            resetReading()
+        }
         override fun onStopped() {
             stopFling()
             resetInput(false)
@@ -119,6 +138,8 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
             clearSelection()
             topRow = 0
             invalidate()
+            restartAnnouncer()
+            resetReading()
         }
     }
 
@@ -140,23 +161,32 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
         resetInput()
         topRow = 0
         clearSelection()
+        newSession.emulator.clearScrollCounter() // counted while no view was looking
         if (isAttachedToWindow) newSession.addListener(listener)
         updateSize()
         invalidate()
+        restartAnnouncer()
+        resetReading()
     }
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         session?.addListener(listener)
         onScreenUpdated()
+        accessibility.addTouchExplorationStateChangeListener(touchExplorationListener)
+        updateAnnouncer(attached = true)
     }
 
     override fun onDetachedFromWindow() {
         // Sessions outlive views (and activities): never leave a listener behind.
         session?.removeListener(listener)
+        accessibility.removeTouchExplorationStateChangeListener(touchExplorationListener)
+        updateAnnouncer(attached = false)
+        removeCallbacks(reportText)
+        reportPending = false
         stopFling()
         resetInput(false)
-        actionMode?.finish()
+        clearSelection()
         super.onDetachedFromWindow()
     }
 
@@ -175,7 +205,9 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
         val cols = ((width - 2 * pad) / renderer.fontWidth).toInt()
         val rows = (height - 2 * pad) / renderer.fontLineSpacing
         if (cols <= 0 || rows <= 0) return
+        announcer?.collect(s.emulator) // resizing rearranges the rows
         s.resize(cols, rows)
+        announcer?.skipToNow(s.emulator)
         topRow = topRow.coerceIn(-(s.emulator.screen.activeTranscriptRows), 0)
         invalidate()
     }
@@ -191,6 +223,7 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
 
     private fun onScreenUpdated() {
         val emu = emulator ?: return
+        if (selectionScreen != null && !hasSelection) clearSelection()
         val scrolled = emu.scrollCounter
         emu.clearScrollCounter()
         if (topRow != 0 || hasSelection) {
@@ -203,6 +236,11 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
             }
         }
         invalidate()
+        textChanged()
+        announcer?.let {
+            it.onOutput(emu, scrolled)
+            scheduleAnnouncement()
+        }
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -279,6 +317,9 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
         if (emulator == null) return super.onTouchEvent(event)
         scale.onTouchEvent(event)
         if (scale.isInProgress) return true
+        // The rest of a cancelled selection drag must not scroll, tap or send keys.
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) dragCancelled = false
+        if (dragCancelled) return true
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 draggingSelection = hasSelection && grabSelectionEnd(event.x, event.y)
@@ -334,7 +375,7 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
             }
             else -> {
                 val newTop = (topRow + rows).coerceIn(-emu.screen.activeTranscriptRows, 0)
-                if (newTop != topRow) { topRow = newTop; invalidate() }
+                if (newTop != topRow) { topRow = newTop; invalidate(); textChanged() }
             }
         }
     }
@@ -370,7 +411,8 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
         if (cellBlank(emu, col, row)) { start = col; end = col }
         selAnchorX = start; selAnchorY = row
         selX = end; selY = row
-        hasSelection = true
+        selectionScreen = SelectionScreen(emu)
+        emu.clearScrollCounter() // rows that scrolled while no view was looking
         selecting = true
         parent?.requestDisallowInterceptTouchEvent(true)
         invalidate()
@@ -413,8 +455,9 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
     }
 
     fun clearSelection() {
-        val had = hasSelection
-        hasSelection = false
+        val had = selectionScreen != null
+        selectionScreen = null
+        if (selecting || draggingSelection) dragCancelled = true
         selecting = false
         draggingSelection = false
         actionMode?.finish()
@@ -481,7 +524,184 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
         val text = clip.getItemAt(0).coerceToText(context)?.toString() ?: return
         if (text.isEmpty()) return
         scrollToBottom()
+        announcer?.onInput()
+        hurryAnnouncement()
         session?.paste(text)
+    }
+
+    // ------------------------------------------------------------------ accessibility
+
+    private val accessibility = context.getSystemService(AccessibilityManager::class.java)
+    private val touchExplorationListener =
+        AccessibilityManager.TouchExplorationStateChangeListener { updateAnnouncer(attached = true) }
+
+    /** Present only while touch exploration is on. Without window focus it counts output but says nothing. */
+    private var announcer: OutputAnnouncer? = null
+    private val pacer = AnnouncementPacer()
+    private var announcementPending = false
+    private var reportPending = false
+    /** Where reading by character, word or line has got to in the visible text; -1 before the first step. */
+    private var readPosition = -1
+    /** The text that [readPosition] refers to; empty before the first step. */
+    private var readText = ""
+
+    // Deprecated in favour of live regions, which would read the whole screen again on every change.
+    @Suppress("DEPRECATION")
+    private val announce = Runnable {
+        announcementPending = false
+        if (!hasWindowFocus()) return@Runnable
+        val emu = emulator
+        val text = if (emu == null) null else announcer?.run { collect(emu); take() }
+        pacer.announced(SystemClock.uptimeMillis(), text?.length ?: 0)
+        if (text != null && isShown) announceForAccessibility(text)
+    }
+
+    /**
+     * Screen readers cache the node, so tell them that it is out of date. The event names no kind
+     * of change: for a text change, TalkBack reads the whole node aloud while it has focus.
+     */
+    private val reportText = Runnable {
+        reportPending = false
+        sendAccessibility(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {}
+    }
+
+    private fun updateAnnouncer(attached: Boolean) {
+        val wanted = attached && accessibility.isEnabled && accessibility.isTouchExplorationEnabled
+        if (wanted == (announcer != null)) return
+        removeCallbacks(announce)
+        announcementPending = false
+        announcer = if (wanted) OutputAnnouncer() else null
+        restartAnnouncer()
+    }
+
+    private fun restartAnnouncer() {
+        val emu = emulator ?: return
+        announcer?.start(emu)
+    }
+
+    private fun scheduleAnnouncement() {
+        if (announcementPending || !hasWindowFocus()) return
+        announcementPending = true
+        postDelayed(announce, pacer.delay(SystemClock.uptimeMillis()))
+    }
+
+    private fun hurryAnnouncement() {
+        if (announcer == null || !pacer.hurry() || !announcementPending) return
+        removeCallbacks(announce)
+        announcementPending = false
+        scheduleAnnouncement()
+    }
+
+    private fun textChanged() {
+        if (reportPending || !isAttachedToWindow || !accessibility.isEnabled) return
+        reportPending = true
+        postDelayed(reportText, REPORT_INTERVAL_MS)
+    }
+
+    private inline fun sendAccessibility(type: Int, fill: (AccessibilityEvent) -> Unit) {
+        if (!accessibility.isEnabled) return
+        val event = AccessibilityEvent(type)
+        onInitializeAccessibilityEvent(event)
+        fill(event)
+        parent?.requestSendAccessibilityEvent(this, event)
+    }
+
+    private fun scrollRange(emu: TerminalEmulator) = ScrollRange(
+        topRow, emu.screen.activeTranscriptRows, emu.isMouseTrackingActive || emu.isAlternateBufferActive,
+    )
+
+    override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
+        super.onInitializeAccessibilityNodeInfo(info)
+        val emu = emulator ?: return
+        info.isClickable = true
+        info.addAction(AccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, "show keyboard"))
+        info.addAction(AccessibilityAction(R.id.terminal_show_keyboard, "Show keyboard"))
+        if (session?.isRunning == true) info.addAction(AccessibilityAction(R.id.terminal_paste, "Paste"))
+        val scroll = scrollRange(emu)
+        info.isScrollable = scroll.back || scroll.forward
+        if (scroll.back) info.addAction(AccessibilityAction.ACTION_SCROLL_BACKWARD)
+        if (scroll.forward) info.addAction(AccessibilityAction.ACTION_SCROLL_FORWARD)
+        val visible = emu.visibleText(topRow)
+        if (visible.isEmpty()) return
+        info.addAction(AccessibilityAction(R.id.terminal_copy_visible, "Copy visible text"))
+        // A content description would be read instead of the text, so the name becomes the role.
+        info.contentDescription = null
+        info.text = visible
+        info.extras.putCharSequence(ROLE_DESCRIPTION, "Terminal")
+        info.addAction(AccessibilityAction.ACTION_NEXT_AT_MOVEMENT_GRANULARITY)
+        info.addAction(AccessibilityAction.ACTION_PREVIOUS_AT_MOVEMENT_GRANULARITY)
+        info.removeAction(AccessibilityAction.ACTION_SET_SELECTION)
+        info.movementGranularities = AccessibilityNodeInfo.MOVEMENT_GRANULARITY_CHARACTER or
+            AccessibilityNodeInfo.MOVEMENT_GRANULARITY_WORD or AccessibilityNodeInfo.MOVEMENT_GRANULARITY_LINE or
+            AccessibilityNodeInfo.MOVEMENT_GRANULARITY_PARAGRAPH
+    }
+
+    override fun performAccessibilityAction(action: Int, arguments: Bundle?): Boolean {
+        when (action) {
+            AccessibilityNodeInfo.ACTION_CLICK, R.id.terminal_show_keyboard -> { showKeyboard(); return true }
+            R.id.terminal_paste -> {
+                if (session?.isRunning != true || clipboard()?.hasPrimaryClip() != true) return false
+                pasteFromClipboard()
+                return true
+            }
+            R.id.terminal_copy_visible -> {
+                val visible = emulator?.visibleText(topRow).orEmpty()
+                if (visible.isEmpty()) return false
+                copyToClipboard(visible)
+                return true
+            }
+            AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD -> return scrollPage(forward = false)
+            AccessibilityNodeInfo.ACTION_SCROLL_FORWARD -> return scrollPage(forward = true)
+            AccessibilityNodeInfo.ACTION_NEXT_AT_MOVEMENT_GRANULARITY -> return readStep(action, arguments)
+            AccessibilityNodeInfo.ACTION_PREVIOUS_AT_MOVEMENT_GRANULARITY -> return readStep(action, arguments)
+            AccessibilityNodeInfo.ACTION_CLEAR_ACCESSIBILITY_FOCUS -> resetReading()
+        }
+        return super.performAccessibilityAction(action, arguments)
+    }
+
+    /** Scrolls the transcript by a page, keeping one row in view. */
+    private fun scrollPage(forward: Boolean): Boolean {
+        val emu = emulator ?: return false
+        val range = scrollRange(emu)
+        val possible = if (forward) range.forward else range.back
+        if (!possible) return false
+        stopFling()
+        val before = topRow
+        val page = max(1, emu.mRows - 1)
+        scrollByRows(if (forward) page else -page)
+        resetReading()
+        val history = emu.screen.activeTranscriptRows
+        sendAccessibility(AccessibilityEvent.TYPE_VIEW_SCROLLED) { event ->
+            event.scrollY = (history + topRow) * renderer.fontLineSpacing
+            event.maxScrollY = history * renderer.fontLineSpacing
+            event.scrollDeltaY = (topRow - before) * renderer.fontLineSpacing
+        }
+        return true
+    }
+
+    private fun resetReading() {
+        readPosition = -1
+        readText = ""
+    }
+
+    private fun readStep(step: Int, arguments: Bundle?): Boolean {
+        val granularity = arguments?.getInt(AccessibilityNodeInfo.ACTION_ARGUMENT_MOVEMENT_GRANULARITY_INT) ?: return false
+        val visible = emulator?.visibleText(topRow) ?: return false
+        val forward = step == AccessibilityNodeInfo.ACTION_NEXT_AT_MOVEMENT_GRANULARITY
+        val known = if (readPosition < 0) -1 else TextSteps.follow(readText, readPosition, visible)
+        val from = if (known >= 0) known else if (forward) 0 else visible.length
+        val piece = TextSteps.step(visible, granularity, from, forward) ?: return false
+        readPosition = if (forward) piece.last + 1 else piece.first
+        readText = visible
+        sendAccessibility(AccessibilityEvent.TYPE_VIEW_TEXT_TRAVERSED_AT_MOVEMENT_GRANULARITY) { event ->
+            event.contentDescription = null // the positions below refer to the text
+            event.text.add(visible)
+            event.fromIndex = piece.first
+            event.toIndex = piece.last + 1
+            event.movementGranularity = granularity
+            event.action = step
+        }
+        return true
     }
 
     // ------------------------------------------------------------------ keyboard
@@ -492,7 +712,7 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
     }
 
     private fun scrollToBottom() {
-        if (topRow != 0) { topRow = 0; invalidate() }
+        if (topRow != 0) { topRow = 0; invalidate(); textChanged() }
         if (hasSelection) clearSelection()
     }
 
@@ -501,6 +721,8 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
         val s = session ?: return
         if (text.isEmpty() || !s.isRunning) return
         scrollToBottom()
+        announcer?.onInput(text)
+        hurryAnnouncement()
         s.write(text)
     }
 
@@ -690,6 +912,7 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
     override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
         super.onWindowFocusChanged(hasWindowFocus)
         resetInput(restart = hasWindowFocus)
+        if (hasWindowFocus && announcer != null) scheduleAnnouncement() // output that arrived meanwhile
     }
 
     private companion object {
@@ -700,6 +923,9 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
         const val MAX_TEXT_DP = 36f
         const val WHEEL_ROWS = 3f
         const val GRAB_CELLS = 2
+        const val REPORT_INTERVAL_MS = 100L
+        /** androidx's key for a role description; the platform has no setter. */
+        const val ROLE_DESCRIPTION = "AccessibilityNodeInfo.roleDescription"
         const val MENU_COPY = 1
         const val MENU_PASTE = 2
         const val MENU_SELECT_ALL = 3

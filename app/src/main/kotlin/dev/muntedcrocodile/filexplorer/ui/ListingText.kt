@@ -63,5 +63,3 @@ internal fun statusParts(dir: DirState, shown: Int, s: ViewSettings): List<Strin
         if (dir.loadedAt > 0) add("listed " + Strftime.format(dir.loadedAt, "%H:%M:%S", s.utc))
     }
 }
-
-internal fun thumbnailCount(n: Int) = if (n == 1) "1 thumbnail" else "$n thumbnails"

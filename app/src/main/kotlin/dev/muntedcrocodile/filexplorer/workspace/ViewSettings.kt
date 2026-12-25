@@ -44,8 +44,16 @@ data class ViewSettings(
     }
 }
 
-/** Explorer layout for one tab (spec #15). Per tab only; the global default is always [LIST]. */
-enum class ViewMode { LIST, GRID }
+/** Explorer layout for one tab. Per tab only; the global default is always [LIST]. */
+enum class ViewMode {
+    LIST, GRID;
+
+    /** What the path bar's toggle switches this mode to. */
+    val toggled: ViewMode get() = if (this == GRID) LIST else GRID
+
+    /** TalkBack label of the path bar's toggle while this mode is shown. */
+    val toggleLabel: String get() = if (this == GRID) "Switch to list view" else "Switch to grid view"
+}
 
 /**
  * Per-tab overrides; null fields inherit the global defaults. [viewMode] is a tab-only override

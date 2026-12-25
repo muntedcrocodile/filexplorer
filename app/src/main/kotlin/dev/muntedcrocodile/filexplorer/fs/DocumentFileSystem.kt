@@ -6,8 +6,14 @@ import android.database.Cursor
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
+import android.system.ErrnoException
+import android.system.Os
 import android.webkit.MimeTypeMap
+import dev.muntedcrocodile.filexplorer.jobs.SignOfLife
+import dev.muntedcrocodile.filexplorer.remote.RemoteCancellation
 import java.io.FileNotFoundException
+import java.io.FileOutputStream
+import java.io.FilterOutputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.security.MessageDigest
@@ -23,6 +29,8 @@ class DocumentFileSystem(private val resolver: ContentResolver) : FileSystem {
     /** child document id -> parent document id, learned from listings, keyed per tree. */
     private val parents = ConcurrentHashMap<Pair<String, String>, String>()
     private val names = ConcurrentHashMap<Pair<String, String>, String>()
+    /** Trees whose provider returned a stream that cannot be flushed, such as a pipe. */
+    private val unflushed = ConcurrentHashMap.newKeySet<String>()
 
     private fun doc(location: Location) = location as Location.Document
 
@@ -137,7 +145,7 @@ class DocumentFileSystem(private val resolver: ContentResolver) : FileSystem {
 
     override fun capabilities(location: Location): Capabilities {
         val e = runCatching { stat(location) }.getOrNull()
-        return documentCapabilities(e)
+        return documentCapabilities(e, unflushed = doc(location).treeUri in unflushed)
     }
 
     override fun openInput(location: Location, offset: Long): InputStream {
@@ -154,15 +162,31 @@ class DocumentFileSystem(private val resolver: ContentResolver) : FileSystem {
         return input
     }
 
-    override fun openOutput(location: Location): OutputStream {
+    override fun openOutput(location: Location): OutputStream = flushing(doc(location), openStage(location))
+
+    /**
+     * A stage is written without a flush. Only [publishDocument] can publish it, and that flushes
+     * the published copy before it deletes the stage and before the caller deletes a source or draft.
+     */
+    internal fun openStage(location: Location): OutputStream {
         val d = doc(location)
         return guard(d) { resolver.openOutputStream(d.documentUri(), "wt") } ?: throw FsException(Failure.PROVIDER, label(d))
     }
 
+    override fun writeWithReceipt(location: Location, write: (OutputStream) -> Unit): String? {
+        openStage(location).use(write)
+        return null
+    }
+
     override fun openAppend(location: Location): OutputStream {
         val d = doc(location)
-        return guard(d) { resolver.openOutputStream(d.documentUri(), "wa") } ?: throw FsException(Failure.PROVIDER, label(d))
+        return guard(d) { resolver.openOutputStream(d.documentUri(), "wa") }?.let { flushing(d, it) } ?: throw FsException(Failure.PROVIDER, label(d))
     }
+
+    private fun flushing(d: Location.Document, out: OutputStream) = documentOutput(out, fsync = {
+        if (out !is FileOutputStream) EINVAL
+        else try { Os.fsync(out.fd); 0 } catch (e: ErrnoException) { e.errno }
+    }, onUnsupported = { unflushed.add(d.treeUri) })
 
     override fun createDirectory(dir: Location, name: String) = create(dir, name, Document.MIME_TYPE_DIR)
 
@@ -297,6 +321,39 @@ internal fun documentListing(
     return Listing(entries, totalBlocks = null, complete = !(unread || loading || failed), note = note)
 }
 
+// Linux errno values. OsConstants reads as 0 in host tests.
+private const val EBADF = 9
+private const val EINVAL = 22
+private const val ENOSPC = 28
+private const val ENOSYS = 38
+private const val EOPNOTSUPP = 95
+
+/**
+ * Flushes a document to storage before closing it (ADR-0013). [fsync] returns an errno, or 0.
+ * Use Os.fsync for it: FileDescriptor.sync drops the errno, which separates a pipe or proxy
+ * that cannot be flushed from a failed write. Android answers EBADF for a proxy whose provider has
+ * no onFsync. EROFS counts as a failure because a file system that shut itself down after an error
+ * can return it.
+ */
+internal fun documentOutput(out: OutputStream, fsync: () -> Int, onUnsupported: () -> Unit): OutputStream =
+    object : FilterOutputStream(out) {
+        private var closed = false
+        override fun write(b: ByteArray, off: Int, len: Int) = out.write(b, off, len)
+        override fun close() {
+            if (closed) return
+            closed = true
+            out.use {
+                it.flush()
+                when (val errno = fsync()) {
+                    0 -> {}
+                    EBADF, EINVAL, ENOSYS, EOPNOTSUPP -> onUnsupported()
+                    ENOSPC -> throw FsException(FsError.IO, "The destination is out of space")
+                    else -> throw FsException(FsError.IO, "The destination could not store the file (error $errno)")
+                }
+            }
+        }
+    }
+
 /** Providers may recursively remove a folder. Never infer emptiness from a partial or failed query. */
 internal fun deleteDocumentChecked(entry: Entry, children: () -> Listing, remove: () -> Boolean) {
     if (entry.isDirectory) {
@@ -312,12 +369,12 @@ internal fun deleteDocumentChecked(entry: Entry, children: () -> Listing, remove
     if (!remove()) throw FsException(FsError.IO, "Provider did not delete ${entry.name}")
 }
 
-internal fun documentCapabilities(e: Entry?): Capabilities {
+internal fun documentCapabilities(e: Entry?, unflushed: Boolean = false): Capabilities {
     val flags = e?.synthetic.orEmpty()
     return Capabilities(
         write = "writable" in flags, rename = "renamable" in flags, nativeMove = "movable" in flags,
         publishNoReplace = e?.type == EntryType.DIRECTORY && "writable" in flags,
-        recoverableReplace = false, publishByCopy = true,
+        recoverableReplace = false, publishByCopy = true, unflushedWrites = unflushed,
         note = "Document provider: new documents may be visible during publication. Safe replacement is unavailable.",
     )
 }
@@ -328,7 +385,8 @@ internal fun documentCapabilities(e: Entry?): Capabilities {
  * consuming the staged document. A provider cannot guarantee an atomic replacement.
  */
 internal fun FileSystem.publishDocument(
-    dir: Location, staged: Location, name: String, check: () -> Unit = {}, onCreated: (Entry) -> Unit = {},
+    dir: Location, staged: Location, name: String,
+    check: () -> Unit = { RemoteCancellation.current?.checkStopRequested() }, onCreated: (Entry) -> Unit = {},
 ): Location {
     validateName(name)
     val source = stat(staged)
@@ -345,7 +403,7 @@ internal fun FileSystem.publishDocument(
         if (child(dir, name) != target) throw FsException(FsError.EXISTS, "Document name conflict: $name")
         onCreated(created)
         val digest = MessageDigest.getInstance("SHA-256")
-        val count = java.security.DigestInputStream(openInput(staged), digest).use { data ->
+        val count = java.security.DigestInputStream(SignOfLife.reading(openInput(staged)), digest).use { data ->
             openOutput(target).use { output ->
                 var copied = 0L
                 val buffer = ByteArray(256 * 1024)
@@ -362,7 +420,7 @@ internal fun FileSystem.publishDocument(
         }
         val written = stat(target)
         val expected = digest.digest()
-        openInput(target).use { input ->
+        SignOfLife.reading(openInput(target)).use { input ->
             val buffer = ByteArray(256 * 1024)
             while (true) {
                 check()
@@ -381,7 +439,8 @@ internal fun FileSystem.publishDocument(
         delete(staged)
         return target
     } catch (cancelled: kotlinx.coroutines.CancellationException) {
-        // The caller already journalled both names. Leave them for reconciliation.
+        // The caller already journalled both names. Leave them for reconciliation. After a
+        // user's Cancel the queue reports them from that journal (ADR-0025).
         throw cancelled
     } catch (failure: Exception) {
         // SAF has no conditional delete. Even matching size and mtime cannot prove

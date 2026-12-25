@@ -50,6 +50,13 @@ sealed class PromptAnswer {
     data object TimedOut : PromptAnswer()
 }
 
+/** The typed answer. A question that was closed or that nobody answered ends the sign-in, each with its own reason. */
+internal fun PromptAnswer.typed(): PromptAnswer.Text = when (this) {
+    is PromptAnswer.Text -> this
+    PromptAnswer.TimedOut -> throw FsException(FsError.AUTH, "Sign-in was not answered in time. Try again.")
+    else -> throw FsException(FsError.AUTH, "Sign-in was cancelled", SignInCancelled())
+}
+
 /** Marks a sign-in that the user cancelled in the dialog. It carries nothing about the connection. */
 internal class SignInCancelled : Exception()
 
@@ -59,6 +66,9 @@ internal fun isSignInCancelled(error: Throwable): Boolean = generateSequence(err
 /**
  * Pending questions for the UI. Backend threads call [ask] and block until [RemotePromptHost]
  * (or anything else) calls [answer]. Never call [ask] on the main thread.
+ *
+ * Cancelling the current [RemoteCancellation] or interrupting the thread ends a question too.
+ * Nothing else ends [RemotePrompt.TrustHostKey]: no connection is open while the user checks the key.
  */
 object RemotePrompts {
     private class Pending(val prompt: RemotePrompt, val future: CompletableFuture<PromptAnswer>)
@@ -105,7 +115,8 @@ object RemotePrompts {
         waiting.update { it + p }
         publish()
         return try {
-            p.future.get(timeoutMinutes, TimeUnit.MINUTES).also { cancellation?.check() }
+            val answer = if (prompt is RemotePrompt.TrustHostKey) p.future.get() else p.future.get(timeoutMinutes, TimeUnit.MINUTES)
+            answer.also { cancellation?.check() }
         } catch (e: TimeoutException) {
             PromptAnswer.TimedOut
         } catch (e: InterruptedException) {
@@ -130,6 +141,11 @@ interface RemoteCredentials {
     /** State for one protocol login, including its bounded retries. */
     fun forAttempt(): RemoteCredentials = this
     fun authenticated(c: Connection) {}
+    /**
+     * WebDAV only: a request is about to carry the password, and none that did has succeeded yet.
+     * Called on the requesting thread. The other protocols send it as part of their sign-in.
+     */
+    fun sendingPassword(c: Connection) {}
     /** Password for [c]; [retry] = the previous one was rejected. Throws AUTH when the user cancels. */
     fun password(c: Connection, retry: Boolean): String
     fun privateKey(c: Connection, retry: Boolean): String
@@ -167,15 +183,8 @@ class InteractiveCredentials(private val store: ConnectionStore) : RemoteCredent
         original?.let { store.accept(c, it.revision, entered, optedIn) }
     }
 
-    private fun cancelled(): Nothing = throw FsException(FsError.AUTH, "Sign-in was cancelled", SignInCancelled())
-
-    private fun askText(make: (Long) -> RemotePrompt): PromptAnswer.Text {
-        return when (val a = RemotePrompts.ask(make(RemotePrompts.nextId()))) {
-            is PromptAnswer.Text -> a
-            PromptAnswer.TimedOut -> throw FsException(FsError.AUTH, "Sign-in was not answered in time. Try again.")
-            else -> cancelled()
-        }
-    }
+    private fun askText(make: (Long) -> RemotePrompt): PromptAnswer.Text =
+        RemotePrompts.ask(make(RemotePrompts.nextId())).typed()
 
     override fun password(c: Connection, retry: Boolean): String {
         val known = snapshot(c).secrets

@@ -23,7 +23,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
-/** CL-5: a failed read in the hex viewer must not reach the composition's scope. */
+/** A failed read in the hex viewer must not reach the composition's scope. */
 class BlockCacheTest {
     /** A plain Job, like the one behind rememberCoroutineScope: any failed child would cancel it. */
     private val parent = CoroutineScope(Job())

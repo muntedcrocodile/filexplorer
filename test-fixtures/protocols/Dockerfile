@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Official Debian 12.9 multi-architecture manifest, not a moving tag.
 FROM debian:12.9-slim@sha256:12c396bd585df7ec21d5679bb6a83d4878bc4415ce926c9e5ea6426d23c60bdc
 # Immutable repository timestamp pins the complete transitive package set.

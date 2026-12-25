@@ -8,7 +8,6 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.RadioButton
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -27,16 +26,6 @@ internal fun CheckRow(label: String, checked: Boolean, modifier: Modifier = Modi
         verticalAlignment = Alignment.CenterVertically) {
         Checkbox(checked, null, enabled = enabled, modifier = Modifier.padding(horizontal = 12.dp))
         Text(label, fontSize = 11.sp)
-    }
-}
-
-/** A switch with its label in front. */
-@Composable
-internal fun SwitchRow(label: String, checked: Boolean, modifier: Modifier = Modifier, enabled: Boolean = true, onChange: (Boolean) -> Unit) {
-    Row(modifier.heightIn(min = 48.dp).toggleable(checked, enabled = enabled, role = Role.Switch, onValueChange = onChange),
-        verticalAlignment = Alignment.CenterVertically) {
-        Text(label, fontSize = 11.sp, modifier = Modifier.weight(1f))
-        Switch(checked, null, enabled = enabled, modifier = Modifier.padding(horizontal = 12.dp))
     }
 }
 

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.archive
 
+import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
 import dev.muntedcrocodile.filexplorer.fs.DocumentFileSystem
@@ -18,6 +19,7 @@ import dev.muntedcrocodile.filexplorer.fs.strongEntityTag
 import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
 import dev.muntedcrocodile.filexplorer.jobs.ItemResult
 import dev.muntedcrocodile.filexplorer.jobs.JobContext
+import dev.muntedcrocodile.filexplorer.jobs.SignOfLife
 import dev.muntedcrocodile.filexplorer.jobs.Transfer
 import dev.muntedcrocodile.filexplorer.remote.Protocol
 import dev.muntedcrocodile.filexplorer.remote.Remote
@@ -154,9 +156,17 @@ internal class ArchivePublication(
                             conflict("Staging file changed")
                         }
                         counted(FileOutputStream(fd))
+                        // ADR-0013: publication deletes the original, so the new bytes must be on disk first.
+                        if (approved != null) try { Os.fsync(fd) } catch (e: ErrnoException) {
+                            throw FsException(FsError.IO, "Could not store the new $name on disk. The original is unchanged.", e)
+                        }
                     } finally { Os.close(fd) }
                 } else dest.mutate(parent) {
-                    if (fs is RemoteFileSystem) fs.openStage(stage, dest::rewalk) else fs.openOutput(current.location)
+                    when (fs) {
+                        is RemoteFileSystem -> fs.openStage(stage, dest::rewalk)
+                        is DocumentFileSystem -> fs.openStage(current.location)
+                        else -> fs.openOutput(current.location)
+                    }
                 }.use { counted(it) }
             }
             val written = dest.existing(parent, temp) ?: conflict("Staging file disappeared")
@@ -261,7 +271,7 @@ internal class ArchivePublication(
                 }
                 fs is RemoteFileSystem -> fs.publisher(from, dest::rewalk) { publisher ->
                     publisher.publish(from, name) { created ->
-                        // TD-1 confirms this receipt on the session that performed the MOVE.
+                        // The publisher confirms this receipt on the session that performed the MOVE.
                         // It still needs a digest check before it becomes a completed output.
                         intent.put("created", created.receipt())
                         ctx.saveState()
@@ -273,7 +283,7 @@ internal class ArchivePublication(
                             create(intent, dir, name, "destination")
 
                         override fun delete(location: Location) {
-                            // TD-1 has checked its own copy. Check against the decoder's
+                            // The publisher has checked its own copy. Check against the decoder's
                             // digest too, while both documents still exist.
                             val result = dest.existing(parent, name) ?: conflict("Missing published document")
                             verifyFinal(intent, result)
@@ -351,7 +361,7 @@ internal class ArchivePublication(
         val length = proof.getLong("length")
         chargeVerification(length)
         val digest = MessageDigest.getInstance("SHA-256")
-        open().use { input ->
+        SignOfLife.reading(open()).use { input ->
             val buf = ByteArray(minOf(length, Transfer.BUFFER.toLong()).toInt())
             var left = length
             while (left > 0) {

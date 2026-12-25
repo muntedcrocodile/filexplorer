@@ -12,10 +12,13 @@ import dev.muntedcrocodile.filexplorer.fs.LocalFileSystem
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.fs.opaqueEntityTag
 import dev.muntedcrocodile.filexplorer.fs.strongEntityTag
+import dev.muntedcrocodile.filexplorer.jobs.JobManager
+import dev.muntedcrocodile.filexplorer.jobs.SignOfLife
 import dev.muntedcrocodile.filexplorer.jobs.Transfer
 import dev.muntedcrocodile.filexplorer.remote.RemoteFileSystem
 import java.io.Closeable
 import java.io.File
+import java.io.IOException
 import java.io.InputStream
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
@@ -113,12 +116,14 @@ object ArchiveStaging {
     private class Copy(val file: File, val version: String, val length: Long, val sha256: String, val ticket: String?) {
         var leases = 0
         var verified = true
+        /** Jobs reading a shared copy. A copy with an owner belongs to that owner alone. */
+        val jobs = HashSet<String>()
 
         /** Validate persisted bytes once on first access, outside the cache monitor. */
         @Synchronized fun verify() {
             if (verified) return
             val digest = MessageDigest.getInstance("SHA-256")
-            file.inputStream().use { input ->
+            SignOfLife.reading(file.inputStream()).use { input ->
                 val buffer = ByteArray(Transfer.BUFFER)
                 while (true) {
                     val n = input.read(buffer)
@@ -138,6 +143,17 @@ object ArchiveStaging {
     private val active = HashMap<File, Long>()
     private var epoch = 0L
     @Volatile var budgetBytes: Long = 4L shl 30
+
+    /** Prefix of a job's owner name and of its claim files. */
+    private const val JOB = "job:"
+
+    /** Jobs that can still run or resume, or null while the journal has not been read. */
+    @Volatile internal var resumableJobs: () -> Set<String>? = {
+        // Staging is initialised before the job queue starts.
+        if (runCatching { JobManager.loaded.value }.getOrDefault(false)) {
+            JobManager.jobs.value.filterNot { it.status.finished }.mapTo(HashSet()) { it.id }
+        } else null
+    }
 
     /** Only complete generation directories survive a restart. Old split records are untrusted. */
     @Synchronized fun init(directory: File) {
@@ -159,12 +175,39 @@ object ArchiveStaging {
                 val sha256 = meta.getString("sha256")
                 val value = Copy(file, meta.getString("version"), length, sha256, ticket)
                 value.verified = false
+                generation.list().orEmpty().filter { it.startsWith(JOB) }.mapTo(value.jobs) { it.removePrefix(JOB) }
                 staged.put(Key(loc, owner), value)?.file?.parentFile?.deleteRecursively()
             } catch (_: Exception) {
                 generation.deleteRecursively()
             }
         }
         evict(0)
+    }
+
+    private fun jobOf(owner: String?) = owner?.takeIf { it.startsWith(JOB) }?.removePrefix(JOB)
+
+    /** An extraction pins the version it started with, so a copy it lost cannot be made again. */
+    private fun heldByJob(key: Key, copy: Copy, resumable: Set<String>?): Boolean {
+        val jobs = copy.jobs + listOfNotNull(jobOf(key.owner))
+        return if (resumable == null) jobs.isNotEmpty() else jobs.any { it in resumable }
+    }
+
+    /** Records beside the shared copy that [job] reads it, so a restart remembers. */
+    private fun claim(key: Key, copy: Copy, job: String?) {
+        if (job == null || key.owner != null || !copy.jobs.add(job)) return
+        try {
+            File(copy.file.parentFile, JOB + job).createNewFile()
+        } catch (_: IOException) {
+            // The claim still holds until this process ends.
+        }
+    }
+
+    /** Claims the shared copies a submitted job will read, which may be long before it first runs. */
+    @Synchronized internal fun claim(container: Location, job: String) {
+        for (at in generateSequence(container) { (it as? Location.Archive)?.container }) {
+            val key = Key(at, null)
+            staged[key]?.let { claim(key, it, job) }
+        }
     }
 
     private fun directory() = dir ?: throw FsException(FsError.UNSUPPORTED, "Archive support is not initialised")
@@ -261,6 +304,7 @@ object ArchiveStaging {
                 ?: throw FsException(FsError.UNSUPPORTED, "Copy " + container.name + " to app storage before opening it",
                     StagingNeeded(identity.request(container)))
             value.leases++
+            claim(key, value, jobOf(ArchivePasswords.owner))
             value
         }
         try {
@@ -287,13 +331,14 @@ object ArchiveStaging {
 
     suspend fun stage(request: Request, onProgress: (Long, Long?) -> Unit = { _, _ -> }): File {
         val container = request.container
+        val job = jobOf(ArchivePasswords.owner)
         return locks[container.hashCode() and (locks.size - 1)].withLock {
             val start = synchronized(this) { epoch }
             val identity = identityOf(container)
             if (request.consumed || request.version != identity.revision || request.sizeBytes != identity.size ||
                 identity.strong != (request.ticket == null)) changed()
             val key = Key(container, if (identity.strong) null else request.owner ?: request.ticket)
-            current(key, identity)?.let {
+            synchronized(this) { current(key, identity)?.also { claim(key, it, job) } }?.let {
                 if (identity.strong) return@withLock it.file
                 if (it.ticket == request.ticket) changed()
             }
@@ -319,11 +364,14 @@ object ArchiveStaging {
                     .put("ticket", request.ticket).put("owner", key.owner).toString())
                 currentCoroutineContext().ensureActive()
                 synchronized(this) {
-                    if (epoch != start) throw FsException(FsError.CANCELLED, "Archive cache cleared during copy")
+                    // A job's consent is spent by now, so dropping its copy would end the job.
+                    if (epoch != start && job == null) throw FsException(FsError.CANCELLED, "Archive cache cleared during copy")
                     Files.move(part.toPath(), final.toPath(), StandardCopyOption.ATOMIC_MOVE)
                     val file = File(final, "data")
                     active.remove(data)
-                    staged.put(key, Copy(file, identity.revision, count, sha256, request.ticket))?.let(::retire)
+                    val copy = Copy(file, identity.revision, count, sha256, request.ticket)
+                    staged.put(key, copy)?.let(::retire)
+                    claim(key, copy, job)
                     request.consume()
                     ArchiveFileSystem.invalidate(container)
                     file
@@ -363,7 +411,10 @@ object ArchiveStaging {
                 if (size != null && n > size - count) changed()
                 synchronized(this) {
                     evict(n.toLong())
-                    if (n > budgetBytes - usedBytes() || directory().usableSpace < (64L shl 20) + n) quota()
+                    if (n > budgetBytes - usedBytes() || directory().usableSpace < (64L shl 20) + n) {
+                        val resumable = resumableJobs()
+                        quota(staged.any { (key, copy) -> heldByJob(key, copy, resumable) })
+                    }
                     count += n
                     active[file] = count
                 }
@@ -375,17 +426,26 @@ object ArchiveStaging {
         return count
     }
 
+    /** Everything on disk, including the copies [clear] keeps for unfinished jobs. */
     @Synchronized fun usedBytes(): Long = active.values.sum() + staged.values.sumOf { it.length } + retired.sumOf { it.length }
 
-    /** Never unlink a live spool. In-flight downloads cannot publish across a clear. */
+    /**
+     * Removes every copy except those an unfinished job still needs. Copies of ended or removed
+     * jobs go too. Never unlinks a live spool. In-flight downloads cannot publish across a clear,
+     * unless a job is making them.
+     */
     @Synchronized fun clear() {
         epoch++
-        staged.keys.toList().forEach(::remove)
+        val resumable = resumableJobs()
+        staged.filterNot { (key, copy) -> heldByJob(key, copy, resumable) }.keys.forEach(::remove)
     }
 
     private fun evict(extra: Long) {
+        if (extra <= budgetBytes - usedBytes()) return
+        val resumable = resumableJobs()
         while (extra > budgetBytes - usedBytes()) {
-            val oldest = staged.filterValues { it.leases == 0 }.minByOrNull { it.value.file.lastModified() } ?: break
+            val oldest = staged.filter { (key, copy) -> copy.leases == 0 && !heldByJob(key, copy, resumable) }
+                .minByOrNull { it.value.file.lastModified() } ?: break
             if (!remove(oldest.key)) break
         }
     }
@@ -408,7 +468,8 @@ object ArchiveStaging {
     }
 
     private fun changed(): Nothing = throw FsException(FsError.INVALID, "Archive changed. Review the copy request again.")
-    private fun quota(): Nothing = throw FsException(FsError.IO, "Archive cache limit or available space exceeded")
+    private fun quota(heldByJobs: Boolean = false): Nothing = throw FsException(FsError.IO, "Archive cache limit or available space exceeded" +
+        if (heldByJobs) ". Unfinished extractions keep their copies. Finish or cancel them to free space." else "")
 }
 
 /** Compact human size: 999 B, 1.2 KiB, 3.4 MiB, ... */
