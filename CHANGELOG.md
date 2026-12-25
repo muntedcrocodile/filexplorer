@@ -18,9 +18,10 @@ Both weaknesses are in 0.2.0.
 - On SFTP servers, changing permissions, owner or modification time followed symbolic links.
   Someone else who can write to the same folder on the server could use a link to redirect the
   change to another file that your account may change. This also affected the permissions and
-  time that FileXplorer sets after copying or extracting a file. FileXplorer now refuses to
-  make these changes to a link and says so. On servers without the OpenSSH `lsetstat`
-  extension, a link put there between this check and the change is still followed.
+  time that FileXplorer sets after copying, extracting or saving a file. FileXplorer now
+  refuses to make these changes to a link and says so. On servers that lack the OpenSSH
+  `lsetstat` extension or cannot use it, a link put there between this check and the change is
+  still followed.
 - A file name could contain hidden characters that change the direction of text, so that an app
   looked like a picture, for example. FileXplorer now shows these characters as codes such as
   `\u202e` in lists, questions and messages, and in the titles of "Open with" and "Share". The
@@ -74,8 +75,9 @@ Both weaknesses are in 0.2.0.
 
 ### Changed
 
-- Search keeps its results when you open one of them, until you start a new search or close the
-  tab. It lists the first 5,000 matches and counts the rest.
+- Search keeps its results when you open one of them, until you start a new search, close the
+  tab or change its connection. If all tabs together hold more than 10,000 matches, the oldest
+  searches are dropped. It lists the first 5,000 matches and counts the rest.
 - **Jobs** lists failed and skipped items first, and has an **Answer…** button on a job that waits
   for your choice.
 - FileXplorer asks before it revokes access to a folder, replaces or deletes a preset, or clears

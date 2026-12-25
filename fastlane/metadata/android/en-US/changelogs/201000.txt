@@ -1,6 +1,6 @@
 Fixes two security weaknesses in 0.2.0 and several ways to lose or miss files. Please update.
 
-• Permission, owner and time changes on SFTP no longer follow links
+• Permission, owner and time changes on SFTP are refused for links
 • Hidden characters in file names are now visible
 • Safer copying to SFTP servers that overwrite files
 • The original is kept if storage runs out during a replace
