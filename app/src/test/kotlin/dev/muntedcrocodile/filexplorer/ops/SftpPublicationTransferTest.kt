@@ -11,6 +11,7 @@ import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
 import dev.muntedcrocodile.filexplorer.jobs.JobContext
+import dev.muntedcrocodile.filexplorer.remote.RemoteNotes
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
@@ -102,13 +103,31 @@ class SftpPublicationTransferTest {
         FileSystems.register(TransferTestFs(root))
         val note = "Test files may remain: /d/.fx-probe-1"
         val fs = object : SftpLikeFs() {
-            override fun checkNewFile(target: Location): String? = note
+            override fun checkNewFile(target: Location): String? { RemoteNotes.tell(note); return null }
         }.also(FileSystems::register)
         val job = FakeJobContext()
         runBlocking { TransferJob.run(spec(source.loc(), fs.at(to)), job) }
         val result = job.results.first { note in it.message.orEmpty() }
         assertEquals(ItemOutcome.DONE, result.outcome)
         assertEquals("contents", Files.readString(target))
+    }
+
+    @Test fun cancelDuringTheCheckStillNamesFilesThatRemain() {
+        FileSystems.register(TransferTestFs(root))
+        var cancelled = false
+        val note = "Test files may remain: /d/.fx-probe-1"
+        val fs = object : SftpLikeFs() {
+            override fun checkNewFile(target: Location): String? { RemoteNotes.tell(note); cancelled = true; return null }
+        }.also(FileSystems::register)
+        val results = FakeJobContext()
+        val job = object : JobContext by results {
+            override suspend fun checkpoint() { if (cancelled) throw CancellationException("Cancellation requested") }
+        }
+        assertThrows(CancellationException::class.java) {
+            runBlocking { TransferJob.run(spec(source.loc(), fs.at(to)), job) }
+        }
+        assertTrue("${results.results}", results.results.any { note in it.message.orEmpty() })
+        assertEquals(emptyList<String>(), names(to))
     }
 
     @Test fun aFailedStageKeepsTheReasonInItsResult() {

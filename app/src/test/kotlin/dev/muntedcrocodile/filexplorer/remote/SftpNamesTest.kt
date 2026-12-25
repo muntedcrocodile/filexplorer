@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.remote
 
+import dev.muntedcrocodile.filexplorer.fs.Entry
+import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
@@ -100,6 +102,64 @@ class SftpNamesTest {
     private fun lost() = SFTPException("Connection reset")
     private fun fails(error: FsError, block: () -> Unit) =
         assertThrows(FsException::class.java) { block() }.also { assertEquals(it.message, error, it.error) }
+
+    /** What the user is told while [block] goes on. */
+    private fun told(block: () -> Unit): String {
+        val notes = mutableListOf<String>()
+        runBlocking { RemoteNotes.to({ notes += it }) { block() } }
+        return notes.joinToString()
+    }
+
+    private val conn = Connection("sftp", Protocol.SFTP, "label", "127.0.0.1")
+    private fun at(path: String) = Location.Remote(conn.id, path, conn.address, conn.fingerprint)
+
+    /** Runs [block] on the pool that every operation uses, with one connection to [server]. */
+    private fun <T> connected(server: Server, block: (RemoteFileSystem) -> T): T {
+        val session = object : ProtocolSession {
+            override val alive get() = server.connected
+            override fun capabilities() = sftpCapabilities(true, true)
+            override fun createFile(path: String) = server.names.createFile(path)
+            override fun checkPublish(path: String, expected: Entry, staged: String) = server.names.requirePublishable(path, staged)
+            override fun publishNoReplace(from: String, to: String, etag: String?) = server.names.publish(from, to)
+            override fun stat(path: String): RemoteStat {
+                val node = server.files[path] ?: throw FsException(FsError.NOT_FOUND, path)
+                return RemoteStat(path, RemotePaths.name(path), EntryType.FILE, size = node.text.length.toLong(), modified = node.time)
+            }
+            override fun abort() = server.cancel.abort()
+            override fun close() {}
+            override fun list(path: String) = error("unexpected listing")
+            override fun openInput(path: String, offset: Long) = error("unexpected read")
+            override fun openOutput(path: String, append: Boolean) = error("unexpected write")
+            override fun mkdir(path: String) = error("unexpected mkdir")
+            override fun delete(path: String) = error("unexpected delete")
+            override fun rename(from: String, to: String) = error("unexpected rename")
+        }
+        val credentials = object : RemoteCredentials {
+            override fun password(c: Connection, retry: Boolean) = error("unexpected sign-in")
+            override fun privateKey(c: Connection, retry: Boolean) = error("unexpected sign-in")
+            override fun passphrase(c: Connection, retry: Boolean) = error("unexpected sign-in")
+            override fun rejected(c: Connection, password: Boolean, privateKey: Boolean, passphrase: Boolean) = error("rejected")
+            override fun trustNewHostKey(c: Connection, key: TrustedHostKey) = error("unexpected sign-in")
+        }
+        val pool = SessionPool({ conn }, credentials, opener = { session })
+        try { return block(RemoteFileSystem(pool)) } finally { pool.shutdown() }
+    }
+
+    /** The app died while it replaced a file, on an account that may not delete. */
+    @Test fun anOriginalIsRestoredAfterARestartEvenIfTestFilesRemain() {
+        for (server in safe()) {
+            server.files["/d/.fx-backup-1"] = Node("old")
+            server.files["/d/.fx-stage-1"] = Node("new", time = 5)
+            server.onRequest = { name, _ -> if (name == "remove") throw SFTPException(StatusCode.PERMISSION_DENIED, "no") }
+            val note = told {
+                connected(server) { fs -> fs.restoreBackupExclusive(fs.stat(at("/d/.fx-backup-1")), "target") }
+            }
+            assertEquals("old", server.texts()["/d/target"])
+            assertFalse("/d/.fx-backup-1" in server.files)
+            val left = server.files.keys - setOf("/d/target", "/d/.fx-stage-1")
+            assertTrue("$left in $note", left.isNotEmpty() && left.all { it in note })
+        }
+    }
 
     @Test fun publishingInstallsTheFileAndLeavesNothingElse() {
         for (server in safe()) {
@@ -212,29 +272,36 @@ class SftpNamesTest {
                 onRequest = { name, _ -> if (name == "remove") throw SFTPException(StatusCode.PERMISSION_DENIED, "no") }
             }
             server().run {
-                val error = fails(FsError.ACCESS_DENIED) { names.createFile("/d/new") }
+                val note = told { names.createFile("/d/new") }
                 assertEquals("", texts()["/d/new"])
-                assertTrue(error.message, "Created /d/new" in error.message!!)
-                assertNamed(error, files.keys)
-                names.createFile("/d/other")
+                val left = files.keys - "/d/new"
+                assertTrue("$left in $note", left.isNotEmpty() && left.all { it in note })
+                assertEquals("Told once", "", told { names.createFile("/d/other") })
                 assertEquals("", texts()["/d/other"])
             }
             server().run {
                 files["/d/mine"] = Node("mine")
-                val error = fails(FsError.ACCESS_DENIED) { names.rename("/d/mine", "/d/name") }
+                val note = told { names.rename("/d/mine", "/d/name") }
                 assertEquals("mine", texts()["/d/name"])
                 assertFalse("/d/mine" in files)
-                assertNamed(error, files.keys)
+                val left = files.keys - "/d/name"
+                assertTrue("$left in $note", left.isNotEmpty() && left.all { it in note })
             }
             server().run {
-                val note = names.checkNewFile("/d/target")
-                assertTrue("$note", files.isNotEmpty() && files.keys.all { it in note.orEmpty() })
-                assertEquals("Told once", null, names.checkNewFile("/d/target"))
+                val note = told { names.checkNewFile("/d/target") }
+                assertTrue(note, files.isNotEmpty() && files.keys.all { it in note })
+                assertEquals("Told once", "", told { names.checkNewFile("/d/target") })
                 // A link would need the stage's own name removed afterwards.
                 val left = texts()
                 files["/d/stage"] = Node("new")
                 names.publish("/d/stage", "/d/target")
                 assertEquals(left + ("/d/target" to "new"), texts())
+            }
+            server().run {
+                files["/d/stage"] = Node("new")
+                val note = told { names.requirePublishable("/d/target", "/d/stage") }
+                val left = files.keys - "/d/stage"
+                assertTrue("$left in $note", left.isNotEmpty() && left.all { it in note })
             }
         }
     }
@@ -456,8 +523,8 @@ class SftpNamesTest {
         server.onRequest = { name, _ -> if (name == "remove") throw SFTPException(StatusCode.PERMISSION_DENIED, "no") }
         for (attempt in listOf<() -> Unit>({ server.names.createFile("/d/target") }, { server.names.checkNewFile("/d/target") })) {
             val left = server.texts()
-            val error = fails(FsError.UNSUPPORTED, attempt)
-            if (left.isEmpty()) assertNamed(error, server.files.keys)
+            val note = told { fails(FsError.UNSUPPORTED, attempt) }
+            if (left.isEmpty()) assertTrue(note, server.files.keys.all { it in note })
             else assertEquals("The result holds, and another check would leave more files", left, server.texts())
         }
         assertEquals(1, server.files.size)
@@ -467,10 +534,11 @@ class SftpNamesTest {
         for (i in all().indices) for (at in 1..40) {
             val server = all()[i]
             server.onRequest = { _, _ -> if (server.calls.size == at) server.connected = false }
-            val error = runCatching { server.names.requirePublishable("/d/target", null) }.exceptionOrNull()
+            var error: Throwable? = null
+            val note = told { error = runCatching { server.names.requirePublishable("/d/target", null) }.exceptionOrNull() }
             if (server.calls.size < at) break
-            assertTrue("${server.links} request $at: $error", error is FsException)
-            assertNamed(error, server.files.keys)
+            val message = "$note ${error?.message}"
+            assertTrue("${server.links} request $at: ${server.files.keys} in $message", server.files.keys.all { it in message })
         }
     }
 
@@ -495,43 +563,17 @@ class SftpNamesTest {
     /** The server stops answering and the user cancels, through the same pool that runs every operation. */
     @Test fun aCancelTheServerNeverAnswersEndsSoonAndStillNamesTheFile() {
         val server = Server(Links.WORK, renameReplaces = false, graceMillis = 50)
-        val session = object : ProtocolSession {
-            override val alive get() = server.connected
-            override fun capabilities() = sftpCapabilities(true, true)
-            override fun createFile(path: String) = server.names.createFile(path)
-            override fun abort() = server.cancel.abort()
-            override fun close() {}
-            override fun stat(path: String) = error("unexpected stat")
-            override fun list(path: String) = error("unexpected listing")
-            override fun openInput(path: String, offset: Long) = error("unexpected read")
-            override fun openOutput(path: String, append: Boolean) = error("unexpected write")
-            override fun mkdir(path: String) = error("unexpected mkdir")
-            override fun delete(path: String) = error("unexpected delete")
-            override fun rename(from: String, to: String) = error("unexpected rename")
-        }
-        val conn = Connection("sftp", Protocol.SFTP, "label", "127.0.0.1")
-        val credentials = object : RemoteCredentials {
-            override fun password(c: Connection, retry: Boolean) = error("unexpected sign-in")
-            override fun privateKey(c: Connection, retry: Boolean) = error("unexpected sign-in")
-            override fun passphrase(c: Connection, retry: Boolean) = error("unexpected sign-in")
-            override fun rejected(c: Connection, password: Boolean, privateKey: Boolean, passphrase: Boolean) = error("rejected")
-            override fun trustNewHostKey(c: Connection, key: TrustedHostKey) = error("unexpected sign-in")
-        }
-        val pool = SessionPool({ conn }, credentials, opener = { session })
-        try {
-            val user = RemoteCancellation()
-            server.onRequest = { _, _ ->
-                if (server.calls.size == 2) {
-                    user.cancel()
-                    assertTrue("Cancel must not wait for the server", server.closed.await(5, TimeUnit.SECONDS))
-                }
+        val user = RemoteCancellation()
+        server.onRequest = { _, _ ->
+            if (server.calls.size == 2) {
+                user.cancel()
+                assertTrue("Cancel must not wait for the server", server.closed.await(5, TimeUnit.SECONDS))
             }
-            val folder = Location.Remote(conn.id, "/d", conn.address, conn.fingerprint)
-            val error = runCatching { user.run { RemoteFileSystem(pool).createFile(folder, "target") } }.exceptionOrNull()
-            assertEquals(1, server.files.size)
-            assertNamed(error, server.files.keys)
-        } finally {
-            pool.shutdown()
         }
+        val error = connected(server) { fs ->
+            runCatching { user.run { fs.createFile(at("/d"), "target") } }.exceptionOrNull()
+        }
+        assertEquals(1, server.files.size)
+        assertNamed(error, server.files.keys)
     }
 }
