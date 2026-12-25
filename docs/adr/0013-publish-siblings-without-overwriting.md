@@ -1,5 +1,7 @@
 # 13. Publish staged siblings without overwriting unapproved entries
 
+Status: accepted.
+
 Date: 2026-12-20
 
 ## Context
@@ -247,7 +249,7 @@ so contents protect it. An empty source folder is removed only if an identity
 proves the two folders differ or the destination has entries. When both are
 empty the source folder is kept and reported, along with its source parents.
 
-B-16 covers the remaining local pathname race. Before descending, listing,
+A local pathname race remains. Before descending, listing,
 publishing or removing an item, the job checks the relevant directory
 ancestors and the current item against its saved observations. Those checks
 do not pin every ancestor by descriptor. A writer can substitute a symlink

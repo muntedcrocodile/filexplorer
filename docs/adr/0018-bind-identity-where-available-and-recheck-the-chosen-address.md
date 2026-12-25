@@ -17,9 +17,9 @@ implementation unusable
 
 The owner's principle is that backends do the safest thing they can. The owner
 accepted ADR-0012 on 2026-12-21
-(issue #1 record), and the
-maintainer decided on the same day, under that owner decision, that the specification adopts
-ADR-0012's address semantics as set out below.
+(issue #1 record), and
+under that decision the specification adopted ADR-0012's address semantics the
+same day, as set out below.
 
 ## Decision
 

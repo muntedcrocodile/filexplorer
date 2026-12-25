@@ -1,5 +1,7 @@
 # Persist job changes in a framed, append-only journal
 
+Status: accepted.
+
 FileXplorer retains one private `jobs/<uuid>.json` file per job. A single IO
 owner orders journal writes, user commands and worker completion. Rewriting all
 prior results and the complete per-item state for every new result made total
@@ -77,8 +79,9 @@ describes that phase.
 There is a crash window between tapping Cancel and the cancellation becoming
 durable. If the process dies in that window and leaves the previous active
 checkpoint intact, an otherwise auto-recoverable job replays on restart.
-A torn cancellation instead triggers the confirmation rule below. TD-9 tracks
-the Jobs UI acknowledgement under `td9-cancel-status-ui`.
+A torn cancellation instead triggers the confirmation rule below. The Jobs page
+shows “Cancelling…” until the request is acknowledged, and says so if the job
+was not cancelled.
 
 Recovery reads the fixed prefix and exactly the declared number of payload
 bytes, then verifies the LF at the expected position. It checks the checksum,

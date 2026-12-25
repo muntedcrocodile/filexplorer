@@ -4,7 +4,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>FileXplorer — B Wrap · direct terminal (simulated prototype)</title>
+<title>FileXplorer — Wrap · direct terminal (simulated prototype)</title>
 <style>
 /* ---------- review canvas (transparent, no card/banner) ---------- */
 html,body{margin:0;padding:0;background:transparent}
@@ -280,7 +280,7 @@ tr.xrow td{background:var(--panel);border-bottom:1px solid var(--border);padding
 </div>
 <script>
 'use strict';
-/* ================= fixtures & rules (adapted from docs/ui-examples/index.html) ================= */
+/* ================= fixtures & rules ================= */
 const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const clone = o => JSON.parse(JSON.stringify(o));
 const pad2 = n => String(n).padStart(2, '0');

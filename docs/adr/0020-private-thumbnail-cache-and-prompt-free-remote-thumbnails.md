@@ -1,8 +1,11 @@
 # Keep thumbnails private, bounded and prompt-free
 
-Spec: #15, amended in old-15 (amendment).
+Status: accepted.
 
-The grid view and list rows (spec #15) show content thumbnails for local,
+Specified in issue #15,
+as amended in this comment.
+
+The grid view and list rows show content thumbnails for local,
 document-provider and remote files. Thumbnails reveal file contents, can be
 requested for thousands of entries, and for remote files cost bandwidth and
 sessions that user jobs also need. This records how the thumbnail pipeline
@@ -25,7 +28,7 @@ stays private, bounded in memory and disk, and subordinate to user jobs.
   stays, and the FileProvider exposes only `cache/staged/`, never
   `cache/thumbs/`. Clear cache in View wipes it. A connection's thumbnails,
   thumbnail sessions and remembered refusals are wiped when the connection is
-  deleted or its endpoint fingerprint changes (D-1).
+  deleted or its endpoint fingerprint changes.
 
 ## Decoding
 

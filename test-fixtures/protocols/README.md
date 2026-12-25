@@ -1,6 +1,6 @@
 # Controlled protocol fixtures
 
-This directory supplies real, disposable remote services for FileXplorer issue #1.
+This directory supplies real, disposable remote services for testing FileXplorer.
 It does not implement a remote backend, application recovery journal, or Android
 terminal. Read the repository specification and development notes before using
 these fixtures as acceptance evidence. Everything this setup changes is confined
@@ -51,8 +51,8 @@ Snapshot access. A cached image needs neither for subsequent runs.
 A project name derived from the absolute checkout path prevents one checkout's
 `stop` from removing another's containers. Fixed ports intentionally fail on a
 collision. Do not stop unrelated services. The internal bridge uses explicit
-`10.254.246.0/28` because the validation host's default Docker address pools were
-exhausted. If that subnet overlaps another network, choose an unused private
+`10.254.246.0/28` so that it still starts when Docker's default address pools are
+used up. If that subnet overlaps another network, choose an unused private
 subnet, and retain the same environment for **all** commands, for example:
 
 ```bash
@@ -266,7 +266,12 @@ SFTP/HTTPS endpoints too, plus SMB on Linux via a short-lived host-network clien
 Logs/package inventory are in `.state/results`; `logs [service]` shows bounded
 server logs. Avoid adding request authorization headers or secrets to logs.
 
-See [VALIDATION.md](VALIDATION.md) for exactly what ran in this worktree. Native
-terminal control characters, resize, echo-disabled input, mapping handshakes,
+`smoke` and `recovery-smoke` have passed on Linux x86_64 with Docker Engine 29.6.0
+and Compose v5.1.4. In the same run an SFTP listing returned all 10,000 entries of
+the large directory, and an authenticated HTTPS range request read past 4 GiB in a
+sparse file. No complete transfer over 4 GiB was attempted. SMB durable-handle
+reconnect was not tested.
+
+Native terminal control characters, resize, echo-disabled input, mapping handshakes,
 app UI/recovery, SMB durable reconnect and GrapheneOS remain separate acceptance
 work. An SSH PTY/shell smoke pass is not a full terminal emulator validation.
