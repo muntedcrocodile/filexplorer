@@ -5,18 +5,23 @@ import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FileSystem
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
+import dev.muntedcrocodile.filexplorer.fs.FsError
+import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.jobs.ConflictChoice
 import dev.muntedcrocodile.filexplorer.jobs.ConflictDecision
 import dev.muntedcrocodile.filexplorer.jobs.ForegroundSession
 import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
 import dev.muntedcrocodile.filexplorer.jobs.ItemResult
+import dev.muntedcrocodile.filexplorer.jobs.JobContext
 import dev.muntedcrocodile.filexplorer.jobs.JobForeground
 import dev.muntedcrocodile.filexplorer.jobs.JobJournal
 import dev.muntedcrocodile.filexplorer.jobs.JobKind
 import dev.muntedcrocodile.filexplorer.jobs.JobQueue
 import dev.muntedcrocodile.filexplorer.jobs.JobSnapshot
 import dev.muntedcrocodile.filexplorer.jobs.JobStatus
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -29,8 +34,12 @@ import org.junit.Test
 import java.nio.file.Files
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
-/** A job that leaves something out must not end as Completed, because the user may then delete the original. */
+/**
+ * A job that leaves something out must not end as Completed, because the user may then delete the original.
+ * A hard link that the destination cannot hold is not left out: it becomes a copy.
+ */
 class ArchiveLeftOutTest {
     private val root = TestEnv.init()
     private val out = Files.createDirectory(root.resolve("out"))
@@ -47,23 +56,55 @@ class ArchiveLeftOutTest {
 
     private fun extractSpec(members: List<String>? = null) = ExtractJob.spec(tar.loc(), members, out.loc(), null, null)
 
-    /** Runs a job through the real queue, which decides its final status. */
-    private fun run(kind: JobKind, spec: JSONObject, answer: ConflictDecision? = null): JobSnapshot = runBlocking {
+    /**
+     * Runs a job through the real queue, which decides its final status. At the first checkpoint where
+     * [interruptAt] is true, the job is interrupted as if Android had stopped it, and then resumed.
+     */
+    private fun run(
+        kind: JobKind, spec: JSONObject, answer: ConflictDecision? = null, interruptAt: ((JSONObject) -> Boolean)? = null,
+    ): JobSnapshot = runBlocking {
         val owner = Executors.newSingleThreadExecutor()
+        val current = AtomicReference<ForegroundSession>()
         val foreground = object : JobForeground {
-            override fun start(session: ForegroundSession) = session.promoted()
+            override fun start(session: ForegroundSession) { current.set(session); session.promoted() }
             override fun stop(session: ForegroundSession) = Unit
+        }
+        val stalled = CompletableDeferred<Unit>()
+        val stopped = CompletableDeferred<Unit>()
+        val worker = object : JobKind by kind {
+            override suspend fun run(spec: JSONObject, ctx: JobContext) {
+                if (interruptAt == null || stalled.isCompleted) return kind.run(spec, ctx)
+                try {
+                    kind.run(spec, object : JobContext by ctx {
+                        override suspend fun checkpoint() {
+                            ctx.checkpoint()
+                            if (!interruptAt(ctx.state)) return
+                            stalled.complete(Unit)
+                            awaitCancellation()
+                        }
+                    })
+                } finally {
+                    stopped.complete(Unit)
+                }
+            }
         }
         try {
             withTimeout(60000) {
                 val journal = Files.createTempDirectory(root, "jobs").toFile()
-                val queue = JobQueue({ JobJournal(journal) }, mapOf(kind.kind to kind), foreground,
+                val queue = JobQueue({ JobJournal(journal) }, mapOf(kind.kind to worker), foreground,
                     { error("No Android context") }, owner) { true }
                 queue.start()
                 val id = queue.submit(kind.kind, "Job", spec)
                 suspend fun await(ready: (JobSnapshot) -> Boolean) =
                     queue.jobs.first { all -> all.any { it.id == id && ready(it) } }.single { it.id == id }
                 if (answer != null) await { it.question != null }.question!!.answer.complete(answer)
+                if (interruptAt != null) {
+                    stalled.await()
+                    current.get().unavailable("Timed out")
+                    await { it.status == JobStatus.PAUSED }
+                    stopped.await()
+                    queue.resume(id)
+                }
                 await { it.status.finished }
             }
         } finally {
@@ -125,13 +166,95 @@ class ArchiveLeftOutTest {
         assertLeftOut(run(ExtractJob, extractSpec()), "hard", "Target was not extracted")
     }
 
-    @Test fun extractNamesAHardLinkThatTheStorageCannotHold() {
+    /** [out] on storage without hard links. With [refused], only the attempt shows that. */
+    private fun withoutHardLinks(refused: Boolean = false) =
         FileSystems.register(object : FileSystem by JavaIoFileSystem {
             override fun handles(location: Location) = location is Location.Local && location.path.startsWith(out.toString())
-            override fun capabilities(location: Location) = JavaIoFileSystem.capabilities(location).copy(hardlink = false)
+            override fun capabilities(location: Location) = JavaIoFileSystem.capabilities(location).copy(hardlink = refused)
+            override fun createHardLink(dir: Location, name: String, existing: Location): Location =
+                throw FsException(FsError.ACCESS_DENIED, "Not allowed")
         })
+
+    private val big = ByteArray(5 shl 20) { (it % 251).toByte() }
+    private fun bigWithLink() = tar { files, stream -> files.file("file", big); stream.hardLink("dir/hard", "file") }
+
+    /** The copy is complete and separate, and nothing else is left in the folder. */
+    private fun assertCopied(job: JobSnapshot) {
+        assertEquals(job.results.toString(), JobStatus.COMPLETED, job.status)
+        assertEquals("2 extracted (${formatBytes(2L * big.size)})", job.results.single().message)
+        assertArrayEquals(big, Files.readAllBytes(out.resolve("file")))
+        assertArrayEquals(big, Files.readAllBytes(out.resolve("dir/hard")))
+        assertFalse(Files.isSameFile(out.resolve("file"), out.resolve("dir/hard")))
+        assertEquals(setOf("file", "dir"), out.toFile().list()!!.toSet())
+        assertEquals(listOf("hard"), out.resolve("dir").toFile().list()!!.toList())
+    }
+
+    @Test fun aHardLinkBecomesACopyWhereTheStorageHasNone() {
+        withoutHardLinks()
+        bigWithLink()
+        assertCopied(run(ExtractJob, extractSpec()))
+    }
+
+    @Test fun aHardLinkBecomesACopyWhereAndroidRefusesIt() {
+        withoutHardLinks(refused = true)
+        bigWithLink()
+        assertCopied(run(ExtractJob, extractSpec()))
+    }
+
+    @Test fun aCopiedHardLinkSurvivesAnInterruption() {
+        withoutHardLinks()
+        bigWithLink()
+        assertCopied(run(ExtractJob, extractSpec()) { it.optJSONObject("pending")?.optInt("ordinal") == 1 })
+    }
+
+    @Test fun aHardLinkCopyFoundInPlaceIsNotMadeAgain() {
+        withoutHardLinks()
+        bigWithLink()
+        var snapshot: String? = null
+        val first = FakeJobContext()
+        runBlocking {
+            ExtractJob.run(extractSpec(), object : JobContext by first {
+                override fun saveState() {
+                    val pending = state.optJSONObject("pending") ?: return
+                    if (pending.getInt("ordinal") == 1 && pending.has("sealed") && !pending.has("published")) snapshot = state.toString()
+                }
+            })
+            val made = JavaIoFileSystem.stat(out.resolve("dir/hard").loc())
+            val resumed = FakeJobContext(recovered = true, state = JSONObject(snapshot!!))
+            ExtractJob.run(extractSpec(), resumed)
+            assertEquals(made, JavaIoFileSystem.stat(out.resolve("dir/hard").loc()))
+            assertEquals(first.results, resumed.results)
+            assertTrue(resumed.conflicts.isEmpty())
+        }
+    }
+
+    @Test fun copiedHardLinksCountTowardsTheSizeLimit() {
+        bigWithLink()
+        val spec = ExtractJob.spec(tar.loc(), null, out.loc(), null, null, maxBytes = 2L * big.size - 1)
+        // Known before anything is written, or only once Android refuses the link.
+        for ((refused, written) in listOf(false to emptySet(), true to setOf("file", "dir"))) {
+            withoutHardLinks(refused)
+            val job = run(ExtractJob, spec)
+            assertEquals(JobStatus.FAILED, job.status)
+            assertTrue(job.error, "the limit" in job.error.orEmpty())
+            assertEquals(written, out.toFile().list()!!.toSet())
+        }
+        assertTrue(out.resolve("dir").toFile().list()!!.isEmpty())
+    }
+
+    @Test fun aHardLinkIsNotCopiedFromAFileThatChanged() {
+        withoutHardLinks()
         tar { files, stream -> files.file("file", byteArrayOf(1)); stream.hardLink("hard", "file") }
-        assertLeftOut(run(ExtractJob, extractSpec()), "hard", "Links not extracted")
+        val ctx = FakeJobContext()
+        runBlocking {
+            ExtractJob.run(extractSpec(), object : JobContext by ctx {
+                override fun saveState() {
+                    if (state.optInt("next") == 1 && !state.has("pending")) Files.write(out.resolve("file"), byteArrayOf(9))
+                }
+            })
+        }
+        assertEquals(listOf(ItemResult("hard", ItemOutcome.FAILED, "Hard link target changed")), ctx.results.dropLast(1))
+        assertEquals(listOf("file"), out.toFile().list()!!.toList())
     }
 
     @Test fun extractNamesUnsafeLinksUnsafeNamesAndSpecialFiles() {

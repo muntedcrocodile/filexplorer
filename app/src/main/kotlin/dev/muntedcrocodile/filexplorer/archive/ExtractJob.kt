@@ -14,6 +14,7 @@ import dev.muntedcrocodile.filexplorer.jobs.ItemResult
 import dev.muntedcrocodile.filexplorer.jobs.JobContext
 import dev.muntedcrocodile.filexplorer.jobs.JobKind
 import dev.muntedcrocodile.filexplorer.jobs.JobManager
+import dev.muntedcrocodile.filexplorer.jobs.SignOfLife
 import dev.muntedcrocodile.filexplorer.jobs.Transfer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -21,6 +22,8 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.InputStream
+import java.security.DigestInputStream
+import java.security.MessageDigest
 
 /**
  * Extracts an archive (or selected members) into any writable directory.
@@ -30,8 +33,9 @@ import java.io.InputStream
  * directory component is a link is left out); device, FIFO and socket members are never created;
  * total expanded bytes and member count are bounded. Everything left out is reported as failed, so
  * that the job does not end as completed. Only what the user chose to skip is "skipped". Files are
- * written under a temporary name and renamed when complete. Progress is kept in the job state so a
- * restarted job continues after the members it already finished.
+ * written under a temporary name and renamed when complete. A hard link becomes a copy of the file
+ * where the destination cannot link. Progress is kept in the job state so a restarted job continues
+ * after the members it already finished.
  */
 object ExtractJob : JobKind {
     override val kind = "archive.extract"
@@ -124,6 +128,9 @@ object ExtractJob : JobKind {
         var next = state.optInt("next", 0)
         var declaredTotal: Long? = null
         var countTotal: Int? = null
+        /** Android can refuse a hard link in a folder that otherwise supports them, such as the app's own. */
+        private var linksRefused = false
+
         suspend fun execute() {
             if (maxBytes <= 0 || maxEntries <= 0) throw FsException(FsError.INVALID, "Invalid archive limits")
             correctEarlierSkips()
@@ -333,6 +340,7 @@ object ExtractJob : JobKind {
         private fun precheck(idx: ArchiveIndex) {
             var count = 0
             var total = 0L
+            val copiesLinks = !canLink(destination)
             // Selecting members from different parents can bring previously disjoint
             // names into one directory. Apply the same check before creating the root.
             val projected = if ((selection?.size ?: 0) > 1) ArchiveNames(ArchiveBudget()) else null
@@ -342,7 +350,9 @@ object ExtractJob : JobKind {
                 projected?.check(output, null)
                 count++
                 val m = n.member ?: continue
-                if (!n.isDir && m.type == EntryType.FILE && !m.hardLink) total += m.size ?: 0
+                if (n.isDir || m.type != EntryType.FILE) continue
+                if (!m.hardLink) total += m.size ?: 0
+                else if (copiesLinks) total += linkedPath(m)?.takeIf { selected(it) != null }?.let { idx.nodes[it]?.member?.size } ?: 0
             }
             count += idx.unsafe.count { (rawName, _) -> unsafeSelected(rawName) }
             if (idx.truncated && selection == null) count = maxOf(count, idx.memberCount)
@@ -520,32 +530,72 @@ object ExtractJob : JobKind {
 
         private fun noLinks(): Nothing = throw Skip("Links not extracted on this storage")
 
+        /** Remote links are never made (ADR-0013). */
+        private fun canLink(dir: Location) = destination is Location.Local && fs.capabilities(dir).hardlink
+
+        private fun linkedPath(m: RawMember) = m.linkTarget?.let { ArchivePaths.safeOrNull(it) }
+
         private suspend fun hardLink(rel: String, m: RawMember) {
-            if (destination !is Location.Local) noLinks()
-            val targetPath = m.linkTarget?.let { ArchivePaths.safeOrNull(it) }
-                ?: throw Skip("Unsafe hard link")
+            val targetPath = linkedPath(m) ?: throw Skip("Unsafe hard link")
             val receipt = receipts.optJSONObject(hardTargets.optString(targetPath)) ?: throw Skip("Target was not extracted")
             if (!receipt.has("sha256") || !receipt.has("length")) throw Skip("Unverified hard link target")
-            if (!publication.canVerifyHardLink(receipt.getLong("length"))) {
+            val parent = parent(rel)
+            val link = !linksRefused && canLink(dest.directory(parent))
+            if (link && !publication.canVerifyHardLink(receipt.getLong("length"))) {
                 throw Skip("Hard link verification byte limit reached")
             }
-            val targetParent = receipt.getString("parent")
-            val targetName = receipt.getString("name")
+            val (name, replace) = placement(parent, ArchivePaths.nameOf(rel), m)
+            val entry = (if (link) linkTo(receipt, parent, name, replace, m) else null)
+                ?: copyOf(receipt, parent, name, replace, m, rel)
+            record(m.ordinal, entry, parent)
+            extracted++
+        }
+
+        /** Null when the storage refused the link and nothing was left behind. */
+        private fun linkTo(target: JSONObject, parent: String, name: String, replace: Entry?, m: RawMember): Entry? {
+            val targetParent = target.getString("parent")
+            val targetName = target.getString("name")
             fun verify() {
                 val current = dest.existing(targetParent, targetName)
-                if (current == null || current.type != EntryType.FILE || !publication.proves(receipt, current)) {
+                if (current == null || current.type != EntryType.FILE || !publication.proves(target, current)) {
                     throw Skip("Hard link target changed")
                 }
             }
-            val parent = parent(rel)
-            if (!fs.capabilities(dest.directory(parent)).hardlink) noLinks()
-            val (name, replace) = placement(parent, ArchivePaths.nameOf(rel), m)
-            val entry = publication.link(parent, name, replace, m.ordinal, ::verify,
-                { receipt.matches(it, moved = true) }, hardTarget = receipt) { dir, temp ->
-                dest.mutate(targetParent) { from -> fs.createHardLink(dir, temp, fs.child(from, targetName)) }
+            return try {
+                publication.link(parent, name, replace, m.ordinal, ::verify,
+                    { target.matches(it, moved = true) }, hardTarget = target) { dir, temp ->
+                    dest.mutate(targetParent) { from ->
+                        try {
+                            fs.createHardLink(dir, temp, fs.child(from, targetName))
+                        } catch (e: FsException) {
+                            linksRefused = e.error == FsError.ACCESS_DENIED || e.error == FsError.UNSUPPORTED
+                            throw e
+                        }
+                    }
+                }
+            } catch (e: FsException) {
+                if (!linksRefused || publication.pending != null) throw e
+                null
             }
-            record(m.ordinal, entry, parent)
-            extracted++
+        }
+
+        /** Copies the file that this job extracted earlier. Its digest must still be the one verified then. */
+        private suspend fun copyOf(
+            target: JSONObject, parent: String, name: String, replace: Entry?, m: RawMember, rel: String,
+        ): Entry {
+            val source = dest.existing(target.getString("parent"), target.getString("name"))
+            if (source == null || source.type != EntryType.FILE || (source.size != null && source.size != target.getLong("length"))) {
+                throw Skip("Hard link target changed")
+            }
+            return publication.file(parent, name, replace, m.ordinal, m.modified, m.mode) { out ->
+                val digest = MessageDigest.getInstance("SHA-256")
+                SignOfLife.reading(dest.readBack(source)).use { copyBounded(DigestInputStream(it, digest), out, rel) }
+                if (Transfer.hex(digest.digest()) != target.getString("sha256")) {
+                    throw FsException(FsError.IO, "Hard link target changed")
+                }
+                checkContainer()
+                publication.pending!!.put("bytes", bytes)
+            }
         }
 
         private suspend fun symlink(rel: String, m: RawMember) {
