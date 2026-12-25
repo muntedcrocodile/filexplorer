@@ -17,7 +17,9 @@ import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.jobs.InvalidCheckpoint
 import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
+import dev.muntedcrocodile.filexplorer.jobs.Leftovers
 import dev.muntedcrocodile.filexplorer.ops.TransferJob
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -29,6 +31,9 @@ import kotlinx.coroutines.withTimeout
 import net.schmizz.sshj.sftp.OpenMode
 import net.schmizz.sshj.sftp.Response.StatusCode
 import net.schmizz.sshj.sftp.SFTPException
+import okhttp3.ConnectionPool
+import okhttp3.Interceptor
+import okhttp3.OkHttpClient
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
@@ -43,14 +48,21 @@ import org.junit.BeforeClass
 import org.junit.Test
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.attribute.FileTime
 import java.security.MessageDigest
 import java.util.Base64
 import java.util.EnumSet
+import java.util.concurrent.Callable
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.ZipInputStream
+import javax.net.ssl.SSLContext
 
 /**
  * Runs against the real servers in test-fixtures/protocols (./fixture.sh init && ./fixture.sh up).
@@ -666,6 +678,63 @@ class RemoteFixtureTest {
         }
     }
 
+    /** OpenSSH gives a file its name with a hard link, which fails if the name is taken. */
+    @Test fun jobsPublishThroughHardLinksOnOpenSsh() {
+        val conn = sftpConn(auth = SftpAuth.KEY).copy(id = "sftp-links-${System.nanoTime()}")
+        val local = TestEnv.init()
+        val p = pool(conn, goCredentials())
+        val fs = RemoteFileSystem(p).also(FileSystems::register)
+        fun at(path: String) = Location.Remote(conn.id, path, conn.address, conn.fingerprint)
+        val base = "/data/fx-links-${System.nanoTime()}"
+        session(conn).use { s ->
+            listOf(base, "$base/from", "$base/to").forEach(s::mkdir)
+            try {
+                fun job(source: Location, move: Boolean, asked: Int, message: String?) {
+                    val job = FakeJobContext()
+                    val spec = JSONObject().put("sources", JSONArray().put(source.toJson())).put("dest", at("$base/to").toJson()).put("move", move)
+                    runBlocking { TransferJob.run(spec, job) }
+                    assertEquals("${job.results}", ItemOutcome.DONE, job.results.last().outcome)
+                    assertEquals("${job.results}", message != null, job.results.last().message.orEmpty().contains(message ?: "Source kept"))
+                    assertEquals(asked, job.conflicts.size)
+                    assertFalse("The name came from a hard link", fs.capabilities(at("$base/to/a.txt")).mayOverwrite)
+                    assertEquals(listOf("a.txt"), s.list("$base/to").map { it.name })
+                }
+                val phone = local.resolve("a.txt")
+                Files.writeString(phone, "first")
+                job(phone.loc(), move = false, asked = 0, message = null)
+                assertEquals("first", s.text("$base/to/a.txt"))
+                assertEquals("first", Files.readString(phone))
+
+                Files.writeString(phone, "second")
+                job(phone.loc(), move = false, asked = 1, message = null)
+                assertEquals("second", s.text("$base/to/a.txt"))
+                assertEquals("second", Files.readString(phone))
+
+                Files.writeString(phone, "third")
+                job(phone.loc(), move = true, asked = 1, message = null)
+                assertEquals("third", s.text("$base/to/a.txt"))
+                assertFalse(Files.exists(phone))
+
+                // Two names on one server can lead to one file, so the source of a replacement stays.
+                s.write("$base/from/a.txt", "fourth")
+                job(at("$base/from/a.txt"), move = true, asked = 1, message = "Source kept")
+                assertEquals("fourth", s.text("$base/to/a.txt"))
+                assertEquals("fourth", s.text("$base/from/a.txt"))
+
+                s.delete("$base/to/a.txt")
+                job(at("$base/from/a.txt"), move = true, asked = 0, message = null)
+                assertEquals("fourth", s.text("$base/to/a.txt"))
+                assertEquals(emptyList<String>(), s.list("$base/from").map { it.name })
+            } finally {
+                runCatching { s.removeAll(base) }
+                p.shutdown()
+                FileSystems.register(FakeProviderFileSystem)
+                FileSystems.register(JavaIoFileSystem)
+                local.toFile().deleteRecursively()
+            }
+        }
+    }
+
     @Test fun aMoveOnAServerWithoutLinksCopiesAndKeepsItsSource() {
         val conn = goConn("sftpgo")
         val p = pool(conn, goCredentials())
@@ -779,6 +848,222 @@ class RemoteFixtureTest {
         val results = extractFiles(local, dest, version = 1, count = 1).results
         assertEquals("$results", ItemOutcome.FAILED, results.first().outcome)
         assertEquals(emptyList<String>(), s.list("${dest.path}/one").map { it.name })
+    }
+
+    // ---------------- WebDAV connections that end ----------------
+
+    private val davClient by lazy {
+        val trust = WebDavSession.trustManager(davConn().caCertificatePem)
+        val ssl = SSLContext.getInstance("TLS").apply { init(null, arrayOf(trust), null) }
+        OkHttpClient.Builder().sslSocketFactory(ssl.socketFactory, trust).build()
+    }
+
+    /** Runs [block] with the app's own remote file system. Each name gets its own connection and folder. */
+    private fun webDavFolders(cut: (String) -> Interceptor?, block: (folder: (String) -> Location.Remote, local: Path) -> Unit) {
+        val local = TestEnv.init()
+        val connections = ConcurrentHashMap<String, Connection>()
+        val folders = ConcurrentHashMap.newKeySet<File>()
+        val p = SessionPool(connections::get, FixedCredentials(secret("password")), opener = { conn ->
+            val client = davClient.newBuilder().connectionPool(ConnectionPool()).apply { cut(conn.id)?.let(::addNetworkInterceptor) }.build()
+            WebDavSession(conn, client, WebDavSession.baseUrl(conn), HttpAuth(conn.username, secret("password"), conn.host, conn.port))
+                .also { it.stat("/") } // signs in, as WebDavSession.open does
+        })
+        val run = System.nanoTime()
+        FileSystems.register(RemoteFileSystem(p))
+        try {
+            block({ name ->
+                val conn = davConn().copy(id = name).also { connections[name] = it }
+                // Made on the server itself, so that only the app's own requests count.
+                folders += File(state, "data/webdav/fx-$run-$name").also { check(it.mkdir()) }
+                Location.Remote(name, "/fx-$run-$name", conn.address, conn.fingerprint)
+            }, local)
+        } finally {
+            p.shutdown()
+            FileSystems.register(FakeProviderFileSystem)
+            FileSystems.register(JavaIoFileSystem)
+            folders.forEach { it.deleteRecursively() }
+            local.toFile().deleteRecursively()
+        }
+    }
+
+    /** What went wrong, by case. */
+    private fun <T> atOnce(cases: List<T>, threads: Int, block: (T) -> String?): List<String> {
+        val workers = Executors.newFixedThreadPool(threads)
+        try {
+            return workers.invokeAll(cases.map { Callable { block(it) } }).mapNotNull { it.get() }
+        } finally {
+            workers.shutdownNow()
+        }
+    }
+
+    private fun onServer(folder: Location.Remote) = File(state, "data/webdav${folder.path}")
+
+    /** Apache gives a file changed within the last second only a weak ETag, so the time is an old one. */
+    private fun File.old(text: String) = apply {
+        parentFile!!.mkdirs()
+        writeText(text)
+        Files.setLastModifiedTime(toPath(), FileTime.fromMillis(1_600_000_000_000))
+    }
+
+    /** Apache closes a connection that was idle for five seconds. */
+    @Test fun webdavChangesWorkAfterAnyPause() {
+        val changes = listOf("create folder", "upload", "rename", "delete", "replace")
+        val pauses = listOf(500L, 1_500L, 4_000L, 4_800L, 5_000L, 5_500L, 7_000L, 9_800L, 10_500L)
+        val cases = changes.flatMap { change -> pauses.map { change to it } }
+        webDavFolders({ null }) { folder, _ ->
+            val failures = atOnce(cases, cases.size) { (change, pause) ->
+                val dir = folder("${change.replace(' ', '-')}-$pause")
+                val files = onServer(dir)
+                fun names() = files.list()!!.sorted()
+                val old = File(files, "old.txt").old("old")
+                val fs = FileSystems.of(dir)
+                fun upload(name: String) = fs.child(dir, name).also { up -> fs.writeWithReceipt(up) { it.write("new contents".toByteArray()) } }
+                runCatching {
+                    val stage = if (change == "replace") upload(".fx-stage-test").let(fs::stat) else null
+                    val entry = fs.stat(fs.child(dir, "old.txt"))
+                    Thread.sleep(pause)
+                    when (change) {
+                        "create folder" -> {
+                            fs.createDirectory(dir, "made")
+                            assertTrue(File(files, "made").isDirectory)
+                        }
+                        "upload" -> {
+                            upload("up.txt")
+                            assertEquals("new contents", File(files, "up.txt").readText())
+                        }
+                        "rename" -> {
+                            fs.rename(entry.location, "renamed.txt")
+                            assertEquals(listOf("renamed.txt"), names())
+                        }
+                        "delete" -> {
+                            fs.delete(entry.location)
+                            assertEquals(emptyList<String>(), names())
+                        }
+                        else -> {
+                            fs.replaceRecoverably(stage!!.location, entry, ".fx-backup-test")
+                            assertEquals(listOf("old.txt"), names())
+                            assertEquals("new contents", old.readText())
+                        }
+                    }
+                }.exceptionOrNull()?.let { "$change after $pause ms: $it" }
+            }
+            assertEquals(failures.joinToString("\n"), 0, failures.size)
+        }
+    }
+
+    /** Ends the connection at request number [at], before the server gets it or before the app gets the answer. */
+    private class Cut(val at: Int, val answered: Boolean, val lasting: Boolean) : Interceptor {
+        val requests = AtomicInteger()
+        @Volatile var method = ""
+        @Volatile var repaired = false
+
+        override fun intercept(chain: Interceptor.Chain): okhttp3.Response {
+            val n = if (repaired) 0 else requests.incrementAndGet()
+            if (n == at) {
+                method = chain.request().method
+                if (answered) chain.proceed(chain.request()).close()
+                throw IOException("cut")
+            }
+            if (lasting && n > at) throw IOException("still cut")
+            return chain.proceed(chain.request())
+        }
+
+        override fun toString() = "$method, request $at, ${if (answered) "answer lost" else "not sent"}, ${if (lasting) "no connection after it" else "once"}"
+    }
+
+    /** What a job starts with. Every path begins with "phone/" or "server/". */
+    private class Interrupted(val title: String, val source: String, val dest: String, val move: Boolean, val files: Map<String, String>) {
+        /** Where each source file has to arrive. */
+        val incoming = files.filterKeys(::isSource).entries.associate { dest + it.key.removePrefix(source.substringBeforeLast('/')) to it.value }
+        fun isSource(path: String) = path == source || path.startsWith("$source/")
+    }
+
+    /**
+     * Ends the connection at every request of a job, before or after the server acts, once or until
+     * the job has ended. No contents may be lost. A message must name a hidden file that holds the
+     * only copy, and a job may only claim success if everything arrived.
+     */
+    @Test fun webdavJobsKeepEveryFileWhenTheConnectionEnds() {
+        val a = "new a"
+        val b = "new b"
+        val old = "old a, longer"
+        val jobs = listOf(
+            Interrupted("move from the phone over a file", "phone/a.txt", "server/d", true, mapOf("phone/a.txt" to a, "server/d/a.txt" to old)),
+            Interrupted("move from the phone to a free name", "phone/a.txt", "server/d", true, mapOf("phone/a.txt" to a, "server/d/b.txt" to b)),
+            Interrupted("copy from the phone over a file", "phone/a.txt", "server/d", false, mapOf("phone/a.txt" to a, "server/d/a.txt" to old)),
+            Interrupted("move from the server over a file", "server/s/a.txt", "phone/d", true, mapOf("server/s/a.txt" to a, "phone/d/a.txt" to old)),
+            Interrupted("move from the server to a free name", "server/s/a.txt", "phone/d", true, mapOf("server/s/a.txt" to a, "phone/d/b.txt" to b)),
+            Interrupted("move on the server over a file", "server/s/a.txt", "server/d", true, mapOf("server/s/a.txt" to a, "server/d/a.txt" to old)),
+            Interrupted("move on the server to a free name", "server/s/a.txt", "server/d", true, mapOf("server/s/a.txt" to a, "server/d/b.txt" to b)),
+            Interrupted("move a folder from the server", "server/s/x", "phone/d", true, mapOf("server/s/x/a.txt" to a, "server/s/x/y/b.txt" to b)),
+            Interrupted("move a folder from the phone over a folder", "phone/x", "server/d", true,
+                mapOf("phone/x/a.txt" to a, "phone/x/y/b.txt" to b, "server/d/x/a.txt" to old)),
+        )
+        val cuts = ConcurrentHashMap<String, Cut>()
+        webDavFolders(cuts::getValue) { folder, local ->
+            val numbers = AtomicInteger()
+            fun run(job: Interrupted, cut: Cut): String? {
+                val id = "cut${numbers.incrementAndGet()}".also { cuts[it] = cut }
+                val server = folder(id)
+                val phone = Files.createDirectory(local.resolve(id)).toRealPath()
+                val roots = mapOf("phone" to phone.toFile(), "server" to onServer(server))
+                fun file(path: String) = File(roots.getValue(path.substringBefore('/')), path.substringAfter('/'))
+                fun at(path: String): Location = if (path.startsWith("phone/")) phone.resolve(path.substringAfter('/')).loc()
+                    else server.copy(path = "${server.path}/${path.substringAfter('/')}")
+                for ((path, text) in job.files) file(path).old(text)
+                file(job.dest).mkdirs()
+
+                val spec = JSONObject().put("sources", JSONArray().put(at(job.source).toJson())).put("dest", at(job.dest).toJson()).put("move", job.move)
+                val ctx = FakeJobContext(id = id)
+                val failure = runCatching { runBlocking { TransferJob.run(spec, ctx) } }.exceptionOrNull()
+                if (failure != null && failure !is FsException && failure !is IOException) return "fault in the test: ${failure.stackTraceToString()}"
+                val messages = ctx.results.map { "${it.name}: ${it.outcome} ${it.message}" }.toMutableList()
+                if (failure != null) messages += "$failure"
+                // The app pauses such a job. If the user then cancels it, it names what may remain.
+                if (failure?.cause is InvalidCheckpoint) {
+                    cut.repaired = !cut.lasting
+                    messages += Leftovers.find(spec, ctx.state, ctx.results, if (cut.lasting) Leftovers.UNKNOWN else Leftovers.STORAGE)
+                        .map { "${it.name}: ${it.outcome} ${it.message}" }
+                }
+
+                val after = roots.flatMap { (name, root) ->
+                    root.walkTopDown().filter { it.isFile }.map { "$name/${it.relativeTo(root)}" to it.readText() }
+                }.toMap()
+                fun hidden(path: String) = path.split('/').firstOrNull { it.startsWith(".") }
+                fun named(path: String) = messages.any { hidden(path)!! in it }
+                val faults = mutableListOf<String>()
+                for ((path, text) in job.files) {
+                    val copies = after.filterValues { it == text }.keys
+                    val replaced = path in job.incoming && after[path] == job.incoming[path]
+                    if (replaced || copies.any { hidden(it) == null }) continue
+                    faults += if (copies.isEmpty()) "LOST $path" else if (copies.none(::named)) "ONLY COPY NOT NAMED $path" else continue
+                }
+                for ((path, text) in after) {
+                    if (hidden(path) == null && text !in job.files.values) faults += "PARTIAL $path"
+                    // A second copy of a file that stayed in its place may remain without a message.
+                    val spare = after.any { it.value == text && hidden(it.key) == null }
+                    if (hidden(path) != null && !named(path) && !spare) faults += "NOT NAMED $path"
+                }
+                val complete = job.incoming.all { after[it.key] == it.value } && after.keys.none { hidden(it) != null }
+                val claimed = failure == null && ctx.results.all { it.outcome == ItemOutcome.DONE }
+                val told = ctx.results.any { "kept" in it.message.orEmpty() || "remain" in it.message.orEmpty() }
+                if (claimed && (!complete || (job.move && !told && after.keys.any(job::isSource)))) faults += "FALSE SUCCESS"
+                if (cut.at == Int.MAX_VALUE && (!complete || !claimed)) faults += "Fails without a cut"
+                return if (faults.isEmpty()) null else "$faults\n  messages: $messages\n  left: $after"
+            }
+            val steps = jobs.flatMap { job ->
+                val whole = Cut(Int.MAX_VALUE, answered = false, lasting = false)
+                assertNull(job.title, run(job, whole))
+                println("CUT ${job.title}: ${whole.requests.get()} requests")
+                (1..whole.requests.get()).flatMap { at ->
+                    listOf(false, true).flatMap { answered -> listOf(false, true).map { job to Cut(at, answered, it) } }
+                }
+            }
+            val faults = atOnce(steps, threads = 96) { (job, cut) -> run(job, cut)?.let { "CUT ${job.title}: $cut\n  $it" } }
+            println("CUT ${steps.size} cases, ${faults.size} with a fault")
+            faults.forEach(::println)
+            assertEquals(faults.joinToString("\n"), 0, faults.size)
+        }
     }
 
     // ---------------- SMB ----------------

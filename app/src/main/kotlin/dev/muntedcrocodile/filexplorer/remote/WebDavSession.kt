@@ -73,6 +73,9 @@ class WebDavSession internal constructor(
         override fun callFailed(call: Call, ioe: IOException) { calls.remove(call) }
     }
 
+    /** When the server last began an answer on each connection. A slow download counts as a pause. */
+    private val answered = ConcurrentHashMap<okhttp3.Connection, Long>()
+
     // WebDAV methods must never turn into a GET or move to another resource.
     private val http = client.newBuilder().followRedirects(false).followSslRedirects(false)
         .retryOnConnectionFailure(false).eventListener(listener)
@@ -85,6 +88,7 @@ class WebDavSession internal constructor(
         .addNetworkInterceptor { chain ->
             val request = chain.request()
             val response = chain.proceed(request)
+            chain.connection()?.let { answered[it] = clock() }
             // OkHttp repeats a request after "Retry-After: 0". For a mutation that is unsafe, and
             // for any request it could send a wrong password a second time.
             if (response.code == 503) return@addNetworkInterceptor response.newBuilder().removeHeader("Retry-After").build()
@@ -107,6 +111,9 @@ class WebDavSession internal constructor(
     companion object {
         private val XML = "application/xml; charset=utf-8".toMediaType()
         private val OCTETS = "application/octet-stream".toMediaType()
+
+        /** Some servers wait only two seconds. The steps of a job follow each other faster than this. */
+        private const val MAX_IDLE_MS = 1_000L
 
         fun baseUrl(conn: Connection): HttpUrl {
             val b = HttpUrl.Builder().scheme("https").host(conn.host.removePrefix("[").removeSuffix("]")).port(conn.port)
@@ -251,8 +258,21 @@ class WebDavSession internal constructor(
         else mapped
     }
 
+    /**
+     * Servers close idle connections, Apache after five seconds. OkHttp only notices that after ten,
+     * and a change that failed on such a connection must not be sent again. So after a pause every
+     * request gets a new connection. OkHttp's own idle limit would not do, because its clock stops
+     * while the phone sleeps.
+     */
+    private fun dropIdleConnections() {
+        answered.keys.removeAll { it.socket().isClosed }
+        val now = clock()
+        if (answered.values.any { now - it !in 0..MAX_IDLE_MS }) http.connectionPool.evictAll()
+    }
+
     private fun execute(req: Request, path: String): Response {
         if (closed) throw FsException(FsError.DISCONNECTED, "The connection was closed")
+        dropIdleConnections()
         return try { http.newCall(req).execute() } catch (e: Exception) { throw networkError(path, e) }
     }
 
@@ -549,6 +569,7 @@ class WebDavSession internal constructor(
         val request = Request.Builder().url(url(path)).put(body)
         if (createOnly) request.header("If-None-Match", "*")
         call = http.newCall(request.build())
+        dropIdleConnections()
         try {
             return call.execute().use {
                 checkMutation(it, path)
