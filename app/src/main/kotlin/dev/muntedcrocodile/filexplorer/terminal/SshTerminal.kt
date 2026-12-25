@@ -22,9 +22,9 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
-import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.remote.Remote
+import dev.muntedcrocodile.filexplorer.remote.Ssh
 import dev.muntedcrocodile.filexplorer.remote.SshShellTransport
 import dev.muntedcrocodile.filexplorer.ui.Fx
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -54,7 +54,7 @@ internal class SshTransport(
                 // A cancelled start returns too, but only after it has reported its exit.
                 if (!exited.get()) connected.value = true
             } catch (e: Exception) {
-                error.value = (e as? FsException)?.userMessage ?: e.message ?: e.javaClass.simpleName
+                error.value = Ssh.failureText(e, "SSH terminal")
                 onExit(-1)
             }
         }

@@ -176,7 +176,7 @@ object Remote {
             lines += e.userMessage
             TestReport(false, lines, creds.accepted, shellOk)
         } catch (e: Exception) {
-            lines += "Unexpected problem: ${e.message ?: e.javaClass.simpleName}"
+            lines += Ssh.failureText(e, conn.host, conn.host)
             TestReport(false, lines, creds.accepted, shellOk)
         }
     }

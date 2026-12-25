@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.remote
 
+import android.util.Log
+import dev.muntedcrocodile.filexplorer.fs.Failure
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
+import dev.muntedcrocodile.filexplorer.fs.THE_SERVER
+import dev.muntedcrocodile.filexplorer.fs.describe
+import dev.muntedcrocodile.filexplorer.fs.errorText
+import dev.muntedcrocodile.filexplorer.fs.failureOf
 import net.schmizz.keepalive.KeepAliveProvider
 import net.schmizz.sshj.DefaultConfig
 import net.schmizz.sshj.SSHClient
@@ -40,6 +46,9 @@ import javax.net.SocketFactory
 
 /** SSH connection set-up shared by the SFTP backend and the SSH terminal. */
 object Ssh {
+    /** The button in the connection settings. The changed-key message names it. */
+    const val FORGET_SERVER_KEY = "Forget this server key"
+
     @Volatile private var cryptoReady = false
 
     /**
@@ -297,10 +306,7 @@ object Ssh {
                 runCatching { client.disconnect() }
                 if (verifier.changed != null) {
                     val c = verifier.changed!!
-                    throw FsException(FsError.AUTH,
-                        "The server's identity has changed. Expected ${conn.hostKey?.algorithm} ${conn.hostKey?.fingerprint}, " +
-                            "but it presented ${c.algorithm} ${c.fingerprint}. This can mean someone is intercepting the connection. " +
-                            "If you know the server was reinstalled, remove the saved server key in the connection settings and connect again.", e)
+                    throw FsException(FsError.AUTH, changedKeyText(conn.hostKey, c), e)
                 }
                 throw networkError(conn, e)
             }
@@ -379,14 +385,41 @@ object Ssh {
         }
     }
 
+    internal fun changedKeyText(expected: TrustedHostKey?, seen: TrustedHostKey): String =
+        "The server's identity has changed. Expected ${expected?.algorithm} ${expected?.fingerprint}, " +
+            "but it presented ${seen.algorithm} ${seen.fingerprint}. This can mean someone is intercepting the connection. " +
+            "If you know the server was reinstalled, open this connection's settings, choose \"$FORGET_SERVER_KEY\" " +
+            "and connect again. Otherwise do not connect."
+
+    /** [errorText] that also knows SSHJ's own connection errors. */
+    internal fun failureText(e: Throwable, name: String, host: String? = null): String =
+        errorText(if ((e is TransportException || e is ConnectionException) && causes(e).none { it is FsException })
+            FsException(Failure.LOST, name, e, host) else e, name, host)
+
+    private fun causes(e: Throwable) = generateSequence(e) { it.cause }.take(16)
+
+    /** SSHJ reports a failed algorithm negotiation as a plain TransportException. Only its text tells. */
+    private fun noCommonAlgorithm(e: Throwable) =
+        causes(e).any { it is TransportException && it.message?.startsWith("Unable to reach a settlement of") == true }
+
+    private fun timedOut(e: Throwable) = causes(e).any { it is TimeoutException || it is SocketTimeoutException }
+
     fun networkError(conn: Connection, e: Throwable): FsException = when (e) {
         is FsException -> e
         is UnknownHostException -> FsException(FsError.DISCONNECTED, "Cannot find the server \"${conn.host}\". Check the address and your network.", e)
         is ConnectException, is NoRouteToHostException -> FsException(FsError.DISCONNECTED, "Cannot reach ${conn.host} on port ${conn.port}. The server may be off or blocked.", e)
-        is SocketTimeoutException -> FsException(FsError.DISCONNECTED, "The server ${conn.host} did not respond in time.", e)
+        is SocketTimeoutException -> FsException(Failure.TIMEOUT, conn.host, e, conn.host)
         is UserAuthException -> FsException(FsError.AUTH, "The server did not accept the sign-in.", e)
-        is TransportException, is SocketException -> FsException(FsError.DISCONNECTED, "The connection to ${conn.host} was lost.", e)
-        else -> FsException(FsError.DISCONNECTED, "Could not connect to ${conn.host}: ${e.message ?: e.javaClass.simpleName}", e)
+        is TransportException, is SocketException ->
+            if (noCommonAlgorithm(e)) FsException(FsError.DISCONNECTED,
+                "${conn.host} only offers outdated security settings that FileXplorer does not use. Update the server.", e)
+            else FsException(if (timedOut(e)) Failure.TIMEOUT else Failure.LOST, conn.host, e, conn.host)
+        else -> {
+            val known = if (timedOut(e)) Failure.TIMEOUT else failureOf(e)?.takeIf { it.error == FsError.DISCONNECTED }
+            if (known != null) FsException(known, conn.host, e, conn.host)
+            else FsException(FsError.DISCONNECTED,
+                "Could not connect to ${conn.host}. Check the address and that the server is running.", e)
+        }
     }
 
     /** Maps an SFTP status to the closest [FsError]. */
@@ -394,20 +427,24 @@ object Ssh {
         if (e is FsException) return e
         if (e !is SFTPException) {
             return if (e is IOException) FsException(FsError.DISCONNECTED, "The connection was lost while working on $path.", e)
-            else FsException(FsError.IO, e.message ?: e.javaClass.simpleName, e)
+            else FsException(FsError.IO, describe(e, path, THE_SERVER), e)
         }
-        val (err, msg) = when (e.statusCode) {
-            Response.StatusCode.NO_SUCH_FILE, Response.StatusCode.NO_SUCH_PATH -> FsError.NOT_FOUND to "Not found: $path"
-            Response.StatusCode.PERMISSION_DENIED, Response.StatusCode.WRITE_PROTECT -> FsError.ACCESS_DENIED to "Permission denied: $path"
-            Response.StatusCode.FILE_ALREADY_EXISTS -> FsError.EXISTS to "Already exists: $path"
-            Response.StatusCode.DIR_NOT_EMPTY -> FsError.NOT_EMPTY to "Folder is not empty: $path"
-            Response.StatusCode.NOT_A_DIRECTORY -> FsError.NOT_DIRECTORY to "Not a folder: $path"
-            Response.StatusCode.FILE_IS_A_DIRECTORY -> FsError.IS_DIRECTORY to "Is a folder: $path"
-            Response.StatusCode.OP_UNSUPPORTED -> FsError.UNSUPPORTED to "The server does not support this operation"
-            Response.StatusCode.NO_CONNECTION, Response.StatusCode.CONNECITON_LOST -> FsError.DISCONNECTED to "The connection was lost"
-            Response.StatusCode.NO_SPACE_ON_FILESYSTEM, Response.StatusCode.QUOTA_EXCEEDED -> FsError.IO to "The server is out of space"
-            else -> FsError.IO to "The server refused the operation on $path${e.message?.let { ": $it" } ?: ""}"
+        val failure = when (e.statusCode) {
+            Response.StatusCode.NO_SUCH_FILE, Response.StatusCode.NO_SUCH_PATH -> Failure.GONE
+            Response.StatusCode.PERMISSION_DENIED -> Failure.DENIED
+            Response.StatusCode.WRITE_PROTECT -> Failure.READ_ONLY
+            Response.StatusCode.FILE_ALREADY_EXISTS -> Failure.EXISTS
+            Response.StatusCode.DIR_NOT_EMPTY -> Failure.NOT_EMPTY
+            Response.StatusCode.NOT_A_DIRECTORY -> Failure.NOT_DIRECTORY
+            Response.StatusCode.FILE_IS_A_DIRECTORY -> Failure.IS_DIRECTORY
+            Response.StatusCode.OP_UNSUPPORTED -> Failure.UNSUPPORTED
+            Response.StatusCode.NO_CONNECTION, Response.StatusCode.CONNECITON_LOST -> Failure.LOST
+            Response.StatusCode.NO_SPACE_ON_FILESYSTEM, Response.StatusCode.QUOTA_EXCEEDED -> Failure.FULL
+            else -> {
+                Log.w("FXError", "SFTP status ${e.statusCode}")
+                Failure.REFUSED
+            }
         }
-        return FsException(err, msg, e)
+        return FsException(failure, path, e, THE_SERVER)
     }
 }

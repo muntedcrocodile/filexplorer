@@ -248,7 +248,9 @@ class SshShellTransport internal constructor(
                 throw FsException(FsError.INVALID, "This connection changed. Reopen the folder to confirm the new server.")
             }
             if (!conn.terminalCapable) throw FsException(FsError.UNSUPPORTED, "A terminal is only available for SSH (SFTP) connections")
-            val cmd = command(conn, startPath)
+            val cmd = try { command(conn, startPath) } catch (e: IllegalArgumentException) {
+                throw FsException(FsError.INVALID, e.message ?: "Check the start folder and tmux session in the connection settings.", e)
+            }
             checkOpen()
             // Prompts, host-key checks and credential commits observe the tab's cancellation.
             val c = setup.run { connect(conn, cancellable(credentials()), sockets) }

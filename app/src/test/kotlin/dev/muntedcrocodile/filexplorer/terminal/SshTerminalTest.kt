@@ -252,8 +252,17 @@ class SshTerminalTest {
         t.resize(90, 40)
         t.close()
         assertEquals(listOf(-1), exits)
-        assertEquals("offline", error.value)
+        assertEquals("Could not finish this with \"SSH terminal\". Try again.", error.value)
         assertFalse(connected.value)
+    }
+
+    @Test fun invalidSavedSettingsKeepTheirAdvice() {
+        val old = conn.copy(username = "fixture", tmuxSession = "a:b")
+        val ssh = SshShellTransport(old.id, "/data", old.fingerprint, { old }, { credentials },
+            connect = { _, _, _ -> error("Unexpected connection") })
+        SshTransport(ssh, error, connected).start(80, 24, { _, _ -> }, ::exit)
+        exited.expect()
+        assertTrue(error.value!!.contains("tmux session name"))
     }
 
     @Test fun connectedOnlyOnceTheServerStartedTheShell() {
