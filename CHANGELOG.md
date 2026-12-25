@@ -86,7 +86,6 @@ devices. It needs no root.
   creates at the same moment.
 - In the text editor, **Find** can hang on a regular expression with a very wide character
   range, such as `[À-힣]`, unless **Match case** is on.
-- Screen readers cannot read the text in the terminal.
 
 ### Known limits
 
