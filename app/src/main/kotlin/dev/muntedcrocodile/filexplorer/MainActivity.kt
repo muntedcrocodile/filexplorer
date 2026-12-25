@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer
 
+import android.annotation.SuppressLint
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
@@ -47,6 +48,7 @@ class MainActivity : ComponentActivity() {
     }
 
     /** Runs before any view, so the terminal and the editor never see a page shortcut. */
+    @SuppressLint("RestrictedApi") // Android's own public method. Only androidx's copy of it is restricted.
     override fun dispatchKeyEvent(event: KeyEvent): Boolean =
         pageShortcuts.onKey(event.action, event.keyCode, event.repeatCount, event.metaState) || super.dispatchKeyEvent(event)
 

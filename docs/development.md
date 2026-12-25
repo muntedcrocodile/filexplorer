@@ -151,7 +151,7 @@ the picture.
 A PR to `main` that changes only documentation skips these three checks. A
 short first job, `changes`, runs `tools/ci/docs_only.py`, which holds the list
 of documentation paths: `docs/`, Markdown files in the repository root,
-`LICENSE`, the issue and PR templates and the store text in `fastlane/`. No
+the issue and PR templates and the store text in `fastlane/`. No
 build, test or CI script may read those paths, except for the release notes in a
 release run. A change to any other file,
 including Markdown elsewhere, runs all three checks, as does any failure to

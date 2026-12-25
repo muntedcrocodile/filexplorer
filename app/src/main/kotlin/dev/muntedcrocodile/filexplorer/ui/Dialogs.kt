@@ -346,7 +346,7 @@ internal enum class DetailAction(val label: String) {
 
 /** Actions that can work on [e], in display order. "Open" already browses an archive. */
 internal fun detailActions(e: Entry, archive: Boolean): List<DetailAction> = DetailAction.entries.filter {
-    when (it) {
+    it.worksAt(e.location) && when (it) {
         DetailAction.OPEN, DetailAction.EDIT, DetailAction.OPEN_WITH, DetailAction.SHA256, DetailAction.SHA512,
         DetailAction.HARD_LINK, DetailAction.SHARE -> !e.isDirectory
         DetailAction.EXTRACT -> archive

@@ -59,7 +59,7 @@ object CreateJob : JobKind {
             .apply { if (passwordRef != null) put("passwordRef", passwordRef) }
     }
 
-    suspend fun submit(spec: JSONObject): String = JobManager.submit(kind, "Create ${spec.getString("name")}", spec)
+    suspend fun submit(spec: JSONObject): String = JobManager.submit(kind, "Create archive ${spec.getString("name")}", spec)
 
     private class Item(val location: Location, val path: String, val entry: Entry)
 

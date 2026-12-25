@@ -13,7 +13,7 @@ SCRIPT = Path(__file__).with_name('docs_only.py')
 
 class PathsTest(unittest.TestCase):
     def test_documentation(self):
-        for path in [b'README.md', b'NEW.md', b'LICENSE', b'docs/development.md', b'docs/a/b.html',
+        for path in [b'README.md', b'NEW.md', b'docs/development.md', b'docs/a/b.html',
                      b'fastlane/README.md', b'fastlane/metadata/android/en-US/title.txt',
                      b'.github/ISSUE_TEMPLATE/bug_report.yml', b'.github/pull_request_template.md']:
             self.assertTrue(is_documentation(path), path)
@@ -25,7 +25,7 @@ class PathsTest(unittest.TestCase):
                      b'test-fixtures/protocols/README.md', b'app/EDITOR.md', b'app/docs/a.md',
                      b'.github/workflows/main-apk.yml', b'tools/ci/docs_only.py', b'gradle.properties',
                      b'.gitattributes', b'distribution-signing.json', b'fastlane/Fastfile',
-                     b'docs', b'docs.gradle.kts', b'LICENSE/a', b'new-file', b'\xff.kt']:
+                     b'docs', b'docs.gradle.kts', b'LICENSE', b'LICENSE/a', b'new-file', b'\xff.kt']:
             self.assertFalse(is_documentation(path), path)
 
 
