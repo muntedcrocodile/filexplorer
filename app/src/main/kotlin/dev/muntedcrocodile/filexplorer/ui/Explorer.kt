@@ -84,6 +84,7 @@ import dev.muntedcrocodile.filexplorer.ui.grid.FileGrid
 import dev.muntedcrocodile.filexplorer.ui.grid.GridSpec
 import dev.muntedcrocodile.filexplorer.ui.grid.ListThumb
 import dev.muntedcrocodile.filexplorer.ui.grid.ListThumbSize
+import dev.muntedcrocodile.filexplorer.ui.grid.ThumbStatus
 import dev.muntedcrocodile.filexplorer.ui.grid.ThumbView
 import dev.muntedcrocodile.filexplorer.workspace.Field
 import dev.muntedcrocodile.filexplorer.workspace.Format
@@ -340,8 +341,9 @@ private fun PathBar(tabId: String, location: Location, bookmarked: Boolean, canB
                 Thumbnails.retryFailed()
             }
             ToolIcon(Icons.Default.Search, "Search here") { AppState.push(Overlay.Search(location, tabId)) }
-            if (viewMode == ViewMode.GRID) ToolIcon(Icons.AutoMirrored.Filled.ViewList, "Switch to list view") { Workspace.setViewMode(tabId, ViewMode.LIST) }
-            else ToolIcon(Icons.Default.GridView, "Switch to grid view") { Workspace.setViewMode(tabId, ViewMode.GRID) }
+            ToolIcon(if (viewMode == ViewMode.GRID) Icons.AutoMirrored.Filled.ViewList else Icons.Default.GridView, viewMode.toggleLabel) {
+                Workspace.setViewMode(tabId, viewMode.toggled)
+            }
             ToolIcon(if (bookmarked) Icons.Default.Star else Icons.Default.StarBorder, if (bookmarked) "Remove bookmark" else "Bookmark",
                 tint = if (bookmarked) Fx.warn else Fx.muted) {
                 if (bookmarked) Workspace.removeBookmark(location) else AppState.dialog = DialogRequest.Bookmark(location)
@@ -418,8 +420,8 @@ private fun StatusLine(dir: dev.muntedcrocodile.filexplorer.workspace.DirState?,
     val failed by Thumbnails.failed.collectAsState()
     val text = buildAnnotatedString {
         append(parts.joinToString(" · "))
-        if (loading > 0) withStyle(SpanStyle(color = Fx.focus)) { append(" · $loading thumbnails loading") }
-        if (failed > 0) withStyle(SpanStyle(color = Fx.warn)) { append(" · $failed thumbnails failed") }
+        ThumbStatus.loading(loading)?.let { withStyle(SpanStyle(color = Fx.focus)) { append(" · $it") } }
+        ThumbStatus.failed(failed)?.let { withStyle(SpanStyle(color = Fx.warn)) { append(" · $it") } }
     }
     Text(text, color = if (!dir.complete) Fx.warn else Fx.muted, fontSize = 9.sp,
         modifier = Modifier.fillMaxWidth().background(Fx.panel2).padding(horizontal = 8.dp, vertical = 2.dp))

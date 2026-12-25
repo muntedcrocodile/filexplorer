@@ -2,6 +2,7 @@
 package dev.muntedcrocodile.filexplorer.thumbs
 
 import android.content.Context
+import dev.muntedcrocodile.filexplorer.jobs.JobSnapshot
 import dev.muntedcrocodile.filexplorer.thumbs.remote.JobConnections
 import dev.muntedcrocodile.filexplorer.thumbs.remote.RemoteThumbnails
 import dev.muntedcrocodile.filexplorer.thumbs.sources.ThumbnailSources
@@ -25,10 +26,33 @@ object ThumbnailStartup {
         if (started) return
         started = true
         Thumbnails.init(context)
-        Thumbnails.register(ThumbnailSources.local(context))
-        Thumbnails.register(ThumbnailSources.document(context))
-        val created = RemoteThumbnails.create(context, connectionsOf = JobConnections.fromBindings { it.remoteBindings })
-        Thumbnails.register(created.source)
-        created.startInvalidation(scope)
+        wire(
+            register = Thumbnails::register,
+            local = { ThumbnailSources.local(context) },
+            document = { ThumbnailSources.document(context) },
+            remote = { connectionsOf ->
+                val created = RemoteThumbnails.create(context, connectionsOf)
+                Remote(created.source) { created.startInvalidation(scope) }
+            },
+        )
+    }
+
+    internal class Remote(val source: ThumbnailSource, val startInvalidation: () -> Unit)
+
+    /**
+     * Registers the sources in priority order (the first whose plan is not NotMine wins), then
+     * starts the D-1 watcher. Remote fetches pause only for jobs bound to their own connection.
+     */
+    internal fun wire(
+        register: (ThumbnailSource) -> Unit,
+        local: () -> ThumbnailSource,
+        document: () -> ThumbnailSource,
+        remote: (connectionsOf: (JobSnapshot) -> Set<String>?) -> Remote,
+    ) {
+        register(local())
+        register(document())
+        val created = remote(JobConnections.fromBindings { it.remoteBindings })
+        register(created.source)
+        created.startInvalidation()
     }
 }

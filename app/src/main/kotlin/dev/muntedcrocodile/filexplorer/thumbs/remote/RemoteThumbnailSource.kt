@@ -4,11 +4,17 @@ package dev.muntedcrocodile.filexplorer.thumbs.remote
 import android.graphics.Bitmap
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.thumbs.NoThumbnailYet
+import dev.muntedcrocodile.filexplorer.thumbs.RefreshableThumbnailSource
+import dev.muntedcrocodile.filexplorer.thumbs.SelfLimitingThumbnailSource
 import dev.muntedcrocodile.filexplorer.thumbs.SourcePlan
 import dev.muntedcrocodile.filexplorer.thumbs.ThumbKey
-import dev.muntedcrocodile.filexplorer.thumbs.ThumbnailSource
 
-/** GV-4 remote thumbnails (SFTP, SMB, WebDAV). Android and session pieces sit behind [fetcher]'s seams. */
+/**
+ * GV-4 remote thumbnails (SFTP, SMB, WebDAV). Android and session pieces sit behind [fetcher]'s
+ * seams. Self-limiting: a fetch waiting for its connection, for a user job or for a stalled
+ * server must not hold one of the core's shared load permits, or local thumbnails would stall too.
+ */
 class RemoteThumbnailSource(
     private val fetcher: RemoteThumbFetcher<Bitmap>,
     /** Content version for the cache key: the server's etag when it reports one (WebDAV). */
@@ -17,7 +23,10 @@ class RemoteThumbnailSource(
     private val scopes: RemoteThumbScopes? = null,
     /** D-1: the location's fingerprint is the saved connection's current one. */
     private val matches: (Location.Remote) -> Boolean = { true },
-) : ThumbnailSource {
+    private val refresh: () -> Unit = {},
+) : SelfLimitingThumbnailSource, RefreshableThumbnailSource {
+
+    override fun onRefresh() = refresh()
 
     override fun plan(entry: Entry): SourcePlan = fetcher.policy.plan(entry)
 
@@ -38,7 +47,11 @@ class RemoteThumbnailSource(
         // Only a tile for the current endpoint can be cached, so only that identity is recorded.
         val remote = entry.location as? Location.Remote
         if (scopes != null && remote != null && plan(entry) == SourcePlan.Try && matches(remote)) scopes.record(remote)
-        return fetcher.fetch(entry, px)
+        var noSession = false
+        val bitmap = fetcher.fetch(entry, px) { noSession = true }
+        // Not "no preview" for good: the user may sign in or fix the credentials, then Refresh.
+        if (bitmap == null && noSession) throw NoThumbnailYet()
+        return bitmap
     }
 
     companion object {
