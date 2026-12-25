@@ -12,14 +12,14 @@ exact startup file shipped in terminal/src/main/assets/filexplorer-terminal/zshr
 The Android binary cannot run here; this proves the shell-side protocol and the safe
 boundary behaviour, not Android execution.
 """
-import argparse, fcntl, os, queue, re, select, shutil, signal, subprocess, sys, tempfile, termios, threading, time
+import argparse, fcntl, os, queue, re, select, shutil, signal, struct, subprocess, sys, tempfile, termios, threading, time
 from pathlib import Path
 
 ZSHRC = Path(__file__).resolve().parents[1] / 'src/main/assets/filexplorer-terminal/zshrc'
 
 
 class Shell:
-    def __init__(self, zsh, root, sync=True, deny=None, personal=None):
+    def __init__(self, zsh, root, sync=True, deny=None, personal=None, columns=80):
         self.root = root
         home, zdot, self.start = root / 'home', root / 'zsh', root / 'start dir'
         for d in (home, zdot, self.start):
@@ -38,7 +38,7 @@ class Shell:
         req_r, self.req_w = os.pipe()
         self.evt_r, evt_w = os.pipe()
         self.master, slave = os.openpty()
-        fcntl.ioctl(slave, termios.TIOCSWINSZ, b'\x18\x00\x50\x00\x00\x00\x00\x00')
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 24, columns, 0, 0))
         # Use a fresh interpreter for the fd mapping, never Python code
         # running after fork with locks inherited from reader threads.
         setup = """
@@ -237,7 +237,9 @@ def main():
         assert sh.event({'cwd', 'idle'}) == ('idle',)
         sh.no_event({'cwd'}, 0.2)
 
-    @case('deferred cd waits for typeahead at line-init')
+    # The prompt shows the temporary folder's path. With a long one, typed text wraps at 80
+    # columns, and zsh redraws it in pieces. Cases that look for typed text use a wide terminal.
+    @case('deferred cd waits for typeahead at line-init', columns=1000)
     def _(sh, root):
         prompt_ready(sh)
         sh.type('sleep 1')
@@ -510,7 +512,7 @@ def main():
         sh.type(b'\x04')
         sh.event({'idle'})
 
-    @case('basic completion completes a filename without compinit')
+    @case('basic completion completes a filename without compinit', columns=1000)
     def _(sh, root):
         prompt_ready(sh)
         d = root / 'comp'
