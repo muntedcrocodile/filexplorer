@@ -1,3 +1,4 @@
+// Modified by FileXplorer from termux-app v0.118.0 (Apache-2.0): added the beforeWrite() hook.
 package com.termux.terminal;
 
 import java.nio.charset.StandardCharsets;

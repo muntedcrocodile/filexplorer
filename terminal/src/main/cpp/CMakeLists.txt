@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 cmake_minimum_required(VERSION 3.22.1)
 project(filexplorer_pty C)
 add_library(filexplorer_pty SHARED pty.c fsops.c)
