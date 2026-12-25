@@ -51,7 +51,7 @@ object ExtractJob : JobKind {
     private const val MAX_SKIPPED = 97
 
     private const val CHOSEN_SKIP = "Already exists; skipped"
-    private val SUMMARY = Regex("""\d+ extracted.*""")
+    private const val SUMMARY = " extracted"
     private const val MORE = "…"
     private const val MORE_SKIPPED = "Further skipped items are counted in the summary only"
 
@@ -285,9 +285,9 @@ object ExtractJob : JobKind {
             // Always DONE: what was left out has failed results of its own, and counting this line too would be one too many.
             // An interrupted job may have written it already. Version 0.2.0 could record it as failed and count differently.
             val name = dest.directory(root).display
-            if (ctx.previousResults.any { it.name == name && it.message.orEmpty().matches(SUMMARY) }) return
+            if (ctx.previousResults.any { it.name == name && SUMMARY in it.message.orEmpty() }) return
             val summary = buildString {
-                append("$extracted extracted")
+                append("$extracted$SUMMARY")
                 if (skipped > 0) append(", $skipped skipped")
                 if (failed > 0) append(", $failed failed")
                 append(" (${formatBytes(bytes)})")
