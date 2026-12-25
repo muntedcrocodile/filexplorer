@@ -125,6 +125,9 @@ manual dispatches. Branch pushes without a PR do not trigger it. A PR update
 cancels the previous PR check. Every other run has a group of its own, so none
 replaces another.
 
+Name a branch in this repository `pr/<name>`, without a second slash. A ruleset refuses
+any other new branch. Branches in forks can have any name.
+
 Three checks run in parallel on standard GitHub-hosted Ubuntu runners.
 One runs the host unit and packaging checks. A second runs the Docker protocol
 fixtures and pinned host zsh PTY harness, with the opt-in JVM suites enabled
