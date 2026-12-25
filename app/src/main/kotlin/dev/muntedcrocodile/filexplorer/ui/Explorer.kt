@@ -555,8 +555,8 @@ private fun SelectionBar(tabId: String, items: List<Entry>, dir: Location, conta
             DropdownMenu(more, onDismissRequest = { more = false }) {
                 fun item(label: String, action: () -> Unit) = @Composable { DropdownMenuItem(text = { Text(label) }, onClick = { more = false; action() }) }
                 if (items.size == 1) item("Rename") { AppState.dialog = DialogRequest.Rename(items[0], tabId) }()
-                item("SHA-256") { startFileJob("Checksum job") { dev.muntedcrocodile.filexplorer.ops.Operations.checksum(items.map { it.location }, "SHA-256") } }()
-                item("SHA-512") { startFileJob("Checksum job") { dev.muntedcrocodile.filexplorer.ops.Operations.checksum(items.map { it.location }, "SHA-512") } }()
+                item("SHA-256") { startFileJob("Checksum job") { dev.muntedcrocodile.filexplorer.ops.Operations.checksum(items.map { it.location }, "SHA-256", tabId) } }()
+                item("SHA-512") { startFileJob("Checksum job") { dev.muntedcrocodile.filexplorer.ops.Operations.checksum(items.map { it.location }, "SHA-512", tabId) } }()
                 item("Permissions (chmod)…") { AppState.dialog = DialogRequest.Chmod(items, tabId) }()
                 item("Owner (chown)…") { AppState.dialog = DialogRequest.Chown(items, tabId) }()
                 if (items.size == 1) item("Create symbolic link to this…") { AppState.dialog = DialogRequest.Link(items[0], false, tabId) }()

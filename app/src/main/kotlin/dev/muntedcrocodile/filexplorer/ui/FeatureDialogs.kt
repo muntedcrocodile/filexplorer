@@ -11,7 +11,7 @@ import dev.muntedcrocodile.filexplorer.workspace.Workspace
 object FeatureDialogs {
     @Composable
     fun CompressDialog(req: DialogRequest.Compress, close: () -> Unit) {
-        dev.muntedcrocodile.filexplorer.archive.CreateArchiveDialog(req.items.map { it.location }, req.dir, close) {
+        dev.muntedcrocodile.filexplorer.archive.CreateArchiveDialog(req.items.map { it.location }, req.dir, close, tabId = req.tabId) {
             close(); AppState.clearSelection(req.tabId); AppState.show("Compress started (see Jobs)")
         }
     }

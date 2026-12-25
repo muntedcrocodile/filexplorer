@@ -6,6 +6,7 @@ import android.os.Environment
 import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
+import dev.muntedcrocodile.filexplorer.archive.ArchiveAccess
 import dev.muntedcrocodile.filexplorer.archive.ArchivePaths
 import dev.muntedcrocodile.filexplorer.fs.DocumentFileSystem
 import dev.muntedcrocodile.filexplorer.fs.DocumentTransfer
@@ -57,17 +58,21 @@ object Operations {
 
     data class TransferOptions(val verify: Boolean = false, val preserveTime: Boolean = true, val preserveMode: Boolean = true)
 
-    suspend fun copy(sources: List<Location>, dest: Location, options: TransferOptions = TransferOptions()) =
-        submitTransfer(sources, dest, false, options)
+    /** Here and below, [tabId] is the tab the items were chosen in. */
+    suspend fun copy(sources: List<Location>, dest: Location, options: TransferOptions = TransferOptions(), tabId: String? = null) =
+        submitTransfer(sources, dest, false, options, tabId)
 
-    suspend fun move(sources: List<Location>, dest: Location, options: TransferOptions = TransferOptions()) =
-        submitTransfer(sources, dest, true, options)
+    suspend fun move(sources: List<Location>, dest: Location, options: TransferOptions = TransferOptions(), tabId: String? = null) =
+        submitTransfer(sources, dest, true, options, tabId)
 
-    private suspend fun submitTransfer(sources: List<Location>, dest: Location, move: Boolean, o: TransferOptions): String {
+    private suspend fun submitTransfer(
+        sources: List<Location>, dest: Location, move: Boolean, o: TransferOptions, tabId: String?,
+    ): String {
         val title = (if (move) "Move " else "Copy ") + describe(sources) + " → " + dest.display
-        return JobManager.submit(TransferJob.kind, title, JSONObject()
+        val spec = JSONObject()
             .put("sources", JSONArray(sources.map { it.toJson() })).put("dest", dest.toJson()).put("move", move)
-            .put("verify", o.verify).put("preserveTime", o.preserveTime).put("preserveMode", o.preserveMode))
+            .put("verify", o.verify).put("preserveTime", o.preserveTime).put("preserveMode", o.preserveMode)
+        return ArchiveAccess.start(tabId, sources, spec) { id -> JobManager.submit(TransferJob.kind, title, spec, id) }
     }
 
     /** The scope is frozen before confirmation, even if admission to the worker is delayed. */
@@ -85,9 +90,12 @@ object Operations {
     suspend fun delete(confirmed: JSONObject) = JobManager.submit(DeleteJob.kind,
         "Delete " + describe(locations(confirmed.getJSONArray("targets"))), confirmed)
 
-    suspend fun checksum(targets: List<Location>, algorithm: String) = JobManager.submit(ChecksumJob.kind,
-        "$algorithm of " + describe(targets),
-        JSONObject().put("targets", JSONArray(targets.map { it.toJson() })).put("algorithm", algorithm))
+    suspend fun checksum(targets: List<Location>, algorithm: String, tabId: String? = null): String {
+        val spec = JSONObject().put("targets", JSONArray(targets.map { it.toJson() })).put("algorithm", algorithm)
+        return ArchiveAccess.start(tabId, targets, spec) { id ->
+            JobManager.submit(ChecksumJob.kind, "$algorithm of " + describe(targets), spec, id)
+        }
+    }
 
     fun describe(items: List<Location>) = if (items.size == 1) "\"${items[0].name}\"" else "${items.size} items"
 
@@ -470,8 +478,14 @@ object ChecksumJob : JobKind {
     override val kind = "ops.checksum"
     override val changesFiles get() = false
 
+    override fun onEnded(id: String) = ArchiveAccess.release(id)
+
     override suspend fun run(spec: JSONObject, ctx: JobContext) {
         val targets = Operations.locations(spec.getJSONArray("targets"))
+        ArchiveAccess.reading(spec, ctx, targets) { hash(targets, spec, ctx) }
+    }
+
+    private suspend fun hash(targets: List<Location>, spec: JSONObject, ctx: JobContext) {
         val algorithm = spec.getString("algorithm")
         // Actual bytes hashed per index. Legacy journals contain only display names.
         val lengths = ctx.state.optJSONObject("lengths") ?: JSONObject().also { saved ->
@@ -484,6 +498,7 @@ object ChecksumJob : JobKind {
             ctx.state.put("lengths", saved)
             ctx.saveState(listOf("lengths"))
         }
+        ArchiveAccess.unlock(ctx, targets.filterIndexed { i, _ -> !lengths.has(i.toString()) })
         var base = 0L
         var unknown = false
         val sizes = targets.mapIndexed { i, target ->
@@ -531,8 +546,12 @@ object ChecksumJob : JobKind {
 object TransferJob : JobKind {
     override val kind = "ops.transfer"
 
+    override fun onEnded(id: String) = ArchiveAccess.release(id)
+
     override suspend fun run(spec: JSONObject, ctx: JobContext) =
-        runWithSync(spec, ctx) { target, parent -> syncLocalDestination(target, parent) }
+        ArchiveAccess.reading(spec, ctx, Operations.locations(spec.getJSONArray("sources"))) {
+            runWithSync(spec, ctx) { target, parent -> syncLocalDestination(target, parent) }
+        }
 
     internal suspend fun runWithSync(spec: JSONObject, ctx: JobContext, sync: (Entry, Location) -> Unit) {
         val sources = Operations.locations(spec.getJSONArray("sources"))
@@ -556,6 +575,7 @@ object TransferJob : JobKind {
                 done.put(it.name)
             }
             if (done.length() > 0) state.put("done", done)
+            ArchiveAccess.unlock(ctx, sources)
             val plan = plan(sources, check = ctx::checkpoint)
             ctx.checkpoint()
             val items = plan.items()
@@ -1033,6 +1053,21 @@ private class TransferRun(
     private val legacyIssues = if (legacy.isEmpty()) emptySet() else job.previousResults
         .filter { it.outcome != ItemOutcome.DONE }.mapTo(HashSet()) { it.name }
 
+    /** A new job has asked for its archive passwords before it made the plan. */
+    private var unlocked = !replay
+
+    /**
+     * Asks once for the passwords that the rest of the job needs. An item whose publication was
+     * interrupted comes first in the plan and may have to be put back, so it never waits for this.
+     */
+    private suspend fun unlock(item: Item) {
+        if (unlocked || state.optJSONObject("item${item.key}")?.optString("phase") in setOf("publishing", "published")) return
+        unlocked = true
+        ArchiveAccess.unlock(job, plan.filter {
+            it.source.type != EntryType.DIRECTORY && !outcomes.has(it.key) && it !in missing && it.rel !in legacy
+        }.map { it.source.location })
+    }
+
     private var itemOnly = false
     private fun Item.bytes() = if (source.type == EntryType.FILE) source.size ?: 0L else 0L
     private val total = plan.sumOf { it.bytes() }
@@ -1157,7 +1192,10 @@ private class TransferRun(
                     if (!outcomes.has(item.key)) recoverMissing(item)
                 } else if (item.parent in skipped) skipped.add(item)
                 else if (item.rel in legacy) restoreLegacy(item)
-                else if (!outcomes.has(item.key)) transfer(item)
+                else if (!outcomes.has(item.key)) {
+                    unlock(item)
+                    transfer(item)
+                }
             } catch (e: FsException) {
                 if (e.cause is InvalidCheckpoint) throw e
                 item.record(Outcome.FAILED, e.userMessage)

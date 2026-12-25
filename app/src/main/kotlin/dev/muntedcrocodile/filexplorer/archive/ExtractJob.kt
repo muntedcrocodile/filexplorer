@@ -69,7 +69,8 @@ object ExtractJob : JobKind {
     }
 
     internal suspend fun submit(archive: Location, spec: JSONObject, tabId: String?, enqueue: suspend (id: String) -> String): String {
-        val id = ArchiveAccess.start(tabId, emptyList(), spec, enqueue)
+        // The dialog asks for the archive's own copy and password. The tab gives those of the archives around it.
+        val id = ArchiveAccess.start(tabId, listOf(containerOf(archive)), spec, recordVersions = false, submit = enqueue)
         withContext(Dispatchers.IO) { ArchiveStaging.claim(containerOf(archive), id) }
         return id
     }
@@ -86,6 +87,8 @@ object ExtractJob : JobKind {
     override fun onTerminal(spec: JSONObject) {
         spec.optString("passwordRef").takeIf { it.isNotEmpty() }?.let(ArchivePasswords::forgetRef)
     }
+
+    override fun onEnded(id: String) = ArchiveAccess.release(id)
 
     private class Run(val spec: JSONObject, val ctx: JobContext, val passwordRef: String?) {
         val archive = Location.fromJson(spec.getJSONObject("archive"))

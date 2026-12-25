@@ -212,7 +212,7 @@ class ArchiveJobCopiesTest {
             val refused = runCatching {
                 ArchivePasswords.withTab("tab") { ArchiveStaging.stage(ArchiveStaging.needed(second)!!) }
             }.exceptionOrNull() as FsException
-            assertTrue(refused.userMessage, refused.userMessage.contains("Unfinished extractions keep their copies"))
+            assertTrue(refused.userMessage, refused.userMessage.contains("Unfinished jobs keep their copies"))
             ArchivePasswords.withJob("paused") { ArchiveStaging.resolve(first).close() }
 
             ArchiveStaging.resumableJobs = { emptySet() }

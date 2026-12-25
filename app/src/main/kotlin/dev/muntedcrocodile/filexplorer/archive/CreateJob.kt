@@ -59,7 +59,14 @@ object CreateJob : JobKind {
             .apply { if (passwordRef != null) put("passwordRef", passwordRef) }
     }
 
-    suspend fun submit(spec: JSONObject): String = JobManager.submit(kind, "Create ${spec.getString("name")}", spec)
+    /** [tabId] is the tab the sources were chosen in. */
+    suspend fun submit(spec: JSONObject, tabId: String? = null): String = ArchiveAccess.start(tabId, sources(spec), spec) { id ->
+        JobManager.submit(kind, "Create ${spec.getString("name")}", spec, id)
+    }
+
+    private fun sources(spec: JSONObject) = spec.getJSONArray("sources").let { a ->
+        (0 until a.length()).map { Location.fromJson(a.getJSONObject(it)) }
+    }
 
     private class Item(val location: Location, val path: String, val entry: Entry)
 
@@ -79,9 +86,11 @@ object CreateJob : JobKind {
             if (ref != null && password == null) throw FsException(
                 FsError.AUTH, "Archive password expired or the app restarted. Create the archive again.",
             )
-            create(spec, ctx, password, dest, publication)
+            ArchiveAccess.reading(spec, ctx, sources(spec)) { create(spec, ctx, password, dest, publication) }
         }
     }
+
+    override fun onEnded(id: String) = ArchiveAccess.release(id)
 
     override fun onTerminal(spec: JSONObject) {
         spec.optString("passwordRef").takeIf { it.isNotEmpty() }?.let(ArchivePasswords::forgetRef)
@@ -104,8 +113,8 @@ object CreateJob : JobKind {
         val destDir = dest.directory("")
         val fs = dest.fs
 
-        val sourcesJson = spec.getJSONArray("sources")
-        val sources = (0 until sourcesJson.length()).map { Location.fromJson(sourcesJson.getJSONObject(it)) }
+        val sources = sources(spec)
+        ArchiveAccess.unlock(ctx, sources)
         val reportedBefore = ctx.previousResults.mapTo(HashSet()) { it.name }
         fun report(path: String, outcome: ItemOutcome, reason: String) {
             if (path !in reportedBefore) ctx.result(ItemResult(path, outcome, reason))

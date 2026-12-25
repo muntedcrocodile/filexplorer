@@ -173,6 +173,8 @@ interface JobKind {
     suspend fun run(spec: JSONObject, ctx: JobContext)
     /** Release job-scoped resources after the final worker exits, including cancellation before launch. */
     fun onTerminal(spec: JSONObject) = Unit
+    /** As [onTerminal], for resources held under the job's own [id]. */
+    fun onEnded(id: String) = Unit
 }
 
 /** Runs [refresh] however a run of [job] ends: a failed or cancelled one may have changed files too. */
@@ -537,7 +539,8 @@ internal class JobQueue(
 
     private fun release(task: Task) {
         try {
-            kinds[task.snapshot.kind]?.onTerminal(task.record.spec)
+            val kind = kinds[task.snapshot.kind] ?: return
+            try { kind.onEnded(task.snapshot.id) } finally { kind.onTerminal(task.record.spec) }
         } catch (e: Exception) {
             Logger.getLogger("FXJobs").warning("Job cleanup failed for ${task.snapshot.id}: ${e.javaClass.simpleName}")
         }
