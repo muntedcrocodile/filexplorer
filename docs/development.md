@@ -72,6 +72,14 @@ shell binaries. It opens an app-private directory, loads a three-line text
 file in the editor and waits for a real shell cwd report. This does not
 establish ARM64 device or GrapheneOS acceptance.
 
+If a wait in this test times out, the failure message in the job log holds the
+text on screen, the terminal text, the main thread's stack and the end of the
+app's log. The `smoke-results` artifact adds a picture of the screen and more of
+the log. Without Gradle, for example on a phone, the test saves both files in
+`Android/media/<application ID>/`, which Android deletes with the app. It never
+records another app's text or log there, and takes the picture only if
+FileXplorer or a system dialog is in front.
+
 A PR to `main` that changes only documentation skips these three checks. A
 short first job, `changes`, runs `tools/ci/docs_only.py`, which holds the list
 of documentation paths: `docs/`, Markdown files in the repository root,
