@@ -12,6 +12,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.sp
@@ -92,14 +93,18 @@ internal fun ReplaceSshShellDialog(location: Location.Remote, onCancel: () -> Un
 
 @Composable
 private fun EndShellDialog(question: EndShellQuestion, detail: String, confirm: String, onCancel: () -> Unit, onConfirm: () -> Unit) {
-    AlertDialog(onDismissRequest = onCancel,
-        title = { ShieldTapsBehind(); Text(question.title, fontSize = 14.sp) },
+    // Another shell can start or end meanwhile, and then the question says something else.
+    val asked = remember(question, detail) { Any() }
+    val answers = remember { PromptGuard<Any>() }
+    val cancel: () -> Unit = { answers.answer(asked, onCancel) }
+    AlertDialog(onDismissRequest = cancel,
+        title = { ReadInFront(answers, asked); Text(question.title, fontSize = 14.sp) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 Text(visibleName(detail), color = Fx.muted, fontSize = 10.sp)
                 Text(question.text, fontSize = 12.sp)
             }
         },
-        confirmButton = { TextButton(onConfirm) { Text(confirm) } },
-        dismissButton = { TextButton(onCancel) { Text("Cancel") } })
+        confirmButton = { TextButton({ answers.answer(asked, onConfirm) }) { Text(confirm) } },
+        dismissButton = { TextButton(cancel) { Text("Cancel") } })
 }

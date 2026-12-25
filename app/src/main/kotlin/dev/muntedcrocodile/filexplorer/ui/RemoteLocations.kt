@@ -44,9 +44,12 @@ internal fun RebindLocation(location: Location, freshPlan: Boolean = false, onCo
         if (confirm) {
             val next = location.rebound(profile)
             val account = listOf(profile.domain, profile.username).filter { it.isNotBlank() }.joinToString("\\")
+            val asked = remember(location, profile) { Any() }
+            val answers = remember { PromptGuard<Any>() }
+            val cancel: () -> Unit = { answers.answer(asked) { confirm = false } }
             AlertDialog(
-                onDismissRequest = { confirm = false },
-                title = { Text("Use this connection?") },
+                onDismissRequest = cancel,
+                title = { ReadInFront(answers, asked); Text("Use this connection?") },
                 text = {
                     DialogBody {
                         Text("Previous address\n" + visibleName(location.display))
@@ -58,12 +61,14 @@ internal fun RebindLocation(location: Location, freshPlan: Boolean = false, onCo
                 },
                 confirmButton = {
                     TextButton({
-                        confirm = false
-                        if (Remote.store.matches(checkNotNull(next.remoteOrigin()))) onConfirm(next)
-                        else AppState.show("Connection changed again. Check the new address.")
+                        answers.answer(asked) {
+                            confirm = false
+                            if (Remote.store.matches(checkNotNull(next.remoteOrigin()))) onConfirm(next)
+                            else AppState.show("Connection changed again. Check the new address.")
+                        }
                     }) { Text(if (freshPlan) "Open new tab" else "Use connection") }
                 },
-                dismissButton = { TextButton({ confirm = false }) { Text("Cancel") } },
+                dismissButton = { TextButton(cancel) { Text("Cancel") } },
             )
         }
     }
