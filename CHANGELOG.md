@@ -69,7 +69,11 @@ devices. It needs no root.
   has ended, its failed items name them. Check them before you delete anything, because one
   may be the only copy.
 - If storage runs out while a file is being replaced, the original can be left under a hidden
-  name starting with `.fx-backup-`, and the job does not tell you.
+  name. The job then fails with "Could not save the job checkpoint" and does not tell you
+  about that file. To get it back, free some space, turn on **Show hidden entries** in
+  **View**, and look in the destination folder for a name starting with `.fx-backup-`. Check
+  that it is your file, then rename it to its old name. If a file with the old name is already
+  there, compare the two before you delete either.
 - Android doesn't always report read errors from a failing SD card or USB drive. A copy
   or archive can then say it completed while files are missing, so check the copy before you
   erase the card.
@@ -94,6 +98,10 @@ devices. It needs no root.
   about 10 seconds per file, so 400 files took more than an hour. All files were complete.
 - In the text editor, **Find** can hang on a regular expression with a very wide character
   range, such as `[À-힣]`, unless **Match case** is on.
+- With very large text (2x) and the phone held sideways, the question about a file that
+  already exists shows only its title and buttons. The details of the two files, the path and
+  **Do this for all conflicts in this job** cannot be scrolled into view. Turn the phone
+  upright before you answer.
 
 ### Known limits
 
