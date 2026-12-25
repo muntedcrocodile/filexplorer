@@ -476,9 +476,13 @@ open class WorkspaceStore internal constructor(
     fun setOverrides(tabId: String, overrides: ViewOverrides) = updateTab(tabId) { it.copy(overrides = overrides) }
     fun resetOverrides(tabId: String) = updateTab(tabId) { it.copy(overrides = ViewOverrides()) }
 
-    /** Changes one tab's effective settings (stored as overrides relative to the defaults). */
+    /** Changes one tab's effective settings (stored as overrides relative to the defaults), keeping its view mode. */
     fun setTabSettings(tabId: String, settings: ViewSettings) =
-        updateTab(tabId) { it.copy(overrides = ViewOverrides.diff(state.value.defaults, settings)) }
+        updateTab(tabId) { it.copy(overrides = ViewOverrides.diff(state.value.defaults, settings).copy(viewMode = it.overrides.viewMode)) }
+
+    /** List or grid for one tab only; LIST is stored as "inherit". */
+    fun setViewMode(tabId: String, mode: ViewMode) =
+        updateTab(tabId) { it.copy(overrides = it.overrides.copy(viewMode = mode.takeIf { m -> m != ViewMode.LIST })) }
 
     fun savePreset(name: String, settings: ViewSettings) = mutate { it.copy(presets = it.presets + (name to settings)) }
     fun deletePreset(name: String) = mutate { it.copy(presets = it.presets - name) }

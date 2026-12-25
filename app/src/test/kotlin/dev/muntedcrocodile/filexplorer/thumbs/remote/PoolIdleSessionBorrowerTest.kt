@@ -11,6 +11,7 @@ import dev.muntedcrocodile.filexplorer.jobs.JobSnapshot
 import dev.muntedcrocodile.filexplorer.jobs.JobStatus
 import dev.muntedcrocodile.filexplorer.remote.Connection
 import dev.muntedcrocodile.filexplorer.remote.ConnectionStore
+import dev.muntedcrocodile.filexplorer.remote.HttpAuth
 import dev.muntedcrocodile.filexplorer.remote.ProtocolSession
 import dev.muntedcrocodile.filexplorer.remote.Protocol
 import dev.muntedcrocodile.filexplorer.remote.RemoteCancellation
@@ -20,6 +21,8 @@ import dev.muntedcrocodile.filexplorer.remote.Secrets
 import dev.muntedcrocodile.filexplorer.remote.SessionPool
 import dev.muntedcrocodile.filexplorer.remote.Ssh
 import dev.muntedcrocodile.filexplorer.remote.TrustedHostKey
+import dev.muntedcrocodile.filexplorer.remote.httpChain
+import dev.muntedcrocodile.filexplorer.remote.httpReply
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -38,6 +41,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.util.concurrent.ConcurrentHashMap
@@ -45,6 +49,9 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import net.schmizz.sshj.userauth.UserAuthException
+import okhttp3.Credentials
+import okhttp3.Request
+import okhttp3.Response
 
 /** The real store, pool and prompt-free credentials, with protocol sessions faked at the opener. */
 class PoolIdleSessionBorrowerTest {
@@ -57,16 +64,24 @@ class PoolIdleSessionBorrowerTest {
     private val opened = AtomicInteger()
     private val sessions = mutableListOf<FakeSession>()
 
-    private inner class FakeSession : ProtocolSession {
+    /** [request] stands for the request each file operation makes first. */
+    private inner class FakeSession(private val request: (String) -> Unit = {}) : ProtocolSession {
         @Volatile override var alive = true
         @Volatile var aborted = false
         val streams = mutableListOf<FakeStream>()
+        private fun find(path: String): FakeFile {
+            request(path)
+            return files[path] ?: throw FsException(FsError.NOT_FOUND, "Not found: $path")
+        }
         override fun openInput(path: String, offset: Long): InputStream =
-            (files[path] ?: throw FsException(FsError.NOT_FOUND, "Not found: $path")).open(offset).also { synchronized(streams) { streams += it } }
+            find(path).open(offset).also { synchronized(streams) { streams += it } }
         override fun abort() { aborted = true; close() }
         override fun close() { alive = false; synchronized(streams) { streams.forEach { it.close() } } }
         override fun list(path: String): List<RemoteStat> = emptyList()
-        override fun stat(path: String): RemoteStat = throw UnsupportedOperationException()
+        override fun stat(path: String): RemoteStat {
+            val file = find(path)
+            return RemoteStat(path, path.substringAfterLast('/'), EntryType.FILE, size = file.data.size.toLong())
+        }
         override fun openOutput(path: String, append: Boolean): OutputStream = throw AssertionError("thumbnails never write")
         override fun mkdir(path: String) = throw AssertionError("thumbnails never write")
         override fun createFile(path: String) = throw AssertionError("thumbnails never write")
@@ -126,10 +141,75 @@ class PoolIdleSessionBorrowerTest {
     /** The protocol sign-in; by default the real SSH password sign-in against [FakeServer]. */
     @Volatile private var login: (Connection) -> Unit = { c -> Ssh.passwordLogin(c, creds, FakeServer()) }
 
-    /** False: a sign-in that never reports success (WebDAV whose root is anonymous). */
-    @Volatile private var reportsSuccess = true
+    /** The WebDAV server behind [Protocol.WEBDAV] connections. */
+    private val dav = DavServer()
+    private val davConn = Connection("dav", Protocol.WEBDAV, "dav", "dav.example", username = "me")
 
-    /** Thumbnail pool whose opener connects ([connect]), signs in ([login]) and reports success like `Ssh.connect`. */
+    /** A WebDAV server with an anonymous base folder, asked through the app's real [HttpAuth]. */
+    private inner class DavServer {
+        @Volatile var password = "pw"
+        /** Paths that need the password. */
+        @Volatile var protects: (String) -> Boolean = { it.startsWith("/m") }
+        /** Paths it refuses to everyone, without asking for a password. */
+        @Volatile var forbids: (String) -> Boolean = { false }
+        /** Its answer to a wrong password; null drops the connection. */
+        @Volatile var toWrong: Int? = 401
+        /** Runs when a request with the password has arrived, before the answer. */
+        @Volatile var onPassword: () -> Unit = {}
+        /** How many of the next requests find the connection closed and never arrive. */
+        val drops = AtomicInteger()
+        /** Requests that carried a password, and those that carried a wrong one. */
+        val passwords = AtomicInteger()
+        val wrong = AtomicInteger()
+
+        /** Like `WebDavSession.open`: takes the password first, then looks at the base folder. */
+        fun connect(c: Connection): FakeSession {
+            val auth = HttpAuth(c.username, creds.password(c, retry = false), c.host, c.port,
+                onAuthenticated = { creds.authenticated(c) }, onSending = { creds.sendingPassword(c) })
+            ask(auth, c, "/")
+            return FakeSession { path -> ask(auth, c, path) }
+        }
+
+        private fun ask(auth: HttpAuth, c: Connection, path: String) {
+            val request = Request.Builder().url("https://${c.host}$path").build()
+            fun send(): Int = try {
+                auth.intercept(httpChain(request) { answer(it, c, path) }).code
+            } catch (e: IOException) {
+                throw FsException(FsError.DISCONNECTED, "The connection failed", e)
+            }
+            var code = send()
+            // OkHttp's authenticator: learn the scheme from the challenge and try once more.
+            if (code == 401 && auth.learn(httpReply(request, 401).challenges())) code = send()
+            when (code) {
+                401 -> throw FsException(FsError.AUTH, "HTTP 401")
+                403 -> throw FsException(FsError.ACCESS_DENIED, "HTTP 403")
+            }
+        }
+
+        private fun answer(request: Request, c: Connection, path: String): Response {
+            if (drops.getAndUpdate { maxOf(0, it - 1) } > 0) throw IOException("connection closed")
+            val given = request.header("Authorization")
+            val right = given == Credentials.basic(c.username, password, Charsets.UTF_8)
+            if (given != null) {
+                passwords.incrementAndGet()
+                if (!right) wrong.incrementAndGet()
+                onPassword()
+            }
+            val code = when {
+                forbids(path) -> 403
+                given != null && !right -> toWrong ?: throw IOException("connection dropped")
+                given == null && protects(path) -> 401
+                path != "/" && files[path] == null -> 404
+                else -> 207
+            }
+            return httpReply(request, code)
+        }
+    }
+
+    /**
+     * Thumbnail pool whose opener connects ([connect]), signs in ([login]) and reports success like
+     * `Ssh.connect`. WebDAV connections go to [dav], which reports for itself.
+     */
     private fun pool(): SessionPool =
         SessionPool(store::get, creds, scheduleReaper = false, opener = { c ->
             opened.incrementAndGet()
@@ -137,9 +217,12 @@ class PoolIdleSessionBorrowerTest {
             signingInIds += c.id
             try {
                 connect(c)
-                login(c)
-                if (reportsSuccess) creds.authenticated(c)
-                FakeSession().also { synchronized(sessions) { sessions += it } }
+                val session = if (c.protocol == Protocol.WEBDAV) dav.connect(c) else {
+                    login(c)
+                    creds.authenticated(c)
+                    FakeSession()
+                }
+                session.also { synchronized(sessions) { sessions += it } }
             } finally {
                 signingInIds -= c.id
                 inSignIn.decrementAndGet()
@@ -497,13 +580,11 @@ class PoolIdleSessionBorrowerTest {
     }
 
     @Test fun aMissingFileAfterSignInIsNotARefusal() = runBlocking {
-        signedIn()
-        login = { c -> creds.password(c, retry = false) }
-        reportsSuccess = false
+        signedInDav()
         val f = fetcher(borrower())
-        val gone = entry("gone.pdf", bytes(10)).also { files.remove("/m/gone.pdf") }
+        val gone = davEntry("gone.pdf").also { files.remove("/m/gone.pdf") }
         try { f.fetch(gone, 64); fail() } catch (e: FsException) { assertEquals(FsError.NOT_FOUND, e.error) }
-        assertEquals("pdf:10", f.fetch(entry("here.pdf", bytes(10)), 64))
+        assertEquals("pdf:100", f.fetch(davEntry("here.pdf"), 64))
     }
 
     // ---- a sign-in whose secret went out finishes even if its tile is cancelled ----
@@ -648,6 +729,266 @@ class PoolIdleSessionBorrowerTest {
         for (i in 1..25) assertNull(withTimeout(5000) { current.fetch(entry("t$i.pdf", bytes(100)), 64) })
         assertEquals(2, opened.get()) // the in-flight one (old revision) and one for the saved edit
         assertNoPrompts()
+    }
+
+    // ---- follow-ups: inline re-sign-in and INVALID ----
+
+    @Test fun aTileCancelledDuringAnInlineReSignInAfterTheSecretWentOutIsARefusal() = runBlocking {
+        signedIn("pw")
+        val f = fetcher(borrower())
+        assertEquals("pdf:100", f.fetch(entry("warm.pdf", bytes(100)), 64))
+        assertEquals(1, opened.get())
+        // The server changes the password and drops the idle session as the next fetch opens its
+        // file, so pool.input signs in again inside that fetch.
+        serverPassword = "rotated"
+        val sent = CountDownLatch(1)
+        val answer = CountDownLatch(1)
+        login = { c -> Ssh.passwordLogin(c, creds, SlowAnswerServer(sent, answer)) }
+        val b = entry("b.pdf", bytes(100))
+        files["/m/b.pdf"] = object : FakeFile(bytes(100)) {
+            private val dropped = java.util.concurrent.atomic.AtomicBoolean()
+            override fun open(offset: Long): FakeStream =
+                if (dropped.compareAndSet(false, true)) throw FsException(FsError.DISCONNECTED, "Connection lost") else super.open(offset)
+        }
+        val tile = async(Dispatchers.Default) { f.fetch(b, 64) }
+        assertTrue(sent.await(5, TimeUnit.SECONDS))
+        tile.cancel() // scrolled away after the password went out
+        answer.countDown()
+        withTimeout(5000) { tile.join() }
+        for (i in 1..25) assertNull(withTimeout(5000) { f.fetch(entry("t$i.pdf", bytes(100)), 64) })
+        assertEquals(2, opened.get())
+        assertNoPrompts()
+    }
+
+    // ---- WebDAV with an anonymous base folder: the password first goes out for a tile's own path ----
+
+    private fun signedInDav(password: String = "pw") = store.save(davConn, Secrets(password = password))
+    private fun davEntry(name: String) = entry(name, bytes(100), conn = davConn)
+
+    /** A file whose open blocks (the GET is in flight) after [drops] lost connections. */
+    private fun stallingOpen(name: String, opening: CountDownLatch, drops: Int = 0): Entry = davEntry(name).also {
+        files["/m/$name"] = object : FakeFile(bytes(100)) {
+            private val left = AtomicInteger(drops)
+            override fun open(offset: Long): FakeStream {
+                if (left.getAndDecrement() > 0) throw FsException(FsError.DISCONNECTED, "Connection lost")
+                opening.countDown()
+                stall(CountDownLatch(1))
+                error("unreachable")
+            }
+        }
+    }
+
+    /** Holds the server's answer to the first password until [answer] opens. */
+    private fun holdPassword(sent: CountDownLatch, answer: CountDownLatch) {
+        dav.onPassword = {
+            sent.countDown()
+            if (!answer.await(10, TimeUnit.SECONDS)) throw AssertionError("never answered")
+        }
+    }
+
+    @Test fun tilesCancelledMidOpenSendAWrongWebDavPasswordOnce() = runBlocking {
+        signedInDav("stale")
+        val sent = CountDownLatch(1)
+        val answer = CountDownLatch(1)
+        holdPassword(sent, answer)
+        val f = fetcher(borrower())
+        val first = async(Dispatchers.Default) { f.fetch(davEntry("a.pdf"), 64) }
+        assertTrue(sent.await(5, TimeUnit.SECONDS))
+        first.cancel() // scrolled away with the password on its way
+        withTimeout(5000) { first.join() }
+        for (i in 1..5) { // each next tile finds that sign-in still running, and scrolls away too
+            val tile = async(Dispatchers.Default) { f.fetch(davEntry("c$i.pdf"), 64) }
+            delay(20)
+            tile.cancel()
+            withTimeout(5000) { tile.join() }
+        }
+        answer.countDown()
+        for (i in 1..25) assertNull(withTimeout(5000) { f.fetch(davEntry("t$i.pdf"), 64) })
+        assertEquals(1, dav.wrong.get())
+        assertEquals(1, opened.get())
+        assertNoPrompts()
+    }
+
+    @Test fun aJobPreemptingATileMidOpenSendsAWrongWebDavPasswordOnce() = runBlocking {
+        signedInDav("stale")
+        val sent = CountDownLatch(1)
+        val answer = CountDownLatch(1)
+        holdPassword(sent, answer)
+        val f = fetcher(borrower())
+        val tile = async(Dispatchers.Default) { f.fetch(davEntry("a.pdf"), 64) }
+        assertTrue(sent.await(5, TimeUnit.SECONDS))
+        jobs.value = listOf(JobSnapshot("j", "ops.transfer", davConn.id, JobStatus.RUNNING))
+        delay(50)
+        answer.countDown()
+        jobs.value = emptyList()
+        assertNull(withTimeout(5000) { tile.await() })
+        for (i in 1..25) assertNull(withTimeout(5000) { f.fetch(davEntry("t$i.pdf"), 64) })
+        assertEquals(1, dav.wrong.get())
+    }
+
+    @Test fun aWrongWebDavPasswordAnsweredWith403OrADisconnectIsSentOnce() = runBlocking {
+        for ((status, error) in listOf(403 to FsError.ACCESS_DENIED, null to FsError.DISCONNECTED)) {
+            signedInDav("stale $status")
+            dav.toWrong = status
+            val before = dav.wrong.get()
+            val f = fetcher(borrower())
+            try { f.fetch(davEntry("a.pdf"), 64); fail() } catch (e: FsException) { assertEquals(error, e.error) }
+            for (i in 1..25) assertNull(withTimeout(5000) { f.fetch(davEntry("t$i.pdf"), 64) })
+            assertEquals("answer $status", 1, dav.wrong.get() - before)
+        }
+        assertNoPrompts()
+    }
+
+    @Test fun aNewWebDavPasswordReplacesTheOneInTheRefusedSession() = runBlocking {
+        signedInDav("stale")
+        dav.toWrong = 403 // leaves the session itself alive
+        val f = fetcher(borrower())
+        try { f.fetch(davEntry("a.pdf"), 64); fail() } catch (e: FsException) { assertEquals(FsError.ACCESS_DENIED, e.error) }
+        assertNull(f.fetch(davEntry("b.pdf"), 64))
+        store.remember(davConn.id, Secrets(password = "pw"))
+        assertEquals("pdf:100", withTimeout(5000) { f.fetch(davEntry("c.pdf"), 64) })
+        assertEquals(1, dav.wrong.get())
+        assertEquals(2, opened.get())
+    }
+
+    @Test fun aRightWebDavPasswordIsNotRefusedWhenItsFirstTileIsCancelled() = runBlocking {
+        signedInDav()
+        val sent = CountDownLatch(1)
+        val answer = CountDownLatch(1)
+        holdPassword(sent, answer)
+        val f = fetcher(borrower())
+        val first = async(Dispatchers.Default) { f.fetch(davEntry("a.pdf"), 64) }
+        assertTrue(sent.await(5, TimeUnit.SECONDS))
+        first.cancel()
+        withTimeout(5000) { first.join() }
+        answer.countDown()
+        for (i in 1..5) assertEquals("pdf:100", withTimeout(5000) { f.fetch(davEntry("t$i.pdf"), 64) })
+        assertEquals(1, opened.get())
+    }
+
+    /** The session is already open and in use when a folder first asks for the password. */
+    @Test fun aRightWebDavPasswordIsNotRefusedWhenALaterFolderAsksForIt() = runBlocking {
+        signedInDav()
+        dav.protects = { "locked" in it }
+        val f = fetcher(borrower())
+        for (i in 1..3) assertEquals("pdf:100", f.fetch(davEntry("open$i.pdf"), 64))
+        assertEquals(0, dav.passwords.get())
+        val sent = CountDownLatch(1)
+        val answer = CountDownLatch(1)
+        holdPassword(sent, answer)
+        val tile = async(Dispatchers.Default) { f.fetch(davEntry("locked.pdf"), 64) }
+        assertTrue(sent.await(5, TimeUnit.SECONDS))
+        tile.cancel()
+        withTimeout(5000) { tile.join() }
+        answer.countDown()
+        for (i in 1..5) assertEquals("pdf:100", withTimeout(5000) { f.fetch(davEntry("locked$i.pdf"), 64) })
+        assertEquals(1, opened.get())
+    }
+
+    @Test fun aFileForbiddenToEveryoneIsNotARefusal() = runBlocking {
+        signedInDav()
+        dav.protects = { false }
+        dav.forbids = { "secret" in it }
+        val f = fetcher(borrower())
+        try { f.fetch(davEntry("secret.pdf"), 64); fail() } catch (e: FsException) { assertEquals(FsError.ACCESS_DENIED, e.error) }
+        assertEquals("pdf:100", f.fetch(davEntry("a.pdf"), 64))
+        assertEquals(0, dav.passwords.get())
+    }
+
+    @Test fun aTileCancelledAfterAnAnonymousSignInIsNotARefusal() = runBlocking {
+        signedInDav()
+        dav.protects = { false }
+        val f = fetcher(borrower())
+        val opening = CountDownLatch(1)
+        val tile = async(Dispatchers.Default) { f.fetch(stallingOpen("a.pdf", opening), 64) }
+        assertTrue(opening.await(5, TimeUnit.SECONDS))
+        tile.cancel() // scrolled away while its GET was in flight
+        withTimeout(5000) { tile.join() }
+        for (i in 1..5) assertEquals("pdf:100", withTimeout(5000) { f.fetch(davEntry("t$i.pdf"), 64) })
+        assertEquals(2, opened.get()) // only the aborted session was replaced
+        assertEquals(0, dav.passwords.get())
+    }
+
+    @Test fun aJobPreemptingATileAfterAnAnonymousSignInIsNotARefusal() = runBlocking {
+        signedInDav()
+        dav.protects = { false }
+        val f = fetcher(borrower())
+        val opening = CountDownLatch(1)
+        val tile = async(Dispatchers.Default) { f.fetch(stallingOpen("a.pdf", opening), 64) }
+        assertTrue(opening.await(5, TimeUnit.SECONDS))
+        jobs.value = listOf(JobSnapshot("j", "ops.transfer", davConn.id, JobStatus.RUNNING))
+        until("the session to be aborted") { sessions.first().aborted }
+        files["/m/a.pdf"] = FakeFile(bytes(100))
+        jobs.value = emptyList()
+        assertEquals("pdf:100", withTimeout(5000) { tile.await() })
+    }
+
+    @Test fun aTileCancelledAfterAnAnonymousInlineReSignInIsNotARefusal() = runBlocking {
+        signedInDav()
+        dav.protects = { false }
+        val f = fetcher(borrower())
+        assertEquals("pdf:100", f.fetch(davEntry("warm.pdf"), 64))
+        // The idle session is lost as the file opens: pool.input signs in again and reopens it.
+        val opening = CountDownLatch(1)
+        val tile = async(Dispatchers.Default) { f.fetch(stallingOpen("a.pdf", opening, drops = 1), 64) }
+        assertTrue(opening.await(5, TimeUnit.SECONDS))
+        assertEquals(2, opened.get())
+        tile.cancel()
+        withTimeout(5000) { tile.join() }
+        for (i in 1..5) assertEquals("pdf:100", withTimeout(5000) { f.fetch(davEntry("t$i.pdf"), 64) })
+        assertEquals(3, opened.get())
+    }
+
+    @Test fun anIdleAnonymousSessionTheServerClosedIsReopenedOnce() = runBlocking {
+        signedInDav()
+        dav.protects = { false }
+        val f = fetcher(borrower())
+        assertEquals("pdf:100", f.fetch(davEntry("warm.pdf"), 64))
+        dav.drops.set(1)
+        assertEquals("pdf:100", withTimeout(5000) { f.fetch(davEntry("a.pdf"), 64) })
+        assertEquals(2, opened.get())
+        // The new connection fails too: this tile fails, but the next one may try again.
+        dav.drops.set(2)
+        try { f.fetch(davEntry("b.pdf"), 64); fail() } catch (e: FsException) { assertEquals(FsError.DISCONNECTED, e.error) }
+        assertEquals(3, opened.get())
+        assertEquals("pdf:100", withTimeout(5000) { f.fetch(davEntry("c.pdf"), 64) })
+        assertEquals(4, opened.get())
+        assertEquals(0, dav.passwords.get())
+    }
+
+    @Test fun aWrongPasswordThatDropsAnIdleAnonymousSessionIsSentOnce() = runBlocking {
+        signedInDav("stale")
+        dav.protects = { "locked" in it }
+        dav.toWrong = null
+        val f = fetcher(borrower())
+        assertEquals("pdf:100", f.fetch(davEntry("warm.pdf"), 64))
+        try { f.fetch(davEntry("locked.pdf"), 64); fail() } catch (e: FsException) { assertEquals(FsError.DISCONNECTED, e.error) }
+        for (i in 1..5) assertNull(withTimeout(5000) { f.fetch(davEntry("locked$i.pdf"), 64) })
+        assertEquals(1, dav.wrong.get())
+        assertEquals(1, opened.get())
+    }
+
+    @Test fun anInvalidDuringSignInIsNotARefusal() = runBlocking {
+        signedIn()
+        // The pool's fingerprint check fails after the open: an edit raced matches().
+        login = { c -> creds.password(c, retry = false); throw FsException(FsError.INVALID, "This remote address is unavailable") }
+        val f = fetcher(borrower())
+        assertNull(f.fetch(entry("a.pdf", bytes(100)), 64))
+        login = { c -> Ssh.passwordLogin(c, creds, FakeServer()) }
+        assertEquals("pdf:100", f.fetch(entry("b.pdf", bytes(100)), 64))
+        assertEquals(2, opened.get())
+    }
+
+    @Test fun anInvalidOnOpenIsNotARefusal() = runBlocking {
+        signedIn()
+        val f = fetcher(borrower())
+        val a = entry("a.pdf", bytes(100))
+        files["/m/a.pdf"] = object : FakeFile(bytes(100)) {
+            override fun open(offset: Long): FakeStream = throw FsException(FsError.INVALID, "This remote address is unavailable")
+        }
+        assertNull(f.fetch(a, 64))
+        assertEquals("pdf:100", f.fetch(entry("b.pdf", bytes(100)), 64))
+        assertEquals(1, opened.get())
     }
 
     // ---- delta 1 nit (b): only the current endpoint's scope is recorded ----

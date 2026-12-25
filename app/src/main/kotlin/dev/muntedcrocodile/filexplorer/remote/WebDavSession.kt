@@ -155,7 +155,8 @@ class WebDavSession internal constructor(
             var attempt = 0
             while (true) {
                 val pw = login.password(conn, retry = attempt > 0)
-                val auth = HttpAuth(conn.username, pw, base.host, base.port) { login.authenticated(conn) }
+                val auth = HttpAuth(conn.username, pw, base.host, base.port,
+                    onAuthenticated = { login.authenticated(conn) }, onSending = { login.sendingPassword(conn) })
                 val http = OkHttpClient.Builder()
                     .sslSocketFactory(ssl.socketFactory, tm)
                     .connectTimeout(15, TimeUnit.SECONDS)

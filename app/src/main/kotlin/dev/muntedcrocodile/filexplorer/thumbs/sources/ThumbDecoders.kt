@@ -96,7 +96,7 @@ class AndroidThumbDecoders(context: Context) : ThumbDecoders {
     /**
      * Package-manager parsing needs a path, so it gets this process's magic link to the already
      * verified descriptor (`/proc/self/fd/N`): the file cannot be swapped for a FIFO, device or
-     * symlink between the check and the parse. Icons keep alpha.
+     * symlink between the check and the parse. Icons keep alpha and are size-guarded ([IconGuard]).
      */
     override fun apkIcon(fd: FileDescriptor, px: Int): Bitmap? {
         ParcelFileDescriptor.dup(fd).use { pfd ->
@@ -105,11 +105,9 @@ class AndroidThumbDecoders(context: Context) : ThumbDecoders {
             val app = info.applicationInfo ?: return null
             app.sourceDir = path
             app.publicSourceDir = path
-            val icon = app.loadIcon(pm) ?: return null
-            val out = Bitmap.createBitmap(px, px, Bitmap.Config.ARGB_8888)
-            icon.setBounds(0, 0, px, px)
-            icon.draw(Canvas(out))
-            return out
+            // Not app.loadIcon(pm): that decodes the icon's bitmaps at full size. ApkIcons
+            // header-checks every referenced bitmap first and inflates at a px-derived density.
+            return ApkIcons.load(pm, app, px)
         }
     }
 
