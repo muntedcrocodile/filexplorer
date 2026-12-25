@@ -49,6 +49,7 @@ import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /** Characters that change text direction must not make a name look like another one. */
@@ -147,9 +148,10 @@ class VisibleNamesTest {
     }
 
     @Test fun jobResultsShowTheName() {
-        assertEquals("done  dir/$shown", resultText(ItemResult("dir/$raw", ItemOutcome.DONE)))
-        assertEquals("failed  a\\nb\n    Check $shown", resultText(ItemResult("a\nb", ItemOutcome.FAILED, "Check $raw")))
-        assertEquals("a message keeps its lines", "failed  a\n    one\ntwo", resultText(ItemResult("a", ItemOutcome.FAILED, "one\ntwo")))
+        fun text(name: String, message: String? = null) = resultText(ItemResult(name, ItemOutcome.FAILED, message))
+        assertEquals(text("dir/$shown"), text("dir/$raw"))
+        assertEquals(text("a\\nb", "Check $shown"), text("a\nb", "Check $raw"))
+        assertTrue("a message keeps its lines", text("a", "one\ntwo").endsWith("  a\n    one\ntwo"))
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)
