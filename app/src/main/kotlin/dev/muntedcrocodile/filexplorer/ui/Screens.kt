@@ -72,6 +72,7 @@ import dev.muntedcrocodile.filexplorer.workspace.SortKey
 import dev.muntedcrocodile.filexplorer.workspace.Strftime
 import dev.muntedcrocodile.filexplorer.workspace.ViewSettings
 import dev.muntedcrocodile.filexplorer.workspace.Workspace
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -321,24 +322,24 @@ fun ViewScreen(modifier: Modifier = Modifier) {
         SectionTitle("Editor & cache")
         val scope = rememberCoroutineScope()
         var cacheBytes by remember { mutableStateOf<dev.muntedcrocodile.filexplorer.thumbs.CacheUsage?>(null) }
-        fun cacheUsage(clear: Boolean) = dev.muntedcrocodile.filexplorer.thumbs.CacheClear.run(clear,
+        suspend fun cacheUsage(clear: Boolean) = dev.muntedcrocodile.filexplorer.thumbs.CacheClear.run(clear,
             clearStaging = { Opener.clearStagingCache(context) }, stagingSize = { Opener.stagingCacheSize(context) })
         suspend fun clearCache() {
             cacheBytes = null
-            val message = withContext(Dispatchers.IO) {
-                try {
-                    val before = cacheUsage(false)
-                    val after = cacheUsage(true)
-                    clearedMessage(before.staging + before.thumbnails, after.staging + after.thumbnails, after.staging,
-                        "protected for other apps", current.sizeFormat)
-                } catch (_: Exception) {
-                    CLEAR_FAILED
-                }
+            val message = try {
+                val before = cacheUsage(false)
+                val after = cacheUsage(true)
+                clearedMessage(before.staging + before.thumbnails, after.staging + after.thumbnails, after.staging,
+                    "protected for other apps", current.sizeFormat)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                CLEAR_FAILED
             }
             AppState.show(message)
-            cacheBytes = withContext(Dispatchers.IO) { cacheUsage(false) }
+            cacheBytes = cacheUsage(false)
         }
-        LaunchedEffect(Unit) { cacheBytes = withContext(Dispatchers.IO) { cacheUsage(false) } }
+        LaunchedEffect(Unit) { cacheBytes = cacheUsage(false) }
         var limitMiB by rememberSaveable { mutableStateOf<String?>(null) }
         LaunchedEffect(Unit) {
             if (limitMiB == null) limitMiB = withContext(Dispatchers.IO) { (EditorSettings.editLimit(context) shr 20).toString() }
