@@ -143,7 +143,8 @@ development builds, never in a released version.
 - Moving files within one server or one document folder copies them through the phone.
   Moving folders that are in a document folder or on a WebDAV server leaves the empty source
   folders.
-- An interrupted copy starts the unfinished file again. A paused copy can fail if the server
+- An interrupted copy cannot carry on from the middle of a file. The app starts that file
+  again or reports it as failed, and keeps the original. A paused copy can fail if the server
   closes the connection in the meantime.
 - Android limits how long jobs may run in the background. A long job can pause until you open
   the app and resume it.
