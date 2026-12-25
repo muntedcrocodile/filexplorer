@@ -127,6 +127,7 @@ and encrypted history/transcripts remain outstanding.
 - SFTP password and passphrase-protected key authentication with verified host keys.
 - SMB username/password/domain with signing and encryption where supported.
 - HTTPS WebDAV credentials using normal TLS validation and explicitly trusted private CAs.
+- Opening or testing a connection can be cancelled at any time: its sockets are closed, a late result is dropped, and nothing is saved after the cancel. Leaving the connection editor with unsaved changes asks first.
 - Optional encrypted credential saving. No secrets in exported location addresses or logs.
 - No telemetry or unrelated background networking. Other authentication mechanisms are outside v1.
 

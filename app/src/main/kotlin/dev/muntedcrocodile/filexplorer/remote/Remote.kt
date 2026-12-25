@@ -111,8 +111,7 @@ object Remote {
         private var passphrase = secrets.passphrase
 
         private fun ask(make: (Long) -> RemotePrompt): String =
-            (RemotePrompts.ask(make(RemotePrompts.nextId())) as? PromptAnswer.Text)?.value
-                ?: throw FsException(FsError.AUTH, "Sign-in was cancelled")
+            RemotePrompts.ask(make(RemotePrompts.nextId())).typed().value
 
         override fun password(c: Connection, retry: Boolean): String {
             if (!retry) password?.let { return it }

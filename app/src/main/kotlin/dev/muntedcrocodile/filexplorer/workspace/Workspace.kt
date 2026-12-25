@@ -105,7 +105,7 @@ open class WorkspaceStore internal constructor(
     private val list: (String, Location) -> Listing = { _, location ->
         location.remoteOrigin()?.let {
             if (!Remote.store.matches(it)) throw FsException(dev.muntedcrocodile.filexplorer.fs.FsError.INVALID,
-                "Remote location unavailable. Check the connection and rebind.")
+                "Remote location unavailable. Check its saved connection, then choose \"Use current connection…\".")
         }
         FileSystems.of(location).list(location)
     },
