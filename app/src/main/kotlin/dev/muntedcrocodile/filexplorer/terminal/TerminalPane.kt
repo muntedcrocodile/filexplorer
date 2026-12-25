@@ -82,7 +82,7 @@ fun TerminalPane(tabId: String, startDir: String, onCwdChanged: (String) -> Unit
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                cwd ?: if (exitCode != null) "Shell stopped" else if (cdError != null) startDir else "starting shell…", color = Muted, fontSize = 10.sp, fontFamily = FontFamily.Monospace,
+                cwd ?: if (exitCode != null) "Shell stopped" else if (cdError != null) startDir else "Starting shell…", color = Muted, fontSize = 10.sp, fontFamily = FontFamily.Monospace,
                 maxLines = 1, overflow = TextOverflow.StartEllipsis, modifier = Modifier.weight(1f),
             )
         }
