@@ -84,6 +84,9 @@ public final class TerminalEmulator {
     /** The number of parameter arguments. This name comes from the ANSI standard for terminal escape codes. */
     private static final int MAX_ESCAPE_PARAMETERS = 16;
 
+    /** FileXplorer: larger arguments are read as this, as upstream does since. xterm's limit is 65535. */
+    private static final int MAX_ESCAPE_ARGUMENT = 9999;
+
     /** Needs to be large enough to contain reasonable OSC 52 pastes. */
     private static final int MAX_OSC_STRING_LENGTH = 8192;
 
@@ -252,6 +255,8 @@ public final class TerminalEmulator {
     private byte mUtf8ToFollow, mUtf8Index;
     private final byte[] mUtf8InputBuffer = new byte[4];
     private int mLastEmittedCodePoint = -1;
+    /** FileXplorer: the display width of the last emitted character, after character set mapping. */
+    private int mLastEmittedWidth;
 
     public final TerminalColors mColors = new TerminalColors();
 
@@ -570,7 +575,8 @@ public final class TerminalEmulator {
                         setCursorRowCol(previousRow, mRightMargin - 1);
                     }
                 } else {
-                    setCursorCol(mCursorCol - 1);
+                    // FileXplorer: the cursor may already be in column 0, left of the left margin.
+                    setCursorCol(Math.max(0, mCursorCol - 1));
                 }
                 break;
             case 9: // Horizontal tab (HT, \t) - move to next tab stop, but not past edge of screen
@@ -718,6 +724,9 @@ public final class TerminalEmulator {
                                 int left = Math.min(getArg(1, 1, true) - 1, effectiveRightMargin) + effectiveLeftMargin;
                                 int bottom = Math.min(getArg(2, mRows, true) + 1, effectiveBottomMargin - 1) + effectiveTopMargin;
                                 int right = Math.min(getArg(3, mColumns, true) + 1, effectiveRightMargin - 1) + effectiveLeftMargin;
+                                // FileXplorer: adding the margin in origin mode must not leave the screen.
+                                bottom = Math.min(bottom, effectiveBottomMargin);
+                                right = Math.min(right, effectiveRightMargin);
                                 if (mArgIndex >= 4) {
                                     if (mArgIndex >= mArgs.length) mArgIndex = mArgs.length - 1;
                                     for (int i = 4; i <= mArgIndex; i++) {
@@ -802,7 +811,8 @@ public final class TerminalEmulator {
                             int columnsToDelete = Math.min(getArg0(1), columnsAfterCursor);
                             int columnsToMove = columnsAfterCursor - columnsToDelete;
                             mScreen.blockCopy(mCursorCol + columnsToDelete, 0, columnsToMove, mRows, mCursorCol, 0);
-                            blockClear(mCursorRow + columnsToMove, 0, columnsToDelete, mRows);
+                            // FileXplorer: was mCursorRow, which cleared the wrong columns or threw.
+                            blockClear(mCursorCol + columnsToMove, 0, columnsToDelete, mRows);
                         } else {
                             unknownSequence(b);
                         }
@@ -940,7 +950,9 @@ public final class TerminalEmulator {
                     // the meaning of e.g. "ku", "kd", "kr", "kl"
 
                     for (String part : dcs.substring(2).split(";")) {
-                        if (part.length() % 2 == 0) {
+                        // FileXplorer: ignore empty names, and names that are not hex instead of throwing NumberFormatException.
+                        if (part.isEmpty()) continue;
+                        if (part.length() % 2 == 0 && isHex(part)) {
                             StringBuilder transBuffer = new StringBuilder();
                             for (int i = 0; i < part.length(); i += 2) {
                                 char c = (char) Long.decode("0x" + part.charAt(i) + "" + part.charAt(i + 1)).longValue();
@@ -980,7 +992,7 @@ public final class TerminalEmulator {
                                 mSession.write("\033P1+r" + part + "=" + hexEncoded + "\033\\");
                             }
                         } else {
-                            mClient.logError(LOG_TAG, "Invalid device termcap/terminfo name of odd length: " + part);
+                            mClient.logError(LOG_TAG, "Invalid device termcap/terminfo name, odd length or not hex: " + part);
                         }
                     }
                 } else {
@@ -1564,7 +1576,14 @@ public final class TerminalEmulator {
             }
             break;
             case 'S': { // "${CSI}${N}S" - scroll up ${N} lines (default = 1) (SU).
-                final int linesToScroll = getArg0(1);
+                // FileXplorer: scrolling further than the region is high only adds blank lines. xterm has the same limit.
+                final int linesToScroll = Math.min(getArg0(1), mBottomMargin - mTopMargin);
+                if (mLeftMargin != 0 || mRightMargin != mColumns) {
+                    // FileXplorer: copy each row once, as scroll down does, not once per line.
+                    mScrollCounter += linesToScroll;
+                    scrollUpBetweenMargins(linesToScroll);
+                    break;
+                }
                 for (int i = 0; i < linesToScroll; i++)
                     scrollDownOneLine();
                 break;
@@ -1611,9 +1630,8 @@ public final class TerminalEmulator {
                 setCursorColRespectingOriginMode(getArg0(1) - 1);
                 break;
             case 'b': // Repeat the preceding graphic character Ps times (REP).
-                if (mLastEmittedCodePoint == -1) break;
-                final int numRepeat = getArg0(1);
-                for (int i = 0; i < numRepeat; i++) emitCodePoint(mLastEmittedCodePoint);
+                // FileXplorer: zero width characters are not repeated. xterm repeats only if CharWidth(lastchar) > 0.
+                if (mLastEmittedCodePoint != -1 && mLastEmittedWidth > 0) repeatLastCodePoint(getArg0(1));
                 break;
             case 'c': // Primary Device Attributes (http://www.vt100.net/docs/vt510-rm/DA1) if argument is missing or zero.
                 // The important part that may still be used by some (tmux stores this value but does not currently use it)
@@ -1899,7 +1917,8 @@ public final class TerminalEmulator {
                 textParameter = mOSCOrDeviceControlArgs.substring(mOSCArgTokenizerIndex + 1);
                 break;
             } else if (b >= '0' && b <= '9') {
-                value = ((value < 0) ? 0 : value * 10) + (b - '0');
+                // FileXplorer: capped, so that a long number cannot wrap around to a valid one.
+                value = Math.min(((value < 0) ? 0 : value * 10) + (b - '0'), MAX_ESCAPE_ARGUMENT);
             } else {
                 unknownSequence(b);
                 return;
@@ -1942,7 +1961,7 @@ public final class TerminalEmulator {
                     } else if (parsingPairStart >= 0) {
                         // We have passed a color index and are now going through color spec.
                     } else if (parsingPairStart < 0 && (b >= '0' && b <= '9')) {
-                        colorIndex = ((colorIndex < 0) ? 0 : colorIndex * 10) + (b - '0');
+                        colorIndex = Math.min(((colorIndex < 0) ? 0 : colorIndex * 10) + (b - '0'), MAX_ESCAPE_ARGUMENT);
                     } else {
                         unknownSequence(b);
                         return;
@@ -2004,16 +2023,19 @@ public final class TerminalEmulator {
                     for (int charIndex = 0; ; charIndex++) {
                         boolean endOfInput = charIndex == textParameter.length();
                         if (endOfInput || textParameter.charAt(charIndex) == ';') {
-                            try {
+                            // FileXplorer: thousands of empty entries fit into one sequence, so do not throw for each.
+                            if (lastIndex < charIndex) try {
                                 int colorToReset = Integer.parseInt(textParameter.substring(lastIndex, charIndex));
-                                mColors.reset(colorToReset);
-                                mSession.onColorsChanged();
-                                if (endOfInput) break;
-                                charIndex++;
-                                lastIndex = charIndex;
+                                // FileXplorer: skip unknown indexes, and always advance and stop at the end of input.
+                                if (colorToReset >= 0 && colorToReset < TextStyle.NUM_INDEXED_COLORS) {
+                                    mColors.reset(colorToReset);
+                                    mSession.onColorsChanged();
+                                }
                             } catch (NumberFormatException e) {
                                 // Ignore.
                             }
+                            if (endOfInput) break;
+                            lastIndex = charIndex + 1;
                         }
                     }
                 }
@@ -2081,13 +2103,95 @@ public final class TerminalEmulator {
         setCursorRowCol(newRow, newCol);
     }
 
+    /** FileXplorer: split out of {@link #scrollDownOneLine()} and extended to several lines. */
+    private void scrollUpBetweenMargins(int lines) {
+        // Horizontal margin: Do not put anything into scroll history, just non-margin part of screen up.
+        mScreen.blockCopy(mLeftMargin, mTopMargin + lines, mRightMargin - mLeftMargin, mBottomMargin - mTopMargin - lines, mLeftMargin, mTopMargin);
+        // .. and blank bottom rows between margins:
+        mScreen.blockSet(mLeftMargin, mBottomMargin - lines, mRightMargin - mLeftMargin, lines, ' ', mEffect);
+    }
+
+    /** FileXplorer: ASCII only. Character.digit() alone also accepts the digits of other scripts. */
+    private static boolean isHex(String text) {
+        for (int i = 0; i < text.length(); i++) {
+            if (text.charAt(i) > 127 || Character.digit(text.charAt(i), 16) < 0) return false;
+        }
+        return true;
+    }
+
+    /** FileXplorer: repeat the last character (REP) without scrolling or writing a line more often than needed. */
+    private void repeatLastCodePoint(int count) {
+        final boolean autoWrap = isDecsetInternalBitSet(DECSET_BIT_AUTOWRAP);
+        final boolean margins = mLeftMargin != 0 || mRightMargin != mColumns;
+        // At most one screen, to bound the work of one sequence. Between margins, what would scroll away is skipped below.
+        if (!margins) count = Math.min(count, mColumns * mRows);
+        do {
+            final int column = mCursorCol;
+            emitCodePoint(mLastEmittedCodePoint);
+            count--;
+            // The character set may have changed since the character was sent.
+            if (mLastEmittedWidth <= 0) return;
+            // Without autowrap, the rest would only write the last cell again.
+            if (!autoWrap && mCursorCol == column) return;
+        } while (count > 0 && !(margins && autoWrap && mCursorCol == mRightMargin - 1 && (mAboutToAutoWrap || mLastEmittedWidth == 2)));
+        if (count == 0) return;
+
+        // The next character wraps to the left margin, and from there on all lines are the same.
+        final int width = mRightMargin - mLeftMargin, height = mBottomMargin - mTopMargin, startRow = mCursorRow;
+        final boolean belowRegion = startRow >= mBottomMargin;
+        final int perLine = Math.max(1, width / mLastEmittedWidth);
+        final int lines = (count + perLine - 1) / perLine, lastLine = count - (lines - 1) * perLine;
+        // The cursor first moves down to the last row of the region. Then every line scrolls the region.
+        final int linesDown = belowRegion ? 0 : Math.min(lines, mBottomMargin - 1 - startRow), linesToScroll = lines - linesDown;
+
+        if (width < mLastEmittedWidth) {
+            // A wide character in one column also covers the column beyond the margin.
+            for (int i = 0; i < Math.min(lines, linesDown + 1); i++) emitCodePoint(mLastEmittedCodePoint);
+            if (linesToScroll > 1) {
+                mScrollCounter += linesToScroll - 1;
+                // Scrolling does not copy such a character, so inside the region the rows that have one no longer change.
+                if (belowRegion) scrollUpBetweenMargins(Math.min(linesToScroll - 1, height));
+            }
+            return;
+        }
+
+        // Rows above the region do not scroll. The others are only worth writing if they do not scroll away.
+        final int linesToKeep = linesToScroll < height ? linesDown : Math.max(0, Math.min(linesDown, mTopMargin - 1 - startRow));
+        repeatLines(startRow + 1, linesToKeep, linesToScroll == 0 ? lastLine : perLine, perLine);
+        if (linesToScroll > 0) {
+            final int linesShown = Math.min(linesToScroll, height);
+            mScrollCounter += linesToScroll;
+            scrollUpBetweenMargins(linesShown);
+            if (belowRegion) {
+                // The cursor stays in its row. A full line covers the row, and the last one may be shorter.
+                if (linesToScroll > 1) repeatLines(startRow, 1, perLine, perLine);
+                repeatLines(startRow, 1, lastLine, perLine);
+            } else {
+                repeatLines(mBottomMargin - linesShown, linesShown, lastLine, perLine);
+            }
+        }
+        for (int i = 0; i < linesDown + (linesToScroll > 0 ? 1 : 0); i++) mScreen.setLineWrap(startRow + i);
+    }
+
+    /** Writes the last character perLine times from the left margin in each row, and lastLine times in the last row. */
+    private void repeatLines(int row, int lines, int lastLine, int perLine) {
+        final int used = perLine * mLastEmittedWidth, unused = mRightMargin - mLeftMargin - used;
+        for (int i = 0; i < lines; i++, row++) {
+            if (i > 0 && i < lines - 1) {
+                // The same as the line above. In insert mode, what was in the row moves right into the columns left over.
+                if (mInsertMode) mScreen.blockCopy(mLeftMargin, row, unused, 1, mLeftMargin + used, row);
+                mScreen.blockCopy(mLeftMargin, row - 1, used, 1, mLeftMargin, row);
+            } else {
+                setCursorRowCol(row, mLeftMargin);
+                for (int n = i == lines - 1 ? lastLine : perLine; n > 0; n--) emitCodePoint(mLastEmittedCodePoint);
+            }
+        }
+    }
+
     private void scrollDownOneLine() {
         mScrollCounter++;
         if (mLeftMargin != 0 || mRightMargin != mColumns) {
-            // Horizontal margin: Do not put anything into scroll history, just non-margin part of screen up.
-            mScreen.blockCopy(mLeftMargin, mTopMargin + 1, mRightMargin - mLeftMargin, mBottomMargin - mTopMargin - 1, mLeftMargin, mTopMargin);
-            // .. and blank bottom row between margins:
-            mScreen.blockSet(mLeftMargin, mBottomMargin - 1, mRightMargin - mLeftMargin, 1, ' ', mEffect);
+            scrollUpBetweenMargins(1);
         } else {
             mScreen.scrollDownOneLine(mTopMargin, mBottomMargin, getStyle());
         }
@@ -2105,7 +2209,7 @@ public final class TerminalEmulator {
                 } else {
                     value = thisDigit;
                 }
-                mArgs[mArgIndex] = value;
+                mArgs[mArgIndex] = Math.min(value, MAX_ESCAPE_ARGUMENT);
             }
             continueSequence(mEscapeState);
         } else if (b == ';') {
@@ -2306,7 +2410,9 @@ public final class TerminalEmulator {
 
         final boolean autoWrap = isDecsetInternalBitSet(DECSET_BIT_AUTOWRAP);
         final int displayWidth = WcWidth.width(codePoint);
-        final boolean cursorInLastColumn = mCursorCol == mRightMargin - 1;
+        mLastEmittedWidth = displayWidth;
+        // FileXplorer: beyond the right margin, a wide character does not fit in the last column of the screen either.
+        final boolean cursorInLastColumn = mCursorCol == mRightMargin - 1 || (displayWidth == 2 && mCursorCol == mColumns - 1);
 
         if (autoWrap) {
             if (cursorInLastColumn && ((mAboutToAutoWrap && displayWidth == 1) || displayWidth == 2)) {
