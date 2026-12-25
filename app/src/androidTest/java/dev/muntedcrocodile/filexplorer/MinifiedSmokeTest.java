@@ -109,7 +109,7 @@ public final class MinifiedSmokeTest {
         type("Containing text (optional)", "second");
         click("Search");
         await("1 found", false);
-        click("\u2715"); // The search screen's close mark.
+        click("Close"); // The search screen's.
         click("Terminal");
         // Only the running zsh reports cwd on the PTY side channel.
         await(folder.getCanonicalPath(), true);
