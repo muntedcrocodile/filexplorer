@@ -12,6 +12,7 @@ mkdir -p distribution
 python3 tools/ci/verify_elf.py "$apk" > distribution/elf-alignment.txt
 python3 tools/ci/verify_notices.py "$apk"
 python3 tools/ci/verify_sora_numbers.py "$apk"
+python3 tools/ci/verify_bouncy_castle.py "$apk"
 "$ANDROID_HOME/build-tools/36.0.0/aapt2" dump badging "$apk" > distribution/apk-badging.txt
 python3 - <<'PY'
 import hashlib, json, os, re, shutil, zipfile

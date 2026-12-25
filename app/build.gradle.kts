@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import com.android.build.api.artifact.ScopedArtifact
+import com.android.build.api.artifact.SingleArtifact
 import com.android.build.api.variant.ScopedArtifacts
+import dev.muntedcrocodile.filexplorer.buildlogic.StripBouncyCastle
 import dev.muntedcrocodile.filexplorer.buildlogic.StripSoraNumbers
 import dev.muntedcrocodile.filexplorer.buildlogic.VerifySoraNumbers
 import groovy.json.JsonSlurper
@@ -221,6 +223,27 @@ dependencies {
 configurations.matching { it.name.endsWith("CompileClasspath") || it.name.endsWith("RuntimeClasspath") }.configureEach {
     attributes { attribute(soraNumbersStripped, true) }
 }
+
+// Bouncy Castle without the classes in buildSrc/src/main/resources/bouncy-castle-removed.txt.
+// The rule gives the downloaded library a type of its own, and StripBouncyCastle is the only way from
+// that type to "jar". Android's own steps for jars start from "jar", so every compile and runtime class
+// path, the unit tests, D8 and R8 can only get the changed library. The attribute that Sora uses would
+// not work here: it would also mark the jars of :terminal and :shell-runtime, which no step then accepts.
+val downloadedBouncyCastle = "downloaded-bouncy-castle"
+dependencies {
+    components {
+        withModule("org.bouncycastle:bcprov-jdk18on") {
+            allVariants {
+                attributes { attribute(ArtifactTypeDefinition.ARTIFACT_TYPE_ATTRIBUTE, downloadedBouncyCastle) }
+            }
+        }
+    }
+    registerTransform(StripBouncyCastle::class) {
+        from.attribute(ArtifactTypeDefinition.ARTIFACT_TYPE_ATTRIBUTE, downloadedBouncyCastle)
+        to.attribute(ArtifactTypeDefinition.ARTIFACT_TYPE_ATTRIBUTE, ArtifactTypeDefinition.JAR_TYPE)
+    }
+}
+
 androidComponents.onVariants { variant ->
     val name = variant.name.replaceFirstChar { it.uppercase() }
     val verifySoraNumbers = tasks.register<VerifySoraNumbers>("verify${name}SoraNumbers") {
@@ -230,5 +253,13 @@ androidComponents.onVariants { variant ->
     }
     variant.artifacts.forScope(ScopedArtifacts.Scope.ALL).use(verifySoraNumbers)
         .toGet(ScopedArtifact.CLASSES, VerifySoraNumbers::getJars, VerifySoraNumbers::getDirectories)
-    tasks.matching { it.name == "assemble$name" }.configureEach { dependsOn(verifySoraNumbers) }
+    val apks = variant.artifacts.get(SingleArtifact.APK)
+    val verifyBouncyCastle = tasks.register<Exec>("verify${name}BouncyCastle") {
+        group = "verification"
+        description = "Check that the ${variant.name} APK has none of the removed parts of Bouncy Castle."
+        inputs.dir(apks)
+        commandLine("python3", rootProject.file("tools/ci/verify_bouncy_castle.py"))
+        argumentProviders.add(CommandLineArgumentProvider { listOf(apks.get().asFile.path) })
+    }
+    tasks.matching { it.name == "assemble$name" }.configureEach { dependsOn(verifySoraNumbers, verifyBouncyCastle) }
 }

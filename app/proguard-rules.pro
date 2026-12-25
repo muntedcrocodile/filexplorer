@@ -32,6 +32,10 @@
 -dontwarn java.awt.**
 -dontwarn sun.security.**
 -dontwarn org.bouncycastle.jsse.**
+# The build removes these two (docs/development.md). Only BcDefaultDigestProvider in bcpkix creates them, and
+# nothing in the app uses it. Keep the exact names, so that R8 reports any other use of a removed class.
+-dontwarn org.bouncycastle.crypto.digests.GOST3411_2012_256Digest
+-dontwarn org.bouncycastle.crypto.digests.GOST3411_2012_512Digest
 -dontwarn org.conscrypt.**
 -dontwarn org.openjsse.**
 -dontwarn com.jcraft.jzlib.**
