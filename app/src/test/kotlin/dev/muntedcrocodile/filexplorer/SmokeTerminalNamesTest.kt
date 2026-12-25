@@ -18,5 +18,9 @@ class SmokeTerminalNamesTest {
             type = type.getMethod(getter).returnType
         }
         assertEquals(String::class.java, type)
+        // It finds the view by its description.
+        val view = File("../terminal/src/main/kotlin/dev/muntedcrocodile/filexplorer/terminal/TerminalView.kt").readText()
+        assertTrue("contentDescription = \"Terminal\"" in view)
+        assertTrue("\"Terminal\".contentEquals(String.valueOf(view.getContentDescription()))" in smoke)
     }
 }

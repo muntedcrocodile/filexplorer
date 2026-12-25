@@ -137,86 +137,113 @@ public final class MinifiedSmokeTest {
     }
 
     /**
-     * Records what a timed-out wait was looking at: the screen, the terminal, the main thread and
-     * the app's log. The message has the text, because CI prints it. The files also have a picture
-     * and more of the log. A run on a real phone records nothing of other apps.
+     * Records what a timed-out wait was looking at: the screen, the terminal, the app's log and the
+     * main thread. The message has the text, because CI prints it. The files also have a picture
+     * and more of the log. On a real phone, the text has nothing of other apps but the package names
+     * of their windows. The picture can show the status bar, a notification and the keyboard.
      */
     private AssertionError timedOut(String label) {
-        StringBuilder out = new StringBuilder("Timed out waiting for ").append(label);
-        boolean ours = screen(out);
-        // Instrumentation runs in the app's process.
-        out.append("\nMain thread:");
-        for (StackTraceElement frame : Looper.getMainLooper().getThread().getStackTrace()) out.append("\n    ").append(frame);
-        terminal(out);
-        String name = "smoke-" + System.currentTimeMillis();
-        File folder = outputFolder();
-        if (ours || Build.HARDWARE.equals("ranchu")) picture(new File(folder, name + ".png"), out);
-        else out.append("\nNo picture, because another app may be in front.");
-        String log = log();
-        File file = new File(folder, name + ".txt");
+        String title = "Timed out waiting for " + label;
         try {
-            Files.write(file.toPath(), printable(out + "\nApp log:\n" + log).getBytes(StandardCharsets.UTF_8));
-            out.append("\nSaved ").append(file);
-        } catch (IOException | RuntimeException e) {
-            out.append("\nCould not save ").append(file).append(": ").append(e);
+            // Room for everything, so that later steps need little memory.
+            StringBuilder out = new StringBuilder(64_000).append(title);
+            attempt("read the screen", out, () -> screen(out));
+            // Instrumentation runs in the app's process.
+            StackTraceElement[] stack = Looper.getMainLooper().getThread().getStackTrace();
+            String name = "smoke-" + System.currentTimeMillis();
+            attempt("take a picture", out, () -> picture(name + ".png", out));
+            attempt("read the terminal", out, () -> terminal(out));
+            String[] log = {""};
+            attempt("read the log", out, () -> log[0] = log());
+            attempt("save the report", out, () -> {
+                File file = new File(outputFolder(), name + ".txt");
+                String text = printable(out + mainThread(stack, stack.length) + "\nApp log:\n" + log[0]);
+                Files.write(file.toPath(), text.getBytes(StandardCharsets.UTF_8));
+                out.append("\nSaved ").append(file);
+            });
+            // CI prints the first 400 lines, so the long stack comes last.
+            attempt("add the log", out, () -> out.append("\nEnd of the app log:\n").append(end(log[0], 200, 24_000)));
+            out.append(mainThread(stack, 100));
+            return new AssertionError(printable(out.toString()));
+        } catch (Throwable e) {
+            return new AssertionError(title, e);
         }
-        out.append("\nEnd of the app log:\n").append(end(log, 200, 24_000));
-        return new AssertionError(printable(out.toString()));
+    }
+
+    private interface Step {
+        void run() throws Exception;
+    }
+
+    /** Runs one step. It may fail in any way, even for lack of memory, without losing the rest of the report. */
+    private static void attempt(String what, StringBuilder out, Step step) {
+        try {
+            step.run();
+        } catch (Throwable e) {
+            out.append("\nCould not ").append(what).append(": ").append(e);
+        }
+    }
+
+    private static String mainThread(StackTraceElement[] stack, int frames) {
+        StringBuilder out = new StringBuilder("\nMain thread:");
+        for (int i = 0; i < Math.min(frames, stack.length); i++) out.append("\n    ").append(stack[i]);
+        return out.toString();
     }
 
     /**
      * Adds the active window and every window on screen, which tells a system dialog on top from a
-     * screen that never loaded. Returns whether only the app and system dialogs are in front.
+     * screen that never loaded.
      */
-    private boolean screen(StringBuilder out) {
-        try {
-            AccessibilityNodeInfo root = ui.getRootInActiveWindow();
-            out.append("\nActive window: ");
-            boolean ours = false;
-            if (root == null) out.append("none");
-            else ours = describe(root, out);
-            // Listing windows needs a flag. Set only now, so passing runs behave as before.
-            AccessibilityServiceInfo info = ui.getServiceInfo();
-            info.flags |= AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS;
-            ui.setServiceInfo(info);
-            SystemClock.sleep(1_000);
-            for (AccessibilityWindowInfo window : ui.getWindows()) {
-                out.append("\nWindow type ").append(window.getType())
-                        .append(window.isActive() ? " active" : "").append(window.isFocused() ? " focused" : "").append(": ");
-                AccessibilityNodeInfo top = window.getRoot();
-                boolean own = false;
-                if (top == null) out.append("no content");
-                else own = describe(top, out);
-                // The status bar is a system window. It counts only when it is pulled down.
-                if (!own && (window.isActive() || window.getType() == AccessibilityWindowInfo.TYPE_APPLICATION)) ours = false;
-            }
-            return ours;
-        } catch (RuntimeException e) {
-            out.append("\nCould not read the screen: ").append(e);
-            return false;
+    private void screen(StringBuilder out) {
+        AccessibilityNodeInfo root = ui.getRootInActiveWindow();
+        out.append("\nActive window: ");
+        describe(root, out);
+        // Listing windows needs a flag. Set only now, so passing runs behave as before.
+        AccessibilityServiceInfo info = ui.getServiceInfo();
+        info.flags |= AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS;
+        ui.setServiceInfo(info);
+        SystemClock.sleep(1_000);
+        for (AccessibilityWindowInfo window : ui.getWindows()) {
+            out.append("\nWindow type ").append(window.getType())
+                    .append(window.isActive() ? " active" : "").append(window.isFocused() ? " focused" : "").append(": ");
+            describe(window.getRoot(), out);
         }
     }
 
-    /** Adds the package and, only for the app and system dialogs, the text. Returns whether it is one of those. */
-    private boolean describe(AccessibilityNodeInfo root, StringBuilder out) {
+    /** Adds the package and, only for the app and system dialogs, the text. */
+    private void describe(AccessibilityNodeInfo root, StringBuilder out) {
+        if (root == null) {
+            out.append("no content");
+            return;
+        }
+        out.append(root.getPackageName());
+        if (ours(root)) texts(root, out);
+    }
+
+    /** Whether a window belongs to the app or is a system dialog. */
+    private boolean ours(AccessibilityNodeInfo root) {
+        if (root == null) return false;
         String name = String.valueOf(root.getPackageName());
-        out.append(name);
-        boolean own = name.equals(instrumentation.getTargetContext().getPackageName()) || name.equals("android");
-        if (own) texts(root, out);
-        return own;
+        return name.equals(instrumentation.getTargetContext().getPackageName()) || name.equals("android");
+    }
+
+    /** Whether no other app is in front. The status bar, a notification and the keyboard don't count. */
+    private boolean oursInFront() {
+        if (!ours(ui.getRootInActiveWindow())) return false;
+        for (AccessibilityWindowInfo window : ui.getWindows()) {
+            // The active window also covers a status bar that is pulled down.
+            if ((window.isActive() || window.getType() == AccessibilityWindowInfo.TYPE_APPLICATION)
+                    && !ours(window.getRoot())) return false;
+        }
+        return true;
     }
 
     /** Adds the terminal's text, which accessibility does not see. The main thread owns it and may be stuck. */
-    private void terminal(StringBuilder out) {
-        if (activity == null) return;
-        try {
-            FutureTask<String> read = new FutureTask<>(() -> terminalText(activity.getWindow().getDecorView()));
-            new Handler(Looper.getMainLooper()).post(read);
-            String text = read.get(5, TimeUnit.SECONDS);
-            if (text != null) out.append("\nTerminal:\n").append(end(text, 60, 6_000));
-        } catch (Exception e) {
-            out.append("\nCould not read the terminal: ").append(e);
-        }
+    private void terminal(StringBuilder out) throws Exception {
+        FutureTask<String> read = new FutureTask<>(() -> terminalText(activity.getWindow().getDecorView()));
+        new Handler(Looper.getMainLooper()).post(read);
+        String text = read.get(5, TimeUnit.SECONDS);
+        if (text == null) out.append("\nNo terminal view found.");
+        else out.append("\nTerminal:\n").append(end(text, 60, 6_000));
     }
 
     /** By name, since this test may not refer to app code. src/smoke/proguard-rules.pro keeps these names. */
@@ -237,35 +264,33 @@ public final class MinifiedSmokeTest {
         return null;
     }
 
-    private void picture(File file, StringBuilder out) {
-        try {
-            Bitmap picture = ui.takeScreenshot();
-            if (picture == null) {
-                out.append("\nThe system took no picture.");
-                return;
-            }
-            try (OutputStream to = Files.newOutputStream(file.toPath())) {
-                picture.compress(Bitmap.CompressFormat.PNG, 100, to);
-            }
-            out.append("\nSaved ").append(file);
-        } catch (IOException | RuntimeException e) {
-            out.append("\nCould not take a picture: ").append(e);
+    private void picture(String name, StringBuilder out) throws IOException {
+        // The emulator holds nothing private.
+        if (!Build.HARDWARE.equals("ranchu") && !oursInFront()) {
+            out.append("\nNo picture, because another app may be in front.");
+            return;
         }
+        Bitmap picture = ui.takeScreenshot();
+        if (picture == null) {
+            out.append("\nThe system took no picture.");
+            return;
+        }
+        File file = new File(outputFolder(), name);
+        try (OutputStream to = Files.newOutputStream(file.toPath())) {
+            picture.compress(Bitmap.CompressFormat.PNG, 100, to);
+        }
+        out.append("\nSaved ").append(file);
     }
 
     /** The app's own log. Android gives an app no other lines. */
-    private String log() {
+    private String log() throws IOException, InterruptedException {
         File file = new File(instrumentation.getTargetContext().getCacheDir(), "smoke-log.txt");
-        try {
-            Process logcat = new ProcessBuilder("logcat", "-d", "-v", "threadtime", "-t", "3000")
-                    .redirectErrorStream(true).redirectOutput(file).start();
-            boolean done = logcat.waitFor(10, TimeUnit.SECONDS);
-            if (!done) logcat.destroyForcibly();
-            String text = new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8);
-            return done ? text : text + "\nlogcat did not finish";
-        } catch (IOException | InterruptedException | RuntimeException e) {
-            return "Could not read the log: " + e;
-        }
+        Process logcat = new ProcessBuilder("logcat", "-d", "-v", "threadtime", "-t", "3000")
+                .redirectErrorStream(true).redirectOutput(file).start();
+        boolean done = logcat.waitFor(10, TimeUnit.SECONDS);
+        if (!done) logcat.destroyForcibly();
+        String text = new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8);
+        return done ? text : text + "\nlogcat did not finish";
     }
 
     /** Gradle copies this folder to the computer. Without Gradle it is the app's own media folder. */
