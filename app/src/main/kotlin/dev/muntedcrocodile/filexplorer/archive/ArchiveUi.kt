@@ -170,8 +170,8 @@ fun ArchivePasswordDialog(
     }
 }
 
-/** Mount once alongside existing dialogs. Answers resume only the interrupted
- * extraction identified by the prompt. No secret enters saved UI state.
+/** Mount once alongside existing dialogs. Answers resume only the waiting
+ * job identified by the prompt. No secret enters saved UI state.
  */
 @Composable
 fun ArchiveJobPasswordHost() {
@@ -186,7 +186,7 @@ fun ArchiveJobPasswordHost() {
         }
     }
     FxDialog(
-        title = "Resume extraction of " + visibleName(prompt.container.name),
+        title = "Password for " + visibleName(prompt.container.name),
         onDismiss = ::cancel,
         confirm = {
             Action("Resume", enabled = password.isNotEmpty()) {
@@ -196,9 +196,10 @@ fun ArchiveJobPasswordHost() {
                 }
             }
         },
-        dismiss = { Action("Cancel extraction", onClick = ::cancel) },
+        dismiss = { Action("Cancel job", onClick = ::cancel) },
     ) {
         ReadInFront(answers, prompt)
+        Muted("An unfinished job needs this password to continue.")
         if (prompt.wrong) Error("That password is wrong. Try again.")
         Field(password, { password = it }, "Password", password = true)
     }
@@ -421,7 +422,7 @@ fun ExtractDialog(
                     newDirectory = if (newDir) dirName.trim() else null, passwordRef = ref,
                     maxBytes = gib shl 30, maxEntries = items, copyRequest = staging, copyRequests = approved,
                 )
-                submission.commit(onStarted) { ExtractJob.submit(archive, spec) }
+                submission.commit(onStarted) { ExtractJob.submit(archive, spec, tabId) }
             } catch (e: Throwable) {
                 if (e is CancellationException) throw e
                 error = messageOf(e)
@@ -475,9 +476,12 @@ fun ExtractDialog(
 
 // --- create --------------------------------------------------------------------
 
-/** Starts a job creating an archive of [sources] in [destinationDir]. */
+/** Starts a job creating an archive of [sources], chosen in the tab [tabId], in [destinationDir]. */
 @Composable
-fun CreateArchiveDialog(sources: List<Location>, destinationDir: Location, onDismiss: () -> Unit, onStarted: (String) -> Unit) {
+fun CreateArchiveDialog(
+    sources: List<Location>, destinationDir: Location, onDismiss: () -> Unit,
+    tabId: String? = null, onStarted: (String) -> Unit,
+) {
     val defaultBase = if (sources.size == 1) sources[0].name else destinationDir.name.takeIf { it != "/" && it.isNotEmpty() } ?: "archive"
     var format by remember { mutableStateOf(ArchiveFormat.ZIP) }
     var name by remember { mutableStateOf(defaultBase + ArchiveFormat.ZIP.extension) }
@@ -509,7 +513,7 @@ fun CreateArchiveDialog(sources: List<Location>, destinationDir: Location, onDis
                 password = ""
                 confirm = ""
                 val spec = CreateJob.spec(sources, destinationDir, finalName, format, ref)
-                submission.commit(onStarted) { CreateJob.submit(spec) }
+                submission.commit(onStarted) { CreateJob.submit(spec, tabId) }
             } catch (e: Throwable) {
                 if (e is CancellationException) throw e
                 error = messageOf(e)

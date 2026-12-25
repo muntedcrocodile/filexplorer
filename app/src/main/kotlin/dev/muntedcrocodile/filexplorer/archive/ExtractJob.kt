@@ -79,8 +79,13 @@ object ExtractJob : JobKind {
             if (copyRequests.isNotEmpty()) put("copyConsents", JSONArray((copyRequests + listOfNotNull(copyRequest)).map { it.consent() }))
         }
 
-    suspend fun submit(archive: Location, spec: JSONObject): String {
-        val id = JobManager.submit(kind, "Extract ${containerOf(archive).name}", spec)
+    suspend fun submit(archive: Location, spec: JSONObject, tabId: String? = null): String = submit(archive, spec, tabId) { id ->
+        JobManager.submit(kind, "Extract ${containerOf(archive).name}", spec, id)
+    }
+
+    internal suspend fun submit(archive: Location, spec: JSONObject, tabId: String?, enqueue: suspend (id: String) -> String): String {
+        // The dialog asks for the archive's own copy and password. The tab gives those of the archives around it.
+        val id = ArchiveAccess.start(tabId, listOf(containerOf(archive)), spec, recordVersions = false, submit = enqueue)
         withContext(Dispatchers.IO) { ArchiveStaging.claim(containerOf(archive), id) }
         return id
     }
@@ -98,6 +103,8 @@ object ExtractJob : JobKind {
     override fun onTerminal(spec: JSONObject) {
         spec.optString("passwordRef").takeIf { it.isNotEmpty() }?.let(ArchivePasswords::forgetRef)
     }
+
+    override fun onEnded(id: String) = ArchiveAccess.release(id)
 
     private class Run(val spec: JSONObject, val ctx: JobContext, val passwordRef: String?) {
         val archive = Location.fromJson(spec.getJSONObject("archive"))

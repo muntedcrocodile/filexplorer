@@ -181,6 +181,8 @@ interface JobKind {
     suspend fun run(spec: JSONObject, ctx: JobContext)
     /** Release job-scoped resources after the final worker exits, including cancellation before launch. */
     fun onTerminal(spec: JSONObject) = Unit
+    /** As [onTerminal], for resources held under the job's own [id]. */
+    fun onEnded(id: String) = Unit
 }
 
 /** Runs [refresh] however a run of [job] ends: a failed or cancelled one may have changed files too. */
@@ -212,7 +214,8 @@ object JobManager {
         queue.start()
     }
 
-    suspend fun submit(kind: String, title: String, spec: JSONObject) = queue.submit(kind, title, spec)
+    suspend fun submit(kind: String, title: String, spec: JSONObject, id: String = UUID.randomUUID().toString()) =
+        queue.submit(kind, title, spec, id)
     fun pause(id: String) = queue.pause(id)
     fun resume(id: String) = queue.resume(id)
     fun cancel(id: String) = queue.cancel(id)
@@ -368,9 +371,9 @@ internal class JobQueue(
         ready.value = true
     }
 
-    suspend fun submit(kind: String, title: String, spec: JSONObject): String {
+    /** [id] is new. The caller chooses it when it has to give the job something first. */
+    suspend fun submit(kind: String, title: String, spec: JSONObject, id: String = UUID.randomUUID().toString()): String {
         require(kind in kinds) { "Unknown job kind $kind" }
-        val id = UUID.randomUUID().toString()
         val snapshot = JobSnapshot(id, kind, title, JobStatus.QUEUED)
         val accepted = CompletableDeferred<String>()
         command {
@@ -577,7 +580,8 @@ internal class JobQueue(
 
     private fun release(task: Task) {
         try {
-            kinds[task.snapshot.kind]?.onTerminal(task.record.spec)
+            val kind = kinds[task.snapshot.kind] ?: return
+            try { kind.onEnded(task.snapshot.id) } finally { kind.onTerminal(task.record.spec) }
         } catch (e: Exception) {
             Logger.getLogger("FXJobs").warning("Job cleanup failed for ${task.snapshot.id}: ${e.javaClass.simpleName}")
         }

@@ -116,7 +116,7 @@ object ArchiveStaging {
     private class Copy(val file: File, val version: String, val length: Long, val sha256: String, val ticket: String?) {
         var leases = 0
         var verified = true
-        /** Jobs reading a shared copy. A copy with an owner belongs to that owner alone. */
+        /** Jobs that read this copy although it was not made for them: a shared one, or a tab's. */
         val jobs = HashSet<String>()
 
         /** Validate persisted bytes once on first access, outside the cache monitor. */
@@ -137,6 +137,7 @@ object ArchiveStaging {
     }
 
     @Volatile private var dir: File? = null
+    /** A tab's copy is also listed under each job the tab gave it to. */
     private val staged = HashMap<Key, Copy>()
     private val retired = HashSet<Copy>()
     private val locks = Array(64) { Mutex() }
@@ -146,6 +147,9 @@ object ArchiveStaging {
 
     /** Prefix of a job's owner name and of its claim files. */
     private const val JOB = "job:"
+
+    /** Jobs that were given a copy, from just before they are submitted until they end. */
+    private val given = HashSet<String>()
 
     /** Jobs that can still run or resume, or null while the journal has not been read. */
     @Volatile internal var resumableJobs: () -> Set<String>? = {
@@ -171,12 +175,14 @@ object ArchiveStaging {
                 val loc = Location.fromJson(meta.getJSONObject("container"))
                 val ticket = meta.optString("ticket").takeIf { it.isNotEmpty() }
                 val owner = meta.optString("owner").takeIf { it.isNotEmpty() }
-                require(ticket == null || owner?.startsWith("job:") == true)
                 val sha256 = meta.getString("sha256")
                 val value = Copy(file, meta.getString("version"), length, sha256, ticket)
                 value.verified = false
                 generation.list().orEmpty().filter { it.startsWith(JOB) }.mapTo(value.jobs) { it.removePrefix(JOB) }
-                staged.put(Key(loc, owner), value)?.file?.parentFile?.deleteRecursively()
+                // A tab's consent ends with the process. The jobs it gave the copy to keep it.
+                val owners = if (ticket == null || jobOf(owner) != null) listOf(owner) else value.jobs.map { JOB + it }
+                require(owners.isNotEmpty())
+                for (each in owners) staged.put(Key(loc, each), value)?.let(::dropUnlisted)
             } catch (_: Exception) {
                 generation.deleteRecursively()
             }
@@ -186,15 +192,19 @@ object ArchiveStaging {
 
     private fun jobOf(owner: String?) = owner?.takeIf { it.startsWith(JOB) }?.removePrefix(JOB)
 
-    /** An extraction pins the version it started with, so a copy it lost cannot be made again. */
+    /** A job reads only the version it started with, so a copy it lost cannot be made again. */
     private fun heldByJob(key: Key, copy: Copy, resumable: Set<String>?): Boolean {
         val jobs = copy.jobs + listOfNotNull(jobOf(key.owner))
-        return if (resumable == null) jobs.isNotEmpty() else jobs.any { it in resumable }
+        return if (resumable == null) jobs.isNotEmpty() else jobs.any { it in resumable || it in given }
     }
 
     /** Records beside the shared copy that [job] reads it, so a restart remembers. */
     private fun claim(key: Key, copy: Copy, job: String?) {
-        if (job == null || key.owner != null || !copy.jobs.add(job)) return
+        if (job != null && key.owner == null) claim(copy, job)
+    }
+
+    private fun claim(copy: Copy, job: String) {
+        if (!copy.jobs.add(job)) return
         try {
             File(copy.file.parentFile, JOB + job).createNewFile()
         } catch (_: IOException) {
@@ -207,6 +217,30 @@ object ArchiveStaging {
         for (at in generateSequence(container) { (it as? Location.Archive)?.container }) {
             val key = Key(at, null)
             staged[key]?.let { claim(key, it, job) }
+        }
+    }
+
+    /** Lets [job] read the calling tab's copies of [containers]. No other tab or job can. */
+    @Synchronized internal fun give(containers: List<Location>, job: String) {
+        given.add(job)
+        val tab = ArchivePasswords.owner
+        for (container in containers) {
+            staged[Key(container, null)]?.let { claim(it, job) }
+            val copy = tab?.let { staged[Key(container, it)] } ?: continue
+            staged[Key(container, JOB + job)] = copy
+            claim(copy, job)
+        }
+    }
+
+    /** [job] has ended. Removes the copies that only it could read. */
+    @Synchronized internal fun release(job: String) {
+        given.remove(job)
+        for (copy in staged.values.toSet()) {
+            if (copy.jobs.remove(job)) File(copy.file.parentFile, JOB + job).delete()
+        }
+        staged.filterKeys { it.owner == JOB + job }.forEach { (key, copy) ->
+            staged.remove(key)
+            dropUnlisted(copy)
         }
     }
 
@@ -263,6 +297,22 @@ object ArchiveStaging {
      * without an Android descriptor revalidate the source at each library open.
      */
     internal fun resolve(container: Location): Resolved {
+        val wanted = jobOf(ArchivePasswords.owner)?.let { ArchiveAccess.version(it, container) } ?: return find(container)
+        val found = try { find(container) } catch (e: FsException) {
+            val now = ArchiveErrors.stagingNeeded(e)?.takeIf { it.container == container } ?: throw e
+            throw if (wanted.startsWith(now.version + ":")) FsException(FsError.INVALID,
+                "The copy of ${container.name} that this job reads is gone. Open the archive again and start a new job.")
+            else changedSinceStart(container)
+        }
+        if (found.version == wanted) return found
+        found.close()
+        throw changedSinceStart(container)
+    }
+
+    private fun changedSinceStart(container: Location) = FsException(FsError.INVALID,
+        "${container.name} changed after this job was started. Open the archive again and start a new job.")
+
+    private fun find(container: Location): Resolved {
         val identity = identityOf(container)
         localFile(container)?.let { file ->
             val path = { if (identityOf(container) != identity) changed() }
@@ -317,7 +367,7 @@ object ArchiveStaging {
             }, consent) { release(copy) }
         } catch (failure: Throwable) {
             synchronized(this) {
-                if (staged[key] === copy) remove(key)
+                if (staged[key] === copy) remove(copy)
                 release(copy)
             }
             throw failure
@@ -370,7 +420,7 @@ object ArchiveStaging {
                     val file = File(final, "data")
                     active.remove(data)
                     val copy = Copy(file, identity.revision, count, sha256, request.ticket)
-                    staged.put(key, copy)?.let(::retire)
+                    staged.put(key, copy)?.let(::dropUnlisted)
                     claim(key, copy, job)
                     request.consume()
                     ArchiveFileSystem.invalidate(container)
@@ -427,7 +477,7 @@ object ArchiveStaging {
     }
 
     /** Everything on disk, including the copies [clear] keeps for unfinished jobs. */
-    @Synchronized fun usedBytes(): Long = active.values.sum() + staged.values.sumOf { it.length } + retired.sumOf { it.length }
+    @Synchronized fun usedBytes(): Long = active.values.sum() + staged.values.toSet().sumOf { it.length } + retired.sumOf { it.length }
 
     /**
      * Removes every copy except those an unfinished job still needs. Copies of ended or removed
@@ -437,7 +487,7 @@ object ArchiveStaging {
     @Synchronized fun clear() {
         epoch++
         val resumable = resumableJobs()
-        staged.filterNot { (key, copy) -> heldByJob(key, copy, resumable) }.keys.forEach(::remove)
+        staged.filterNot { (key, copy) -> heldByJob(key, copy, resumable) }.values.toSet().forEach(::remove)
     }
 
     private fun evict(extra: Long) {
@@ -446,14 +496,21 @@ object ArchiveStaging {
         while (extra > budgetBytes - usedBytes()) {
             val oldest = staged.filter { (key, copy) -> copy.leases == 0 && !heldByJob(key, copy, resumable) }
                 .minByOrNull { it.value.file.lastModified() } ?: break
-            if (!remove(oldest.key)) break
+            if (!remove(oldest.value)) break
         }
     }
 
-    private fun remove(key: Key): Boolean {
-        val generation = staged.remove(key) ?: return true
-        ArchiveFileSystem.invalidate(key.container)
-        return retire(generation)
+    /** Takes [copy] from everyone who could read it. */
+    private fun remove(copy: Copy): Boolean {
+        for (key in staged.filterValues { it === copy }.keys) {
+            staged.remove(key)
+            ArchiveFileSystem.invalidate(key.container)
+        }
+        return retire(copy)
+    }
+
+    private fun dropUnlisted(copy: Copy) {
+        if (copy !in staged.values) retire(copy)
     }
 
     private fun retire(generation: Copy): Boolean {
@@ -469,7 +526,7 @@ object ArchiveStaging {
 
     private fun changed(): Nothing = throw FsException(FsError.INVALID, "Archive changed. Review the copy request again.")
     private fun quota(heldByJobs: Boolean = false): Nothing = throw FsException(FsError.IO, "Archive cache limit or available space exceeded" +
-        if (heldByJobs) ". Unfinished extractions keep their copies. Finish or cancel them to free space." else "")
+        if (heldByJobs) ". Unfinished jobs keep their copies. Finish or cancel them to free space." else "")
 }
 
 /** Compact human size: 999 B, 1.2 KiB, 3.4 MiB, ... */

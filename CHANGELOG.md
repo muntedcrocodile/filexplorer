@@ -30,6 +30,10 @@ from another storage app.
   tells you the name and folder of its backup, even after a restart.
 - With very large text and the phone held sideways, the question about a file that already exists
   showed only its title and buttons. The rest can now be scrolled into view.
+- Copy, Compress and checksums work again for files in an opened archive that has a
+  password, or that is on a server or in a document folder. If a job needs the archive's
+  password and doesn't have it, for example after the app restarted, it asks for it. If the
+  archive has changed or its copy is gone, the job says so and doesn't mix two versions.
 
 ### Changed
 

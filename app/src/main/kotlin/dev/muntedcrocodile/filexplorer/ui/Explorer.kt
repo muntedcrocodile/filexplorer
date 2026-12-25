@@ -587,8 +587,8 @@ private fun SelectionBar(tabId: String, count: Int, items: () -> List<Entry>, di
         val single = now.singleOrNull()
         when (action) {
             DetailAction.RENAME -> single?.let { AppState.dialog = DialogRequest.Rename(it, tabId) }
-            DetailAction.SHA256 -> startFileJob("Checksum job") { Operations.checksum(now.map { it.location }, "SHA-256") }
-            DetailAction.SHA512 -> startFileJob("Checksum job") { Operations.checksum(now.map { it.location }, "SHA-512") }
+            DetailAction.SHA256 -> startFileJob("Checksum job") { Operations.checksum(now.map { it.location }, "SHA-256", tabId) }
+            DetailAction.SHA512 -> startFileJob("Checksum job") { Operations.checksum(now.map { it.location }, "SHA-512", tabId) }
             DetailAction.CHMOD -> AppState.dialog = DialogRequest.Chmod(now, tabId)
             DetailAction.CHOWN -> AppState.dialog = DialogRequest.Chown(now, tabId)
             DetailAction.SYMLINK -> single?.let { AppState.dialog = DialogRequest.Link(it, false, tabId) }

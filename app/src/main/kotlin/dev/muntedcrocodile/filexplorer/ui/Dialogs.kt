@@ -66,6 +66,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogProperties
+import dev.muntedcrocodile.filexplorer.archive.ArchivePasswords
 import dev.muntedcrocodile.filexplorer.fs.Capabilities
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
@@ -116,6 +117,8 @@ internal fun startFileJob(label: String, submit: suspend () -> String) {
             AppState.show("$label started (see Jobs)")
         } catch (e: IOException) {
             AppState.show(e.message ?: "Could not save the job")
+        } catch (e: FsException) {
+            AppState.show(e.userMessage)
         }
     }
 }
@@ -397,13 +400,17 @@ internal fun staleDetails(name: String, e: Exception): String =
     (if ((e as? FsException)?.error == FsError.NOT_FOUND) "\"${visibleName(name)}\" no longer exists."
     else "Could not refresh these details. ${failureText(e).trimEnd('.')}.") + " These are the last known values."
 
+/** An archive member is read with the copy and password of its tab. */
+internal suspend fun currentEntry(req: DialogRequest.Details): Entry =
+    ArchivePasswords.withTab(req.tabId) { fileIo { FileSystems.of(req.entry.location).stat(req.entry.location) } }
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DetailsDialog(req: DialogRequest.Details, close: () -> Unit) {
     val context = LocalContext.current
     val read by produceState(req.entry to null as String?, req.entry) {
         value = try {
-            fileIo { FileSystems.of(req.entry.location).stat(req.entry.location) } to null
+            currentEntry(req) to null
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -448,8 +455,8 @@ private fun DetailsDialog(req: DialogRequest.Details, close: () -> Unit) {
             DetailAction.COPY -> AppState.dialog = DialogRequest.Transfer(listOf(e), false, req.tabId)
             DetailAction.MOVE -> AppState.dialog = DialogRequest.Transfer(listOf(e), true, req.tabId)
             DetailAction.DELETE -> AppState.dialog = DialogRequest.Delete(listOf(e), req.tabId)
-            DetailAction.SHA256 -> { close(); startFileJob("Checksum job") { Operations.checksum(listOf(e.location), "SHA-256") } }
-            DetailAction.SHA512 -> { close(); startFileJob("Checksum job") { Operations.checksum(listOf(e.location), "SHA-512") } }
+            DetailAction.SHA256 -> { close(); startFileJob("Checksum job") { Operations.checksum(listOf(e.location), "SHA-256", req.tabId) } }
+            DetailAction.SHA512 -> { close(); startFileJob("Checksum job") { Operations.checksum(listOf(e.location), "SHA-512", req.tabId) } }
             DetailAction.CHMOD -> AppState.dialog = DialogRequest.Chmod(listOf(e), req.tabId)
             DetailAction.CHOWN -> AppState.dialog = DialogRequest.Chown(listOf(e), req.tabId)
             DetailAction.SYMLINK -> AppState.dialog = DialogRequest.Link(e, false, req.tabId)
@@ -654,6 +661,11 @@ internal fun destinationCheck(dest: Location, source: Location?, unavailable: Bo
     else -> result ?: DestinationCheck.Checking
 }
 
+/** Items in an archive are read with the copy and password of their tab, as the job will. */
+internal suspend fun checkTransfer(req: DialogRequest.Transfer, dest: Location) {
+    ArchivePasswords.withTab(req.tabId) { Operations.checkDestination(req.items, dest) }
+}
+
 @Composable
 private fun TransferDialog(req: DialogRequest.Transfer, close: () -> Unit) {
     val ws by Workspace.state.collectAsState()
@@ -677,7 +689,7 @@ private fun TransferDialog(req: DialogRequest.Transfer, close: () -> Unit) {
         val target = dest
         result = try {
             DestinationCheck.Ready(fileIo {
-                Operations.checkDestination(req.items, target)
+                checkTransfer(req, target)
                 FileSystems.of(target).capabilities(target).setModified
             })
         } catch (e: CancellationException) {
@@ -734,7 +746,7 @@ private fun TransferDialog(req: DialogRequest.Transfer, close: () -> Unit) {
                 val o = Operations.TransferOptions(verify, keepTime && supportsTime, keepMode)
                 startFileJob(if (req.move) "Move" else "Copy") {
                     val sources = req.items.map { it.location }
-                    if (req.move) Operations.move(sources, d, o) else Operations.copy(sources, d, o)
+                    if (req.move) Operations.move(sources, d, o, req.tabId) else Operations.copy(sources, d, o, req.tabId)
                 }
             }, enabled = check is DestinationCheck.Ready) { Text(if (req.move) "Move" else "Copy") }
         },
