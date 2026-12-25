@@ -6,7 +6,25 @@ Changes that a user of FileXplorer would notice. The format follows
 "Document folder" below means a folder you add through Android's folder picker, for example
 from another storage app.
 
-## [Unreleased]
+## [0.2.1]
+
+This version fixes two security weaknesses in 0.2.0, and several ways to lose or miss files.
+Please update.
+
+### Security
+
+Both weaknesses are in 0.2.0.
+
+- On SFTP servers, changing permissions, owner or modification time followed symbolic links.
+  Someone else who can write to the same folder on the server could use a link to redirect the
+  change to another file that your account may change. This also affected the permissions and
+  time that FileXplorer sets after copying or extracting a file. FileXplorer now refuses to
+  make these changes to a link and says so. On servers without the OpenSSH `lsetstat`
+  extension, a link put there between this check and the change is still followed.
+- A file name could contain hidden characters that change the direction of text, so that an app
+  looked like a picture, for example. FileXplorer now shows these characters as codes such as
+  `\u202e` in lists, questions and messages, and in the titles of "Open with" and "Share". The
+  name itself is not changed.
 
 ### Fixed
 
@@ -30,21 +48,46 @@ from another storage app.
   tells you the name and folder of its backup, even after a restart.
 - With very large text and the phone held sideways, the question about a file that already exists
   showed only its title and buttons. The rest can now be scrolled into view.
-- Copy, Compress and checksums work again for files in an opened archive that has a
-  password, or that is on a server or in a document folder. If a job needs the archive's
-  password and doesn't have it, for example after the app restarted, it asks for it. If the
-  archive has changed or its copy is gone, the job says so and doesn't mix two versions.
+- Copy and checksums work again for files in an opened archive that has a password, or that is
+  on a server or in a document folder. If a job needs the archive's password and doesn't have
+  it, for example after the app restarted, it asks for it. If the archive has changed or its
+  copy is gone, the job says so and doesn't mix two versions.
 - Extracting an archive to a server or a document folder takes less time per file, most of all
   on a slow connection and in deep folders.
 - A finished extraction no longer shows fewer items than its total, such as "400/409 items",
   when nothing is missing.
+- A folder no longer says "Empty folder" when it was listed only in part or needs all-files
+  access. A folder that cannot be listed offers a way on, such as **Retry** or its connection
+  settings.
+- Search could end early at a folder it could not read. It now goes on, lists the places it could
+  not search, and says when it searched only the first 8 MiB of a large file. A size it does not
+  understand is refused instead of ignored.
+- The second tap of a double tap on a question no longer reaches the file list behind it, where
+  it could open a file.
+- While loading thumbnails, FileXplorer could send a wrong WebDAV password twice. It now sends it
+  once, so an account is not locked sooner than necessary.
+- A broken picture or video on a server is now marked with "!" and counted as failed, as on the
+  phone. Before, it showed a plain icon.
+- Scrolling quickly through a folder with thousands of files no longer fills the memory with
+  thumbnails that wait to be stored.
+- Leaving a large document folder now stops reading it.
 
 ### Changed
 
+- Search keeps its results when you open one of them, until you start a new search or close the
+  tab. It lists the first 5,000 matches and counts the rest.
+- **Jobs** lists failed and skipped items first, and has an **Answer…** button on a job that waits
+  for your choice.
+- FileXplorer asks before it revokes access to a folder, replaces or deletes a preset, or clears
+  finished jobs that hold failures or checksums.
+- **Compress** is now called **Create archive**. In an opened archive, actions that cannot work
+  there are no longer offered.
+- Screen readers get names for the actions of a list row, headings on pages, and the result of a
+  search. The path and the selection bar stay usable with large text.
 - Hard-linked files in TAR archives are now extracted as separate copies to shared storage,
   document folders and servers. Before, they were left out.
-- Some SFTP servers, such as rclone's, refuse none of these requests. FileXplorer no longer
-  creates, copies, saves or renames files there, and says that no file was changed.
+- Some SFTP servers, such as rclone's, give FileXplorer no safe way to claim a file name. It no
+  longer creates, copies, saves or renames files there, and says that no file was changed.
 - If an SFTP server can't guarantee that a new name is free, a move to it from a server or a
   document folder copies the file and keeps the original. The job's results say why.
 - Copying or moving to, or saving on, SFTP servers no longer needs the OpenSSH `posix-rename`
@@ -59,6 +102,10 @@ from another storage app.
   rename.
 - If your account on an SFTP server may not delete files, FileXplorer's empty test files stay
   there. Their names start with `.fx-probe-`.
+- Extracting an archive with many files to an SFTP server or a document folder can still take
+  several seconds per file.
+- The problems and limits listed under 0.2.0 still apply, except those named above as fixed or
+  changed.
 
 ## [0.2.0]
 

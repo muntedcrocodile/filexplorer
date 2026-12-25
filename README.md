@@ -118,6 +118,9 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
   may not be fully written to the drive yet. Eject a USB drive or SD card before you unplug it.
 - A file that changes while it is being archived can be stored with old and new parts mixed,
   without an error. The job fails only if the file's size changes.
+- Without all-files access, Android can hide files in shared storage from the app. Copies and
+  archives then leave them out, and the job does not say so. Grant the access before you copy
+  or archive a folder that you mean to delete.
 - On SFTP servers without usable hard links, a file that another program saves under the same
   name at the same moment can still be overwritten. Where a rename replaces files, as on
   SFTPGo, FileXplorer first claims the name with an empty file, and another program can replace
