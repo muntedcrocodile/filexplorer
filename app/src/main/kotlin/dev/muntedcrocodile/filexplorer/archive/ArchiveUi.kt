@@ -45,6 +45,7 @@ import dev.muntedcrocodile.filexplorer.fs.visibleText
 import dev.muntedcrocodile.filexplorer.ui.Fx
 import dev.muntedcrocodile.filexplorer.ui.PromptGuard
 import dev.muntedcrocodile.filexplorer.ui.ReadInFront
+import dev.muntedcrocodile.filexplorer.ui.ShieldTapsBehind
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -162,6 +163,7 @@ fun ArchivePasswordDialog(
         },
         dismiss = { Action("Cancel", onClick = onDismiss) },
     ) {
+        ShieldTapsBehind()
         if (wrongPassword) Error("That password is wrong. Try again.")
         Field(password, { password = it }, "Password", password = true)
         Muted("Kept in memory for up to five minutes.")
@@ -448,7 +450,7 @@ fun ExtractDialog(
                     else -> "All items"
                 }
                 Line("${info?.format?.label ?: ""} $what".trim())
-                info?.unsafeMembers?.takeIf { it > 0 }?.let { Muted("$it item(s) with unsafe names will be skipped.") }
+                info?.unsafeMembers?.takeIf { it > 0 }?.let { Muted("$it item(s) with unsafe names will be left out.") }
                 copied?.let { Muted("Copied " + formatBytes(it)) }
                 staging?.let {
                     Line("${visibleName(it.source)} will first be copied into app storage (${it.sizeBytes?.let(::formatBytes) ?: "size unknown"}).", Fx.warn)
@@ -536,7 +538,7 @@ fun CreateArchiveDialog(sources: List<Location>, destinationDir: Location, onDis
                 Muted("File names stay visible; file contents are encrypted. The password is not saved.")
             }
         }
-        Muted("Links are stored as links. Devices, FIFOs and sockets are skipped.")
+        Muted("Links are stored as links. Devices, FIFOs and sockets are left out.")
         error?.let { Error(it) }
     }
 }

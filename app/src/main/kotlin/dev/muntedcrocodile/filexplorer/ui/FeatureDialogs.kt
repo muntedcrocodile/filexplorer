@@ -12,14 +12,17 @@ object FeatureDialogs {
     @Composable
     fun CompressDialog(req: DialogRequest.Compress, close: () -> Unit) {
         dev.muntedcrocodile.filexplorer.archive.CreateArchiveDialog(req.items.map { it.location }, req.dir, close) {
-            close(); AppState.clearSelection(req.tabId); AppState.show("Compress started (see Jobs)")
+            close(); AppState.clearSelection(req.tabId); AppState.show("Archive job started (see Jobs)")
         }
     }
 
     @Composable
     fun ExtractDialog(req: DialogRequest.Extract, close: () -> Unit) {
         dev.muntedcrocodile.filexplorer.archive.ExtractDialog(req.archive, req.members, req.dir, close, tabId = req.tabId) {
-            close(); AppState.show("Extract started (see Jobs)")
+            close()
+            // Only the selection bar names members. Extracting a whole archive from Details leaves the selection alone.
+            if (req.members != null) req.tabId?.let(AppState::clearSelection)
+            AppState.show("Extract job started (see Jobs)")
         }
     }
 

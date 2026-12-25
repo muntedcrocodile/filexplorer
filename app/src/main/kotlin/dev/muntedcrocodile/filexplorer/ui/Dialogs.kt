@@ -26,6 +26,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.AlertDialogDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -49,6 +50,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalAccessibilityManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -59,6 +62,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogProperties
@@ -81,6 +85,7 @@ import dev.muntedcrocodile.filexplorer.jobs.JobSnapshot
 import dev.muntedcrocodile.filexplorer.ops.Operations
 import dev.muntedcrocodile.filexplorer.remote.Protocol
 import dev.muntedcrocodile.filexplorer.remote.Remote
+import dev.muntedcrocodile.filexplorer.remote.RemoteNotes
 import dev.muntedcrocodile.filexplorer.workspace.Format
 import dev.muntedcrocodile.filexplorer.workspace.SizeFormat
 import dev.muntedcrocodile.filexplorer.workspace.Strftime
@@ -140,20 +145,23 @@ internal class DialogAction(
     /**
      * Runs [work] unless it is already running. [work] returns null, or what went wrong when only
      * part of it could be done. [failed] introduces an error reported outside the dialog, and
-     * [onDone] runs only while the dialog is still open.
+     * [onDone] runs only while the dialog is still open. Notes that [work] tells join its result.
      */
     fun run(success: String, failed: String, onDone: () -> Unit, work: suspend () -> String?) {
         if (running) return
         running = true
         error = null
         scope.launch {
+            val notes = mutableListOf<String>()
+            fun told(result: String) = if (notes.isEmpty()) result else (listOf(result.trimEnd('.')) + notes).joinToString(". ")
             var late: String? = null
-            val problem = try { work().also { late = it } } catch (e: Exception) { failureText(e).also { late = "$failed: $it" } }
+            val problem = try { RemoteNotes.to({ notes += it }, work).also { late = it } }
+                catch (e: Exception) { failureText(e).also { late = "$failed: $it" } }
             running = false
             when {
-                problem == null -> { if (shown()) onDone(); report(success) }
-                shown() -> { error = problem }
-                else -> late?.let(report)
+                problem == null -> { if (shown()) onDone(); report(told(success)) }
+                shown() -> { error = told(problem) }
+                else -> late?.let { report(told(it)) }
             }
         }
     }
@@ -247,14 +255,23 @@ internal fun nameProblem(name: String): String? = try {
     "A name cannot be \".\" or \"..\" and cannot contain \"/\"."
 }
 
-/** A title holding a file name. It does not scroll, so a long one must not take the room of the buttons. */
+/**
+ * A title holding a file name. It does not scroll, so a long one must not take the room of the buttons.
+ * With [inBody] it belongs at the top of the [DialogBody] instead, and the dialog has no title of its own.
+ */
 @Stable
-internal class DialogTitle(val text: String) {
+internal class DialogTitle(val text: String, val inBody: Boolean = false) {
     var cut by mutableStateOf(false)
 }
 
 @Composable
-private fun rememberTitle(text: String): DialogTitle = remember(text) { DialogTitle(text) }
+private fun rememberTitle(text: String, inBody: Boolean = false): DialogTitle = remember(text, inBody) { DialogTitle(text, inBody) }
+
+/**
+ * Whether a title and two rows of buttons would leave the text between them too little room to read
+ * or scroll it, as in landscape at a large font size.
+ */
+internal fun tooLowForTitle(windowHeight: Dp, fontScale: Float): Boolean = windowHeight < 300.dp * fontScale
 
 @Composable
 private fun TitleText(title: DialogTitle) {
@@ -263,12 +280,15 @@ private fun TitleText(title: DialogTitle) {
 
 /**
  * Dialog content that scrolls: the buttons keep their place, so long or enlarged text would be cut off.
- * It starts with the whole [title] when that did not fit above.
+ * It starts with the whole [title] when that did not fit above, or was left out there.
  */
 @Composable
 internal fun DialogBody(title: DialogTitle? = null, content: @Composable ColumnScope.() -> Unit) {
     Column(Modifier.verticalScroll(rememberScrollState())) {
-        if (title != null && title.cut) Text(title.text, fontSize = 11.sp)
+        if (title != null) {
+            if (title.inBody) Text(title.text, color = AlertDialogDefaults.titleContentColor, fontSize = 14.sp)
+            else if (title.cut) Text(title.text, fontSize = 11.sp)
+        }
         content()
     }
 }
@@ -347,7 +367,7 @@ internal enum class DetailAction(val label: String) {
 
 /** Actions that can work on [e], in display order. "Open" already browses an archive. */
 internal fun detailActions(e: Entry, archive: Boolean): List<DetailAction> = DetailAction.entries.filter {
-    when (it) {
+    it.worksAt(e.location) && when (it) {
         DetailAction.OPEN, DetailAction.EDIT, DetailAction.OPEN_WITH, DetailAction.SHA256, DetailAction.SHA512,
         DetailAction.HARD_LINK, DetailAction.SHARE -> !e.isDirectory
         DetailAction.EXTRACT -> archive
@@ -672,7 +692,7 @@ private fun TransferDialog(req: DialogRequest.Transfer, close: () -> Unit) {
     }
     val title = rememberTitle("${if (req.move) "Move" else "Copy"} ${visibleName(Operations.describe(req.items.map { it.location }))}")
     AlertDialog(onDismissRequest = close,
-        title = { TitleText(title) },
+        title = { ShieldTapsBehind(); TitleText(title) },
         text = {
             DialogBody(title) {
                 Text("Destination", color = Fx.muted, fontSize = 10.sp)
@@ -1001,9 +1021,11 @@ fun ConflictHost() {
             AppState.show("The job is waiting. Tap Jobs to answer.")
         }
     }
-    val title = rememberTitle("\"${visibleName(q.incomingName)}\" already exists")
+    val windowHeight = LocalWindowInfo.current.containerSize.height
+    val title = rememberTitle("\"${visibleName(q.incomingName)}\" already exists",
+        inBody = with(LocalDensity.current) { tooLowForTitle(windowHeight.toDp(), fontScale) })
     AlertDialog(onDismissRequest = later, properties = DialogProperties(dismissOnClickOutside = false),
-        title = { TitleText(title) },
+        title = if (title.inBody) null else { { TitleText(title) } },
         text = {
             ReadInFront(answers, q)
             // A new body for each question, or the next one would keep the scroll position.

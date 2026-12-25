@@ -172,7 +172,7 @@ class VisibleNamesTest {
     @OptIn(ExperimentalCoroutinesApi::class)
     @Test fun searchProgressShowsTheName() = runBlocking {
         Dispatchers.setMain(coroutineContext[kotlin.coroutines.ContinuationInterceptor] as kotlinx.coroutines.CoroutineDispatcher)
-        val session = SearchSession { flow { emit(SearchEvent.Progress(3, "/data/$raw")); awaitCancellation() } }
+        val session = SearchSession { flow { emit(SearchEvent.Progress(3, "/data/$raw", 0)); awaitCancellation() } }
         try {
             session.start(SearchQuery(Location.Local("/"), "x"), ViewSettings())
             withTimeout(5000) { while (session.status == "Searching\u2026") delay(1) }

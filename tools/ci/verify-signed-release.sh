@@ -25,10 +25,6 @@ signers="$(sed -n 's/^Signer.* certificate SHA-256 digest: //p' distribution/apk
 [[ -n "$certificate" && "$signers" == "$certificate" ]] || fail 'The APK is not signed with the release certificate.'
 python3 tools/ci/verify_signing_block.py "$signed"
 python3 tools/ci/verify_signed_contents.py "$unsigned/filexplorer-arm64-v8a-unsigned.apk" "$signed"
-# Copy by name: whatever else an artifact holds must not become a release file.
+# Every release file is the checked APK or is made here from it. draft-release.sh has the list.
 cp -- "$signed" distribution/filexplorer-arm64-v8a.apk
-for report in apk-alignment.txt apk-badging.txt elf-alignment.txt; do
-  [[ -f "$unsigned/$report" && ! -L "$unsigned/$report" ]] || fail "$report is missing."
-  cp -- "$unsigned/$report" "distribution/$report"
-done
 (cd distribution && sha256sum filexplorer-arm64-v8a.apk > SHA256SUMS)

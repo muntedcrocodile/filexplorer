@@ -569,6 +569,7 @@ class BackendTransferTest {
                 val message = byName.getValue("folder/sub/c").message!!
                 assertTrue("$failure: $message", message.contains(stage) && message.contains(backup) &&
                     message.contains("Source no longer exists"))
+                assertTrue("$failure: $message", message.endsWith(". Look in $sub.") && ".." !in message)
             }
             root.resolve("out").toFile().deleteRecursively()
         }

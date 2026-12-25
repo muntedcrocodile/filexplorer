@@ -105,12 +105,10 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
 
 **Problems that can lose files**
 
-- If replacing a file is cancelled or interrupted, the original can be left under a hidden
-  name starting with `.fx-backup-`, or a copy under `.fx-stage-` or `.fxpart-`. Once the job
-  has ended, its failed items name them. Check them before you delete anything, because one
-  may be the only copy.
-- If storage runs out while a file is being replaced, the original can be left under a hidden
-  name starting with `.fx-backup-`, and the job does not tell you.
+- If replacing a file is cancelled or interrupted, or storage runs out, the original can be
+  left under a hidden name starting with `.fx-backup-`, or a copy under `.fx-stage-` or
+  `.fxpart-`. Once the job has ended, its failed items name them. Check them before you delete
+  anything, because one may be the only copy.
 - Android doesn't always report read errors from a failing SD card or USB drive. A copy
   or archive can then say it completed while files are missing, so check the copy before you
   erase the card.
@@ -120,14 +118,11 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
   may not be fully written to the drive yet. Eject a USB drive or SD card before you unplug it.
 - A file that changes while it is being archived can be stored with old and new parts mixed,
   without an error. The job fails only if the file's size changes.
-- On some SFTP servers, including rclone's, copying, moving, saving or renaming a file can
-  overwrite an existing file with the same name, even one that FileXplorer didn't show. Check
-  the destination folder in another program first, and keep a backup of important files. On
-  other servers, such as SFTPGo, renaming a file can overwrite one that another program
-  creates at the same moment.
-- Hard-linked files in TAR archives are not extracted to shared storage, folder-picker folders or
-  servers. The job can still say **Completed**. Open its results and look for skipped items
-  before you delete the archive.
+- On SFTP servers without usable hard links, a file that another program saves under the same
+  name at the same moment can still be overwritten. Where a rename replaces files, as on
+  SFTPGo, FileXplorer first claims the name with an empty file, and another program can replace
+  that file just before the rename. OpenSSH can miss a name taken between its own check and its
+  rename.
 
 **Files**
 
@@ -141,12 +136,12 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
 - Copying or moving to another kind of storage can lose permissions, ownership and
   modification times. Shared storage has no Unix permissions or links.
 - Files in folders from the folder picker cannot be replaced or saved in place. Keep both, or
-  save a new file. Some SFTP servers do not allow copying to them or saving on them at all.
+  save a new file.
+- Some SFTP servers, such as rclone's, give FileXplorer no safe way to claim a file name. It
+  does not create, copy, save or rename files there, and says that no file was changed.
 - Android limits how long background transfers may run. A long job can pause until you
   open the app and resume it.
 - Without root, the app cannot see other apps' private data or change a local file's owner.
-- In the text editor, **Find** can hang on a regular expression with a very wide character
-  range, such as `[À-힣]`, unless **Match case** is on.
 - Other apps cannot open a file in FileXplorer through "Open with" or "Share".
 
 **Servers**
@@ -170,6 +165,20 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
 
 - Archives are read-only once created. RAR is not supported, and new 7z archives cannot
   be created. An encrypted ZIP hides the contents of its files but not their names.
+- Symbolic links are not extracted to shared storage, folder-picker folders or servers. Links
+  that point outside the destination folder and special files, such as pipes, are never
+  extracted. The job then ends as **Completed with problems**, and its results name what is
+  missing, up to 400 items. Check them before you delete the archive.
+- A hard-linked file in a TAR archive becomes a separate copy where hard links are not possible,
+  so it takes up its full size again.
+- Items cannot be copied out of an archive that has a password, is on a server, or is in a
+  folder-picker folder. The copy fails with "… is password protected" or "Copy … to app storage
+  before opening it", and **Retry** does not help. Use **Extract** instead. It writes into the
+  folder that holds the archive, by default into a new folder. If the archive has no password,
+  you can also copy it to the phone and open it there. Archives without a password on WebDAV
+  servers that supply strong ETags are not affected.
+- Extracting an archive is slow on an SFTP server or in a folder-picker folder. In tests it took
+  about 10 seconds per file, so 400 files took more than an hour. All files were complete.
 
 ## Build from source
 

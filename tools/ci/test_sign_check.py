@@ -97,6 +97,7 @@ OURS = element('manifest', IDENTITY, element('application', [BACKUP]))
 OTHER = element('manifest', [number('versionCode', 999), text('versionName', '9.9.9'),
                              text('package', 'com.example.other', android=False)], element('application'))
 UNEXPECTED, IDENTITY_FIRST = 'a line that is not expected', 'The manifest is not that of'
+NUL = 'The manifest has a NUL character'
 TWICE, DIFFERS = 'debuggable or sets a version twice', 'The APK is not dev'
 
 # name: (manifest, part of the message)
@@ -127,6 +128,15 @@ REFUSED = {
                                         ('end', 'manifest'), CLOSE]), UNEXPECTED),
     'unbalanced elements': (manifest([OPEN, ('start', 'manifest', IDENTITY), *element('application', [BACKUP]),
                                       *[('end', 'manifest')] * 4]), UNEXPECTED),
+    'NUL in the package': (ordinary([*VERSION, SDK, text('package', PACKAGE + '\0x', android=False)]), NUL),
+    'NUL in the version name': (ordinary([VERSION[0], text('versionName', '0.2.0\0x'), *IDENTITY[2:]]), NUL),
+    'NUL in the used copy of the version name': (ordinary([VERSION[0], text('versionName', '0.2.0', '0.2.0\0x'), *IDENTITY[2:]]), NUL),
+    'NUL in another value': (ordinary(application=[text('label', 'a\0b')], ids={'label': 0x01010001}), NUL),
+    'NUL in an attribute name': (ordinary(application=[number('enabled\0x', 1, BOOLEAN)], ids={'enabled\0x': 0x0101000e}), NUL),
+    'NUL in the name of the application element': (
+        manifest([OPEN, *element('manifest', IDENTITY, element('application\0x', [BACKUP])), CLOSE]), DIFFERS),
+    'NUL in the name of the top-level element': (
+        manifest([OPEN, *element('manifest\0x', IDENTITY, element('application', [BACKUP])), CLOSE]), 'aapt2 cannot read the APK'),
     'cut off': (ordinary()[:-40], 'aapt cannot read the manifest'),
     'not a manifest': (b'<manifest/>', 'aapt cannot read the manifest'),
 }

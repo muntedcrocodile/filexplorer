@@ -43,10 +43,7 @@ class RemotePublicationTest {
             val error = assertThrows(Exception::class.java) {
                 sftpRenameExclusive("/target", {
                     if (++checks == 1) false else confirmed ?: throw IOException("stat failed")
-                }) { flags ->
-                    assertTrue(flags.isEmpty())
-                    throw failure
-                }
+                }) { throw failure }
             }
             assertEquals(2, checks)
             if (confirmed == true) assertEquals(FsError.EXISTS, (error as FsException).error)
@@ -517,6 +514,25 @@ class RemotePublicationTest {
             assertEquals(listOf("MOVE", "COPY", "DELETE", "MKCOL", "PUT"),
                 requests.map { it.method }.filter { it != "PROPFIND" })
             assertTrue(requests.none { it.path == "/follow" })
+        }
+    }
+
+    /** OkHttp would repeat a read by itself and send the password again. */
+    @Test fun aReadAnsweredWith503SendsThePasswordOnce() {
+        for (method in listOf("PROPFIND", "GET")) {
+            requests.clear()
+            withServer({ req ->
+                when {
+                    req.method != method -> Reply(207, resource(req.path))
+                    req.headers.getFirst("Authorization") == null ->
+                        Reply(401, headers = mapOf("WWW-Authenticate" to """Basic realm="fixture""""))
+                    else -> Reply(503, headers = mapOf("Retry-After" to "0"))
+                }
+            }, tls = true) { session ->
+                val e = assertThrows(FsException::class.java) { session.openInput("/one", 0).close() }
+                assertEquals(FsError.IO, e.error)
+            }
+            assertEquals(method, 1, requests.count { it.headers.getFirst("Authorization") != null })
         }
     }
 

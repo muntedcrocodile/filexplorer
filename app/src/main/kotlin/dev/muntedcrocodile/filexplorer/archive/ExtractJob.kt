@@ -14,6 +14,7 @@ import dev.muntedcrocodile.filexplorer.jobs.ItemResult
 import dev.muntedcrocodile.filexplorer.jobs.JobContext
 import dev.muntedcrocodile.filexplorer.jobs.JobKind
 import dev.muntedcrocodile.filexplorer.jobs.JobManager
+import dev.muntedcrocodile.filexplorer.jobs.SignOfLife
 import dev.muntedcrocodile.filexplorer.jobs.Transfer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -21,24 +22,38 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.InputStream
+import java.security.DigestInputStream
+import java.security.MessageDigest
 
 /**
  * Extracts an archive (or selected members) into any writable directory.
  *
- * Safety: member names are normalized and absolute or ".." names are skipped; links whose target
- * would leave the destination are skipped; nothing is ever written through a link (a path whose
- * directory component is a link is skipped); device, FIFO and socket members are never created;
- * total expanded bytes and member count are bounded. Files are written under a temporary name and
- * renamed when complete. Progress is kept in the job state so a restarted job continues after the
- * members it already finished.
+ * Safety: member names are normalized and absolute or ".." names are left out; links whose target
+ * would leave the destination are left out; nothing is ever written through a link (a path whose
+ * directory component is a link is left out); device, FIFO and socket members are never created;
+ * total expanded bytes and member count are bounded. Everything left out is reported as failed, so
+ * that the job does not end as completed. Only what the user chose to skip is "skipped". Files are
+ * written under a temporary name and renamed when complete. A hard link becomes a copy of the file
+ * where the destination cannot link. Progress is kept in the job state so a restarted job continues
+ * after the members it already finished.
  */
 object ExtractJob : JobKind {
     override val kind = "archive.extract"
 
     const val DEFAULT_MAX_BYTES = 8L shl 30
     const val DEFAULT_MAX_ENTRIES = 200_000
-    /** Individually reported skipped/failed members; further ones are only counted. */
-    private const val MAX_REPORTED = 500
+    /**
+     * Members reported by name; further ones are only counted. Chosen skips have their own limit, so
+     * they cannot hide a failure. The Jobs page shows a job's last 500 results, and everything
+     * reported here fits: both limits, a line for the rest of each kind, and the summary.
+     */
+    private const val MAX_FAILED = 400
+    private const val MAX_SKIPPED = 97
+
+    private const val CHOSEN_SKIP = "Already exists; skipped"
+    private const val SUMMARY = " extracted"
+    private const val MORE = "…"
+    private const val MORE_SKIPPED = "Further skipped items are counted in the summary only"
 
     /**
      * Job spec. [archive] is the archive root ([Location.Archive] with path "") or the container file;
@@ -72,11 +87,12 @@ object ExtractJob : JobKind {
 
     internal fun containerOf(archive: Location) = if (archive is Location.Archive) archive.container else archive
 
-    private class Skip(val outcome: ItemOutcome, val reason: String) : Exception(reason)
+    /** Leaves one member out. Only the user's own choice is [ItemOutcome.SKIPPED]. */
+    private class Skip(val reason: String, val outcome: ItemOutcome = ItemOutcome.FAILED) : Exception(reason)
 
     override suspend fun run(spec: JSONObject, ctx: JobContext) {
         val passwordRef = spec.optString("passwordRef").takeIf { it.isNotEmpty() }
-        ArchivePasswords.withJob(ctx.id) { Run(spec, ctx, passwordRef).execute() }
+        remoteArchiveJob(ctx) { ArchivePasswords.withJob(ctx.id) { Run(spec, ctx, passwordRef).execute() } }
     }
 
     override fun onTerminal(spec: JSONObject) {
@@ -110,12 +126,15 @@ object ExtractJob : JobKind {
         var extracted = state.optInt("extracted", 0)
         var skipped = state.optInt("skipped", 0)
         var failed = state.optInt("failed", 0)
-        var reported = state.optInt("reported", 0)
         var next = state.optInt("next", 0)
         var declaredTotal: Long? = null
         var countTotal: Int? = null
+        /** Android can refuse a hard link in a folder that otherwise supports them, such as the app's own. */
+        private var linksRefused = false
+
         suspend fun execute() {
             if (maxBytes <= 0 || maxEntries <= 0) throw FsException(FsError.INVALID, "Invalid archive limits")
+            correctEarlierSkips()
             val recovered = publication.recover()
             if (!state.has("containerVersion") && (next > 0 || receipts.length() > 0 || recovered != null)) {
                 conflict("Cannot verify the original archive")
@@ -154,6 +173,20 @@ object ExtractJob : JobKind {
             }
         }
 
+        /** Version 0.2.0 also recorded what it left out by itself as skipped. A job it started can resume here. */
+        private fun correctEarlierSkips() {
+            val results = ctx.previousResults.toList()
+            val known = results.toHashSet()
+            for (result in results) {
+                if (result.outcome != ItemOutcome.SKIPPED || result.message == CHOSEN_SKIP || result.message == MORE_SKIPPED) continue
+                val corrected = result.copy(outcome = ItemOutcome.FAILED)
+                if (corrected in known) continue
+                // The line for items beyond the limit was never counted itself.
+                if (result.name != MORE) state.put("skipped", --skipped).put("failed", ++failed)
+                ctx.commit(corrected)
+            }
+        }
+
         private suspend fun withCredentials() {
             var secret = passwordRef?.let(ArchivePasswords::byRef)
             if (secret == null && passwordRef != null && !ctx.recovered) {
@@ -186,10 +219,14 @@ object ExtractJob : JobKind {
         }
 
         private fun planned(m: RawMember): Boolean = when (val path = ArchivePaths.normalize(m.rawName)) {
-            is MemberPath.Unsafe -> selection == null
+            is MemberPath.Unsafe -> unsafeSelected(m.rawName)
             MemberPath.Root -> false
             is MemberPath.Safe -> selected(path.path) != null
         }
+
+        /** An unsafe name has no place in the archive's tree, but it can still be stored under a selected folder. */
+        private fun unsafeSelected(rawName: String) = selection == null ||
+            selection.any { rawName.removePrefix("./").startsWith("$it/") }
 
         private fun requiresDecryption(m: RawMember): Boolean {
             if (!m.encrypted || m.hardLink || ArchivePaths.safeOrNull(m.rawName) == null) return false
@@ -245,14 +282,17 @@ object ExtractJob : JobKind {
             checkContainer()
             finishDirectories()
             save()
+            // Always DONE: what was left out has failed results of its own, and counting this line too would be one too many.
+            // An interrupted job may have written it already. Version 0.2.0 could record it as failed and count differently.
+            val name = dest.directory(root).display
+            if (ctx.previousResults.any { it.name == name && SUMMARY in it.message.orEmpty() }) return
             val summary = buildString {
-                append("$extracted extracted")
+                append("$extracted$SUMMARY")
                 if (skipped > 0) append(", $skipped skipped")
                 if (failed > 0) append(", $failed failed")
                 append(" (${formatBytes(bytes)})")
             }
-            val result = ItemResult(dest.directory(root).display, if (failed > 0) ItemOutcome.FAILED else ItemOutcome.DONE, summary)
-            if (result !in ctx.previousResults) ctx.result(result)
+            ctx.result(ItemResult(name, ItemOutcome.DONE, summary))
         }
 
         private suspend fun resolveArchive(): ArchiveStaging.Resolved {
@@ -304,6 +344,7 @@ object ExtractJob : JobKind {
         private fun precheck(idx: ArchiveIndex) {
             var count = 0
             var total = 0L
+            val copiesLinks = !canLink(destination)
             // Selecting members from different parents can bring previously disjoint
             // names into one directory. Apply the same check before creating the root.
             val projected = if ((selection?.size ?: 0) > 1) ArchiveNames(ArchiveBudget()) else null
@@ -313,9 +354,11 @@ object ExtractJob : JobKind {
                 projected?.check(output, null)
                 count++
                 val m = n.member ?: continue
-                if (!n.isDir && m.type == EntryType.FILE && !m.hardLink) total += m.size ?: 0
+                if (n.isDir || m.type != EntryType.FILE) continue
+                if (!m.hardLink) total += m.size ?: 0
+                else if (copiesLinks) total += linkedPath(m)?.takeIf { selected(it) != null }?.let { idx.nodes[it]?.member?.size } ?: 0
             }
-            if (selection == null) count += idx.unsafe.size
+            count += idx.unsafe.count { (rawName, _) -> unsafeSelected(rawName) }
             if (idx.truncated && selection == null) count = maxOf(count, idx.memberCount)
             if (count > maxEntries) throw FsException(
                 FsError.INVALID, "This archive has $count items, more than the limit of $maxEntries. Raise the limit to extract it.",
@@ -368,26 +411,30 @@ object ExtractJob : JobKind {
 
         private fun save() {
             state.put("bytes", bytes).put("entries", entries).put("extracted", extracted).put("skipped", skipped)
-                .put("failed", failed).put("reported", reported).put("next", next)
+                .put("failed", failed).put("next", next)
             ctx.saveState()
         }
 
         private fun report(path: String, outcome: ItemOutcome, reason: String) {
-            if (outcome == ItemOutcome.FAILED) failed++ else skipped++
-            if (reported < MAX_REPORTED) {
-                reported++
-                ctx.result(ItemResult(path, outcome, reason))
-            } else if (reported == MAX_REPORTED) {
-                reported++
-                ctx.result(ItemResult("…", ItemOutcome.SKIPPED, "Further skipped or failed items are counted in the summary only"))
-            }
+            val chosen = outcome == ItemOutcome.SKIPPED
+            val count = if (chosen) ++skipped else ++failed
+            val limit = if (chosen) MAX_SKIPPED else MAX_FAILED
+            if (count <= limit) ctx.result(ItemResult(path, outcome, reason))
+            else if (count == limit + 1) ctx.result(ItemResult(MORE, outcome,
+                if (chosen) MORE_SKIPPED else "Further failed items are counted in the summary only"))
         }
 
         private fun progress(current: String?) = ctx.progress(bytes, declaredTotal, entries, countTotal, current)
 
         private suspend fun handle(m: RawMember, open: () -> InputStream) {
             val path = when (val p = ArchivePaths.normalize(m.rawName)) {
-                is MemberPath.Unsafe -> { if (selection == null) { entries++; report(m.rawName, ItemOutcome.SKIPPED, "Not extracted: ${p.reason}") }; return }
+                is MemberPath.Unsafe -> {
+                    if (unsafeSelected(m.rawName)) {
+                        entries++
+                        report(m.rawName, ItemOutcome.FAILED, "Not extracted: ${p.reason}")
+                    }
+                    return
+                }
                 MemberPath.Root -> return
                 is MemberPath.Safe -> p.path
             }
@@ -408,7 +455,7 @@ object ExtractJob : JobKind {
                     m.type == EntryType.FILE && m.hardLink -> hardLink(rel, m)
                     m.type == EntryType.FILE -> writeFile(rel, m, open, path)
                     m.type == EntryType.SYMLINK -> symlink(rel, m)
-                    else -> throw Skip(ItemOutcome.SKIPPED, "Special files (devices, FIFOs, sockets) are never created")
+                    else -> throw Skip("Special files (devices, FIFOs, sockets) are never created")
                 }
             } catch (e: Skip) {
                 if (publication.pending != null) conflict("Link changed during publication: " + rel)
@@ -417,10 +464,6 @@ object ExtractJob : JobKind {
                 throw e
             } catch (e: FsException) {
                 if (publication.pending != null || e.error == FsError.EXISTS) throw e
-                if (e.error == FsError.NOT_DIRECTORY) {
-                    report(rel, ItemOutcome.SKIPPED, e.userMessage)
-                    return
-                }
                 if (e.error == FsError.AUTH || e.error == FsError.INVALID || e.error == FsError.CANCELLED) throw e
                 report(rel, ItemOutcome.FAILED, e.userMessage)
             } catch (e: java.io.IOException) {
@@ -447,10 +490,10 @@ object ExtractJob : JobKind {
             checkContainer()
             val dir = dest.directory(parent)
             return when (decision.choice) {
-                ConflictChoice.SKIP -> throw Skip(ItemOutcome.SKIPPED, "Already exists; skipped")
+                ConflictChoice.SKIP -> throw Skip(CHOSEN_SKIP, ItemOutcome.SKIPPED)
                 ConflictChoice.KEEP_BOTH -> DestinationOps.freeName(fs, dir, name) to null
                 ConflictChoice.REPLACE -> {
-                    if (existing.type == EntryType.DIRECTORY) throw Skip(ItemOutcome.FAILED, "A directory with this name exists and cannot be replaced by a file")
+                    if (existing.type == EntryType.DIRECTORY) throw Skip("A directory with this name exists and cannot be replaced by a file")
                     name to existing
                 }
                 ConflictChoice.CANCEL -> throw CancellationException("Cancelled at conflict")
@@ -489,45 +532,85 @@ object ExtractJob : JobKind {
             progress(rel)
         }
 
-        private fun noLinks(): Nothing = throw Skip(ItemOutcome.SKIPPED, "Links not extracted on this storage")
+        private fun noLinks(): Nothing = throw Skip("Links not extracted on this storage")
+
+        /** Remote links are never made (ADR-0013). */
+        private fun canLink(dir: Location) = destination is Location.Local && fs.capabilities(dir).hardlink
+
+        private fun linkedPath(m: RawMember) = m.linkTarget?.let { ArchivePaths.safeOrNull(it) }
 
         private suspend fun hardLink(rel: String, m: RawMember) {
-            if (destination !is Location.Local) noLinks()
-            val targetPath = m.linkTarget?.let { ArchivePaths.safeOrNull(it) }
-                ?: throw Skip(ItemOutcome.SKIPPED, "Unsafe hard link")
-            val receipt = receipts.optJSONObject(hardTargets.optString(targetPath)) ?: throw Skip(ItemOutcome.SKIPPED, "Target was not extracted")
-            if (!receipt.has("sha256") || !receipt.has("length")) throw Skip(ItemOutcome.SKIPPED, "Unverified hard link target")
-            if (!publication.canVerifyHardLink(receipt.getLong("length"))) {
-                throw Skip(ItemOutcome.FAILED, "Hard link verification byte limit reached")
-            }
-            val targetParent = receipt.getString("parent")
-            val targetName = receipt.getString("name")
-            fun verify() {
-                val current = dest.existing(targetParent, targetName)
-                if (current == null || current.type != EntryType.FILE || !publication.proves(receipt, current)) {
-                    throw Skip(ItemOutcome.SKIPPED, "Hard link target changed")
-                }
-            }
+            val targetPath = linkedPath(m) ?: throw Skip("Unsafe hard link")
+            val receipt = receipts.optJSONObject(hardTargets.optString(targetPath)) ?: throw Skip("Target was not extracted")
+            if (!receipt.has("sha256") || !receipt.has("length")) throw Skip("Unverified hard link target")
             val parent = parent(rel)
-            if (!fs.capabilities(dest.directory(parent)).hardlink) noLinks()
-            val (name, replace) = placement(parent, ArchivePaths.nameOf(rel), m)
-            val entry = publication.link(parent, name, replace, m.ordinal, ::verify,
-                { receipt.matches(it, moved = true) }, hardTarget = receipt) { dir, temp ->
-                dest.mutate(targetParent) { from -> fs.createHardLink(dir, temp, fs.child(from, targetName)) }
+            val link = !linksRefused && canLink(dest.directory(parent))
+            if (link && !publication.canVerifyHardLink(receipt.getLong("length"))) {
+                throw Skip("Hard link verification byte limit reached")
             }
+            val (name, replace) = placement(parent, ArchivePaths.nameOf(rel), m)
+            val entry = (if (link) linkTo(receipt, parent, name, replace, m) else null)
+                ?: copyOf(receipt, parent, name, replace, m, rel)
             record(m.ordinal, entry, parent)
             extracted++
         }
 
+        /** Null when the storage refused the link and nothing was left behind. */
+        private fun linkTo(target: JSONObject, parent: String, name: String, replace: Entry?, m: RawMember): Entry? {
+            val targetParent = target.getString("parent")
+            val targetName = target.getString("name")
+            fun verify() {
+                val current = dest.existing(targetParent, targetName)
+                if (current == null || current.type != EntryType.FILE || !publication.proves(target, current)) {
+                    throw Skip("Hard link target changed")
+                }
+            }
+            return try {
+                publication.link(parent, name, replace, m.ordinal, ::verify,
+                    { target.matches(it, moved = true) }, hardTarget = target) { dir, temp ->
+                    dest.mutate(targetParent) { from ->
+                        try {
+                            fs.createHardLink(dir, temp, fs.child(from, targetName))
+                        } catch (e: FsException) {
+                            linksRefused = e.error == FsError.ACCESS_DENIED || e.error == FsError.UNSUPPORTED
+                            throw e
+                        }
+                    }
+                }
+            } catch (e: FsException) {
+                if (!linksRefused || publication.pending != null) throw e
+                null
+            }
+        }
+
+        /** Copies the file that this job extracted earlier. Its digest must still be the one verified then. */
+        private suspend fun copyOf(
+            target: JSONObject, parent: String, name: String, replace: Entry?, m: RawMember, rel: String,
+        ): Entry {
+            val source = dest.existing(target.getString("parent"), target.getString("name"))
+            if (source == null || source.type != EntryType.FILE || (source.size != null && source.size != target.getLong("length"))) {
+                throw Skip("Hard link target changed")
+            }
+            return publication.file(parent, name, replace, m.ordinal, m.modified, m.mode) { out ->
+                val digest = MessageDigest.getInstance("SHA-256")
+                SignOfLife.reading(dest.readBack(source)).use { copyBounded(DigestInputStream(it, digest), out, rel) }
+                if (Transfer.hex(digest.digest()) != target.getString("sha256")) {
+                    throw FsException(FsError.IO, "Hard link target changed")
+                }
+                checkContainer()
+                publication.pending!!.put("bytes", bytes)
+            }
+        }
+
         private suspend fun symlink(rel: String, m: RawMember) {
             if (destination !is Location.Local) noLinks()
-            val target = m.linkTarget ?: throw Skip(ItemOutcome.FAILED, "Unreadable link target")
-            ArchivePaths.linkEscape(rel, target)?.let { throw Skip(ItemOutcome.SKIPPED, it) }
+            val target = m.linkTarget ?: throw Skip("Unreadable link target")
+            ArchivePaths.linkEscape(rel, target)?.let { throw Skip(it) }
             val parent = parent(rel)
             if (!fs.capabilities(dest.directory(parent)).symlink) noLinks()
             val (name, replace) = placement(parent, ArchivePaths.nameOf(rel), m)
             if (ArchivePaths.folded(childPath(parent, name)) in linkTargets) {
-                throw Skip(ItemOutcome.SKIPPED, "A published link already points to this path")
+                throw Skip("A published link already points to this path")
             }
             // Inspect the original sequence, including components cancelled by a later '..'.
             // A lexical reduction alone would hide an intervening symlink.
@@ -535,25 +618,25 @@ object ExtractJob : JobKind {
                 var at = parent
                 var current = fs.stat(dest.directory(at))
                 for (part in target.split('/')) {
-                    if (current.type != EntryType.DIRECTORY) throw Skip(ItemOutcome.SKIPPED, "Unsafe link target")
+                    if (current.type != EntryType.DIRECTORY) throw Skip("Unsafe link target")
                     when (part) {
                         "", "." -> Unit
                         ".." -> {
-                            if (at == root) throw Skip(ItemOutcome.SKIPPED, "Link leaves destination")
+                            if (at == root) throw Skip("Link leaves destination")
                             at = ArchivePaths.parentOf(at).orEmpty()
                             current = fs.stat(dest.directory(at))
                         }
                         else -> {
-                            current = dest.existing(at, part) ?: throw Skip(ItemOutcome.SKIPPED, "Missing link target")
+                            current = dest.existing(at, part) ?: throw Skip("Missing link target")
                             if (current.type != EntryType.FILE && current.type != EntryType.DIRECTORY) {
-                                throw Skip(ItemOutcome.SKIPPED, "Link target goes through a link or special file")
+                                throw Skip("Link target goes through a link or special file")
                             }
                             at = childPath(at, part)
                             if (current.type == EntryType.DIRECTORY) dest.ensure(at, create = false)
                         }
                     }
                 }
-                if (ArchivePaths.folded(at) == ArchivePaths.folded(childPath(parent, name))) throw Skip(ItemOutcome.SKIPPED, "Self-referential link")
+                if (ArchivePaths.folded(at) == ArchivePaths.folded(childPath(parent, name))) throw Skip("Self-referential link")
                 return current
             }
             val pinned = targetEntry().receipt()

@@ -2,8 +2,12 @@
 package dev.muntedcrocodile.filexplorer.search
 
 import dev.muntedcrocodile.filexplorer.archive.JavaIoFileSystem
+import dev.muntedcrocodile.filexplorer.fs.Failure
 import dev.muntedcrocodile.filexplorer.fs.FileSystem
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
+import dev.muntedcrocodile.filexplorer.fs.FsError
+import dev.muntedcrocodile.filexplorer.fs.FsException
+import dev.muntedcrocodile.filexplorer.fs.Listing
 import dev.muntedcrocodile.filexplorer.fs.Location
 import java.io.File
 import java.io.IOException
@@ -29,7 +33,7 @@ class SearchRunTest {
                 override fun read(b: ByteArray, off: Int, len: Int): Int {
                     if (reads++ == 0) return input.read(b, off, 1)
                     beforeFailing()
-                    throw IOException("read failed: EIO")
+                    throw IOException("read failed: EIO (I/O error)")
                 }
                 override fun close() = input.close()
             }
@@ -46,8 +50,43 @@ class SearchRunTest {
             FileSystems.register(FailingReads(dir))
             val events = runBlocking { Search.run(SearchQuery(Location.Local(dir.path), "", content = "needle")).toList() }
             assertEquals(listOf("a.txt", "c.txt", "sub/d.txt"), events.filterIsInstance<SearchEvent.Match>().map { it.relative })
-            assertEquals(listOf("bad.txt" to "read failed: EIO"), events.filterIsInstance<SearchEvent.Problem>().map { it.location.name to it.message })
+            assertEquals(listOf("bad.txt" to Failure.STORAGE.text("bad.txt")), events.filterIsInstance<SearchEvent.Problem>().map { it.location.name to it.message })
             assertEquals(3, events.filterIsInstance<SearchEvent.Finished>().single().matches)
+        } finally { dir.deleteRecursively() }
+    }
+
+    @Test fun aFolderThatFailsWhileListedIsReportedAndTheSearchGoesOn() {
+        val dir = tree()
+        try {
+            FileSystems.register(object : FileSystem by JavaIoFileSystem {
+                override fun handles(location: Location) = location is Location.Local && location.path.startsWith(dir.path)
+                override fun list(dir: Location): Listing =
+                    if (dir.name == "sub") throw IOException("readdir failed: EIO (I/O error)") else JavaIoFileSystem.list(dir)
+            })
+            val events = runBlocking { Search.run(SearchQuery(Location.Local(dir.path), "c")).toList() }
+            assertEquals(listOf("c.txt"), events.filterIsInstance<SearchEvent.Match>().map { it.relative })
+            assertEquals(listOf("sub" to Failure.STORAGE.text("sub")), events.filterIsInstance<SearchEvent.Problem>().map { it.location.name to it.message })
+        } finally { dir.deleteRecursively() }
+    }
+
+    @Test fun foldersThatFailOrAreIncompleteAreReported() {
+        val dir = tree()
+        try {
+            val root = Location.Local(dir.path)
+            fun problems(listing: (Location) -> Listing): List<Pair<Location, String>> {
+                FileSystems.register(object : FileSystem by JavaIoFileSystem {
+                    override fun handles(location: Location) = location is Location.Local && location.path.startsWith(dir.path)
+                    override fun list(dir: Location): Listing = listing(dir)
+                })
+                return runBlocking { Search.run(SearchQuery(root, "a")).toList() }
+                    .filterIsInstance<SearchEvent.Problem>().map { it.location to it.message }
+            }
+            val sub = Location.Local("${dir.path}/sub")
+            val denied = FsException(FsError.ACCESS_DENIED, "Not allowed here.")
+            assertEquals(listOf(root to "Not allowed here."), problems { throw denied })
+            assertEquals(listOf(sub to "Not allowed here."), problems { if (it == sub) throw denied else JavaIoFileSystem.list(it) })
+            assertEquals(listOf(sub to "2 entries could not be read"),
+                problems { JavaIoFileSystem.list(it).run { if (it == sub) copy(complete = false, note = "2 entries could not be read") else this } })
         } finally { dir.deleteRecursively() }
     }
 

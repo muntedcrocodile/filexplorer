@@ -4,6 +4,7 @@ package dev.muntedcrocodile.filexplorer.fs
 import android.content.ContentResolver
 import android.database.Cursor
 import android.net.Uri
+import android.os.CancellationSignal
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
 import android.system.ErrnoException
@@ -17,18 +18,56 @@ import java.io.FilterOutputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.security.MessageDigest
+import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
+
+/** The provider's side of one folder listing. Android's own classes do nothing in host tests. */
+internal interface ChildQuery {
+    fun open(columns: Array<String>): Cursor?
+    /** Asks the provider to stop. It may ignore this. Called from the cancelling thread. */
+    fun stop()
+}
+
+private class ResolverChildQuery(
+    private val resolver: ContentResolver, dir: Location.Document, stoppable: Boolean,
+) : ChildQuery {
+    private val uri = DocumentsContract.buildChildDocumentsUriUsingTree(dir.tree(), dir.documentId)
+    private val signal = if (stoppable) CancellationSignal() else null
+
+    override fun open(columns: Array<String>): Cursor? = resolver.query(uri, columns, null, null, null, signal)
+    override fun stop() { signal?.cancel() }
+}
+
+/** The [limit] most recently used entries. Safe to share between threads. */
+internal fun <K, V> recentlyUsed(limit: Int): MutableMap<K, V> =
+    Collections.synchronizedMap(object : LinkedHashMap<K, V>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<K, V>) = size > limit
+    })
 
 /**
  * Storage Access Framework trees the user granted. Locations stay exact document URIs;
  * parents come from the provider (or from listings we performed), never from guessing paths.
  */
-class DocumentFileSystem(private val resolver: ContentResolver) : FileSystem {
+class DocumentFileSystem internal constructor(
+    private val resolver: ContentResolver,
+    /** The flag says whether [ChildQuery.stop] may be called. */
+    private val childQuery: (Location.Document, Boolean) -> ChildQuery,
+) : FileSystem {
+    constructor(resolver: ContentResolver) :
+        this(resolver, { dir, stoppable -> ResolverChildQuery(resolver, dir, stoppable) })
+
     override fun handles(location: Location) = location is Location.Document
 
-    /** child document id -> parent document id, learned from listings, keyed per tree. */
-    private val parents = ConcurrentHashMap<Pair<String, String>, String>()
-    private val names = ConcurrentHashMap<Pair<String, String>, String>()
+    /**
+     * child document id -> parent document id, learned from listings, keyed per tree.
+     * Never trimmed. Without an entry [parent] asks the provider, which may not know, or may name
+     * another parent of a document that has several. The check against copying a folder into itself
+     * would then end early, a rename would skip its name check, and a move could take the document out
+     * of the wrong folder.
+     */
+    internal val parents = ConcurrentHashMap<Pair<String, String>, String>()
+    /** Only for display, so a forgotten name costs a query or a less readable message. */
+    internal val names = recentlyUsed<Pair<String, String>, String>(MAX_NAMES)
     /** Trees whose provider returned a stream that cannot be flushed, such as a pipe. */
     private val unflushed = ConcurrentHashMap.newKeySet<String>()
 
@@ -44,17 +83,44 @@ class DocumentFileSystem(private val resolver: ContentResolver) : FileSystem {
         Document.COLUMN_SIZE, Document.COLUMN_LAST_MODIFIED, Document.COLUMN_FLAGS,
     )
 
+    /**
+     * Stops when the caller's [RemoteCancellation] is cancelled. Whatever the provider made of the
+     * interruption is then no answer about the folder, so the read ends only as a cancellation.
+     * A job that is unwinding after Cancel reads in full, because its cleanup looks for what it left.
+     */
     override fun list(dir: Location): Listing {
+        val scope = RemoteCancellation.current ?: return listFully(dir)
+        if (scope.unwinding) return listFully(dir)
+        scope.check()
         val d = doc(dir)
-        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(d.tree(), d.documentId)
+        val query = childQuery(d, true)
+        return scope.onCancel(query::stop).use {
+            val result = runCatching { read(d, query, scope::check) }
+            scope.check()
+            result.getOrThrow()
+        }
+    }
+
+    /**
+     * For lookups inside an operation. Stopping one between two changes would leave a stage behind
+     * or report a failed item, where the operation otherwise ends at its next checkpoint.
+     */
+    private fun listFully(dir: Location): Listing {
+        val d = doc(dir)
+        return read(d, childQuery(d, false)) {}
+    }
+
+    private fun read(d: Location.Document, query: ChildQuery, check: () -> Unit): Listing {
         val entries = ArrayList<Entry>()
-        val cursor = guard(d) { resolver.query(childrenUri, columns, null, null, null) }
-            ?: throw FsException(Failure.PROVIDER, label(d))
+        val cursor = guard(d) { query.open(columns) } ?: throw FsException(Failure.PROVIDER, label(d))
         return readCursor(d, cursor) {
+            var rows = 0
             while (it.moveToNext()) {
+                if (rows++ % ROWS_PER_CHECK == 0) check()
                 val e = entryFrom(it, d.treeUri) ?: continue
-                parents[d.treeUri to (e.location as Location.Document).documentId] = d.documentId
-                names[d.treeUri to e.location.documentId] = e.name
+                val key = d.treeUri to (e.location as Location.Document).documentId
+                parents[key] = d.documentId
+                names[key] = e.name
                 entries.add(e)
             }
             val extras = it.extras
@@ -80,6 +146,8 @@ class DocumentFileSystem(private val resolver: ContentResolver) : FileSystem {
         cursor.use(read)
     } catch (failure: FsException) {
         throw failure
+    } catch (cancelled: java.util.concurrent.CancellationException) {
+        throw cancelled
     } catch (failure: Exception) {
         throw FsException(Failure.PROVIDER, label(d), failure)
     }
@@ -130,7 +198,7 @@ class DocumentFileSystem(private val resolver: ContentResolver) : FileSystem {
     override fun child(dir: Location, name: String): Location {
         val d = doc(dir)
         // Provider ids are opaque: find the child by listing instead of constructing an id.
-        val listing = list(dir)
+        val listing = listFully(dir)
         if (!listing.complete) throw FsException(FsError.IO, "Incomplete document listing")
         val matches = listing.entries.filter { it.name == name }
         if (matches.size > 1) throw FsException(FsError.EXISTS, "Ambiguous document name: $name")
@@ -200,7 +268,7 @@ class DocumentFileSystem(private val resolver: ContentResolver) : FileSystem {
 
     private fun create(dir: Location, name: String, mime: String, onCreated: ((Location.Document) -> Unit)? = null): Location {
         validateName(name)
-        val before = list(dir)
+        val before = listFully(dir)
         if (!before.complete) throw FsException(FsError.IO, "Incomplete document listing")
         if (before.entries.any { it.name == name }) throw FsException(FsError.EXISTS, "Already exists: $name")
         return createChecked(dir, name, mime, onCreated) { id -> before.entries.any { it.location == id } }
@@ -233,7 +301,7 @@ class DocumentFileSystem(private val resolver: ContentResolver) : FileSystem {
 
     override fun delete(location: Location) {
         val d = doc(location)
-        deleteDocumentChecked(stat(location), children = { list(location) }) {
+        deleteDocumentChecked(stat(location), children = { listFully(location) }) {
             guard(d) { DocumentsContract.deleteDocument(resolver, d.documentUri()) }
         }
     }
@@ -275,6 +343,9 @@ class DocumentFileSystem(private val resolver: ContentResolver) : FileSystem {
     }
 
     companion object {
+        internal const val MAX_NAMES = 20_000
+        private const val ROWS_PER_CHECK = 256
+
         fun rootOf(tree: Uri): Location.Document =
             Location.Document(tree.toString(), DocumentsContract.getTreeDocumentId(tree))
     }

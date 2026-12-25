@@ -26,12 +26,15 @@ import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
 import dev.muntedcrocodile.filexplorer.jobs.ItemResult
 import dev.muntedcrocodile.filexplorer.jobs.JobContext
 import dev.muntedcrocodile.filexplorer.jobs.JobKind
+import dev.muntedcrocodile.filexplorer.jobs.Leftovers
 import dev.muntedcrocodile.filexplorer.jobs.JobManager
 import dev.muntedcrocodile.filexplorer.jobs.Transfer
 import dev.muntedcrocodile.filexplorer.remote.Connection
 import dev.muntedcrocodile.filexplorer.remote.Protocol
 import dev.muntedcrocodile.filexplorer.remote.Remote
+import dev.muntedcrocodile.filexplorer.remote.RemoteNotes
 import dev.muntedcrocodile.filexplorer.remote.RemotePaths
+import dev.muntedcrocodile.filexplorer.remote.SftpChecks
 import dev.muntedcrocodile.filexplorer.remote.WebDavCollections
 import dev.muntedcrocodile.filexplorer.remote.WebDavSession
 import dev.muntedcrocodile.filexplorer.remote.webDavDeletePrefix
@@ -129,7 +132,7 @@ private fun destinationFs(dest: Location, check: () -> Unit = {}): FileSystem {
     return if (dest is Location.Document) DocumentTransfer(fs, check) else fs
 }
 
-private fun Location.Document.isExternalStorage() =
+internal fun Location.Document.isExternalStorage() =
     treeUri.substringBefore("/tree/") == "content://com.android.externalstorage.documents"
 
 // ExternalStorageProvider IDs are paths. Keep stronger local evidence in
@@ -531,10 +534,16 @@ object ChecksumJob : JobKind {
 object TransferJob : JobKind {
     override val kind = "ops.transfer"
 
-    override suspend fun run(spec: JSONObject, ctx: JobContext) =
-        runWithSync(spec, ctx) { target, parent -> syncLocalDestination(target, parent) }
+    override suspend fun run(spec: JSONObject, ctx: JobContext) {
+        val notes = mutableListOf<String>()
+        RemoteNotes.to({ notes += it }) {
+            SftpChecks.forJob { runWithSync(spec, ctx, notes) { target, parent -> syncLocalDestination(target, parent) } }
+        }
+    }
 
-    internal suspend fun runWithSync(spec: JSONObject, ctx: JobContext, sync: (Entry, Location) -> Unit) {
+    internal suspend fun runWithSync(
+        spec: JSONObject, ctx: JobContext, notes: MutableList<String> = mutableListOf(), sync: (Entry, Location) -> Unit,
+    ) {
         val sources = Operations.locations(spec.getJSONArray("sources"))
         val dest = Location.fromJson(spec.getJSONObject("dest"))
         val state = ctx.state
@@ -578,7 +587,7 @@ object TransferJob : JobKind {
         if (flagged) ctx.saveState(listOf(RESUME_CONFIRMATION), *rebound.toTypedArray())
         val missing = items.checkDocumentSources(ctx, deleting = false)
         items.checkDocumentDestinations(ctx, dest, targetFs)
-        TransferRun(spec, ctx, destination, targetFs, items, sync, replay, missing).run()
+        TransferRun(spec, ctx, destination, targetFs, items, sync, replay, missing, notes).run()
     }
 }
 
@@ -695,6 +704,7 @@ private fun Item.resolves(): Boolean = try {
 }
 
 private const val SOURCE_KEPT = "Replaced. Source kept, because it may be the same file under another address"
+private const val NAME_UNSURE = "Copied. Source kept, because FileXplorer could not confirm that the server refuses to replace a file"
 private const val SOURCE_GONE = "Source no longer exists"
 
 private fun Entry.checkSavedFolder(fs: FileSystem) {
@@ -941,7 +951,9 @@ private fun JSONObject.ownedName(key: String, prefix: String): Boolean {
 }
 
 private fun JSONObject.validateReceipt(item: Item, dir: Location?, outcome: Any?, move: Boolean) {
-    keys().forEach { valid(it in setOf("name", "replace", "phase", "stageName", "backup", "stage", "hash", "created", "final", "distinct")) }
+    keys().forEach {
+        valid(it in setOf("name", "replace", "phase", "stageName", "backup", "stage", "hash", "created", "final", "distinct", "nameUnsure"))
+    }
     for (key in listOf("phase", "name", "stageName", "backup", "hash")) if (has(key)) valid(opt(key) is String)
     for (key in listOf("name", "stageName", "backup")) if (has(key)) validateName(getString(key))
     val phase = optString("phase")
@@ -972,6 +984,7 @@ private fun JSONObject.validateReceipt(item: Item, dir: Location?, outcome: Any?
     if (has("backup")) valid(has("replace") && ownedName("backup", ".fx-backup-"))
     // Written for a while by earlier versions, and no longer used.
     if (has("distinct")) valid(opt("distinct") == true && has("replace") && has("created"))
+    if (has("nameUnsure")) valid(opt("nameUnsure") == true && phase == "retained" && !has("replace"))
     if (has("stageName")) {
         valid(!folder && ownedName("stageName", ".fx-stage-"))
         valid(has("replace") == has("backup"))
@@ -987,7 +1000,7 @@ private fun JSONObject.validateReceipt(item: Item, dir: Location?, outcome: Any?
         // Only a move or a document destination is looked at again after a file is done.
         "published" -> valid(has("final") || (trimmed && !move && dir !is Location.Document))
         "retained" -> valid(move && has("final") && outcome == "DONE" &&
-            (folder || (has("replace") && item.source.location !is Location.Local)))
+            (folder || (item.source.location !is Location.Local && (has("replace") || has("nameUnsure")))))
         "deleting", "deleted" -> valid(move && (native || has("final")))
         else -> damaged()
     }
@@ -1015,7 +1028,9 @@ private class TransferRun(
     private val sync: (Entry, Location) -> Unit,
     private val replay: Boolean,
     /** Items whose SAF source was plainly deleted outside the app. Each fails alone. */
-    private val missing: Set<Item> = emptySet(),
+    private val missing: Set<Item>,
+    /** What the user must know about storage, until the next result tells it. */
+    private val notes: MutableList<String>,
 ) {
     private val move = spec.getBoolean("move")
     private val verify = move || spec.optBoolean("verify")
@@ -1118,10 +1133,21 @@ private class TransferRun(
         val saved = state.optJSONObject("item$key")
         val note = if (outcome == Outcome.FAILED && destination.location is Location.Remote &&
             saved?.optString("phase") == "writing") {
-            "Remote write unresolved. Check ${saved.getString("stageName")}. Source kept."
-        } else message
+            // The reason can name another file that remains.
+            listOfNotNull("Remote write unresolved. Check ${saved.getString("stageName")}. Source kept.",
+                message?.ifEmpty { null }).joinToString(" ")
+        } else {
+            // A hidden backup may be the only copy of the original. Say where it is.
+            val backup = saved?.optString("backup").orEmpty()
+            val dir = if (parent == null) destination else directories[parent]
+            val place = if (backup.isEmpty() || message?.contains(backup) != true) "" else Leftovers.place(dir?.location, dir?.name)
+            if (place.isEmpty()) message else "${message?.trimEnd('.')}. Look$place."
+        }
         outcomes.put(key, outcome.name)
-        job.commit(ItemResult(rel, outcome.result, note), listOf("outcomes", key), listOf("item$key"))
+        val told = if (notes.isEmpty()) note
+            else (listOfNotNull(note?.trimEnd('.')?.ifEmpty { null }) + notes).joinToString(". ")
+        notes.clear()
+        job.commit(ItemResult(rel, outcome.result, told), listOf("outcomes", key), listOf("item$key"))
     }
 
     private fun Item.receipt(): JSONObject = state.optJSONObject("item$key")
@@ -1465,6 +1491,7 @@ private class TransferRun(
                 restoreBackup(item, replace, backup)
             }
             val before = receipt.getJSONObject("stage").entry()
+            if (replace == null) settleLink(item, dir, before)?.let { return finish(item, it, recovering = true) }
             val created = receipt.optJSONObject("created")?.entry()
             if (created != null && (final == null || !created.samePublication(final) ||
                     (dir is Location.Remote && !created.matches(final))))
@@ -1565,6 +1592,26 @@ private class TransferRun(
         invalid("Restored ${expected.name} after interrupted publication. $source.")
     }
 
+    /**
+     * An SFTP server that publishes by link can lose the connection before the stage name is
+     * removed. Both names then lead to one file. Removing the stage is safe if the published
+     * file has its time, mode and contents, even if they are two files. Returns that file.
+     */
+    private suspend fun settleLink(item: Item, dir: Location, stage: Entry): Entry? {
+        if (dir !is Location.Remote) return null
+        val receipt = item.receipt()
+        val final = child(fs, dir, receipt.getString("name")) ?: return null
+        val left = child(fs, dir, stage.name) ?: return null
+        if (!stage.matches(left) || !stage.matches(final.copy(location = stage.location, name = stage.name))) return null
+        if (final.type == EntryType.FILE) {
+            job.checkpoint()
+            val actual = fs.openInput(final.location).use { Transfer.hash(it, "SHA-256", job) }
+            if (Transfer.hex(actual) != receipt.getString("hash")) return null
+        }
+        removeStage(item, stage)?.let { invalid("${final.name} is complete, but $it remains. Source kept.") }
+        return final
+    }
+
     private suspend fun publish(item: Item, dir: Location, name: String, replace: Entry?) {
         val src = item.source
         val receipt = item.receipt()
@@ -1603,6 +1650,19 @@ private class TransferRun(
                 val previous = receipt.opt("stageName") as? String
                 if (previous != null && child(fs, dir, previous) != null)
                     invalid("Interrupted write. Check $previous. Source kept.")
+                // Before the stage gets a name, so that a refusal is not reported as an unfinished write.
+                if (src.type == EntryType.FILE && dir is Location.Remote) {
+                    job.checkpoint()
+                    targetParent(item)
+                    try {
+                        fs.checkNewFile(fs.child(dir, name))
+                        // A Cancel during the check must not leave the name of a stage that never existed.
+                        job.checkpoint()
+                    } catch (e: CancellationException) {
+                        if (notes.isEmpty()) throw e
+                        throw FsException(FsError.CANCELLED, "Cancelled")
+                    }
+                }
                 val temp = ".fx-stage-${UUID.randomUUID()}"
                 receipt.remove("stage")
                 receipt.remove("hash")
@@ -1745,6 +1805,12 @@ private class TransferRun(
                 // cannot determine its outcome. Never issue a second rollback.
                 invalid("${failure.userMessage}. Check $name and ${receipt.getString("backup")}. Source kept.")
             }
+            if (publishing && replace == null && receipt.optString("phase") == "publishing") {
+                val settled = try { settleLink(item, dir, receipt.getJSONObject("stage").entry()) }
+                    catch (lookup: FsException) { failure.addSuppressed(lookup); null }
+                    catch (lookup: IOException) { failure.addSuppressed(lookup); null }
+                if (settled != null) return finish(item, settled, recovering = true)
+            }
             cleanup()?.let { throw FsException(failure.error, withStage(failure.userMessage, it), failure) }
             throw failure
         } catch (failure: IOException) {
@@ -1821,10 +1887,15 @@ private class TransferRun(
         if (!final.samePublication(confirmed) || (src.type == EntryType.SYMLINK &&
                 (!final.matches(confirmed) || confirmed.linkTarget != src.linkTarget)))
             invalid("Destination changed before recording publication. Source kept.")
-        val kept = item.keepsReplacedSource()
-        receipt.put("phase", if (kept) "retained" else "published").put("final", confirmed.snapshot())
+        val kept = when {
+            item.keepsReplacedSource() -> SOURCE_KEPT
+            move && src.location !is Location.Local && fs.capabilities(final.location).mayOverwrite -> NAME_UNSURE
+            else -> null
+        }
+        if (kept == NAME_UNSURE) receipt.put("nameUnsure", true) // why the source stays, for the next validation
+        receipt.put("phase", if (kept != null) "retained" else "published").put("final", confirmed.snapshot())
         trimReceipt(receipt)
-        item.record(Outcome.DONE, listOfNotNull(SOURCE_KEPT.takeIf { kept },
+        item.record(Outcome.DONE, listOfNotNull(kept,
             notes.joinToString("; ").ifEmpty { null }).joinToString(". ").ifEmpty { null })
     }
 

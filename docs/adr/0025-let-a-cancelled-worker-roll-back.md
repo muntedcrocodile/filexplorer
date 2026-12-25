@@ -43,6 +43,33 @@ record its rollback, so it did not start one, and no result named the backup.
 A foreground timeout is not a Cancel. It still closes every connection at once,
 refuses further writes and leaves the checkpoint for Resume.
 
+### A job that can't be saved
+
+When a save fails, usually because storage is full, the job must stop. It stops in the
+same way:
+
+- The worker gets the same time to put files back and look at what remains. Its frame
+  has status FAILED and `"cancelling": true`. If that can't be written either, the last
+  good record is set aside as `<id>.bad` (ADR 0014), and results stay in memory.
+- A pause, time limit or Cancel can fail to save while the worker is about to change a
+  file. The worker saves before each such change, so its next save throws once. Later
+  saves succeed in memory, so that cleanup can finish.
+- A replacement restores the original even if it can't record that it is about to. The
+  record then still says “publishing”. Resume and recovery handle that state: they find
+  the original in place, and either publish again or name the files.
+- When the worker has ended, the queue tries to save the job once more, because removing
+  a stage may have freed space. A successful save replaces the record that was set aside.
+  If it fails, the running app still shows the names.
+- After a restart, a set-aside record that can still be read is shown as a failed job
+  with its own title and names every possible leftover. It never runs. A record that
+  can't be read keeps the “moved aside” message.
+- A job without a worker, such as a paused one that can't be resumed, names its files
+  from its saved state at once.
+
+Every message that names a hidden backup also names its folder. For a document folder
+that is its saved name, or its path on Android's own storage, because the queue must not
+ask the provider.
+
 ## Consequences
 
 Cancel can take up to 35 seconds to finish on a connection that does not answer. A

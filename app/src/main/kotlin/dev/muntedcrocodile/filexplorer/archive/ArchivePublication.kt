@@ -19,11 +19,14 @@ import dev.muntedcrocodile.filexplorer.fs.strongEntityTag
 import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
 import dev.muntedcrocodile.filexplorer.jobs.ItemResult
 import dev.muntedcrocodile.filexplorer.jobs.JobContext
+import dev.muntedcrocodile.filexplorer.jobs.Leftovers
 import dev.muntedcrocodile.filexplorer.jobs.SignOfLife
 import dev.muntedcrocodile.filexplorer.jobs.Transfer
 import dev.muntedcrocodile.filexplorer.remote.Protocol
 import dev.muntedcrocodile.filexplorer.remote.Remote
 import dev.muntedcrocodile.filexplorer.remote.RemoteFileSystem
+import dev.muntedcrocodile.filexplorer.remote.RemoteNotes
+import dev.muntedcrocodile.filexplorer.remote.SftpChecks
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
@@ -33,6 +36,10 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
+
+/** Runs [block] with one set of SFTP checks, and records what they leave behind as results of their own. */
+internal suspend fun remoteArchiveJob(ctx: JobContext, block: suspend () -> Unit) =
+    RemoteNotes.to({ ctx.result(ItemResult("Test files", ItemOutcome.FAILED, it)) }) { SftpChecks.forJob(block) }
 
 /** One in-flight sibling per job. A sealed intent and its exact name survive the move until
  * the caller checkpoints the output receipt together with its ordinal or creation result.
@@ -108,7 +115,8 @@ internal class ArchivePublication(
         val temp = intent.getString("temp")
         val artifact = intent.optString("stageName", temp)
         val result = ItemResult(artifact, ItemOutcome.FAILED,
-            "Check stage " + artifact + " and destination " + intent.getString("name") + ". " + cause.message.orEmpty())
+            "Check stage " + artifact + " and destination " + intent.getString("name") +
+                Leftovers.place(intent.optJSONObject("directory")?.let(Location::fromJson), name = null) + ". " + cause.message.orEmpty())
         if (result !in ctx.previousResults) ctx.result(result)
     }
 
@@ -117,6 +125,11 @@ internal class ArchivePublication(
         modified: Long? = null, mode: Int? = null,
         write: suspend (OutputStream) -> Unit,
     ): Entry {
+        // Before the stage gets a name, so that a refusal is not reported as a leftover stage.
+        if (dest.directory(parent) is Location.Remote) {
+            dest.mutate(parent) { fs.checkNewFile(fs.child(it, name)) }
+            ctx.checkpoint() // A Cancel during the check must not leave the name of a stage that never existed.
+        }
         val intent = begin(parent, name, approved, ordinal)
         val temp = intent.getString("temp")
         val dir = dest.directory(parent)

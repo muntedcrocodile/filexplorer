@@ -42,12 +42,15 @@ import java.nio.file.attribute.FileTime
  * starts the archive again from the beginning.
  *
  * Links: TAR stores them natively; ZIP stores them the Info-ZIP way (Unix link mode, target as
- * content), including encrypted ZIP. Device, FIFO and socket files are skipped and reported.
+ * content), including encrypted ZIP. Device, FIFO and socket files, links whose target cannot be
+ * read and a second selected item with the same name are left out and reported as failed.
  * Times: TAR and plain ZIP keep exact seconds (ZIP via the extended-timestamp field); encrypted
  * ZIP (zip4j) only has the 2-second DOS time.
  */
 object CreateJob : JobKind {
     override val kind = "archive.create"
+
+    private const val CHOSEN_SKIP = "Already exists; not created"
 
     /** [passwordRef] (ZIP only) comes from [ArchivePasswords.remember]; the password is never stored. */
     fun spec(sources: List<Location>, destinationDir: Location, name: String, format: ArchiveFormat, passwordRef: String?): JSONObject {
@@ -59,11 +62,13 @@ object CreateJob : JobKind {
             .apply { if (passwordRef != null) put("passwordRef", passwordRef) }
     }
 
-    suspend fun submit(spec: JSONObject): String = JobManager.submit(kind, "Create ${spec.getString("name")}", spec)
+    suspend fun submit(spec: JSONObject): String = JobManager.submit(kind, "Create archive ${spec.getString("name")}", spec)
 
     private class Item(val location: Location, val path: String, val entry: Entry)
 
-    override suspend fun run(spec: JSONObject, ctx: JobContext) {
+    override suspend fun run(spec: JSONObject, ctx: JobContext) = remoteArchiveJob(ctx) { createOrRecover(spec, ctx) }
+
+    private suspend fun createOrRecover(spec: JSONObject, ctx: JobContext) {
         val ref = spec.optString("passwordRef").takeIf { it.isNotEmpty() }
         val dest = ArchiveDestination(Location.fromJson(spec.getJSONObject("destination")), ctx)
         val publication = ArchivePublication(dest, ctx)
@@ -71,10 +76,15 @@ object CreateJob : JobKind {
         if (receipt != null) {
             val entry = dest.existing("", receipt.getString("name"))
             if (entry == null || !publication.proves(receipt, entry)) conflict("Cannot verify the previously created archive")
+            correctEarlierSkips(ctx)
             finish(entry, ctx, publication)
             return
         }
-        publication.recover()?.let { finish(it, ctx, publication); return }
+        publication.recover()?.let {
+            correctEarlierSkips(ctx)
+            finish(it, ctx, publication)
+            return
+        }
         (ref?.let { ArchivePasswords.byRef(it) }).usePassword { password ->
             if (ref != null && password == null) throw FsException(
                 FsError.AUTH, "Archive password expired or the app restarted. Create the archive again.",
@@ -85,6 +95,16 @@ object CreateJob : JobKind {
 
     override fun onTerminal(spec: JSONObject) {
         spec.optString("passwordRef").takeIf { it.isNotEmpty() }?.let(ArchivePasswords::forgetRef)
+    }
+
+    /** Version 0.2.0 recorded what it left out of a finished archive as skipped. A job it started can resume here. */
+    private fun correctEarlierSkips(ctx: JobContext) {
+        val results = ctx.previousResults.toList()
+        for (result in results) {
+            if (result.outcome != ItemOutcome.SKIPPED || result.message == CHOSEN_SKIP) continue
+            val corrected = result.copy(outcome = ItemOutcome.FAILED)
+            if (corrected !in results) ctx.result(corrected)
+        }
     }
 
     private fun finish(entry: Entry, ctx: JobContext, publication: ArchivePublication) {
@@ -106,9 +126,10 @@ object CreateJob : JobKind {
 
         val sourcesJson = spec.getJSONArray("sources")
         val sources = (0 until sourcesJson.length()).map { Location.fromJson(sourcesJson.getJSONObject(it)) }
-        val reportedBefore = ctx.previousResults.mapTo(HashSet()) { it.name }
+        val reportedBefore = ctx.previousResults.toHashSet()
         fun report(path: String, outcome: ItemOutcome, reason: String) {
-            if (path !in reportedBefore) ctx.result(ItemResult(path, outcome, reason))
+            val result = ItemResult(path, outcome, reason)
+            if (result !in reportedBefore) ctx.result(result)
         }
 
         // 1. Collect everything first so progress has a total and the new file is never included.
@@ -117,7 +138,7 @@ object CreateJob : JobKind {
         for (src in sources) {
             ctx.checkpoint()
             val e = FileSystems.of(src).stat(src)
-            if (!topNames.add(e.name)) { report(e.name, ItemOutcome.SKIPPED, "Another selected item has the same name"); continue }
+            if (!topNames.add(e.name)) { report(e.name, ItemOutcome.FAILED, "Another selected item has the same name"); continue }
             collect(src, e.name, e, items, ctx, ::report)
         }
         val totalBytes = items.sumOf { if (it.entry.type == EntryType.FILE) it.entry.size ?: 0 else 0 }
@@ -127,7 +148,7 @@ object CreateJob : JobKind {
         dest.existing("", name)?.let { existing ->
             val decision = ctx.resolveConflict(existing, name, null)
             when (decision.choice) {
-                ConflictChoice.SKIP -> { report(name, ItemOutcome.SKIPPED, "Already exists; not created"); return }
+                ConflictChoice.SKIP -> { report(name, ItemOutcome.SKIPPED, CHOSEN_SKIP); return }
                 ConflictChoice.KEEP_BOTH -> name = DestinationOps.freeName(fs, destDir, name)
                 ConflictChoice.REPLACE -> {
                     if (existing.isDirectory) throw FsException(FsError.IS_DIRECTORY, "A directory named $name exists")
@@ -139,6 +160,7 @@ object CreateJob : JobKind {
 
         var done = 0L
         var count = 0
+        var stored = 0
         val final = publication.file("", name, replace, 0) { raw ->
             val buffered = raw.buffered(Transfer.BUFFER)
             val writer = Writer.open(format, buffered, password)
@@ -147,11 +169,11 @@ object CreateJob : JobKind {
                 ctx.progress(done, totalBytes, count, items.size, item.path)
                 val e = item.entry
                 when (e.type) {
-                    EntryType.DIRECTORY -> writer.directory(item.path, e)
+                    EntryType.DIRECTORY -> { writer.directory(item.path, e); stored++ }
                     EntryType.SYMLINK -> {
                         val target = e.linkTarget
-                        if (target == null) report(item.path, ItemOutcome.SKIPPED, "The link target could not be read")
-                        else writer.symlink(item.path, e, target)
+                        if (target == null) report(item.path, ItemOutcome.FAILED, "The link target could not be read")
+                        else { writer.symlink(item.path, e, target); stored++ }
                     }
                     EntryType.FILE -> {
                         val input = try {
@@ -160,15 +182,15 @@ object CreateJob : JobKind {
                             report(item.path, ItemOutcome.FAILED, x.userMessage); null
                         }
                         input?.use { writer.file(item.path, e, it, ctx) { n -> ctx.progress(done + n, totalBytes, count, items.size, item.path) } }
-                            ?.let { done += it }
+                            ?.let { done += it; stored++ }
                     }
-                    else -> Unit
+                    else -> Unit // collect() has already left out and reported special files.
                 }
                 count++
             }
             writer.finish()
             buffered.flush()
-            ctx.state.put("summary", "$count items, " + formatBytes(done) + " before compression")
+            ctx.state.put("summary", "$stored items, " + formatBytes(done) + " before compression")
         }
         ctx.progress(done, totalBytes, count, items.size, null)
         finish(final, ctx, publication)
@@ -190,7 +212,7 @@ object CreateJob : JobKind {
                     collect(child.location, "$path/${child.name}", child, out, ctx, report)
                 }
             }
-            else -> report(path, ItemOutcome.SKIPPED, "Special files (devices, FIFOs, sockets) are not stored")
+            else -> report(path, ItemOutcome.FAILED, "Special files (devices, FIFOs, sockets) are not stored")
         }
     }
 

@@ -88,6 +88,11 @@ data class Capabilities(
     val publishByCopy: Boolean = false,
     /** The backend itself refuses to delete a directory containing any children. */
     val emptyOnlyDelete: Boolean = false,
+    /**
+     * For a file just published: the backend did not guarantee that its name was free. The file
+     * may have replaced one that nobody saw, so a move must keep its source.
+     */
+    val mayOverwrite: Boolean = false,
     /** A finished write may exist only in the server's or provider's memory (ADR-0013). */
     val unflushedWrites: Boolean = false,
 )
@@ -144,6 +149,11 @@ interface FileSystem {
 
     fun createDirectory(dir: Location, name: String): Location
     fun createFile(dir: Location, name: String): Location
+    /**
+     * Call before staging a file that will be published as [target]. Fails before anything is
+     * written if the server could replace an existing file, or if that cannot be found out.
+     */
+    fun checkNewFile(target: Location) {}
     /**
      * Requests deletion of a file, link or empty directory. When [Capabilities.emptyOnlyDelete]
      * is false, SAF and WebDAV rely on listings. A recursive delete removes members
@@ -212,7 +222,7 @@ interface FileSystem {
      * [verifyPublished] and [onCommitted] must succeed before backup cleanup.
      * Use only the supplied openers for verification. Do not retain them.
      *
-     * [beforeRollback] lets a job persist rollback intent before any restore operation.
+     * [beforeRollback] lets a job persist rollback intent before any restore operation. If it fails, the restore still runs.
      * On remote backends this checks all reported metadata at the chosen address
      * (ADR 0012). Use unique random, job-owned staging and backup names. Path-based
      * cleanup can race another writer to those names. This is not a privilege
@@ -378,10 +388,11 @@ internal class SiblingPublisher(
             checkCancelled()
             installed = installStage(incoming, expected.name)
         } catch (failure: Throwable) {
+            // The original has only its backup name now. Put it back even if that can't be recorded.
+            try { beforeRollback?.invoke() } catch (unrecorded: Throwable) { failure.addSuppressed(unrecorded) }
             try {
                 // The successful exclusive move is the namespace receipt. In particular,
                 // never demand the pre-MOVE validator again to put a WebDAV backup back.
-                beforeRollback?.invoke()
                 restore(backup, expected.name, approved.type)
             } catch (restore: Throwable) {
                 failure.addSuppressed(restore)

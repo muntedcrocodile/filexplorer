@@ -6,6 +6,7 @@ import android.net.Uri
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -42,6 +43,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -65,6 +74,7 @@ import dev.muntedcrocodile.filexplorer.workspace.SortKey
 import dev.muntedcrocodile.filexplorer.workspace.Strftime
 import dev.muntedcrocodile.filexplorer.workspace.ViewSettings
 import dev.muntedcrocodile.filexplorer.workspace.Workspace
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -72,7 +82,7 @@ import kotlinx.coroutines.withContext
 @Composable
 fun SectionTitle(text: String) {
     Text(text.uppercase(), color = Fx.muted, fontSize = 9.sp, letterSpacing = 0.6.sp, fontWeight = FontWeight.SemiBold,
-        modifier = Modifier.padding(top = 10.dp, bottom = 3.dp))
+        modifier = Modifier.padding(top = 10.dp, bottom = 3.dp).semantics { heading() })
 }
 
 // ---------------------------------------------------------------- Jobs
@@ -80,25 +90,42 @@ fun SectionTitle(text: String) {
 @Composable
 fun JobsScreen(modifier: Modifier = Modifier) {
     val loaded by JobManager.loaded.collectAsState()
-    val jobs by JobManager.jobs.collectAsState()
+    val jobs = JobManager.jobs.collectAsState().value
     var expanded by rememberSaveable { mutableStateOf<String?>(null) }
+    var clearing by rememberSaveable { mutableStateOf(false) }
+    val opened = jobs.firstOrNull { it.id == expanded }
+    val order = remember(opened?.id) { ResultOrder() }
+    val shown = remember(order, opened?.results?.size) { opened?.let { order.update(it.results) }.orEmpty() }
     Column(modifier.fillMaxSize().background(Fx.bg)) {
         Row(Modifier.fillMaxWidth().background(Fx.panel).padding(horizontal = 8.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("Jobs", color = Fx.fg, fontSize = 14.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-            BarButton("Clear finished", enabled = jobs.any { it.status.finished }) { JobManager.clearFinished() }
+            Text("Jobs", color = Fx.fg, fontSize = 14.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f).semantics { heading() })
+            BarButton("Clear finished", enabled = jobs.any { it.status.finished }) {
+                if (clearFinishedQuestion(jobs) == null) JobManager.clearFinished() else clearing = true
+            }
         }
+        if (clearing) clearFinishedQuestion(jobs)?.let { ConfirmDialog(it, { clearing = false }) { JobManager.clearFinished() } }
         if (!loaded) Text("Loading jobs…", color = Fx.muted, fontSize = 11.sp, modifier = Modifier.padding(12.dp))
         else if (jobs.isEmpty()) Text("No jobs yet. Copy, move, delete, checksum and archive operations appear here with their results.",
             color = Fx.muted, fontSize = 11.sp, modifier = Modifier.padding(12.dp))
         LazyColumn(Modifier.weight(1f)) {
-            items(jobs, key = { it.id }) { j -> JobRow(j, expanded == j.id) { expanded = if (expanded == j.id) null else j.id } }
+            jobs.forEach { j ->
+                val open = j.id == opened?.id
+                item(key = j.id, contentType = "job") { JobRow(j, open) { expanded = if (open) null else j.id } }
+                if (open) {
+                    resultsCut(shown.size, j.results.size)?.let { note ->
+                        item(key = "${j.id}/cut", contentType = "cut") {
+                            Text(note, color = Fx.muted, fontSize = 9.sp, modifier = Modifier.padding(horizontal = 8.dp))
+                        }
+                    }
+                    items(shown, key = { "${j.id}/$it" }, contentType = { "result" }) { ResultRow(j.results[it]) }
+                    item(key = "${j.id}/end", contentType = "end") { ResultsEnd(j) }
+                }
+            }
         }
     }
 }
 
-/** One item result in an open job. */
-internal fun resultText(r: ItemResult) = "${r.outcome.name.lowercase()}  ${visibleName(r.name)}" + (r.message?.let { "\n    ${visibleText(it)}" } ?: "")
-
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun JobRow(j: JobSnapshot, open: Boolean, toggle: () -> Unit) {
     val s = Workspace.state.collectAsState().value.defaults
@@ -110,14 +137,14 @@ private fun JobRow(j: JobSnapshot, open: Boolean, toggle: () -> Unit) {
         }
     } else emptyList()
     val color = when (j.status) {
-        JobStatus.FAILED -> Fx.danger
+        JobStatus.FAILED -> Fx.dangerText
         JobStatus.COMPLETED_WITH_ISSUES, JobStatus.WAITING, JobStatus.PAUSED -> Fx.warn
-        JobStatus.COMPLETED -> Fx.accent
+        JobStatus.COMPLETED -> Fx.accentText
         else -> Fx.fg
     }
-    val failures = j.results.count { it.outcome == ItemOutcome.FAILED }
-    val skipped = j.results.count { it.outcome == ItemOutcome.SKIPPED }
-    Column(Modifier.fillMaxWidth().clickable(onClick = toggle).padding(horizontal = 8.dp, vertical = 6.dp)) {
+    // The results of an open job follow as list items of their own, and [ResultsEnd] closes the row.
+    Column(Modifier.fillMaxWidth().clickable(onClick = toggle).semantics { stateDescription = if (open) "Expanded" else "Collapsed" }
+        .padding(start = 8.dp, end = 8.dp, top = 6.dp, bottom = if (open) 0.dp else 6.dp)) {
         Text(visibleName(j.title), color = Fx.fg, fontSize = 12.sp)
         val statusText = if (cancelling) "Cancelling…" else when (j.status) {
             JobStatus.QUEUED -> "Queued"; JobStatus.RUNNING -> "Running"; JobStatus.PAUSED -> "Paused"
@@ -126,10 +153,10 @@ private fun JobRow(j: JobSnapshot, open: Boolean, toggle: () -> Unit) {
         }
         val progress = buildList {
             add(statusText)
-            j.itemsTotal?.let { add("${j.itemsDone}/$it items") }
+            j.itemsTotal?.let { add("${j.itemsDone}/${count(it, "item")}") }
             if (j.bytesTotal != null && j.bytesTotal > 0) add("${Format.size(j.bytesDone, s.sizeFormat)} of ${Format.size(j.bytesTotal, s.sizeFormat)}")
-            if (failures > 0) add("$failures failed")
-            if (skipped > 0) add("$skipped skipped")
+            if (j.failedItems > 0) add("${j.failedItems} failed")
+            if (j.skippedItems > 0) add("${j.skippedItems} skipped")
             if (j.recovered) add("resumed after restart")
         }
         Text(progress.joinToString(" · "), color = color, fontSize = 10.sp)
@@ -145,29 +172,44 @@ private fun JobRow(j: JobSnapshot, open: Boolean, toggle: () -> Unit) {
             stale.forEach { binding ->
                 RebindLocation(binding, freshPlan = true) { Workspace.openTab(it); AppState.page = Page.EXPLORE }
             }
-            if (!cancelling) Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                if (j.status == JobStatus.PAUSED) BarButton("Resume", enabled = stale.isEmpty()) { JobManager.resume(j.id) } else BarButton("Pause") { JobManager.pause(j.id) }
-                BarButton("Cancel", Fx.danger) { AppState.cancelJob(j.id) }
+            // Wraps only when an enlarged font leaves no room for three buttons side by side.
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                jobButtons(j, cancelling).forEach { button ->
+                    when (button) {
+                        JobButton.ANSWER -> BarButton(button.label) { answerConflict(j.id) }
+                        JobButton.RESUME -> BarButton(button.label, enabled = stale.isEmpty()) { JobManager.resume(j.id) }
+                        JobButton.PAUSE -> BarButton(button.label) { JobManager.pause(j.id) }
+                        JobButton.CANCEL -> BarButton(button.label, Fx.danger) { AppState.cancelJob(j.id) }
+                    }
+                }
             }
         } else {
-            j.error?.let { Text(visibleText(it), color = Fx.danger, fontSize = 10.sp) }
+            j.error?.let { Text(visibleText(it), color = jobMessageColor(j.status), fontSize = 10.sp) }
         }
-        if (open) {
-            if (j.results.isEmpty()) Text("No item results yet", color = Fx.muted, fontSize = 10.sp)
-            val clipboard = LocalContext.current.getSystemService(android.content.ClipboardManager::class.java)
-            j.results.takeLast(500).forEach { r ->
-                val c = when (r.outcome) { ItemOutcome.DONE -> Fx.accent; ItemOutcome.SKIPPED -> Fx.warn; ItemOutcome.FAILED -> Fx.danger }
-                Text(resultText(r), color = c, fontSize = 10.sp,
-                    modifier = Modifier.clickable {
-                        clipboard.setPrimaryClip(android.content.ClipData.newPlainText("result", r.message ?: r.name))
-                        AppState.show("Copied")
-                    })
-            }
-            if (j.results.isNotEmpty()) Text("Tap a result to copy it", color = Fx.muted, fontSize = 9.sp)
-            if (j.status.finished) Row(Modifier.padding(top = 4.dp)) { BarButton("Remove") { JobManager.remove(j.id) } }
-        } else if (j.results.isNotEmpty()) {
-            Text("Tap for ${j.results.size} item result(s)", color = Fx.muted, fontSize = 9.sp)
+        if (!open && j.results.isNotEmpty()) {
+            Text("Tap for ${count(j.results.size, "item result")}", color = Fx.muted, fontSize = 9.sp)
         }
+    }
+}
+
+@Composable
+private fun ResultRow(r: ItemResult) {
+    val clipboard = LocalContext.current.getSystemService(android.content.ClipboardManager::class.java)
+    val c = when (r.outcome) { ItemOutcome.DONE -> Fx.accentText; ItemOutcome.SKIPPED -> Fx.warn; ItemOutcome.FAILED -> Fx.dangerText }
+    Text(resultText(r), color = c, fontSize = 10.sp,
+        modifier = Modifier.padding(horizontal = 8.dp).clickable(onClickLabel = "Copy") {
+            clipboard.setPrimaryClip(android.content.ClipData.newPlainText("result", r.message ?: r.name))
+            AppState.show("Copied")
+        })
+}
+
+/** The last part of an open job, below its results. */
+@Composable
+private fun ResultsEnd(j: JobSnapshot) {
+    Column(Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, bottom = 6.dp)) {
+        if (j.results.isEmpty()) Text("No item results yet", color = Fx.muted, fontSize = 10.sp)
+        else Text("Tap a result to copy it", color = Fx.muted, fontSize = 9.sp)
+        if (j.status.finished) Row(Modifier.padding(top = 4.dp)) { BarButton("Remove") { JobManager.remove(j.id) } }
     }
 }
 
@@ -186,9 +228,16 @@ fun ViewScreen(modifier: Modifier = Modifier) {
     var format by rememberSavedFor("${tab?.id} $tabOnly ${current.timeFormat}") { current.timeFormat }
     val formatError = Strftime.validate(format)
     var presetName by rememberSaveable { mutableStateOf("") }
+    var replacing by rememberSaveable { mutableStateOf<String?>(null) }
+    var deleting by rememberSaveable { mutableStateOf<String?>(null) }
+    fun savePreset(name: String) { Workspace.savePreset(name, current); presetName = "" }
+    replacing?.let { name ->
+        replacePresetQuestion(ws.presets, name, current)?.let { ConfirmDialog(it, { replacing = null }) { savePreset(name) } }
+    }
+    deleting?.let { name -> ConfirmDialog(deletePresetQuestion(name), { deleting = null }) { Workspace.deletePreset(name) } }
     val context = LocalContext.current
     Column(modifier.fillMaxSize().background(Fx.bg).verticalScroll(rememberScrollState()).padding(10.dp)) {
-        Text("View", color = Fx.fg, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+        Text("View", color = Fx.fg, fontSize = 14.sp, fontWeight = FontWeight.Bold, modifier = Modifier.semantics { heading() })
         Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).toggleable(tabOnly, role = Role.Switch) { tabOnly = it },
             verticalAlignment = Alignment.CenterVertically) {
             Switch(tabOnly, null, colors = SwitchDefaults.colors(checkedTrackColor = Fx.accent))
@@ -213,6 +262,7 @@ fun ViewScreen(modifier: Modifier = Modifier) {
             BarButton("Apply format", enabled = formatError == null && format != current.timeFormat) { apply(current.copy(timeFormat = format)) }
             BarButton("Format reference ↗") {
                 runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(Strftime.GENERATOR_URL)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+                    .onFailure { AppState.show("No browser can open the format reference.") }
             }
         }
         if (formatError != null) Text("The last valid format (${current.timeFormat}) stays in use.", color = Fx.muted, fontSize = 10.sp)
@@ -223,9 +273,16 @@ fun ViewScreen(modifier: Modifier = Modifier) {
         SectionTitle("Sorting")
         FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             SortKey.entries.forEach { k ->
-                BarButton(k.label + if (current.sortKey == k) (if (current.ascending) " ↑" else " ↓") else "",
-                    color = if (current.sortKey == k) Fx.accent else Fx.muted) {
-                    apply(if (current.sortKey == k) current.copy(ascending = !current.ascending) else current.copy(sortKey = k))
+                val active = current.sortKey == k
+                // The arrow and the colour show the state; one stop with words in place of the button says it.
+                Box(Modifier.clearAndSetSemantics {
+                    contentDescription = sortDescription(k, current)
+                    selected = active
+                    role = Role.Button
+                    onClick { apply(current.sortedBy(k)); true }
+                }) {
+                    BarButton(k.label + if (active) (if (current.ascending) " ↑" else " ↓") else "",
+                        color = if (active) Fx.accent else Fx.muted) { apply(current.sortedBy(k)) }
                 }
             }
         }
@@ -250,12 +307,15 @@ fun ViewScreen(modifier: Modifier = Modifier) {
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 2.dp)) {
                 Text(name, fontSize = 11.sp, modifier = Modifier.weight(1f))
                 BarButton("Apply") { apply(p) }
-                BarButton("Delete", Fx.danger) { Workspace.deletePreset(name) }
+                BarButton("Delete", Fx.danger) { deleting = name }
             }
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
             OutlinedTextField(presetName, { presetName = it }, singleLine = true, label = { Text("New preset name") }, modifier = Modifier.weight(1f))
-            BarButton("Save current", enabled = presetName.isNotBlank()) { Workspace.savePreset(presetName.trim(), current); presetName = "" }
+            BarButton("Save current", enabled = presetName.isNotBlank()) {
+                val name = presetName.trim()
+                if (replacePresetQuestion(ws.presets, name, current) == null) savePreset(name) else replacing = name
+            }
         }
         if (tab != null && !tab.overrides.isEmpty) Row(Modifier.padding(vertical = 2.dp)) {
             Text("This tab overrides the defaults.", color = Fx.warn, fontSize = 10.sp, modifier = Modifier.weight(1f))
@@ -264,25 +324,38 @@ fun ViewScreen(modifier: Modifier = Modifier) {
         SectionTitle("Editor & cache")
         val scope = rememberCoroutineScope()
         var cacheBytes by remember { mutableStateOf<dev.muntedcrocodile.filexplorer.thumbs.CacheUsage?>(null) }
-        suspend fun refreshCache(clear: Boolean) {
+        suspend fun cacheUsage(clear: Boolean) = dev.muntedcrocodile.filexplorer.thumbs.CacheClear.run(clear,
+            clearStaging = { Opener.clearStagingCache(context) }, stagingSize = { Opener.stagingCacheSize(context) })
+        suspend fun clearCache() {
             cacheBytes = null
-            cacheBytes = withContext(Dispatchers.IO) {
-                dev.muntedcrocodile.filexplorer.thumbs.CacheClear.run(clear,
-                    clearStaging = { Opener.clearStagingCache(context) }, stagingSize = { Opener.stagingCacheSize(context) })
+            val message = try {
+                val before = cacheUsage(false)
+                val after = cacheUsage(true)
+                clearedMessage(before.staging + before.thumbnails, after.staging + after.thumbnails, after.staging,
+                    "protected for other apps", current.sizeFormat)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                CLEAR_FAILED
             }
+            AppState.show(message)
+            cacheBytes = cacheUsage(false)
         }
-        LaunchedEffect(Unit) { refreshCache(false) }
+        LaunchedEffect(Unit) { cacheBytes = cacheUsage(false) }
         var limitMiB by rememberSaveable { mutableStateOf<String?>(null) }
         LaunchedEffect(Unit) {
             if (limitMiB == null) limitMiB = withContext(Dispatchers.IO) { (EditorSettings.editLimit(context) shr 20).toString() }
         }
+        val limitProblem = editLimitProblem(limitMiB.orEmpty())
         Row(verticalAlignment = Alignment.CenterVertically) {
-            OutlinedTextField(limitMiB.orEmpty(), { limitMiB = it.filter(Char::isDigit) }, enabled = limitMiB != null, singleLine = true, label = { Text("Edit limit (MiB)") }, modifier = Modifier.weight(1f))
+            OutlinedTextField(limitMiB.orEmpty(), { limitMiB = it.filter(Char::isDigit) }, enabled = limitMiB != null, singleLine = true,
+                label = { Text("Edit limit (MiB, up to $maxEditLimitMiB)") }, isError = limitProblem != null,
+                supportingText = limitProblem?.let { { Text(it, fontSize = 10.sp) } }, modifier = Modifier.weight(1f))
             val limit = limitMiB?.toLongOrNull()
-            BarButton("Apply", enabled = limit != null) {
+            BarButton("Apply", enabled = limit != null && limitProblem == null) {
                 if (limit != null) scope.launch {
                     limitMiB = withContext(Dispatchers.IO) {
-                        EditorSettings.setEditLimit(context, limit.coerceAtMost(EditorSettings.MAX_EDIT_LIMIT shr 20) shl 20)
+                        EditorSettings.setEditLimit(context, limit shl 20)
                         (EditorSettings.editLimit(context) shr 20).toString()
                     }
                 }
@@ -292,24 +365,33 @@ fun ViewScreen(modifier: Modifier = Modifier) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 4.dp)) {
             Column(Modifier.weight(1f)) {
                 Text("Copies made for other apps: " + (cacheBytes?.let { Format.size(it.staging, current.sizeFormat) } ?: "Checking…") +
-                    ". Copies are protected from clearing for one hour from launch.", fontSize = 11.sp)
+                    ". Copies less than an hour old are kept.", fontSize = 11.sp)
                 Text("Thumbnails: " + (cacheBytes?.let { Format.size(it.thumbnails, current.sizeFormat) } ?: "Checking…"), fontSize = 11.sp)
             }
-            BarButton("Clear", enabled = cacheBytes != null) { scope.launch { refreshCache(true) } }
+            BarButton("Clear cache", enabled = cacheBytes != null) { scope.launch { clearCache() } }
         }
         var archiveBytes by remember { mutableStateOf<Long?>(null) }
-        suspend fun refreshArchives(clear: Boolean) {
+        fun archiveUsage() = dev.muntedcrocodile.filexplorer.archive.ArchiveStaging.usedBytes()
+        suspend fun clearArchives() {
             archiveBytes = null
-            archiveBytes = withContext(Dispatchers.IO) {
-                if (clear) dev.muntedcrocodile.filexplorer.archive.ArchiveStaging.clear()
-                dev.muntedcrocodile.filexplorer.archive.ArchiveStaging.usedBytes()
+            val message = withContext(Dispatchers.IO) {
+                try {
+                    val before = archiveUsage()
+                    dev.muntedcrocodile.filexplorer.archive.ArchiveStaging.clear()
+                    val after = archiveUsage()
+                    clearedMessage(before, after, after, "needed", current.sizeFormat)
+                } catch (_: Exception) {
+                    CLEAR_FAILED
+                }
             }
+            AppState.show(message)
+            archiveBytes = withContext(Dispatchers.IO) { archiveUsage() }
         }
-        LaunchedEffect(Unit) { refreshArchives(false) }
+        LaunchedEffect(Unit) { archiveBytes = withContext(Dispatchers.IO) { archiveUsage() } }
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 4.dp)) {
             Text("Archive copies for browsing and extraction: " + (archiveBytes?.let { Format.size(it, current.sizeFormat) } ?: "Checking…") +
                 ". Copies in use are removed once they are closed. Copies that unfinished extractions need are kept.", fontSize = 11.sp, modifier = Modifier.weight(1f))
-            BarButton("Clear", enabled = archiveBytes != null) { scope.launch { refreshArchives(true) } }
+            BarButton("Clear", enabled = archiveBytes != null) { scope.launch { clearArchives() } }
         }
         SectionTitle("About")
         BarButton("About & licences") { AppState.push(Overlay.About) }
