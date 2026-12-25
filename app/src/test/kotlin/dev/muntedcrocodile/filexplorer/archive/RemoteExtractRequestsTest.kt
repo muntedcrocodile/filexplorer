@@ -261,7 +261,6 @@ class RemoteExtractRequestsTest {
     private var registered = 0
 
     private fun limit(what: String, most: Int, actual: Int) {
-        println("$what: $actual requests per file")
         assertTrue("$what: $actual requests per file, more than $most", actual <= most)
     }
 
