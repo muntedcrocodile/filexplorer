@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# Create a draft release with every file in distribution/. It publishes nothing and makes
+# Create a draft release with the three files in distribution/. It publishes nothing and makes
 # no tag: GitHub creates the tag on the draft's target when a maintainer publishes the draft.
 # Call it last, after the APK's signature is checked.
 #
 # Needs:   the repository root of a full clone of main with tags, at the commit
-#          that was built; distribution/ with the signed APK and SHA256SUMS; gh, python3
+#          that was built; distribution/ as verify-signed-release.sh fills it; gh, python3
 # Env:     GH_TOKEN (contents: write), GITHUB_REPOSITORY (owner/name),
 #          RELEASE_TAG (the tag that choose-version.sh printed)
 # On failure it removes the draft it made, and nothing else, and exits non-zero.
@@ -15,8 +15,14 @@ set -euo pipefail
 tools="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 commit="$(git rev-parse HEAD)"
 releases="repos/$GITHUB_REPOSITORY/releases"
-test -s distribution/filexplorer-arm64-v8a.apk
-test -s distribution/SHA256SUMS
+# The whole release. verify-signed-release.sh makes all of it from the APK that it checked.
+expected=$'SHA256SUMS\napk-signature.txt\nfilexplorer-arm64-v8a.apk'
+found="$(find distribution -mindepth 1 -type f -size +0 -printf '%f\n' -o -printf '%f (empty or not a file)\n' | LC_ALL=C sort)"
+if [[ "$found" != "$expected" ]]; then
+  echo "::error::distribution/ does not hold exactly the three files of a release. Nothing was drafted." >&2
+  echo "$found" >&2
+  exit 1
+fi
 work="$(mktemp -d)"
 id=
 finish() {

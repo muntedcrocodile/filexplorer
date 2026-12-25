@@ -206,7 +206,7 @@ class ReleaseScriptsTest(RepositoryTest):
         (self.temp / "bin/gh").chmod(0o755)
         (self.root / "CHANGELOG.md").write_text("## [1.0.0]\n\nFirst.\n")
         (self.root / "distribution").mkdir()
-        for name in ("filexplorer-arm64-v8a.apk", "SHA256SUMS"):
+        for name in ("filexplorer-arm64-v8a.apk", "SHA256SUMS", "apk-signature.txt"):
             (self.root / "distribution" / name).write_text("x")
 
     def script(self, name, fail="", tag="v1.0.0"):
@@ -241,7 +241,7 @@ class ReleaseScriptsTest(RepositoryTest):
     def test_draft_release(self):
         self.draft()
         status, output, changes = self.script("draft-release.sh")
-        self.assertEqual((0, ["create-draft", "upload", "upload"]), (status, changes))
+        self.assertEqual((0, ["create-draft", "upload", "upload", "upload"]), (status, changes))
         commit = self.git("rev-parse", "HEAD")
         created = (self.temp / "created").read_text().splitlines()
         self.assertIn(f"target_commitish={commit}", created)
@@ -256,13 +256,13 @@ class ReleaseScriptsTest(RepositoryTest):
                          self.script("draft-release.sh", fail="upload")[::2])
 
     def test_draft_that_reads_back_wrong_is_removed(self):
-        removed = (1, ["create-draft", "upload", "upload", "delete-draft"])
+        removed = (1, ["create-draft", "upload", "upload", "upload", "delete-draft"])
         good = self.draft()
         for changes in ({"target_commitish": "main"}, {"draft": False}, {"tag_name": "v1.0.1"},
-                        {"assets": good[:1]}, {"assets": good + good[:1]},
-                        {"assets": [{**good[0], "digest": None}, good[1]]},
-                        {"assets": [{**good[0], "digest": good[0]["digest"][:-1] + "g"}, good[1]]},
-                        {"assets": [{**good[0], "state": "starter"}, good[1]]}):
+                        {"assets": good[1:]}, {"assets": good + good[:1]},
+                        {"assets": [{**good[0], "digest": None}, *good[1:]]},
+                        {"assets": [{**good[0], "digest": good[0]["digest"][:-1] + "g"}, *good[1:]]},
+                        {"assets": [{**good[0], "state": "starter"}, *good[1:]]}):
             with self.subTest(changes=changes):
                 self.draft(**changes)
                 self.assertEqual(removed, self.script("draft-release.sh")[::2])
@@ -276,14 +276,39 @@ class ReleaseScriptsTest(RepositoryTest):
     def test_published_release_is_never_removed(self):
         self.draft(draft=False)
         (self.temp / "still-draft").write_text("false\n")
-        self.assertEqual((1, ["create-draft", "upload", "upload"]), self.script("draft-release.sh")[::2])
+        self.assertEqual((1, ["create-draft", "upload", "upload", "upload"]), self.script("draft-release.sh")[::2])
+
+    def test_release_holds_only_the_three_files(self):
+        self.draft()
+        folder = self.root / "distribution"
+
+        def refused():
+            self.assertEqual((1, []), self.script("draft-release.sh")[::2])
+            self.assertIn("does not hold exactly the three files", self.stderr)
+
+        for name in ("apk-badging.txt", ".hidden", "SHA256SUMS\nx"):
+            with self.subTest(extra=name):
+                (folder / name).write_text("x")
+                refused()
+                (folder / name).unlink()
+        (folder / "folder").mkdir()
+        refused()
+        (folder / "folder").rmdir()
+        for path in list(folder.iterdir()):
+            with self.subTest(path.name):
+                path.write_text("")
+                refused()
+                path.unlink()
+                refused()
+                path.symlink_to(self.root / "CHANGELOG.md")
+                refused()
+                path.unlink()
+                path.write_text("x")
+        self.assertEqual(0, self.script("draft-release.sh")[0])
 
     def test_drafting_repeats_the_checks_first(self):
         self.draft()
         self.assertEqual((1, []), self.script("draft-release.sh", tag="v1.0.1")[::2])
-        (self.root / "distribution/SHA256SUMS").unlink()
-        self.assertEqual((1, []), self.script("draft-release.sh")[::2])
-        (self.root / "distribution/SHA256SUMS").write_text("x")
         self.published.append(release("v1.0.0", draft=True))
         self.assertEqual((1, []), self.script("draft-release.sh")[::2])
         self.assertEqual((1, "", []), self.script("choose-version.sh"))
