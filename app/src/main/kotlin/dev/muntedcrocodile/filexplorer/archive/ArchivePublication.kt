@@ -116,7 +116,10 @@ internal class ArchivePublication(
         write: suspend (OutputStream) -> Unit,
     ): Entry {
         // Before the stage gets a name, so that a refusal is not reported as a leftover stage.
-        dest.mutate(parent) { if (it is Location.Remote) fs.checkNewFile(fs.child(it, name)) }
+        if (dest.directory(parent) is Location.Remote) {
+            dest.mutate(parent) { fs.checkNewFile(fs.child(it, name)) }?.let { ctx.result(ItemResult(name, ItemOutcome.FAILED, it)) }
+            ctx.checkpoint() // A Cancel during the check must not leave the name of a stage that never existed.
+        }
         val intent = begin(parent, name, approved, ordinal)
         val temp = intent.getString("temp")
         val dir = dest.directory(parent)

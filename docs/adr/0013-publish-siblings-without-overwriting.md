@@ -310,24 +310,33 @@ The first time a connection needs a new name, the app tries the requests on its
 own empty files, which get random `.fx-probe-` names in that folder. The result
 depends only on what the server did, never on its name or version:
 
-- A request counts as refused only if it failed on a taken name with FAILURE or
-  FILE_ALREADY_EXISTS and then worked on a free name. FAILURE alone can also mean
-  a full disk.
-- Any other failure, such as no permission, no space or a lost connection, is
-  reported as itself. It decides nothing and the next operation tries again.
+- A request counts as refused only if the server answered with a failure for a
+  taken name and then accepted a free one. The status does not decide this.
+  FAILURE can also mean a full disk, and PERMISSION_DENIED can come from an
+  account that may not overwrite.
+- If the free name fails too, or the connection is lost, that error is reported
+  as itself. It decides nothing and the next operation tries again.
+- Where hard links are offered, they are tried in the same way. A link that
+  replaces the file, or that doesn't work at all, is not used.
 - The files are removed whatever the result. Cancel closes an SFTP connection
   only once such a check has ended, or after 3 seconds. The same applies to the
   placeholder below. Without this, cancelling could leave a file behind.
 - If a file may remain, because the server refused its removal or the connection
-  was lost, the error names it. The pool passes that error on even after Cancel.
+  was lost, the message names it. The pool passes such an error on even after
+  Cancel. An account that may create but not delete can still create, rename and
+  copy files: the operation is done first, and the message says so. Publication
+  then uses RENAME, because a link needs its old name removed.
 - Transfers and archive jobs run both checks before they name a stage, and
   publication makes sure of them again before it moves an original.
 
 The results decide how the app names files:
 
-- Publication links the stage to its final name, checks the result and removes
-  the stage name. Status codes do not say why a link failed. If LSTAT shows the
-  name, it is taken. Otherwise publication continues as an ordinary rename.
+- Publication links a regular file to its final name, checks the result and
+  removes the stage name. Status codes do not say why a link failed. If LSTAT
+  shows the name, it is taken. Otherwise publication continues as an ordinary
+  rename.
+- Symbolic links are always published by an ordinary rename, because POSIX lets
+  `link()` follow them. So a move between servers keeps the original link.
 - An ordinary rename uses RENAME alone if the server refused it for an occupied
   name. If only the exclusive OPEN was refused, an empty placeholder claims the
   name and RENAME replaces that. A failed rename removes the placeholder only if

@@ -72,12 +72,17 @@ internal class SftpCancel(private val graceMillis: Long = 3_000, private val clo
  * a cache. So this class tries the server's behaviour on its own empty files.
  */
 internal class SftpNames(
-    private val server: SftpRequests, linksOffered: Boolean, private val cancel: SftpCancel = SftpCancel {},
+    private val server: SftpRequests, private val linksOffered: Boolean, private val cancel: SftpCancel = SftpCancel {},
 ) {
     /** Whether the server refuses each request when the name is taken. Null until a check has shown it. */
     private var refusesCreate: Boolean? = null
     private var refusesRename: Boolean? = null
-    private var links = linksOffered
+    /** Whether a hard link works here, and only on a free name. */
+    private var linksSafely: Boolean? = null
+
+    /** Test files that may remain and that nobody has been told about yet, and what went wrong. */
+    private val remaining = mutableListOf<String>()
+    private var problem: FsException? = null
 
     /**
      * Whether the last published name was free by the server's own guarantee. Only a hard link
@@ -87,22 +92,26 @@ internal class SftpNames(
         private set
 
     /** Creates the empty file [path], unless the server could open an existing file instead. */
-    fun createFile(path: String) {
+    fun createFile(path: String) = reporting(path, "Created $path") {
         if (!refusesCreate(path)) unprotected(null)
         server.create(path)
     }
 
-    /** Fails before anything is written if a file cannot be published as [path] safely. */
+    /**
+     * Fails before anything is written if a file cannot be published as [path] safely.
+     * Otherwise returns null, or a note naming test files that may remain.
+     */
     fun checkNewFile(path: String): String? {
-        requirePublishable(path, null)
-        return null
+        naming(path) { tryPublication(path, null) }
+        return takeRemaining()?.first
     }
 
-    /**
-     * As [checkNewFile], just before publication. The app's own file at [staged] may already
-     * exist. Tries RENAME now too, so that no check is left to fail while an original is moved.
-     */
-    fun requirePublishable(path: String, staged: String?) {
+    /** As [checkNewFile], just before publication. The app's own file at [staged] may already exist. */
+    fun requirePublishable(path: String, staged: String?) =
+        reporting(path, if (staged == null) "No file was changed" else "Not published yet. Check $staged") { tryPublication(path, staged) }
+
+    /** Tries everything that publication needs, so that no check is left to fail while an original is moved. */
+    private fun tryPublication(path: String, staged: String?) {
         if (!refusesCreate(path)) unprotected(staged)
         refusesRename(path)
     }
@@ -111,18 +120,21 @@ internal class SftpNames(
      * Installs a job-owned file under a public name. A link fails if the name is taken. If the
      * connection is lost before the old name is removed, both names lead to the one file.
      */
-    fun publish(from: String, to: String) {
+    fun publish(from: String, to: String) = reporting(from, "$to is complete") { install(from, to) }
+
+    private fun install(from: String, to: String) {
         guaranteed = false
-        if (!links) return move(from, to, staged = from)
+        if (!linksSafely(to)) return move(from, to, staged = from)
         val stage = server.lstat(from) ?: throw FsException(FsError.NOT_FOUND, "Not found: $from")
+        // POSIX lets link() follow a symbolic link, which would give its target a second name.
+        if (stage.type != FileMode.Type.REGULAR) return move(from, to, staged = from)
         try {
             server.link(from, to)
         } catch (e: SFTPException) {
             if (e.unanswered) throw e
-            // The status rarely says why. A taken name is visible. Otherwise links do not work
-            // here, or the server hides the name, and move() refuses that by itself.
+            // The status rarely says why. A taken name is visible, unless the server hides it.
+            // Then move() refuses it by itself.
             if (server.lstat(to) != null) throw taken(to, e)
-            if (e.statusCode == StatusCode.OP_UNSUPPORTED) links = false
             return move(from, to, staged = from)
         }
         if (!stage.sameFile(server.lstat(to)))
@@ -144,7 +156,7 @@ internal class SftpNames(
      * replaces files, an empty placeholder claims the name first. Only a program that replaces
      * the placeholder before the RENAME arrives can then lose its file.
      */
-    fun rename(from: String, to: String) = move(from, to, staged = null)
+    fun rename(from: String, to: String) = reporting(from, "Renamed to $to") { move(from, to, staged = null) }
 
     private fun move(from: String, to: String, staged: String?) {
         val moving = server.lstat(from) ?: throw FsException(FsError.NOT_FOUND, "Not found: $from")
@@ -185,30 +197,43 @@ internal class SftpNames(
         }
     }
 
-    private fun refusesCreate(path: String): Boolean = refusesCreate ?: tryOut(path, { refusesCreate = it }) { name ->
+    private fun refusesCreate(path: String): Boolean = refusesCreate ?: tryOut(path) { name ->
         val one = name()
         server.create(one)
-        refused({ server.create(one) }, onFreeName = { server.create(name()) })
+        refused({ server.create(one) }, onFreeName = { server.create(name()) }).also { refusesCreate = it }
     }
 
-    private fun refusesRename(path: String): Boolean = refusesRename ?: tryOut(path, { refusesRename = it }) { name ->
+    /** Tries links on the same files, because publication needs both answers. */
+    private fun refusesRename(path: String): Boolean = refusesRename ?: tryOut(path) { name ->
         val one = name()
         server.create(one)
         val two = name()
         server.create(two)
-        refused({ server.rename(one, two) }, onFreeName = { server.rename(one, name()) })
+        if (linksOffered) linksSafely = try {
+            refused({ server.link(one, two) }, onFreeName = { server.link(one, name()) })
+        } catch (e: SFTPException) {
+            if (e.unanswered) throw e
+            false // Offered, but not possible here. RENAME will do.
+        }
+        refused({ server.rename(one, two) }, onFreeName = { server.rename(one, name()) }).also { refusesRename = it }
+    }
+
+    private fun linksSafely(path: String): Boolean {
+        if (linksOffered && linksSafely == null) refusesRename(path)
+        return linksSafely == true
     }
 
     /**
      * A request was refused for the name only if it fails on a taken name and then works on a
-     * free one. FAILURE can also mean a full disk, and most servers send nothing clearer. Any
-     * other failure says nothing about names, so it is reported as it is.
+     * free one. The status alone does not tell. FAILURE can also mean a full disk, and
+     * PERMISSION_DENIED can mean that this account may not overwrite. If the free name fails
+     * too, that error is reported and says nothing about names.
      */
     private fun refused(onTakenName: () -> Unit, onFreeName: () -> Unit): Boolean {
         try {
             onTakenName()
         } catch (e: SFTPException) {
-            if (e.statusCode != StatusCode.FAILURE && e.statusCode != StatusCode.FILE_ALREADY_EXISTS) throw e
+            if (e.unanswered) throw e
             onFreeName()
             return true
         }
@@ -216,34 +241,54 @@ internal class SftpNames(
     }
 
     /**
-     * Runs one [check] on empty files with private random names in the folder of [path]. Its
-     * result goes to [record] and holds for this connection. A check that fails decides nothing.
-     * The files are removed whatever happens, also after Cancel. One that may remain is named.
+     * Runs one [check] on empty files with private random names in the folder of [path]. A check
+     * that fails decides nothing. The files are removed whatever happens, also after Cancel.
+     * One that may remain goes to [remaining]. It does not undo the result, because trying again
+     * would only leave more.
      */
-    private fun tryOut(
-        path: String, record: (Boolean) -> Unit, check: (name: () -> String) -> Boolean,
-    ): Boolean = cancel.finish {
+    private fun tryOut(path: String, check: (name: () -> String) -> Boolean): Boolean = cancel.finish {
         val dir = RemotePaths.parent(path) ?: "/"
         val names = mutableListOf<String>()
-        val result = runCatching { check { RemotePaths.join(dir, ".fx-probe-${UUID.randomUUID()}").also { names += it } } }
-        // A result stands even if a file cannot be removed. Trying again would only leave more.
-        result.onSuccess(record)
-        val remaining = mutableListOf<String>()
-        var problem = result.exceptionOrNull()?.let { Ssh.sftpError(path, it) }
-        var connected = true
-        for (name in names) {
-            if (connected) {
-                val failure = removalFailure(name) ?: continue
-                connected = failure is SFTPException && !failure.unanswered
-                if (problem == null) problem = Ssh.sftpError(name, failure)
+        try {
+            check { RemotePaths.join(dir, ".fx-probe-${UUID.randomUUID()}").also { names += it } }
+        } finally {
+            var connected = true
+            for (name in names) {
+                if (connected) {
+                    val failure = removalFailure(name) ?: continue
+                    connected = failure is SFTPException && !failure.unanswered
+                    // Publishing by link would leave every stage behind.
+                    if (connected) linksSafely = false
+                    if (problem == null) problem = Ssh.sftpError(name, failure)
+                }
+                remaining += name
             }
-            remaining += name
         }
-        problem?.takeIf { remaining.isNotEmpty() }?.let {
-            throw FsException(it.error, it.userMessage.trimEnd('.') + ". These empty test files made by FileXplorer may " +
-                "remain: ${remaining.joinToString()}", WebDavSession.RecoveryRequired(it))
-        }
-        result.getOrThrow()
+    }
+
+    /** What to tell the user about [remaining], once. */
+    private fun takeRemaining(): Pair<String, FsException>? {
+        val cause = problem ?: return null
+        val note = "These empty test files made by FileXplorer may remain: ${remaining.joinToString()}"
+        remaining.clear()
+        problem = null
+        return note to cause
+    }
+
+    /** Adds the test files that may remain to the error of [block]. */
+    private fun <T> naming(path: String, block: () -> T): T = try {
+        block()
+    } catch (e: Exception) {
+        val (note, _) = takeRemaining() ?: throw e
+        val failure = Ssh.sftpError(path, e)
+        throw FsException(failure.error, "${failure.userMessage.trimEnd('.')}. $note", WebDavSession.RecoveryRequired(failure))
+    }
+
+    /** As [naming]. If only the test files are left to report, the error also says what was [done]. */
+    private fun reporting(path: String, done: String, block: () -> Unit) {
+        naming(path, block)
+        val (note, cause) = takeRemaining() ?: return
+        throw FsException(cause.error, "$done. $note", WebDavSession.RecoveryRequired(cause))
     }
 
     /** Null once nothing has this name. The check may have renamed the file, or never made it. */

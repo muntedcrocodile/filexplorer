@@ -1028,6 +1028,8 @@ private class TransferRun(
     private val legacyIssues = if (legacy.isEmpty()) emptySet() else job.previousResults
         .filter { it.outcome != ItemOutcome.DONE }.mapTo(HashSet()) { it.name }
 
+    /** Notes about test files that a check left behind, until the item's result tells them. */
+    private val leftBehind = HashMap<String, String>()
     private var itemOnly = false
     private fun Item.bytes() = if (source.type == EntryType.FILE) source.size ?: 0L else 0L
     private val total = plan.sumOf { it.bytes() }
@@ -1118,7 +1120,9 @@ private class TransferRun(
                 message?.ifEmpty { null }).joinToString(" ")
         } else message
         outcomes.put(key, outcome.name)
-        job.commit(ItemResult(rel, outcome.result, note), listOf("outcomes", key), listOf("item$key"))
+        val left = leftBehind.remove(key)
+        val told = if (left == null) note else listOfNotNull(note?.trimEnd('.')?.ifEmpty { null }, left).joinToString(". ")
+        job.commit(ItemResult(rel, outcome.result, told), listOf("outcomes", key), listOf("item$key"))
     }
 
     private fun Item.receipt(): JSONObject = state.optJSONObject("item$key")
@@ -1619,7 +1623,12 @@ private class TransferRun(
                 if (src.type == EntryType.FILE && dir is Location.Remote) {
                     job.checkpoint()
                     targetParent(item)
-                    fs.checkNewFile(fs.child(dir, name))
+                    fs.checkNewFile(fs.child(dir, name))?.let { leftBehind[item.key] = it }
+                    // A Cancel during the check must not leave the name of a stage that never existed.
+                    try { job.checkpoint() } catch (e: CancellationException) {
+                        if (item.key !in leftBehind) throw e
+                        throw FsException(FsError.CANCELLED, "Cancelled")
+                    }
                 }
                 val temp = ".fx-stage-${UUID.randomUUID()}"
                 receipt.remove("stage")
