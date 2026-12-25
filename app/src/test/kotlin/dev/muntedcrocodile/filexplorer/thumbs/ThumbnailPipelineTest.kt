@@ -7,14 +7,20 @@ import dev.muntedcrocodile.filexplorer.fs.Location
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.job
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertSame
@@ -24,6 +30,8 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class ThumbnailPipelineTest {
@@ -114,6 +122,30 @@ class ThumbnailPipelineTest {
         assertSame(bitmap, ready(first.state.value))
         assertSame(bitmap, ready(second.state.value))
         assertEquals(0, p.loading.value)
+    }
+
+    /** A waiting write keeps its bitmap, so a slow disk must not let them pile up. */
+    @Test fun onlySomeFinishedThumbnailsWaitForASlowDisk() = runBlocking {
+        val loaded = CompletableDeferred<Unit>()
+        val diskReady = CountDownLatch(1)
+        codec.beforeEncode = { check(diskReady.await(10, TimeUnit.SECONDS)) }
+        val source = FakeSource(loader = { _, _ -> loaded.await(); codec.bitmap(diskBytes = 100) })
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val p = ThumbnailPipeline(memory, disk, scope, loadParallelism = 100).also { it.register(source) }
+            val requests = (1..100).map { p.request(localFile("p$it.jpg"), 96) }
+            suspend fun unfinished(count: Int) = withTimeout(5000) { while (scope.coroutineContext.job.children.count() != count) delay(5) }
+            withTimeout(5000) { while (source.started.size < 100) delay(5) }
+            loaded.complete(Unit)
+            unfinished(ThumbnailPipeline.MAX_PENDING_WRITES)
+            requests.forEach { ready(it.state.value) } // all of them are shown
+            diskReady.countDown()
+            unfinished(0)
+            assertEquals(ThumbnailPipeline.MAX_PENDING_WRITES, disk.paths().size)
+        } finally {
+            diskReady.countDown()
+            scope.cancel()
+        }
     }
 
     @Test fun cancelledRequestStopsTheSourceAndLeavesCachesEmpty() = runTest {
