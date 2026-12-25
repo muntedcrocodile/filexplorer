@@ -127,8 +127,8 @@ results share append-only storage with fixed-length UI views.
 A transfer keeps one receipt per item until the job ends. The commit that
 records a file as DONE also removes the parts of its receipt that no later
 step reads, such as the stage and backup observations. A move keeps the
-proof its source removal needs: the published entry, its hash, whether a
-file was replaced and whether the source was seen apart from the original.
+proof its source removal needs, the published entry and its hash, and
+whether a file was replaced, which decides if the source is kept.
 A document destination keeps the address and name of the published entry,
 which every restart looks up again. Full receipts from earlier versions stay
 valid. A receipt with only some of the removable parts is damaged.

@@ -175,16 +175,73 @@ names or IP addresses. The alias check cannot reliably detect those cases.
 Neither can it see a symlinked parent, a second route to one folder, or the
 same storage behind two protocols.
 
-Replacement therefore does not depend on it. While the original has only its
-backup name and before the stage is installed, the transfer worker looks at
-the source again. If the source is missing or no longer matches the plan, both
-names lead to one file. The publisher puts the original back and the item
-fails. Any other lookup failure also rolls back. The receipt records that the
-source was seen apart from the original. Without that record, a source with no
-inode or file index is never removed after a replacement, which covers receipts
-written by earlier versions.
+So replacement does not rely on the alias check alone. While the original has
+only its backup name and before the stage is installed, the transfer worker
+looks at the source again. If the source is missing or no longer matches the
+plan, it may have been the same file, or another program may have changed it.
+The publisher puts the original back and the item fails. Any other lookup
+failure also rolls back.
 
-A folder merged into itself has no such moment. Folder removal is empty-only,
+This check does depend on a current answer. A server that exposes one folder
+through two mounts, or a document provider that answers from its own database,
+can report the source unchanged after it was renamed under its other name.
+Therefore, after a Replace, a move removes the source only if the source is on
+local storage. Local removal requires the planned device and inode, which the
+new copy does not have. For a source on a server or behind a document provider
+the worker publishes the copy, keeps the source and its source folders, and
+says so in the result. Recovery follows the same rule, whatever an earlier
+version recorded in the receipt.
+
+The file being replaced can also be another source of the same job, when the
+destination lies inside the source. The item fails before anything moves if an
+address, a document ID or a device and inode show that an unfinished source is
+the original, whatever its name, size and time are now. It also fails if an
+unfinished source outside local storage has the original's name, type, size and
+modification time, because its server's answers may be old. Names are compared
+in one Unicode form and without regard to case.
+
+Neither refusal applies if the original already has the contents of the new
+copy, because then nothing can be lost. Duplicate files in one job therefore
+don't block each other. The worker reads the original for this only when it
+would otherwise refuse, and refuses if it can't read it.
+
+Any other unfinished source with that name is looked up while the original is
+away, unless a device and inode prove it separate. It must be exactly as it was
+just before, because a renamed document can keep its ID. Otherwise the original
+goes back. Both files are kept, and the message names the other one.
+
+Two rules limit these lookups when many files share a name. The worker skips a
+source whose folder can't be the destination folder, because the names of the
+folders or of their parents differ, up to and including the selected folder, or
+because the two local folders have different identities now. The top of a
+connection or document tree is not compared, since its name need not be the
+folder's own. Once a lookup shows that two folders are separate, it isn't
+repeated for them.
+
+These cases remain open:
+
+- A server or provider gives an old answer, and also reports another size or
+  time for the same file. The old answer then counts for the whole folder.
+- An old answer has the same size and time, and the old contents are the same
+  as the new copy. The contents check then passes, although the file is newer.
+- A second route reports a different name for the same file.
+- A source on a server or behind a document provider is renamed after planning
+  to the name of the file being replaced. Only a document ID can still show it.
+- The selected folder, or a folder below it, is really the destination folder
+  or one of its parents, but has another name there. Examples are a link that
+  the server follows, a bind mount and a provider that shows its own folder
+  names. The file is missed if it was also edited after planning, or if its
+  size or time differs between routes.
+
+A move without Replace still removes a source on any backend. It publishes to
+a name that was free when the worker looked. SFTP relies on the server to
+refuse a name taken since then, and the app does not test whether it does.
+Just before removal the worker checks the source against the plan and compares
+its SHA-256 with the copy. One limit is accepted here: if a server or provider
+returns an old version of the source, the worker can delete a newer one that it
+never saw.
+
+A folder merged into itself is never moved aside, so it gets no such check. Folder removal is empty-only,
 so contents protect it. An empty source folder is removed only if an identity
 proves the two folders differ or the destination has entries. When both are
 empty the source folder is kept and reported, along with its source parents.

@@ -5,6 +5,7 @@ import dev.muntedcrocodile.filexplorer.archive.FakeJobContext
 import dev.muntedcrocodile.filexplorer.archive.TestEnv
 import dev.muntedcrocodile.filexplorer.archive.loc
 import dev.muntedcrocodile.filexplorer.fs.Entry
+import dev.muntedcrocodile.filexplorer.fs.FileSystem
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
@@ -43,6 +44,7 @@ class TrimmedReceiptTest {
     private val dest = Files.createDirectory(root.resolve("dest"))
     private val fs = MortalFs(root).also(FileSystems::register)
     private val names = listOf("a", "b", "c")
+    private val sourceKept = "Source kept, because it may be the same file under another address"
 
     @After fun cleanup() { root.toFile().deleteRecursively() }
 
@@ -154,28 +156,42 @@ class TrimmedReceiptTest {
     @Test fun copyRestartsAfterEveryWrite() = assertEquals(0, restartAfterEveryWrite(move = false))
     @Test fun moveRestartsAfterEveryWrite() = assertEquals(names.size, restartAfterEveryWrite(move = true))
 
-    private fun replaceThenRestart(to: (Path) -> Location) {
+    @Test fun replacedFileKeepsTheProofItsSourceRemovalNeeds() {
         val file = write("a")
         Files.writeString(dest.resolve("a"), "old")
-        val record = submit(listOf(to(file)), to(dest), move = true)
+        val record = submit(listOf(file.loc()), dest.loc(), move = true)
         assertFalse(run(record) { record.state.optJSONObject("outcomes")?.has("0") == true })
         assertTrue(Files.exists(file))
         val receipt = saved().receipt(0)
-        // Without "distinct" the source could be the file just replaced, so removal needs it.
-        assertEquals(setOf("name", "phase", "final", "hash", "replace", "distinct"), receipt.fields())
+        assertEquals("published", receipt.getString("phase"))
+        assertEquals(setOf("name", "phase", "final", "hash", "replace"), receipt.fields())
         assertEquals(setOf("location", "name", "type"), receipt.getJSONObject("replace").fields())
         assertTrue(run(saved()))
         assertFalse(Files.exists(file))
         assertEquals("contents of a", Files.readString(dest.resolve("a")))
         assertEquals(listOf("a"), list(dest))
         assertEquals(ItemOutcome.DONE, saved().snapshot.results.single().outcome)
-        reset(saved())
     }
 
-    @Test fun replacedFileKeepsTheProofItsSourceRemovalNeeds() {
-        replaceThenRestart { it.loc() }
+    /** Such a receipt is finished although its source stays, so a restart must neither refuse it nor remove the source. */
+    @Test fun trimmedReceiptOfAKeptSourceSurvivesRestarts() {
         val remote = SftpLikeFs().also(FileSystems::register)
-        replaceThenRestart(remote::at)
+        val files = names.map(::write)
+        Files.writeString(dest.resolve("a"), "old")
+        val record = submit(files.map(remote::at), remote.at(dest), move = true)
+        assertFalse(run(record) { record.state.optJSONObject("outcomes")?.has("0") == true })
+        val receipt = saved().receipt(0)
+        assertEquals("retained", receipt.getString("phase"))
+        assertEquals(setOf("name", "phase", "final", "hash", "replace"), receipt.fields())
+        for (key in listOf("name", "final", "hash", "replace")) refuses(saved()) { it.remove(key) }
+        repeat(2) { assertTrue(run(saved())) }
+        assertEquals(listOf("a"), list(source))
+        assertEquals(names, list(dest))
+        for (name in names) assertEquals("contents of $name", Files.readString(dest.resolve(name)))
+        assertEquals("retained", saved().receipt(0).getString("phase"))
+        val results = saved().snapshot.results
+        assertTrue(results.all { it.outcome == ItemOutcome.DONE })
+        assertTrue(results.last { it.name == "a" }.message!!.contains(sourceKept))
     }
 
     @Test fun trimmedReceiptStillStopsASourceOrCopyThatChanged() {
@@ -211,13 +227,13 @@ class TrimmedReceiptTest {
     }
 
     /** Two files finished by an earlier version, the second as a replacement, and one still to do. */
-    private fun oldJob(move: Boolean): JobRecord {
-        val files = names.map(::write)
+    private fun oldJob(move: Boolean, sources: FileSystem = fs, at: (Path) -> Location = { it.loc() }): JobRecord {
+        val files = names.map { at(write(it)) }
         for (name in names.take(2)) Files.copy(source.resolve(name), dest.resolve(name))
-        val spec = JSONObject().put("sources", JSONArray(files.map { it.loc().toJson() }))
+        val spec = JSONObject().put("sources", JSONArray(files.map { it.toJson() }))
             .put("dest", dest.loc().toJson()).put("move", move)
         val state = JSONObject()
-            .put("plan", JSONArray(files.map { full(fs.stat(it.loc())).put("parent", -1) }))
+            .put("plan", JSONArray(files.map { full(sources.stat(it)).put("parent", -1) }))
             .put("destination", full(fs.stat(dest.loc())))
             .put("outcomes", JSONObject().put("0", "DONE").put("1", "DONE"))
             .put("item0", oldReceipt("a", replaced = false)).put("item1", oldReceipt("b", replaced = true))
@@ -241,6 +257,20 @@ class TrimmedReceiptTest {
             assertFalse(saved().receipt(2).has("stage"))
             reset(saved())
         }
+    }
+
+    /** An earlier version marked the receipt "distinct", which no longer authorises a removal. */
+    @Test fun replacementFromAServerFinishedByAnEarlierVersionKeepsItsSource() {
+        val remote = SftpLikeFs().also(FileSystems::register)
+        oldJob(move = true, remote, remote::at)
+        assertTrue(saved().receipt(1).getBoolean("distinct"))
+        repeat(2) { assertTrue(run(saved())) }
+        assertEquals(listOf("b"), list(source))
+        assertEquals(names, list(dest))
+        assertEquals("retained", saved().receipt(1).getString("phase"))
+        val results = saved().snapshot.results
+        assertTrue(results.all { it.outcome == ItemOutcome.DONE })
+        assertTrue(results.last { it.name == "b" }.message!!.contains(sourceKept))
     }
 
     private fun refuses(record: JobRecord, damage: (JSONObject) -> Unit) {
