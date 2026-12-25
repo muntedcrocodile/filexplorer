@@ -130,7 +130,7 @@ private fun destinationFs(dest: Location, check: () -> Unit = {}): FileSystem {
     return if (dest is Location.Document) DocumentTransfer(fs, check) else fs
 }
 
-private fun Location.Document.isExternalStorage() =
+internal fun Location.Document.isExternalStorage() =
     treeUri.substringBefore("/tree/") == "content://com.android.externalstorage.documents"
 
 // ExternalStorageProvider IDs are paths. Keep stronger local evidence in
@@ -1124,8 +1124,8 @@ private class TransferRun(
             // A hidden backup may be the only copy of the original. Say where it is.
             val backup = saved?.optString("backup").orEmpty()
             val dir = if (parent == null) destination else directories[parent]
-            val place = if (backup.isEmpty() || message?.contains(backup) != true) "" else Leftovers.place(dir?.location)
-            if (place.isEmpty()) message else "$message Look$place."
+            val place = if (backup.isEmpty() || message?.contains(backup) != true) "" else Leftovers.place(dir?.location, dir?.name)
+            if (place.isEmpty()) message else "${message?.trimEnd('.')}. Look$place."
         }
         outcomes.put(key, outcome.name)
         job.commit(ItemResult(rel, outcome.result, note), listOf("outcomes", key), listOf("item$key"))

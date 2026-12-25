@@ -51,6 +51,9 @@ same way:
 - The worker gets the same time to put files back and look at what remains. Its frame
   has status FAILED and `"cancelling": true`. If that can't be written either, the last
   good record is set aside as `<id>.bad` (ADR 0014), and results stay in memory.
+- A pause, time limit or Cancel can fail to save while the worker is about to change a
+  file. The worker saves before each such change, so its next save throws once. Later
+  saves succeed in memory, so that cleanup can finish.
 - A replacement restores the original even if it can't record that it is about to. The
   record then still says “publishing”. Resume and recovery handle that state: they find
   the original in place, and either publish again or name the files.
@@ -63,7 +66,9 @@ same way:
 - A job without a worker, such as a paused one that can't be resumed, names its files
   from its saved state at once.
 
-Every message that names a hidden backup also names its folder.
+Every message that names a hidden backup also names its folder. For a document folder
+that is its saved name, or its path on Android's own storage, because the queue must not
+ask the provider.
 
 ## Consequences
 

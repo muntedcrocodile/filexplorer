@@ -5,6 +5,7 @@ import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.ops.isExternalStorage
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -41,9 +42,19 @@ internal object Leftovers {
 
     private val ITEM = Regex("item([0-9]+)")
 
-    /** Where to look for a hidden file. A folder that can't be shown must not hide the file's name. */
-    fun place(dir: Location?): String = try {
-        if (dir == null) "" else " in ${dir.display}"
+    /**
+     * Where to look for a hidden file. A folder that can't be shown must not hide the file's name.
+     * A document's address is unreadable, and only its provider knows its path, except on Android's
+     * own storage. Never ask the provider here. [name] is the folder's saved name.
+     */
+    fun place(dir: Location?, name: String?): String = try {
+        val path = if (dir is Location.Document && dir.isExternalStorage()) dir.documentId.substringAfter(':') else ""
+        val readable = path.ifEmpty { name.orEmpty() }
+        when {
+            dir == null -> ""
+            dir is Location.Document && readable.isNotEmpty() -> " in the folder $readable"
+            else -> " in ${dir.display}"
+        }
     } catch (_: Exception) {
         ""
     }
@@ -68,7 +79,7 @@ internal object Leftovers {
     }
 
     private class Remains(
-        val label: String, val dir: Location?, val name: String, val stage: String?, val backup: String?,
+        val label: String, val dir: Location?, dirName: String?, val name: String, val stage: String?, val backup: String?,
         /** Publication had started, so the final name and the backup may exist too. */
         val publishing: Boolean,
         /** The final name may be this job's own incomplete copy. */
@@ -106,7 +117,7 @@ internal object Leftovers {
             return result("Check ${names.joinToString()}$place.$original")
         }
 
-        private val place = place(dir)
+        private val place = place(dir, dirName)
 
         private fun result(message: String) = ItemResult(label, ItemOutcome.FAILED, "Stopped before it finished. $message")
     }
@@ -142,9 +153,10 @@ internal object Leftovers {
         if (outcome != null && !(publishing && outcome == ItemOutcome.FAILED.name)) return null
         val plan = state.getJSONArray("plan")
         val parent = plan.getJSONObject(index).getInt("parent")
-        val dir = if (parent < 0) state.getJSONObject("destination").location("location")
-            else state.optJSONObject("item$parent")?.optJSONObject("final")?.location("location")
-        return Remains(label(plan, index), dir, receipt.getString("name"), receipt.string("stageName"),
+        val folder = if (parent < 0) state.getJSONObject("destination")
+            else state.optJSONObject("item$parent")?.optJSONObject("final")
+        val dir = folder?.location("location")
+        return Remains(label(plan, index), dir, folder?.string("name"), receipt.getString("name"), receipt.string("stageName"),
             receipt.string("backup").takeIf { publishing }, publishing,
             partial = !receipt.has("replace") && receipt.createdIn(dir), restoring = phase == "restoring",
             decided = outcome != null)
@@ -157,7 +169,7 @@ internal object Leftovers {
         val publishing = pending.has("sealed")
         val dir = pending.location("directory")
         val backup = pending.string("backup")
-        return Remains(name, dir, name, stage, backup.takeIf { publishing }, publishing,
+        return Remains(name, dir, null, name, stage, backup.takeIf { publishing }, publishing,
             partial = backup == null && pending.createdIn(dir), restoring = false)
     }
 

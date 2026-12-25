@@ -298,6 +298,11 @@ internal class JobQueue(
         var leftoversReported = false
         /** Its record can't be written. Changes stay in memory until the final record is tried. */
         var unsaved = false
+        /**
+         * The queue could not save the job, and the worker may not know yet. A worker saves before
+         * it changes a file, so its next save must stop it even though that one succeeds in memory.
+         */
+        var refuseSave = false
         var slot = false
         var interrupted = false
         var removed = false
@@ -548,7 +553,10 @@ internal class JobQueue(
         task.record.snapshot = next.copy(status = if (stopping) JobStatus.RUNNING else JobStatus.FAILED,
             cancelling = stopping, failing = stopping, finished = System.currentTimeMillis(),
             question = null, current = null, error = stoppedMessage(task, unsaved = true))
-        if (stopping) task.worker?.let { stop(task, it) }
+        if (stopping) task.worker?.let {
+            stop(task, it)
+            task.refuseSave = true
+        }
         try {
             if (!task.unsaved) return journal.write(task.record)
         } catch (_: Exception) {
@@ -785,7 +793,9 @@ internal class JobQueue(
         /** Runs last in the worker, while cleanup may still use fresh connections. */
         fun reportLeftovers() {
             try {
-                val results = previousResults // refused after an interruption, which resumes instead
+                // Refused after an interruption, which resumes instead. The worker has stopped, so
+                // nothing needs to stop it any more.
+                val results = onOwner { task.refuseSave = false; task.snapshot.results }
                 val found = Leftovers.find(task.record.spec, state, results, Leftovers.STORAGE)
                 found.forEach(::result)
                 onOwner { task.leftoversReported = true }
@@ -797,11 +807,12 @@ internal class JobQueue(
             }
         }
 
+        /** Throws once after a failed save, whoever made it. Then cleanup can save again, in memory. */
         private fun save(next: JobSnapshot) {
-            if (!this@JobQueue.commit(task, next)) {
-                publish()
-                throw CancellationException("Job checkpoint failed")
-            }
+            if (this@JobQueue.commit(task, next) && !task.refuseSave) return
+            task.refuseSave = false
+            publish()
+            throw CancellationException("Job checkpoint failed")
         }
 
         override suspend fun checkpoint() {
