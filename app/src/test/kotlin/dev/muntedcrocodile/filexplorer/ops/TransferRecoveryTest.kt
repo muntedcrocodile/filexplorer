@@ -161,6 +161,41 @@ class TransferRecoveryTest {
         assertEquals("looked again", 0, looksAfter)
     }
 
+    /** The app ends before the backup is removed, and another program changes the new file. */
+    @Test fun aChangedFileOnAServerDoesNotHideTheBackup() {
+        class Killed : Error()
+        Remote.init(ConnectionStore(root.resolve("profiles").toFile(), root.resolve("secrets").toFile(), null))
+        val server = object : SftpLikeFs() {
+            override fun replaceRecoverably(
+                staged: Location, expected: Entry, backupName: String, expectedStage: Entry?,
+                verifyOriginal: PublicationVerifier?, verifyPublished: PublicationVerifier?,
+                beforeRollback: (() -> Unit)?, onCommitted: ((Entry) -> Unit)?,
+            ): Location = try {
+                super.replaceRecoverably(staged, expected, backupName, expectedStage, verifyOriginal, verifyPublished, beforeRollback) {
+                    onCommitted!!(it)
+                    error("Before the backup is removed")
+                }
+            } catch (_: FsException) {
+                throw Killed()
+            }
+        }
+        FileSystems.register(server)
+        Files.writeString(source.resolve("file"), "payload")
+        Files.writeString(dest.resolve("file"), "original")
+        val spec = move("file").put("dest", server.at(dest).toJson()).put("move", false)
+        val first = FakeJobContext()
+        assertThrows(Killed::class.java) { runBlocking { TransferJob.run(spec, first) } }
+        val receipt = first.state.getJSONObject("item0")
+        assertTrue("$receipt", receipt.has("created"))
+        Files.writeString(dest.resolve("file"), "from another program")
+        val next = FakeJobContext(recovered = true, state = JSONObject(first.state.toString()))
+        runBlocking { TransferJob.run(spec, next) }
+        val message = next.results.single().message.orEmpty()
+        assertTrue(message, message.startsWith("Destination changed during publication."))
+        assertTrue(message, receipt.getString("backup") in message)
+        assertEquals("original", Files.readString(dest.resolve(receipt.getString("backup"))))
+    }
+
     @Test fun changedSourcesAndSkippedSubtreesStayUntouchedOnResume() {
         val changed = Files.writeString(source.resolve("changed"), "payload")
         Files.createDirectory(source.resolve("folder"))

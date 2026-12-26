@@ -1308,9 +1308,12 @@ private class TransferRun(
         val unnamed = names.filter { message?.contains(it) != true }
         if (destination.location is Location.Remote) {
             // A request can still take effect after a lookup found nothing (ADR-0013), so don't look.
-            // A refusal that names some of the files was written after they were looked up.
-            if (unnamed.isEmpty() || (error == FsError.INVALID && unnamed.size < names.size)) return message
-            return "$reason. These files may be left on the server: ${unnamed.joinToString()}.$kept"
+            // A refusal that names some of the files was written after they were looked up. But the
+            // backup can be the only original, so it is never left out.
+            val left = if (error == FsError.INVALID && unnamed.size < names.size)
+                unnamed.filter { publishing && it == receipt.opt("backup") } else unnamed
+            if (left.isEmpty()) return message
+            return "$reason. These files may be left on the server: ${left.joinToString()}.$kept"
         }
         val left = unnamed.filter { unobservedStage(this, it) != null }
         return if (left.isEmpty()) message else "$reason. Check ${left.joinToString()}.$kept"
@@ -1782,7 +1785,7 @@ private class TransferRun(
             val stage = child(fs, dir, receipt.getString("stageName"))
             if (replace != null && backup != null && final == null) restoreBackup(item, replace, backup, sourceKept(stage))
             if (replace != null && backup == null && final != null && replace.etag == null && final.isOriginal(replace))
-                invalid(restored(name, sourceKept(stage)))
+                restored(name, sourceKept(stage))
             if (movedBack(item, name, receipt.getString("backup"))) invalid(movedBackMessage(name, sourceKept(stage)))
             invalid("Restoration uncertain. Check $name and ${receipt.getString("backup")}. ${sourceKept(stage)}.")
         }
@@ -1884,7 +1887,10 @@ private class TransferRun(
     /** After a rollback the finished stage stays in the folder, so the result names it (ADR-0025). */
     private fun sourceKept(stage: Entry?) = listOfNotNull("Source kept", stage?.let { "Check ${it.name}" }).joinToString(". ")
 
-    private fun restored(name: String, source: String) = "Restored $name after interrupted publication. $source."
+    private fun restored(name: String, source: String): Nothing {
+        interrupted = null // the original is back, and [source] names the stage
+        invalid("Restored $name after interrupted publication. $source.")
+    }
 
     /**
      * Whether only the original's own name is left. An earlier request may have arrived after all.
@@ -1918,7 +1924,7 @@ private class TransferRun(
             if (movedBack(item, expected.name, savedName)) invalid(movedBackMessage(expected.name, source))
             invalid("Restore unconfirmed. Check ${expected.name} and $savedName. ${e.userMessage.trimEnd('.')}. $source.")
         }
-        invalid(restored(expected.name, source))
+        restored(expected.name, source)
     }
 
     /**
