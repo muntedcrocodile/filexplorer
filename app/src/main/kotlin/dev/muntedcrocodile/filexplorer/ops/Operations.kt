@@ -1284,6 +1284,30 @@ private class TransferRun(
     }
 
     /**
+     * [message] with the files that an interrupted item may have left and that it doesn't name yet.
+     * The lookup that failed can be the only thing that could tell them.
+     */
+    private fun Item.withLeftFiles(message: String?): String? {
+        val receipt = state.optJSONObject("item$key") ?: return message
+        val phase = receipt.optString("phase")
+        val publishing = phase == "publishing" || phase == "restoring"
+        val names = listOfNotNull(
+            "name".takeIf { publishing || phase == "creating" || phase == "moving" },
+            // [record] itself names an unfinished file on a server.
+            "stageName".takeIf { publishing || phase in setOf("copied", "verified") || (phase == "writing" && destination.location !is Location.Remote) },
+            "backup".takeIf { publishing },
+        ).mapNotNull { receipt.opt(it) as? String }
+        val left = names.filter { message?.contains(it) != true && unobservedStage(this, it) != null }
+        if (left.isEmpty()) return message
+        val reason = message?.trimEnd('.')?.ifEmpty { null } ?: "Recovery failed"
+        return "$reason. Check ${left.joinToString()}." + if ("kept" in reason) "" else " Source kept."
+    }
+
+    /** The item that was interrupted earlier, until [publish] looks after its files again. */
+    private var interrupted: Item? = null
+    private fun Item.failure(message: String?) = if (interrupted === this) withLeftFiles(message) else message
+
+    /**
      * Destination-only recovery for an item whose source was deleted outside the app.
      * An interrupted replacement restores the user's original from its backup, as
      * [transfer] would. A folder this job created or merged into is registered so its
@@ -1407,17 +1431,22 @@ private class TransferRun(
                 if (item in missing && item.rel !in legacy) {
                     if (!outcomes.has(item.key)) recoverMissing(item)
                     else registerMissingFolder(item)
-                } else if (item.parent in skipped) skipped.add(item)
+                } else if (item.parent in skipped) {
+                    skipped.add(item)
+                    // Its folder failed after a restart, so nothing else would name what the item left.
+                    if (!outcomes.has(item.key)) item.withLeftFiles(null)?.let { item.record(Outcome.FAILED, it) }
+                }
                 else if (item.rel in legacy) restoreLegacy(item)
                 else if (!outcomes.has(item.key)) {
+                    interrupted = item.takeIf { state.optJSONObject("item${item.key}")?.has("phase") == true }
                     unlock(item)
                     transfer(item)
                 }
             } catch (e: FsException) {
                 if (e.cause is InvalidCheckpoint) throw e
-                item.record(Outcome.FAILED, e.userMessage)
+                item.record(Outcome.FAILED, item.failure(e.userMessage))
             } catch (e: IOException) {
-                item.record(Outcome.FAILED, e.message)
+                item.record(Outcome.FAILED, item.failure(e.message))
             }
             if (item.source.type == EntryType.DIRECTORY && item !in directories) {
                 if (state.optJSONObject("item${item.key}")?.optString("phase") == "deleted") itemOnly = true
@@ -1784,7 +1813,7 @@ private class TransferRun(
         targetParent(item)
         item.checkParents()
         if (!item.matches(item.fs.stat(src.location)))
-            return item.record(Outcome.CHANGED, "Source changed before copying. Source kept.")
+            return item.record(Outcome.CHANGED, item.failure("Source changed before copying. Source kept."))
         // Local storage checks this again before each change.
         if (dir is Location.Local) ReservedNames.check(joinPath(dir.path, name))
         // Only the local backend offers exclusive native moves with a reconcilable inode.
@@ -1960,6 +1989,9 @@ private class TransferRun(
             val stage = receipt.getString("stageName")
             return if (message?.contains(stage) == true) null else unobservedStage(item, stage)
         }
+        // From here on, [cleanup] looks after a stage of an earlier run.
+        attempted = receipt.opt("stageName") as? String
+        interrupted = null
         try {
             val saved = receipt.optJSONObject("stage")?.entry()
             val stage = if (saved != null && orMissing { fs.stat(saved.location) } != null) {
@@ -1969,8 +2001,9 @@ private class TransferRun(
                 // A worker can die after a conditional PUT or create but before receiving
                 // its identity. Never adopt, delete, or lose the name of that possible stage.
                 val previous = receipt.opt("stageName") as? String
-                if (previous != null && child(fs, dir, previous) != null)
-                    invalid("Interrupted write. Check $previous. Source kept.")
+                val left = previous != null && child(fs, dir, previous) != null
+                attempted = null
+                if (left) invalid("Interrupted write. Check $previous. Source kept.")
                 // Before the stage gets a name, so that a refusal is not reported as an unfinished write.
                 if (src.type == EntryType.FILE && dir is Location.Remote) {
                     job.checkpoint()

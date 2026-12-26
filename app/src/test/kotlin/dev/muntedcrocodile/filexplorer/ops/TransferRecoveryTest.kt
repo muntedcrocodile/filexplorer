@@ -4,6 +4,7 @@ package dev.muntedcrocodile.filexplorer.ops
 import dev.muntedcrocodile.filexplorer.archive.FakeJobContext
 import dev.muntedcrocodile.filexplorer.archive.TestEnv
 import dev.muntedcrocodile.filexplorer.archive.loc
+import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
@@ -90,6 +91,27 @@ class TransferRecoveryTest {
         assertEquals("keep", Files.readString(dest.resolve("skipped")))
         assertEquals("blocked", Files.readString(source.resolve("failed")))
         assertTrue(Files.isDirectory(dest.resolve("failed")))
+    }
+
+    /** The folder fails after the restart, so the unfinished file in it is never looked at again. */
+    @Test fun anUnfinishedFileInAFailedFolderIsNamed() {
+        class Killed : Error()
+        FileSystems.register(object : TransferTestFs(root) {
+            override fun capabilities(location: Location) = super.capabilities(location).copy(nativeMove = false)
+            override fun publishNoReplace(staged: Location, newName: String): Location = throw Killed()
+            override fun publishNoReplace(staged: Location, newName: String, onCreated: (Entry) -> Unit): Location = throw Killed()
+        })
+        Files.createDirectory(source.resolve("folder"))
+        Files.writeString(source.resolve("folder/file"), "payload")
+        val spec = move("folder")
+        val first = FakeJobContext()
+        assertThrows(Killed::class.java) { runBlocking { TransferJob.run(spec, first) } }
+        val stage = dest.resolve("folder").toFile().list()!!.single()
+        assertTrue(stage, stage.startsWith(".fx-stage-"))
+        val next = FakeJobContext(recovered = true, state = JSONObject(first.state.toString()))
+        runBlocking { TransferJob.runWithSync(spec, next) { _, _ -> throw FsException(FsError.IO, "Storage failed") } }
+        assertTrue("${next.results}", next.results.any { it.name == "folder/file" && stage in it.message.orEmpty() })
+        assertEquals("payload", Files.readString(source.resolve("folder/file")))
     }
 
     @Test fun changedSourcesAndSkippedSubtreesStayUntouchedOnResume() {
