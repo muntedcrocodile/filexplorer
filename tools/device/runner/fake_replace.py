@@ -22,6 +22,9 @@ class ReplaceApp(SmokeApp):
                     self.lost(job)
 
     def advance(self, job):
+        if job.get("recovered") and job["plan"] and job["plan"][0] and job["plan"][0][1] and not job["plan"][0][0].exists():
+            job.update(plan=[], phase=None, failed=1, results=[("Failed", job["plan"][0][2], "Not found")])      # the clean-up took it while the app was closed
+            return self.end(job)
         if job["plan"] and job["plan"][0] and "/cut-" in str(job["plan"][0][1]) and "big" in job["plan"][0][2] and (job.get("phase") or job.get("answer") == "Replace"):
             if self.stalled or self.away:
                 return None
@@ -95,6 +98,10 @@ class ReplaceApp(SmokeApp):
     def stop(self):
         cut = [job for job in self.jobs if job["status"] == "Running" and job.get("phase")]
         super().stop()
+        files = sorted((self.root / "sdcard/FileXplorerFixtures/test-work/auto").rglob("d.bin"))
+        if files and self.bad("another file is lost at the stop"):
+            for path in files:
+                path.unlink()
         for job in cut:
             job["stopped"] = True
 

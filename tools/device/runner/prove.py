@@ -418,6 +418,18 @@ def again_problems():
         _, report, _ = run("stuck-well", "folders", resume=stuck)
         expect(f"a capture that ended by itself is no failure: {[step for step in report.steps if step['result'] != PASS]}", report.verdict == PASS)
         app.cannot_undo = {}
+        # Stopped by a signal in the middle of a copy
+        ours = lambda: [str(path.relative_to(root)) for path in root.rglob("*") if "auto" in path.parts]
+        _, report, steps = run("stopped", "transfers", clean=True, stop="M1-sftp", only={"transfers": {"M1-sftp"}})
+        expect(f"a run that was stopped cleans up, and stays unclear: {ours()[:3]}, {[step for step in report.steps if step['result'] != PASS]}", not ours() and report.verdict == UNCLEAR and "end-clean" in steps)
+        _, report, steps = run("after-stopped", "transfers", only={"transfers": {"M1-phone"}})
+        expect(f"the next run needs no --clean: {[step for step in report.steps if step['result'] != PASS]}", report.verdict == PASS)
+        _, report, steps = run("stopped-lost", "transfers", fault="another file is lost at the stop", stop="M1-sftp", only={"transfers": {"M1-sftp"}})
+        expect(f"when a file was lost, everything stays: {report.verdict}, {report.facts}", ours() and report.verdict == FAIL and runner.LOST in report.facts)
+        _, report, steps = run("stopped-kept", "transfers,paste", clean=True, fault="one byte is wrong", stop="paste-log", only={"transfers": {"M1-sftp"}})
+        expect(f"the files of a failed step stay: {report.verdict}, {steps[-5:]}", ours() and report.verdict == FAIL and "stopped" in steps and "end-clean" not in steps)
+        _, report, _ = run("stopped-end", "transfers", clean=True, only={"transfers": {"M1-phone"}})
+        expect("and the run after it cleans up", report.verdict == PASS and not ours())
         # Cut off while the results are written
         wrong.extend(half_written(first))
         # A run that lost a file is not to be continued by itself
@@ -524,7 +536,25 @@ def cut_at(fake, step):
     fake.step, fake.app.restart = before, without_access
 
 
-def one_run(app, keys, folder, everything, sections, clean, before, cut=None, short=False, **parsed):
+def stop_at(fake, step):
+    """The runner gets SIGTERM while the first job of [step] still copies."""
+    real = fake.step
+
+    def stop(title, *_, **__):
+        fake.app.page("Jobs")
+        fake.app.until_status(title, "Running")
+        raise runner.Stopped("the runner was asked to stop")
+
+    def watched(name, *args, **more):
+        if name == step and name.endswith("-log"):
+            raise runner.Stopped("the runner was asked to stop")       # between two sections
+        if name == step:
+            fake.app.finish = stop
+        return real(name, *args, **more)
+    fake.step = watched
+
+
+def one_run(app, keys, folder, everything, sections, clean, before, cut=None, stop=None, short=False, **parsed):
     clock, fault, app.busy = Clock(app), app.fault, 0.0
     secrets = {"password": "pw-secret", "passphrase": "phrase-secret"}
     redact = runner.redactor(secrets, app.lan.private if sections == "lan" else [])
@@ -537,6 +567,8 @@ def one_run(app, keys, folder, everything, sections, clean, before, cut=None, sh
     fake.short = short
     if cut:
         cut_at(fake, cut)
+    if stop:
+        stop_at(fake, stop)
     with contextlib.suppress(Cut):
         runner.play(fake, SimpleNamespace(apk=None, clean=clean, keep=False, **parsed), [each for each in sections.split(",") if each])
     for each in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):

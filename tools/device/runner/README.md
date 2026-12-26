@@ -78,6 +78,9 @@ puts back the route and the phone's settings that the old run had changed, delet
 its start, then the rest. The evidence of both runs belongs together: the new results name the files of the old folder.
 The run before must have had the same APK (`run.json` has its SHA-256; this counts for `--failed` too), and the steps that `--steps` asked for stay the same. "All other files
 are as before" counts from the first start: `outside-before.json` has that list, and damage from just before the cut stops the new run.
+A run that is stopped by SIGTERM, SIGHUP or Ctrl-C, for example by a time limit, stops the app, looks for lost files, and deletes the runner's own folders (`end-clean`).
+It keeps them after a failed step or a lost file, with `--keep`, and for `update-after`. A run that is killed can't do that: then use `--resume` or `--clean`.
+
 A run that was cut off after its last section still has to clean up and compare. Until then its verdict is "unclear". A run that lost a file is not continued.
 
 `--failed FOLDER --clean` plays the failed steps again, each with the part that it belongs to. A step that prepares a whole section,

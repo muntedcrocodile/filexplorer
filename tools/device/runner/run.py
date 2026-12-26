@@ -286,7 +286,7 @@ def play(run, parsed, chosen):
     """Everything between the first look at the phone and the teardown."""
     report, undo = run.report, []
     before = None
-    lost = False
+    lost = stopped = False
     old, failed, asked = getattr(parsed, "resume", None), getattr(parsed, "failed", None), getattr(parsed, "only", {})
     covers, baseline, first = list(chosen), None, None
     if old:
@@ -367,12 +367,15 @@ def play(run, parsed, chosen):
         print("Stopped. Everything on the phone and the servers stays as it is.", file=sys.stderr)
     except (SectionOver, Stopped, KeyboardInterrupt) as reason:
         report.add("stopped", "The run ended early", UNCLEAR, reason if isinstance(reason, Stopped) else "")
+        # A step that failed keeps its files, so that somebody can look at them. update-after needs those of update-before.
+        stopped = not isinstance(reason, SectionOver) and before is not None and not parsed.keep and "update-before" not in covers \
+            and not any(each["result"] == FAIL for each in report.steps)
     except Exception as problem:                # a mistake in the runner itself; the teardown must still run
         report.add("runner", "The runner itself failed", UNCLEAR, repr(problem))
     finally:
         for each in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             signal.signal(each, signal.SIG_IGN)      # the teardown is short, and must finish
-        teardown(run, undo, before, lost)
+        teardown(run, undo, before, lost, stopped)
 
 
 def write_state(run, apk, asked):
@@ -480,7 +483,17 @@ def route_down(run):
     raise StepFailed(f"two tries failed, see \"Forwards that may be left\": {problem}")
 
 
-def teardown(run, undo, before, lost):
+def clean_stopped(run):
+    """After somebody or a time limit stopped the run: no file may be lost, and then the runner's own folders go. The app is not used:
+    it would go on with the job that was cut off."""
+    with run.step("end-clean", "No file was lost when the run was stopped, and the runner's own folders are gone", alone=True):
+        if run.world:
+            run.settle()
+        if left := between(run):
+            raise Unclear(f"phone-test/auto is still on {', '.join(left)}; the next run needs --clean")
+
+
+def teardown(run, undo, before, lost, stopped=False):
     if run.no_access and lost:    # the app must not start again now, because it goes on with its jobs
         run.report.fact("All-files access", "it is still off for the app. Switch it on by hand")
     elif run.no_access:
@@ -489,6 +502,11 @@ def teardown(run, undo, before, lost):
     with run.step("end-app", "The app is stopped and nothing of it runs", alone=True):
         run.phone.force_stop()
         run.helper("app-processes.sh", "end", "none")
+    if stopped:
+        try:
+            clean_stopped(run)
+        except FilesLost:
+            lost = True               # then every file stays as it is
     if run.made:                  # after the app, whose terminal may still be writing there
         with run.step("end-private", "No key and no copy of the app's data is left on the phone's shared storage", alone=True):
             run.remove_made()
