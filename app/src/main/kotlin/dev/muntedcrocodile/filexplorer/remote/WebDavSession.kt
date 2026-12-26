@@ -172,6 +172,7 @@ class WebDavSession internal constructor(
                 val auth = HttpAuth(conn.username, pw, base.host, base.port,
                     onAuthenticated = { login.authenticated(conn) }, onSending = { login.sendingPassword(conn) })
                 val http = OkHttpClient.Builder()
+                    .socketFactory(LocalNetworkSockets)
                     .sslSocketFactory(ssl.socketFactory, tm)
                     .connectTimeout(15, TimeUnit.SECONDS)
                     .readTimeout(60, TimeUnit.SECONDS)

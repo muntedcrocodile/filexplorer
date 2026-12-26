@@ -68,7 +68,7 @@ internal class TerminalChannel(
 /** Order cancellation at the socket, including requests still buffered inside SSHJ.
  * The UI only signals cancellation. A packet admitted under the send lock is in flight
  * and may already have reached the server (including a persistent tmux launch). */
-internal open class TerminalSocket(private val checkOpen: () -> Unit) : Socket() {
+internal open class TerminalSocket(private val checkOpen: () -> Unit) : LocalNetworkSocket() {
     private val send = ReentrantLock()
     private val disposal = Any()
     @Volatile private var closing = false

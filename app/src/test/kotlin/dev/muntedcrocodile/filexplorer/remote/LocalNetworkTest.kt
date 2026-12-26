@@ -1,0 +1,293 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package dev.muntedcrocodile.filexplorer.remote
+
+import dev.muntedcrocodile.filexplorer.fs.FsError
+import dev.muntedcrocodile.filexplorer.fs.FsException
+import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.jobs.ForegroundSession
+import dev.muntedcrocodile.filexplorer.jobs.JobContext
+import dev.muntedcrocodile.filexplorer.jobs.JobForeground
+import dev.muntedcrocodile.filexplorer.jobs.JobJournal
+import dev.muntedcrocodile.filexplorer.jobs.JobKind
+import dev.muntedcrocodile.filexplorer.jobs.JobQueue
+import dev.muntedcrocodile.filexplorer.jobs.JobStatus
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+import java.io.IOException
+import java.net.ConnectException
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+
+class LocalNetworkTest {
+    @get:Rule val folder = TemporaryFolder()
+    private val lan = InetAddress.getByName("192.168.1.20")
+    private val conn = Connection("lan", Protocol.SFTP, "server", "192.168.1.20", username = "me")
+    private val root = Location.Remote(conn.id, "/", conn.address, conn.fingerprint)
+
+    private val profiles = listOf(conn, conn.copy(protocol = Protocol.SMB, share = "data"),
+        conn.copy(protocol = Protocol.WEBDAV, port = 443))
+
+    private class FixedLogin : RemoteCredentials {
+        var asked = 0
+        override fun password(c: Connection, retry: Boolean) = "pw${++asked}"
+        override fun privateKey(c: Connection, retry: Boolean): String = error("Not used")
+        override fun passphrase(c: Connection, retry: Boolean): String = error("Not used")
+        override fun rejected(c: Connection, password: Boolean, privateKey: Boolean, passphrase: Boolean) = Unit
+        override fun trustNewHostKey(c: Connection, key: TrustedHostKey) = false
+    }
+
+    @Before fun homeNetwork() {
+        LocalNetwork.missing = { true }
+        LocalNetwork.connected = { it == lan }
+        LocalNetwork.tunnelled = { false }
+    }
+
+    @After fun reset() {
+        LocalNetwork.missing = { false }
+        LocalNetwork.connected = { false }
+        LocalNetwork.hosts.set(0)
+        LocalNetwork.question.value?.answer?.complete(false)
+    }
+
+    private fun ip(address: String) = InetAddress.getByName(address)
+    private fun blockedAt(address: InetAddress) = FsException(FsError.DISCONNECTED, "Cannot reach it",
+        LocalNetwork.failure(address, SocketTimeoutException("connect timed out")))
+
+    @Test fun manifestDeclaresThePermissionWhileTheAppTargetsAndroid17() {
+        val target = Regex("""targetSdk = (\d+)""").find(File("build.gradle.kts").readText())!!.groupValues[1].toInt()
+        val declared = "android:name=\"${LocalNetwork.PERMISSION}\"" in File("src/main/AndroidManifest.xml").readText()
+        assertTrue("Declare ${LocalNetwork.PERMISSION} for targetSdk $target", target < 37 || declared)
+    }
+
+    @Test fun permissionIsNeededOnlyOnAndroid17WithAMatchingTarget() {
+        assertTrue(LocalNetwork.needed(device = 37, target = 37) { false })
+        assertFalse(LocalNetwork.needed(device = 37, target = 37) { true })
+        assertFalse(LocalNetwork.needed(device = 37, target = 36) { error("Not asked") })
+        for (device in 35..36) assertFalse(LocalNetwork.needed(device, target = 37) { error("Not asked") })
+    }
+
+    @Test fun addressesAreSortedByWhatAndroidDocuments() {
+        for (a in listOf("192.168.1.20", "169.254.3.4", "fe80::1", "224.0.0.251", "ff02::fb"))
+            assertEquals(a, LocalNetwork.Reach.LOCAL, LocalNetwork.reach(ip(a)))
+        // Listed ranges that a VPN or another route may serve.
+        for (a in listOf("10.0.0.1", "172.16.0.1", "172.31.255.254", "192.168.2.1", "100.64.0.1", "100.127.255.254", "fd12::1", "fc00::1"))
+            assertEquals(a, LocalNetwork.Reach.PERHAPS, LocalNetwork.reach(ip(a)))
+        for (a in listOf("127.0.0.1", "127.8.8.8", "::1", "8.8.8.8", "172.32.0.1", "100.63.255.255", "100.128.0.1", "192.169.0.1", "2001:db8::1"))
+            assertEquals(a, LocalNetwork.Reach.ELSEWHERE, LocalNetwork.reach(ip(a)))
+        // A public address on the phone's own network is local as well.
+        LocalNetwork.connected = { true }
+        assertEquals(LocalNetwork.Reach.LOCAL, LocalNetwork.reach(ip("2001:db8::1")))
+        assertEquals(LocalNetwork.Reach.ELSEWHERE, LocalNetwork.reach(ip("127.0.0.1")))
+    }
+
+    @Test fun aVpnMayCarryTheAddressesOfTheOwnNetwork() {
+        LocalNetwork.tunnelled = { true }
+        assertEquals(LocalNetwork.Reach.PERHAPS, LocalNetwork.reach(lan))
+        LocalNetwork.connected = { true }
+        assertEquals(LocalNetwork.Reach.PERHAPS, LocalNetwork.reach(ip("2001:db8::1")))
+        assertEquals(LocalNetwork.Reach.LOCAL, LocalNetwork.reach(ip("fe80::1")))
+    }
+
+    @Test fun prefixesCompareBitByBit() {
+        assertTrue(LocalNetwork.samePrefix(ip("10.1.2.3"), ip("10.1.3.200"), 23))
+        assertFalse(LocalNetwork.samePrefix(ip("10.1.2.3"), ip("10.1.3.200"), 24))
+        assertTrue(LocalNetwork.samePrefix(ip("2001:db8::1"), ip("2001:db8::ffff"), 64))
+        assertFalse(LocalNetwork.samePrefix(ip("10.1.2.3"), ip("2001:db8::1"), 8))
+        assertFalse(LocalNetwork.samePrefix(ip("10.1.2.3"), ip("8.8.8.8"), 0))
+    }
+
+    @Test fun onlyABlockLikeFailureOfALocalAddressIsExplained() {
+        val timeout = SocketTimeoutException("connect timed out")
+        val denied = ConnectException("connect failed: EPERM (Operation not permitted)")
+        val refused = ConnectException("connect failed: ECONNREFUSED (Connection refused)")
+        for (a in listOf("192.168.1.20", "100.64.0.1", "10.0.0.1")) {
+            assertTrue(LocalNetwork.failure(ip(a), timeout) is LocalNetworkBlocked)
+            assertTrue(LocalNetwork.failure(ip(a), denied) is LocalNetworkBlocked)
+            assertSame(refused, LocalNetwork.failure(ip(a), refused))
+        }
+        assertSame(timeout, LocalNetwork.failure(ip("8.8.8.8"), timeout))
+        assertSame(timeout, LocalNetwork.failure(ip("127.0.0.1"), timeout))
+        LocalNetwork.missing = { false }
+        assertSame(timeout, LocalNetwork.failure(lan, timeout))
+    }
+
+    @Test fun loopbackConnectsWithoutThePermission() {
+        ServerSocket(0, 1, ip("127.0.0.1")).use { server ->
+            LocalNetworkSocket().use { it.connect(InetSocketAddress("127.0.0.1", server.localPort), 5000) }
+        }
+    }
+
+    @Test fun everyConnectionToALocalServerSaysWhatIsMissing() {
+        for (c in profiles) {
+            val pool = SessionPool({ c }, FixedLogin(), scheduleReaper = false)
+            try {
+                val e = assertThrows(FsException::class.java) {
+                    pool.use(Location.Remote(c.id, "/", c.address, c.fingerprint)) {}
+                }
+                assertEquals(LocalNetwork.refusedText(c.host), e.userMessage)
+                assertEquals(FsError.DISCONNECTED, e.error)
+            } finally { pool.shutdown() }
+        }
+        assertNull(LocalNetwork.question.value)
+    }
+
+    @Test fun aTerminalSaysWhatIsMissingAndNeverAsks() {
+        LocalNetwork.hosts.set(1)
+        val ssh = SshShellTransport(conn.id, null, conn.fingerprint, { conn }, { FixedLogin() })
+        val e = assertThrows(FsException::class.java) { ssh.start(80, 24, { _, _ -> }, {}) }
+        assertEquals(LocalNetwork.refusedText(conn.host), e.userMessage)
+        assertNull(LocalNetwork.question.value)
+    }
+
+    @Test fun openingAnyProtocolForTheUserAsks() = runBlocking<Unit> {
+        LocalNetwork.hosts.set(1)
+        for (c in profiles) {
+            val login = FixedLogin()
+            val pool = SessionPool({ c }, login, scheduleReaper = false)
+            try {
+                val result = async(Dispatchers.IO) { runCatching { LocalNetwork.asking { pool.openSession(c) } } }
+                withTimeout(10_000) {
+                    LocalNetwork.question.first { it != null }!!.answer.complete(false)
+                    assertEquals(LocalNetwork.refusedText(c.host), (result.await().exceptionOrNull() as FsException).userMessage)
+                    LocalNetwork.question.first { it == null }
+                }
+                assertTrue("${c.protocol}", login.asked <= 1)
+            } finally { pool.shutdown() }
+        }
+    }
+
+    @Test fun anUnresolvedLocalNameIsExplained() {
+        val e = FsException(FsError.DISCONNECTED, "Cannot find the server", UnknownHostException("nas.local"))
+        assertEquals(LocalNetwork.refusedText("nas.local"), LocalNetwork.blocked(conn.copy(host = "nas.local"), e)?.userMessage)
+        assertNull(LocalNetwork.blocked(conn.copy(host = "example.org"), e))
+        LocalNetwork.missing = { false }
+        assertNull(LocalNetwork.blocked(conn.copy(host = "nas.local"), e))
+    }
+
+    @Test fun aBlockBehindAnotherFailedRouteIsFound() {
+        val first = IOException("first route")
+        first.addSuppressed(ConnectException("second route").apply { initCause(LocalNetworkBlocked(null)) })
+        assertEquals(LocalNetwork.refusedText(conn.host),
+            LocalNetwork.blocked(conn, FsException(FsError.DISCONNECTED, "failed", first))?.userMessage)
+    }
+
+    @Test fun allowingItConnectsAgainAndRefusingItExplains() = runBlocking<Unit> {
+        LocalNetwork.hosts.set(1)
+        for (allow in listOf(true, false)) {
+            var attempts = 0
+            val result = async(Dispatchers.IO) {
+                runCatching {
+                    LocalNetwork.asking {
+                        LocalNetwork.connecting(conn) { if (attempts++ == 0) throw blockedAt(lan) else "connected" }
+                    }
+                }
+            }
+            withTimeout(5000) {
+                val question = LocalNetwork.question.first { it != null }!!
+                assertEquals(conn.host, question.server)
+                question.answer.complete(allow)
+                val outcome = result.await()
+                if (allow) assertEquals("connected", outcome.getOrThrow())
+                else assertEquals(LocalNetwork.refusedText(conn.host), (outcome.exceptionOrNull() as FsException).userMessage)
+                LocalNetwork.question.first { it == null }
+            }
+            assertEquals(if (allow) 2 else 1, attempts)
+        }
+    }
+
+    @Test fun nothingAsksUnlessTheUserIsConnecting() {
+        LocalNetwork.hosts.set(1)
+        // Jobs, restored tabs and thumbnails never call asking.
+        assertThrows(FsException::class.java) { LocalNetwork.connecting<Unit>(conn) { throw blockedAt(lan) } }
+        assertNull(LocalNetwork.question.value)
+        val public = FsException(FsError.DISCONNECTED, "timeout", SocketTimeoutException())
+        assertSame(public, assertThrows(FsException::class.java) {
+            LocalNetwork.asking { LocalNetwork.connecting<Unit>(conn.copy(host = "8.8.8.8")) { throw public } }
+        })
+        assertNull(LocalNetwork.question.value)
+        // Without the dialog on screen nobody could answer.
+        LocalNetwork.hosts.set(0)
+        assertThrows(FsException::class.java) {
+            LocalNetwork.asking { LocalNetwork.connecting<Unit>(conn) { throw blockedAt(lan) } }
+        }
+        assertNull(LocalNetwork.question.value)
+    }
+
+    @Test fun cancellingTheConnectionRemovesTheQuestion() = runBlocking<Unit> {
+        LocalNetwork.hosts.set(1)
+        val job = launch(Dispatchers.IO) {
+            withRemoteCancellation {
+                LocalNetwork.asking { LocalNetwork.connecting<Unit>(conn) { throw blockedAt(lan) } }
+            }
+        }
+        withTimeout(5000) {
+            LocalNetwork.question.first { it != null }
+            job.cancelAndJoin()
+        }
+        assertNull(LocalNetwork.question.value)
+    }
+
+    @Test fun aBackgroundJobPausesWithTheMessageAndResumes() = runBlocking<Unit> {
+        val owner = Executors.newSingleThreadExecutor()
+        val foreground = object : JobForeground {
+            override fun start(session: ForegroundSession) = session.promoted()
+            override fun stop(session: ForegroundSession) = Unit
+        }
+        val pool = SessionPool({ conn }, InteractiveCredentials(ConnectionStore(folder.root, folder.root, null)),
+            scheduleReaper = false)
+        val kind = object : JobKind {
+            override val kind = "test"
+            override suspend fun run(spec: JSONObject, ctx: JobContext) {
+                if (LocalNetwork.missing()) pool.use(root) {}
+            }
+        }
+        try {
+            val queue = JobQueue({ JobJournal(folder.newFolder("jobs")) }, mapOf("test" to kind), foreground,
+                { error("No Android context") }, owner) { true }
+            queue.start()
+            withTimeout(10_000) {
+                val id = queue.submit("test", "Job", JSONObject())
+                val paused = queue.jobs.first { list -> list.any { it.id == id && it.status == JobStatus.PAUSED } }.single()
+                assertEquals(LocalNetwork.pausedText(conn.host), paused.current)
+                assertTrue(paused.results.isEmpty())
+                LocalNetwork.missing = { false }
+                queue.resume(id)
+                queue.jobs.first { list -> list.any { it.id == id && it.status == JobStatus.COMPLETED } }
+            }
+        } finally {
+            pool.shutdown()
+            owner.shutdown()
+            assertTrue(owner.awaitTermination(5, TimeUnit.SECONDS))
+        }
+    }
+
+    @Test fun aPasswordTypedBeforeTheQuestionIsNotAskedTwice() {
+        val login = OneAttempt(FixedLogin())
+        assertEquals("pw1", login.forAttempt().password(conn, retry = false))
+        assertEquals("pw1", login.forAttempt().password(conn, retry = false))
+        assertEquals("pw2", login.password(conn, retry = true))
+    }
+}

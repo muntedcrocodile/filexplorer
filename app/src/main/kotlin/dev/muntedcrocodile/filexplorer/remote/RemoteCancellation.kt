@@ -156,7 +156,7 @@ internal class RemoteSockets : SocketFactory(), Closeable {
 
     @Synchronized override fun createSocket(): Socket {
         if (closed) throw CancellationException("Connection cancelled")
-        return Socket().also { sockets.add(it) }
+        return LocalNetworkSocket().also { sockets.add(it) }
     }
 
     private fun connect(address: InetSocketAddress, local: InetSocketAddress? = null): Socket {

@@ -55,6 +55,7 @@ object FeatureScreens {
     @Composable
     fun GlobalHosts() {
         dev.muntedcrocodile.filexplorer.remote.RemotePromptHost()
+        dev.muntedcrocodile.filexplorer.remote.LocalNetworkPromptHost()
         ConsentHost()
         dev.muntedcrocodile.filexplorer.archive.ArchiveJobPasswordHost()
     }

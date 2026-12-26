@@ -61,8 +61,12 @@ class SessionPool(
             catch (e: Throwable) { sockets.close(); throw e }
             finally { hook?.close() }
         }
-        Protocol.SMB -> SmbSession.open(conn, creds)
-        Protocol.WEBDAV -> WebDavSession.open(conn, creds)
+        Protocol.SMB -> LocalNetwork.connecting(conn) { SmbSession.open(conn, creds) }
+        Protocol.WEBDAV -> {
+            // WebDAV asks for the password before it connects.
+            val login = OneAttempt(creds.forAttempt())
+            LocalNetwork.connecting(conn) { WebDavSession.open(conn, login) }
+        }
     }
 
     private fun Slot.dispose() { runCatching { session.close() } }
@@ -177,7 +181,10 @@ class SessionPool(
                 lease.close()
                 if (e is FsException && e.cause is WebDavSession.RecoveryRequired) throw e
                 lease.check()
-                if (!mayRetry || !disconnected || !reconnect()) throw e
+                if (!mayRetry || !disconnected || !reconnect()) {
+                    // WebDAV also connects in the middle of a session.
+                    throw (if (disconnected) LocalNetwork.blocked(lease.slot.connection, e) else null) ?: e
+                }
                 mayRetry = false
             }
         }
