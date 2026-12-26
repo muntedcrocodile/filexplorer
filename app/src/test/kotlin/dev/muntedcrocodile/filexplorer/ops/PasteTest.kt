@@ -76,6 +76,8 @@ class PasteTest {
     /** Run once each, after the plan is saved and after the first copy is recorded. */
     private var afterPlan: () -> Unit = {}
     private var afterCopy: () -> Unit = {}
+    /** Runs once, after the job has saved that it removes the source, and before it does. */
+    private var beforeRemoval: () -> Unit = {}
     private var promote = true
     private var failSave = false
     private var choice: ConflictChoice? = null
@@ -108,6 +110,11 @@ class PasteTest {
                     override fun saveState() {
                         ctx.saveState()
                         if (ctx.state.has("plan")) afterPlan.also { afterPlan = {} }()
+                    }
+                    override fun saveState(vararg paths: List<String>) {
+                        ctx.saveState(*paths)
+                        if (paths.any { ctx.state.optJSONObject(it.first())?.optString("phase") == "deleting" })
+                            beforeRemoval.also { beforeRemoval = {} }()
                     }
                     override fun commit(result: ItemResult, vararg paths: List<String>) {
                         ctx.commit(result, *paths)
@@ -319,8 +326,9 @@ class PasteTest {
 
     @Test fun aReplacedDocumentWithEqualFactsIsNeitherCopiedNorRemoved() = test {
         val at = androidStorage()
-        for (inFolder in listOf(false, true)) for (cut in listOf(false, true)) for (copied in if (cut) listOf(false, true) else listOf(false)) {
-            val where = "in a folder: $inFolder, cut: $cut, copied: $copied"
+        for (inFolder in listOf(false, true)) for (cut in listOf(false, true)) for (moment in if (cut) listOf("planned", "copied", "removing") else listOf("planned")) {
+            val where = "in a folder: $inFolder, cut: $cut, $moment"
+            val copied = moment != "planned"
             for (dir in listOf(home, out)) dir.toFile().listFiles()!!.forEach { it.deleteRecursively() }
             val folder = Files.createDirectory(home.resolve("folder"))
             val a = write((if (inFolder) folder else home).resolve("a.txt"), old)
@@ -334,7 +342,11 @@ class PasteTest {
                 Files.move(other, a, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
                 inode = Files.getAttribute(a, "unix:ino")
             }
-            if (copied) afterCopy = replace else afterPlan = replace
+            when (moment) {
+                "planned" -> afterPlan = replace
+                "copied" -> afterCopy = replace
+                else -> beforeRemoval = replace
+            }
             val job = ended(pasteAll())
             assertNotNull(where, inode)
             assertTrue("$where: ${job.results}", job.results.any { it.outcome == ItemOutcome.FAILED })

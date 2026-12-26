@@ -2304,6 +2304,9 @@ private class PauseWatch(private val job: JobContext) : JobContext by job {
 
     override suspend fun checkpoint() {
         // The monotonic clock can stop while the device sleeps, so ask both.
+                // The observation just made holds no identity for a document, but the plan can.
+                if (item.source.location is Location.Document && !item.matches(item.fs.stat(item.source.location), childrenChanged = item.hasChildren))
+                    invalid("Source changed. Original kept.")
         val ticks = System.nanoTime()
         val clock = System.currentTimeMillis()
         job.checkpoint()
