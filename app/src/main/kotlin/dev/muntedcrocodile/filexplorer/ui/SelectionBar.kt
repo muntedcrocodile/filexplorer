@@ -178,7 +178,7 @@ private fun WaitingLine(noted: Noted?, problem: String?) {
                 if (noted != null && problem != null && !low) Text(problem, color = Fx.warn, fontSize = 10.sp, lineHeight = 13.sp)
             }
         }
-        if (noted != null) Box(Modifier.size(width = 44.dp, height = height + 4.dp).clickable(role = Role.Button) { NotedItems.drop() }
+        if (noted != null) Box(Modifier.size(width = 44.dp, height = height + 4.dp).clickable(role = Role.Button) { NotedItems.drop(noted.id) }
             .semantics { contentDescription = cancelWaitingLabel(noted.cut) }, contentAlignment = Alignment.Center) {
             Icon(Icons.Default.Close, null, tint = Fx.muted, modifier = Modifier.size(iconSize()))
         }
@@ -236,7 +236,7 @@ private fun SelectionBar(tab: Tab, content: PaneContent, noted: Noted?, selected
                     contentDescription = barDescription(action, selected, number)
                     if (waiting != null) customActions = listOf(
                         CustomAccessibilityAction("Show the waiting items") { showWaiting(); true },
-                        CustomAccessibilityAction(cancelWaitingLabel(waiting.cut)) { NotedItems.drop(); true },
+                        CustomAccessibilityAction(cancelWaitingLabel(waiting.cut)) { NotedItems.drop(waiting.id); true },
                     )
                 }, contentAlignment = Alignment.Center) {
                 if (action == BarAction.SELECTION) {

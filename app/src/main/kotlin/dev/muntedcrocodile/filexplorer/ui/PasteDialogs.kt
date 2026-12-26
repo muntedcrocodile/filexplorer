@@ -93,18 +93,18 @@ internal fun WaitingDialog(close: () -> Unit) {
                     if (problem != null) item { Text("In the folder on screen: $problem", color = Fx.warn, fontSize = 11.sp, lineHeight = 15.sp) }
                     item {
                         CheckRow("Keep modification times where supported", options.keepTimes, Modifier.fillMaxWidth()) {
-                            NotedItems.setOptions(options.copy(keepTimes = it))
+                            NotedItems.setOptions(now.id, options.copy(keepTimes = it))
                         }
                     }
                     item {
                         CheckRow("Keep permissions where possible", options.keepPermissions, Modifier.fillMaxWidth()) {
-                            NotedItems.setOptions(options.copy(keepPermissions = it))
+                            NotedItems.setOptions(now.id, options.copy(keepPermissions = it))
                         }
                     }
                     item {
                         if (now.cut) CheckRow("Verify by SHA-256: a move always verifies what it copies", true, Modifier.fillMaxWidth(), enabled = false) {}
                         else CheckRow("Verify copies by SHA-256 read-back", options.verify, Modifier.fillMaxWidth()) {
-                            NotedItems.setOptions(options.copy(verify = it))
+                            NotedItems.setOptions(now.id, options.copy(verify = it))
                         }
                     }
                     item { Text("For these items only. Settings has the defaults.", color = Fx.muted, fontSize = 10.sp, modifier = Modifier.padding(bottom = 4.dp)) }
@@ -116,7 +116,7 @@ internal fun WaitingDialog(close: () -> Unit) {
             }
         },
         confirmButton = { TextButton(close) { Text("Close") } },
-        dismissButton = { TextButton({ NotedItems.drop(); close() }) { Text(cancelWaitingLabel(now.cut)) } })
+        dismissButton = { TextButton({ NotedItems.drop(now.id); close() }) { Text(cancelWaitingLabel(now.cut)) } })
 }
 
 /** Asked once, when some items are not as they were noted. */
@@ -130,7 +130,7 @@ internal fun PasteQuestionDialog(req: DialogRequest.PasteQuestion, close: () -> 
     // It can appear under a finger that taps Paste again.
     val answers = remember { PromptGuard<DialogRequest.PasteQuestion>() }
     // Nothing is left to wait for, however the dialog is closed.
-    if (gone) LaunchedEffect(req) { if (NotedItems.noted.value?.id == check.noted.id) NotedItems.drop() }
+    if (gone) LaunchedEffect(req) { NotedItems.drop(check.noted.id) }
     AlertDialog(onDismissRequest = close,
         title = { ReadInFront(answers, req); Text(checkTitle(check, cut), fontSize = 14.sp) },
         text = {

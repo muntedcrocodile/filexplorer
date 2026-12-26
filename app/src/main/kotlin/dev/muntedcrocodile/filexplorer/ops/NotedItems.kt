@@ -204,9 +204,16 @@ object NotedItems {
         replace(null)
     }
 
-    /** Changes the options for the items waiting now, not the saved defaults. */
-    @Synchronized fun setOptions(options: TransferDefaults) {
-        state.value = state.value?.copy(options = options)
+    /** Forgets the note [id] that the user saw. A newer one stays, also while it is still being noted. */
+    @Synchronized fun drop(id: String) {
+        if (state.value?.id != id) return
+        turn++
+        replace(null)
+    }
+
+    /** Changes the options for the note [id], if it still waits, not the saved defaults. */
+    @Synchronized fun setOptions(id: String, options: TransferDefaults) {
+        state.value = state.value?.let { if (it.id == id) it.copy(options = options) else it }
     }
 
     private fun replace(next: Noted?) {

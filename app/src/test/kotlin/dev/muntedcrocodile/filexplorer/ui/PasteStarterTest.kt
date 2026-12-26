@@ -126,4 +126,17 @@ class PasteStarterTest {
         assertEquals(listOf<DialogRequest>(DialogRequest.Message("Nothing was pasted", "These items are no longer waiting to be pasted.")), shown)
         assertEquals(emptyList<String>(), said)
     }
+
+    @Test fun theListActsOnlyOnTheNoteItShows() = test {
+        val shown = note(cut = true)
+        val newer = note()
+        val options = shown.options.copy(verify = !shown.options.verify)
+        NotedItems.setOptions(shown.id, options)
+        NotedItems.drop(shown.id)
+        assertEquals(newer, NotedItems.noted.value)
+        NotedItems.setOptions(newer.id, options)
+        assertEquals(options, NotedItems.noted.value?.options)
+        NotedItems.drop(newer.id)
+        assertNull(NotedItems.noted.value)
+    }
 }

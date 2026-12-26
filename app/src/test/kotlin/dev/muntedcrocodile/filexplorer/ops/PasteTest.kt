@@ -863,7 +863,7 @@ class PasteTest {
         Operations.submit = { kind, title, spec, id -> specs.add(spec); queue.submit(kind, title, spec, id) }
         note(false, write(home.resolve("a.txt"), old))
         assertEquals(TransferDefaults(), NotedItems.noted.value!!.options)
-        NotedItems.setOptions(TransferDefaults(keepTimes = false, keepPermissions = false, verify = true))
+        NotedItems.setOptions(NotedItems.noted.value!!.id, TransferDefaults(keepTimes = false, keepPermissions = false, verify = true))
         ended(pasteAll())
         val spec = specs.single()
         assertEquals(listOf(false, false, true), listOf("preserveTime", "preserveMode", "verify").map(spec::getBoolean))
