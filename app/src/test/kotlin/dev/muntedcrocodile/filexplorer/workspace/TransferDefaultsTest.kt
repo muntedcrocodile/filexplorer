@@ -56,7 +56,7 @@ class TransferDefaultsTest {
         assertEquals(setOf("P"), before.presets.keys)
         assertEquals(listOf("workspace.json"), tmp.root.list()!!.toList())
         // The first change writes the new file, and only the change differs after a restart.
-        store.setTransfer(TransferDefaults(verify = true))
+        store.changeTransfer { TransferDefaults(verify = true) }
         store.saved()
         assertEquals(before.copy(transfer = TransferDefaults(verify = true)), open().state.value)
     }
@@ -65,7 +65,7 @@ class TransferDefaultsTest {
         for (next in listOf(TransferDefaults(keepTimes = false), TransferDefaults(keepPermissions = false),
             TransferDefaults(verify = true), TransferDefaults(false, false, true), TransferDefaults())) {
             val store = open()
-            store.setTransfer(next)
+            store.changeTransfer { next }
             store.saved()
             assertEquals(next, open().state.value.transfer)
         }
@@ -80,5 +80,21 @@ class TransferDefaultsTest {
         assertEquals(TransferDefaults(), store.state.value.transfer)
         assertEquals(listOf("one"), store.state.value.tabs.map { it.id })
         assertNotNull(store.notice.value)
+    }
+
+    @Test fun twoChangesAtOnceBothCount() {
+        val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+        try {
+            val store = WorkspaceStore(scope)
+            val done = java.util.concurrent.CountDownLatch(1)
+            val other = Thread { store.changeTransfer { it.copy(verify = true) }; done.countDown() }
+            store.changeTransfer {
+                other.start()
+                done.await(300, java.util.concurrent.TimeUnit.MILLISECONDS) // It has to wait for this change.
+                it.copy(keepTimes = false)
+            }
+            other.join()
+            assertEquals(TransferDefaults(keepTimes = false, verify = true), store.state.value.transfer)
+        } finally { scope.cancel() }
     }
 }

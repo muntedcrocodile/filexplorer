@@ -359,9 +359,9 @@ private fun EditorGroup(scope: CoroutineScope) {
 @Composable
 private fun CopyAndMoveGroup() {
     val transfer = Workspace.state.collectAsState().value.transfer
-    CheckRow("Keep modification times where supported", transfer.keepTimes, Modifier.fillMaxWidth()) { Workspace.setTransfer(transfer.copy(keepTimes = it)) }
-    CheckRow("Keep permissions where possible", transfer.keepPermissions, Modifier.fillMaxWidth()) { Workspace.setTransfer(transfer.copy(keepPermissions = it)) }
-    CheckRow("Verify copies by SHA-256 read-back", transfer.verify, Modifier.fillMaxWidth()) { Workspace.setTransfer(transfer.copy(verify = it)) }
+    CheckRow("Keep modification times where supported", transfer.keepTimes, Modifier.fillMaxWidth()) { on -> Workspace.changeTransfer { it.copy(keepTimes = on) } }
+    CheckRow("Keep permissions where possible", transfer.keepPermissions, Modifier.fillMaxWidth()) { on -> Workspace.changeTransfer { it.copy(keepPermissions = on) } }
+    CheckRow("Verify copies by SHA-256 read-back", transfer.verify, Modifier.fillMaxWidth()) { on -> Workspace.changeTransfer { it.copy(verify = on) } }
     Text("A move always verifies what it copies.", color = Fx.muted, fontSize = 10.sp)
 }
 

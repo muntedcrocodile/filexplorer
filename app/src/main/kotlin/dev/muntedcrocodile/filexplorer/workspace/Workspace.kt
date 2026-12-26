@@ -496,7 +496,8 @@ open class WorkspaceStore internal constructor(
     fun removeBookmark(bookmark: Bookmark) = mutate { s -> s.copy(bookmarks = s.bookmarks - bookmark) }
     fun removeBookmark(location: Location) = mutate { s -> s.copy(bookmarks = s.bookmarks.filter { it.location != location }) }
 
-    fun setTransfer(transfer: TransferDefaults) = mutate { it.copy(transfer = transfer) }
+    /** [change] gets the values of this moment, not those last drawn, so quick changes do not undo each other. */
+    fun changeTransfer(change: (TransferDefaults) -> TransferDefaults) = mutate { it.copy(transfer = change(it.transfer)) }
     fun setDefaults(settings: ViewSettings) = mutate { it.copy(defaults = settings) }
     fun setOverrides(tabId: String, overrides: ViewOverrides) = updateTab(tabId) { it.copy(overrides = overrides) }
     fun resetOverrides(tabId: String) = updateTab(tabId) { it.copy(overrides = ViewOverrides()) }
