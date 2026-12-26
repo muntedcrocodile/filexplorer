@@ -11,7 +11,7 @@ from checks import Unclear, differences, without
 from phone import FIXTURES, SHOWN_WORK, WORK, Refused
 from report import FAIL, PASS, UNCLEAR
 from screen import ScreenError
-from world import FilesLost, StepFailed, World
+from world import FilesLost, StepFailed, World, read_all
 
 
 CODE_WORDS = re.compile(r"\b\w+(Exception|Error)\b|\bE[A-Z]{4,}\b|\berrno\b|\b(java|javax|kotlin|android)\.\w+|\bnull\b|\bSTATUS_\w+")
@@ -173,10 +173,9 @@ class Run:
 
     def outside(self):
         """Everything the run must not change: the other fixtures on the phone and on the servers."""
-        found = {"phone": without(self.phone.tree(FIXTURES, timeout=900), WORK[len(FIXTURES) + 1:])}
+        found = read_all({"phone": lambda: self.phone.tree(FIXTURES, timeout=900)} | {name: lambda server=server: self.checker.tree(server) for name, server in self.servers.items()})
+        found = {place: without(tree, "auto" if place != "phone" else WORK[len(FIXTURES) + 1:]) for place, tree in found.items()}
         found["phone"].pop("test-work", None)
-        for name, server in self.servers.items():
-            found[name] = without(self.checker.tree(server), "auto")
         return found
 
     @staticmethod

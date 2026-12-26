@@ -43,6 +43,7 @@ from steps_release import BEFORE_FILES, release, update_after, update_before  # 
 from steps_restore import bring_back, read_expected      # noqa: E402
 from steps_servers import between, cleanup, servers as other_servers    # noqa: E402
 from steps_thumbnails import thumbnails                 # noqa: E402
+from steps_cut_off import cut_off                        # noqa: E402
 from steps_transfers import transfers                    # noqa: E402
 from steps_grid import grid                              # noqa: E402
 from steps_grid_servers import grid_servers              # noqa: E402
@@ -57,6 +58,7 @@ SECTIONS = {
     "tests": (tests, "the app's own test package", False, False),
     "connections": (connections, "one connection to each server, terminal, restart", True, False),
     "transfers": (transfers, "copy, move, replace, pause, force-stop, resume, delete", True, True),
+    "cut-off": (cut_off, "a Replace on SFTP, SMB and WebDAV that a lost connection or a force-stop cuts off in each phase", True, True),
     "paste": (paste, "files that change between Copy or Cut and Paste, options for one paste, and document folders", True, True),
     "archives": (archives, "copy out of archives, extract and create, on the phone and three servers", True, True),
     "servers": (other_servers, "SFTPGo, rclone, links, hidden direction character", True, True),

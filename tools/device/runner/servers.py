@@ -95,9 +95,11 @@ class Checker:
 
     def moment(self, server, path, phase, size):
         """The command that waits on the SFTP server until a Replace of big.bin, with [size] bytes, in [path] has come to [phase]. It only looks.
-        "whole": the new file is written; "aside": the older one has its other name; "installed": the new one is in its place."""
+        "writing": the server has the first bytes; "whole": the new file is written; "aside": the older one has its other name; "installed": the new one is in its place."""
         whole = f'[ "$(stat -c %s "$each" 2>/dev/null || echo 0)" -ge {size} ]'
-        look = {"whole": f"for each in .fx-stage-*; do {whole} && found; done",
+        # Apache writes an upload into a file of its own first, and gives it the asked name at the end.
+        look = {"writing": 'for each in .fx-stage-* .davfs.tmp*; do [ -s "$each" ] && found; done',
+                "whole": f"for each in .fx-stage-*; do {whole} && found; done",
                 "aside": 'for each in .fx-backup-*; do [ -e "$each" ] && found; done',
                 "installed": f'each=big.bin; {whole} && for each in .fx-backup-*; do [ -e "$each" ] && found; done'}[phase]
         return (f"cd {quote(f'/check/{server.key}/phone-test/{path}')} || exit 1; found() {{ echo seen; exit 0; }}; echo ready; "

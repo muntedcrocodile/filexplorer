@@ -723,9 +723,11 @@ def stall_problems():
             try:
                 subprocess.run(["bash", "-c", '. "$1/lib.sh"; . "$1/route.sh"; record_process "$2" "$route_pid"', "-", str(HELPERS), str(process.pid)], check=True)
                 state_of = lambda: Path(f"/proc/{process.pid}/stat").read_text().rpartition(")")[2].split()[0]
-                for phase, act, right in (("whole", whole, True), ("aside", aside, True), ("installed", installed, True),
+                for phase, act, right in (("writing", whole, True), ("writing", lambda: None, False), ("whole", whole, True), ("aside", aside, True), ("installed", installed, True),
                                           ("whole", lambda: None, False), ("aside", whole, False), ("installed", aside, False)):
                     begin()
+                    if phase == "writing":
+                        stage.unlink()
                     try:
                         came = Run.stall_at(run, checker.moment(SimpleNamespace(key="ssh"), "auto/cut", phase, 9), act)
                     except Unclear as problem:

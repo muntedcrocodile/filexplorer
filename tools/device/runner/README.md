@@ -110,35 +110,36 @@ the sections `tests` and `datacopy` run without extra work. By hand, before the 
 
 ## How long a full round takes
 
-About eight and a half hours of phone time for a release, without repeats. Split it: `--resume` and `--failed` make that cheap.
-"Measured now" is a run of the present steps on a phone. Those three sections took about 0.7 seconds for each look and tap, and 0.7 of the time that was
-counted for them before. "Measured" is an earlier run, with the older and longer steps. "Counted" was never measured: it is the number of looks and taps that
-the section makes in `--prove`, corrected by that 0.7, and the fixed waits. Correct the numbers after the next round.
+About ten hours of phone time for a release, without repeats. Split it: `--resume` and `--failed` make that cheap.
+"Measured now" is a run of the present steps on a phone. "Measured" is an earlier run, with the older and longer steps. "Counted" was never measured: it is
+the number of looks and taps that the section makes in `--prove`, at 0.87 seconds each, and the fixed waits. `transfers` took 0.84 seconds for each on a phone, and
+`connections` 0.93, with everything they wait for. Correct the numbers after the next round.
 
 | Section | Minutes | Basis |
 |---|---|---|
 | `tests` | 5 | Guess |
-| `connections` | 25 | Measured 29 |
-| `transfers` | 70 | Measured 37 to 60, with 150 MB files, without `M11`; that is counted as 30 |
+| `connections` | 14 | Measured now |
+| `transfers` | 62 | Measured now: 65, before the steps read all places at once |
+| `cut-off` | 54 | Counted; one of its six steps was measured at 10 before it was shortened, and is about 9 now |
 | `paste` | 15 | Measured now: 13, without `K4-replaced` |
-| `archives` | 55 | Counted; the 200 MB archive is read from three servers |
-| `servers` | 10 | Measured 12 |
+| `archives` | 57 | Counted; the 200 MB archive is read from three servers |
+| `servers` | 15 | Counted; measured 12 |
 | `dialogs` | 10 | Measured now: 10, but five of its questions failed |
 | `find` | 22 | Measured 25 |
 | `thumbnails` | 21 | Counted; most of it is the scrolling through 10,000 files |
-| `idle`, `idle-dark` | 18, 4 | Counted; `idle` has 5 minutes of fixed waits |
+| `idle`, `idle-dark` | 21, 4 | Counted; `idle` has 5 minutes of fixed waits |
 | `dav-folders` | 23 | Measured 25 |
-| `answers` | 12 | Counted |
-| `pages` | 14 | Measured now: 13, without `D2-1-3`, `D2-2-0`, `Q1-notice` and most of `Q7` |
-| `folders` | 17 | Counted |
-| `trouble` | 20 | Counted, with 9 minutes of fixed waits and 300 MB copies |
+| `answers` | 14 | Counted |
+| `pages` | 16 | Counted; measured 13, without `D2-1-3`, `D2-2-0`, `Q1-notice` and most of `Q7` |
+| `folders` | 19 | Counted |
+| `trouble` | 22 | Counted, with 9 minutes of fixed waits and 300 MB copies |
 | `terminal` | 7 | Counted |
-| `grid`, `grid-servers` | 25, 25 | Counted |
+| `grid`, `grid-servers` | 29, 27 | Counted |
 | `look` | 4 | Counted |
-| **All of these in one run** | **about 400** | |
-| `smoke` | 46 | Measured 55 |
-| `release` | 51 | Counted, against `smoke` |
-| `update-before`, `update-after` | 9, 15 | Counted; without the time to install |
+| **All of these in one run** | **about 460** | |
+| `smoke` | 51 | Counted; measured 55 |
+| `release` | 55 | Counted |
+| `update-before`, `update-after` | 11, 23 | Counted; without the time to install |
 | `datacopy`, `restore`, `lan` | 10 each | Guess; only when they are needed |
 
 `--short` saves about 24 minutes: 5 in `transfers`, 7 in `archives`, 6 in `smoke` and 6 in `release`. The results name what it leaves out. On SMB and WebDAV these
@@ -220,7 +221,7 @@ same again, which must work, and deletes the named part. `M8` and `M9-paused` sa
 
 ## A Replace on a server that is cut off
 
-`M11` replaces a file of 20 MB on SFTP, SMB and WebDAV, and cuts the job off in each of its four phases, once by a lost connection (`M11-sftp-lost`)
+The section `cut-off` has only `M11`. It replaces a file of 6 MB on SFTP, SMB and WebDAV, and cuts the job off in each of its four phases, once by a lost connection (`M11-sftp-lost`)
 and once by a force-stop (`M11-sftp-stop`): while the new file is written, after that and before the older one moves, while the older one is moved
 aside, and with the new one in place and the older one still there. A command on the SFTP server, which sees the files of all servers, waits for the
 phase, and `remote-route-stall.sh start --when-told` then stops all traffic at once. After that the route is taken down until the job has
@@ -232,13 +233,14 @@ be named in the result, and the file on the phone must be as before. A job that 
 
 The notes tell which phase was hit, what the job said, and what the server had. The third phase can last only milliseconds. A phase that was missed is tried a
 second time, and if it is missed again the step says "not tested" and names it; the others count all the same. At its end
-the step deletes its folder on the server with the app, together with the files that the jobs named.
+the step deletes its folder on the server, together with the files that the jobs named. Each of the six steps is a part of its own, so a cut
+costs only the one that runs.
 
 ## The other screens and the grid
 
 Without `--sections`, all sections run that need no installation. `--list` shows them. Some need a word:
 
-- `transfers` takes the route to the servers down for a moment, and brings it back (see above).
+- `cut-off` takes the route to the servers down for a moment, and brings it back (see above).
 - `trouble` lets the route to the servers stand still for a moment, with `remote-route-stall.sh`, and always lets it go on.
   It also switches the screen off for two minutes.
 - `terminal` judges by what commands write, because the text of a terminal is drawn. What it looks like is for a person.
