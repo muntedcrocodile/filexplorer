@@ -45,6 +45,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -84,6 +85,7 @@ import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.fs.visibleName
+import dev.muntedcrocodile.filexplorer.ui.CUT_ALPHA
 import dev.muntedcrocodile.filexplorer.ui.Fx
 import dev.muntedcrocodile.filexplorer.workspace.Format
 import dev.muntedcrocodile.filexplorer.workspace.Strftime
@@ -129,6 +131,8 @@ fun FileGrid(
     onDetails: (Entry) -> Unit,
     thumb: @Composable (Entry, Modifier) -> Unit,
     modifier: Modifier = Modifier,
+    /** Cut items look faded. */
+    cut: Set<Location> = emptySet(),
     state: LazyGridState = rememberLazyGridState(),
     header: LazyGridScope.() -> Unit = {},
 ) {
@@ -168,6 +172,7 @@ fun FileGrid(
     val latestDetails = rememberUpdatedState(onDetails)
     val latestSettings = rememberUpdatedState(settings)
     val latestSelection = remember { mutableStateOf(selection, referentialEqualityPolicy()) }.apply { value = selection }
+    val latestCut = rememberUpdatedState(cut)
 
     BoxWithConstraints(modifier) {
         val tileWidth = (maxWidth - GridSpec.outerPadding * 2 - GridSpec.gap * (GridSpec.COLUMNS - 1)) / GridSpec.COLUMNS
@@ -197,7 +202,7 @@ fun FileGrid(
                 val selected = latestSelection.value
                 FileTile(
                     entry = e, name = name, meta = remember(e, current) { metaLine(e, current) },
-                    index = i, selected = e.location in selected, selecting = selected.isNotEmpty(),
+                    index = i, selected = e.location in selected, selecting = selected.isNotEmpty(), cut = e.location in latestCut.value,
                     onTap = { input.tap(e.location) }, onOpen = { latestOpen.value(e) },
                     onToggle = { latestToggle.value(e.location) }, onDetails = { latestDetails.value(e) },
                     thumb = thumb,
@@ -214,10 +219,11 @@ internal fun metaLine(e: Entry, s: ViewSettings): String = when {
     else -> Format.size(e.size, s.sizeFormat) + " · " + Strftime.format(e.modified, s.timeFormat, s.utc)
 }
 
-/** TalkBack label: "<name>[, folder|, link][, selected]". */
-internal fun tileDescription(e: Entry, selected: Boolean): String = buildString {
+/** TalkBack label: "<name>[, folder|, link][, cut][, selected]". */
+internal fun tileDescription(e: Entry, selected: Boolean, cut: Boolean = false): String = buildString {
     append(visibleName(e.name))
     if (e.type == EntryType.SYMLINK) append(", link") else if (e.isDirectory) append(", folder")
+    if (cut) append(", cut")
     if (selected) append(", selected")
 }
 
@@ -229,6 +235,7 @@ private fun FileTile(
     index: Int,
     selected: Boolean,
     selecting: Boolean,
+    cut: Boolean,
     onTap: () -> Unit,
     onOpen: () -> Unit,
     onToggle: () -> Unit,
@@ -247,7 +254,7 @@ private fun FileTile(
             .background(if (selected) Fx.selection else Color.Transparent, shape)
             .then(if (selected) Modifier.border(2.dp, Fx.accent, shape) else Modifier)
             .semantics(mergeDescendants = true) {
-                contentDescription = tileDescription(entry, selected)
+                contentDescription = tileDescription(entry, selected, cut)
                 this.selected = selected
                 collectionItemInfo = CollectionItemInfo(index / GridSpec.COLUMNS, 1, index % GridSpec.COLUMNS, 1)
                 onClick(label = if (selecting) (if (selected) "Deselect" else "Select") else "Open") { onTap(); true }
@@ -268,7 +275,7 @@ private fun FileTile(
             }
             .focusable(),
     ) {
-        Column(Modifier.fillMaxWidth().padding(GridSpec.tilePadding)) {
+        Column(Modifier.fillMaxWidth().padding(GridSpec.tilePadding).alpha(if (cut) CUT_ALPHA else 1f)) {
             Box(Modifier.fillMaxWidth().aspectRatio(1f)) {
                 Box(
                     Modifier.matchParentSize().graphicsLayer {

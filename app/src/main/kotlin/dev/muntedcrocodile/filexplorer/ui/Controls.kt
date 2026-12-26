@@ -29,6 +29,16 @@ internal fun CheckRow(label: String, checked: Boolean, modifier: Modifier = Modi
     }
 }
 
+/** A checkbox with more than plain text beside it. */
+@Composable
+internal fun CheckRow(checked: Boolean, onChange: (Boolean) -> Unit, modifier: Modifier = Modifier, label: @Composable () -> Unit) {
+    Row(modifier.heightIn(min = 48.dp).toggleable(checked, role = Role.Checkbox, onValueChange = onChange),
+        verticalAlignment = Alignment.CenterVertically) {
+        Checkbox(checked, null, modifier = Modifier.padding(horizontal = 12.dp))
+        label()
+    }
+}
+
 /** One of several choices. Put `Modifier.selectableGroup()` on the parent of the rows. */
 @Composable
 internal fun ChoiceRow(selected: Boolean, onClick: () -> Unit, modifier: Modifier = Modifier, enabled: Boolean = true, label: @Composable () -> Unit) {

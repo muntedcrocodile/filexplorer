@@ -24,7 +24,7 @@ class EntryActionsTest {
 
     @Test fun anArchiveFileInAFolderKeepsEveryAction() {
         val actions = detailActions(file(zip.container), archive = true)
-        for (action in listOf(DetailAction.RENAME, DetailAction.MOVE, DetailAction.DELETE, DetailAction.EXTRACT)) assertTrue(action.name, action in actions)
+        for (action in listOf(DetailAction.RENAME, DetailAction.CUT, DetailAction.DELETE, DetailAction.EXTRACT)) assertTrue(action.name, action in actions)
     }
 
     @Test fun moreOffersSingleItemActionsForOneItemOnly() {
@@ -34,6 +34,11 @@ class EntryActionsTest {
         assertTrue(moreActions(dir, listOf(one, file(Location.Local("/dir/y")))).none { it in single })
         assertEquals(listOf(DetailAction.RENAME, DetailAction.SYMLINK),
             moreActions(dir, listOf(file(Location.Local("/dir/x"), EntryType.DIRECTORY))).filter { it in single })
+    }
+
+    @Test fun withNothingSelectedMoreHasOnlySelectAll() {
+        assertEquals(emptyList<DetailAction>(), moreActions(dir, emptyList()))
+        assertEquals(emptyList<DetailAction>(), moreActions(zip, emptyList()))
     }
 
     @Test fun rowActionsAreNamedAfterWhatTheyWillDo() {

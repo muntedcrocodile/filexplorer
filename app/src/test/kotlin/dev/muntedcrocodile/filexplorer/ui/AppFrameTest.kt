@@ -60,14 +60,11 @@ class AppFrameTest {
     }
 
     @Test fun messagesLeaveSpaceForTheBarsBelowThem() {
-        // The bar is 60 dp at the default font, which keeps today's position.
-        assertEquals(48.dp, messageLift(60.dp, selecting = false, line = 24.dp, fontScale = 1f))
-        assertEquals(48.dp, messageLift(0.dp, selecting = false, line = 24.dp, fontScale = 1f))
-        assertEquals(96.dp, messageLift(108.dp, selecting = false, line = 36.dp, fontScale = 2f))
-        // Selection bar at the default font: 24 dp text in 8 dp of button padding and 4 dp of its own.
-        assertEquals(84.dp, messageLift(60.dp, selecting = true, line = 24.dp, fontScale = 1f))
-        // Android scales large text less than small text: 24 sp is 36 dp at 2x.
-        assertEquals(216.dp, messageLift(108.dp, selecting = true, line = 36.dp, fontScale = 2f))
+        assertEquals(48.dp, messageLift(60.dp, 0.dp))
+        assertEquals(48.dp, messageLift(0.dp, 0.dp))
+        assertEquals(72.dp, messageLift(60.dp, 24.dp))
+        // With a line above the bar, and two rows of buttons at a large font size.
+        assertEquals(212.dp, messageLift(108.dp, 116.dp))
     }
 
     @Test fun bottomBarLabelsShrinkOnlyForLargerFonts() {

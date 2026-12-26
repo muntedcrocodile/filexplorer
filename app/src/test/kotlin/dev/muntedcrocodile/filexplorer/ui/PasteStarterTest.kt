@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package dev.muntedcrocodile.filexplorer.ui
+
+import dev.muntedcrocodile.filexplorer.TestEnv
+import dev.muntedcrocodile.filexplorer.fs.Entry
+import dev.muntedcrocodile.filexplorer.fs.EntryType
+import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.ops.Noted
+import dev.muntedcrocodile.filexplorer.ops.NotedItems
+import dev.muntedcrocodile.filexplorer.ops.PasteCheck
+import dev.muntedcrocodile.filexplorer.ops.Pasted
+import java.io.IOException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Test
+
+class PasteStarterTest {
+    private val root = TestEnv.init()
+    private val dest = Location.Local("/to")
+    private val item = Entry(Location.Local("/from/x"), "x", EntryType.FILE)
+    private val started = mutableListOf<Location>()
+    private val shown = mutableListOf<DialogRequest>()
+    private val said = mutableListOf<String>()
+
+    @After fun stop() {
+        NotedItems.drop()
+        root.toFile().deleteRecursively()
+    }
+
+    private suspend fun note(cut: Boolean = false) = NotedItems.note(cut, listOf(item), Location.Local("/from"), "a")
+
+    private fun found(note: Noted, changed: Boolean = false) = PasteCheck(note, if (changed) emptyList() else listOf(item),
+        if (changed) listOf(item) else emptyList(), emptyList(), emptyList(), listOf(item), emptyMap())
+
+    private fun CoroutineScope.starter(check: suspend (Noted) -> PasteCheck = { found(it) }, failure: Exception? = null) =
+        PasteStarter(this, check, { _, to -> failure?.let { throw it }; started += to; Pasted("job", emptyList()) }, { shown += it }, { said += it })
+
+    /** Returns when everything that was started has ended. */
+    private fun test(block: suspend CoroutineScope.() -> Unit) = runBlocking { withTimeout(20_000) { coroutineScope(block) } }
+
+    @Test fun aDoubleTapStartsOneJob() {
+        test {
+            val note = note()
+            val answer = CompletableDeferred<Unit>()
+            val starter = starter({ answer.await(); found(it) })
+            starter.tap(note, dest)
+            starter.tap(note, dest)
+            answer.complete(Unit)
+            while (started.isEmpty()) kotlinx.coroutines.yield()
+            // The job has started, and the finger is still on its way down.
+            starter.tap(note, dest)
+        }
+        assertEquals(listOf<Location>(dest), started)
+        assertEquals(listOf("Copy started (see Jobs)"), said)
+    }
+
+    @Test fun pasteCanBeUsedAgainAfterwards() {
+        lateinit var starter: PasteStarter
+        test { starter = starter(); starter.tap(note(), dest) }
+        assertNull(starter.busy)
+        assertEquals(1, started.size)
+    }
+
+    @Test fun itAsksOnceAboutChangedItems() {
+        test { starter({ found(it, changed = true) }).tap(note(), dest) }
+        assertEquals(emptyList<Location>(), started)
+        val question = shown.single() as DialogRequest.PasteQuestion
+        assertEquals(dest, question.dest)
+        test { starter().confirm(question.check, question.dest) }
+        assertEquals(listOf<Location>(dest), started)
+        assertEquals(1, shown.size)
+    }
+
+    @Test fun aFailureBeforeTheJobIsShownAndTheItemsStay() {
+        test { starter(failure = IOException("Storage is full")).tap(note(cut = true), dest) }
+        assertEquals(listOf<DialogRequest>(DialogRequest.Message("Nothing was pasted", "Storage is full")), shown)
+        assertNotNull(NotedItems.noted.value)
+        assertEquals(emptyList<String>(), said)
+    }
+
+    @Test fun cancellingTheItemsEndsAWaitForASilentServer() {
+        test {
+            val starter = starter({ kotlinx.coroutines.awaitCancellation() })
+            starter.tap(note(), dest)
+            kotlinx.coroutines.yield()
+            NotedItems.drop()
+        }
+        assertEquals(emptyList<Location>(), started)
+        assertEquals(emptyList<DialogRequest>(), shown)
+    }
+}

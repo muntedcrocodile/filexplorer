@@ -2,7 +2,7 @@
 
 Date: 2026-12-26
 
-Status: accepted; not implemented yet.
+Status: accepted.
 
 ## Context
 

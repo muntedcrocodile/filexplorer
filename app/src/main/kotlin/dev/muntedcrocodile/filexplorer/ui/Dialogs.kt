@@ -12,7 +12,6 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -73,7 +72,6 @@ import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
-import dev.muntedcrocodile.filexplorer.fs.Listing
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.fs.validateName
 import dev.muntedcrocodile.filexplorer.fs.visibleName
@@ -92,7 +90,6 @@ import dev.muntedcrocodile.filexplorer.workspace.SizeFormat
 import dev.muntedcrocodile.filexplorer.workspace.Strftime
 import dev.muntedcrocodile.filexplorer.workspace.ViewSettings
 import dev.muntedcrocodile.filexplorer.workspace.Workspace
-import dev.muntedcrocodile.filexplorer.workspace.WorkspaceState
 import dev.muntedcrocodile.filexplorer.workspace.remoteOrigin
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -104,10 +101,10 @@ import java.io.IOException
 import java.util.UUID
 
 /** Outlives the dialog that starts an action: closing a dialog must not stop or lose it. */
-private val actionScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+internal val actionScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
 /** Every failure these dialogs show becomes text here. */
-private fun failureText(e: Throwable): String =
+internal fun failureText(e: Throwable): String =
     (e as? FsException)?.userMessage ?: e.message ?: "The reason was not reported. Check the item before trying again."
 
 /** The submitting dialog can close while the journal owner saves the job. */
@@ -206,12 +203,6 @@ internal fun <T : Any> inputSaver(
 @Composable
 private fun <T : Any> rememberInput(req: DialogRequest, initial: () -> T): MutableState<T> =
     rememberSaveable(saver = inputSaver<T>(openingId(req))) { mutableStateOf(initial()) }
-
-@Composable
-private fun rememberLocation(req: DialogRequest, initial: () -> Location): MutableState<Location> =
-    rememberSaveable(saver = inputSaver<Location>(openingId(req), { it.toJson().toString() }, { Location.fromJson(org.json.JSONObject(it as String)) })) {
-        mutableStateOf(initial())
-    }
 
 /** Runs [change] on IO, then refreshes the tabs showing [dir] (all tabs when null), also after a failure. */
 private suspend fun <T> changeIn(dir: Location?, change: () -> T): T =
@@ -347,7 +338,9 @@ fun DialogHost() {
         is DialogRequest.Create -> CreateDialog(req, close)
         is DialogRequest.Rename -> RenameDialog(req, close)
         is DialogRequest.Delete -> DeleteDialog(req, close)
-        is DialogRequest.Transfer -> TransferDialog(req, close)
+        is DialogRequest.Selection -> SelectionDialog(req, close)
+        DialogRequest.Waiting -> WaitingDialog(close)
+        is DialogRequest.PasteQuestion -> PasteQuestionDialog(req, close)
         is DialogRequest.Chmod -> ChmodDialog(req, close)
         is DialogRequest.Chown -> ChownDialog(req, close)
         is DialogRequest.Link -> LinkDialog(req, close)
@@ -365,7 +358,7 @@ fun DialogHost() {
 /** An ellipsis means that a dialog follows. Deleting asks too, but its name stays as it is everywhere. */
 internal enum class DetailAction(val label: String) {
     OPEN("Open"), EDIT("Edit as text"), OPEN_WITH("Open with…"), EXTRACT("Extract…"), NEW_TAB("Open in new tab"),
-    RENAME("Rename…"), COPY("Copy to…"), MOVE("Move to…"), DELETE("Delete"),
+    RENAME("Rename…"), COPY("Copy"), CUT("Cut"), DELETE("Delete"),
     SHA256("SHA-256 checksum"), SHA512("SHA-512 checksum"), CHMOD("Permissions (chmod)…"), CHOWN("Owner and group (chown)…"),
     SYMLINK("Create symbolic link…"), HARD_LINK("Create hard link…"), SHARE("Share…"), COPY_ADDRESS("Copy address"),
 }
@@ -490,6 +483,10 @@ private fun DetailsDialog(req: DialogRequest.Details, close: () -> Unit) {
     }
     val (e, stale) = read
     val s = Workspace.state.collectAsState().value.let { it.tab(req.tabId)?.let { t -> it.settingsFor(t) } ?: it.defaults }
+    // As it was when the dialog opened: a shell can take the tab elsewhere meanwhile.
+    val folder = remember(req) { Workspace.state.value.tab(req.tabId)?.location }
+    val dirs by Workspace.dirs.collectAsState()
+    val readOnly = folder?.let { rememberReadOnly(it, dirs[req.tabId]) }
     val entryParent = if (Integration.looksLikeArchive(e)) rememberParent(e.location) else null
     fun run(action: DetailAction) {
         when (action) {
@@ -503,8 +500,7 @@ private fun DetailsDialog(req: DialogRequest.Details, close: () -> Unit) {
             }
             DetailAction.NEW_TAB -> { close(); Workspace.openTab(e.location) }
             DetailAction.RENAME -> AppState.dialog = DialogRequest.Rename(e, req.tabId)
-            DetailAction.COPY -> AppState.dialog = DialogRequest.Transfer(listOf(e), false, req.tabId)
-            DetailAction.MOVE -> AppState.dialog = DialogRequest.Transfer(listOf(e), true, req.tabId)
+            DetailAction.COPY, DetailAction.CUT -> folder?.let { close(); noteItems(action == DetailAction.CUT, listOf(e), it, req.tabId) }
             DetailAction.DELETE -> AppState.dialog = DialogRequest.Delete(listOf(e), req.tabId)
             DetailAction.SHA256 -> { close(); startFileJob("Checksum job") { Operations.checksum(listOf(e.location), "SHA-256", req.tabId) } }
             DetailAction.SHA512 -> { close(); startFileJob("Checksum job") { Operations.checksum(listOf(e.location), "SHA-512", req.tabId) } }
@@ -528,7 +524,10 @@ private fun DetailsDialog(req: DialogRequest.Details, close: () -> Unit) {
                 DetailRows(detailRows(e, s))
                 Text("Actions", color = Fx.muted, fontSize = 10.sp, modifier = Modifier.padding(top = 8.dp, bottom = 2.dp))
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    detailActions(e, Integration.looksLikeArchive(e)).forEach { action -> BarButton(action.label) { run(action) } }
+                    detailActions(e, Integration.looksLikeArchive(e)).forEach { action ->
+                        val enabled = readOnly == null || (action != DetailAction.CUT && action != DetailAction.DELETE)
+                        BarButton(action.label, enabled = enabled) { run(action) }
+                    }
                 }
             }
         })
@@ -671,194 +670,6 @@ private fun rememberParent(location: Location): ParentLookup? = key(location) {
     produceState<ParentLookup?>(null, location) {
         value = fileIo { ParentLookup(Integration.parentOrNull(location)) }
     }.value
-}
-
-internal fun transferDestinations(ws: WorkspaceState, owner: String): List<Pair<String, Location>> {
-    val peer = when (owner) {
-        ws.active -> ws.split
-        ws.split -> ws.active
-        else -> null
-    }
-    return buildList {
-        ws.tab(peer)?.let { add("Other pane" to it.location) }
-        ws.tabs.filter { it.id != owner }.forEach { add("Tab" to it.location) }
-        ws.bookmarks.forEach { add("Bookmark ${visibleName(it.name)}" to it.location) }
-    }.distinctBy { it.second }.filter { it.second != ws.tab(owner)?.location }
-}
-
-/** The first destination that can be used, or [source], which asks the user to choose one. */
-internal fun defaultDestination(candidates: List<Pair<String, Location>>, source: Location?, available: (Location) -> Boolean): Location? =
-    candidates.firstOrNull { available(it.second) }?.second ?: source
-
-/** Whether a transfer can go to the chosen destination. */
-internal sealed interface DestinationCheck {
-    /** The items are already there: nothing was chosen yet, which is not an error. */
-    data object Choose : DestinationCheck
-    data object Unavailable : DestinationCheck
-    data object Checking : DestinationCheck
-    data class Ready(val keepsTime: Boolean) : DestinationCheck
-    data class Failed(val reason: String) : DestinationCheck
-}
-
-/** [result] is null until the check of [dest] has finished. */
-internal fun destinationCheck(dest: Location, source: Location?, unavailable: Boolean, result: DestinationCheck?): DestinationCheck = when {
-    dest == source -> DestinationCheck.Choose
-    unavailable -> DestinationCheck.Unavailable
-    else -> result ?: DestinationCheck.Checking
-}
-
-/** Items in an archive are read with the copy and password of their tab, as the job will. */
-internal suspend fun checkTransfer(req: DialogRequest.Transfer, dest: Location) {
-    ArchivePasswords.withTab(req.tabId) { Operations.checkDestination(req.items, dest) }
-}
-
-@Composable
-private fun TransferDialog(req: DialogRequest.Transfer, close: () -> Unit) {
-    val ws by Workspace.state.collectAsState()
-    val source = ws.tab(req.tabId)?.location
-    val candidates = remember(ws, req.tabId) { transferDestinations(ws, req.tabId) }
-    var dest by rememberLocation(req) {
-        defaultDestination(candidates, source) { it.remoteOrigin()?.let(Remote.store::matches) ?: true } ?: Workspace.home
-    }
-    var picking by rememberInput(req) { false }
-    var verify by rememberInput(req) { ws.transfer.verify }
-    var keepTime by rememberInput(req) { ws.transfer.keepTimes }
-    var keepMode by rememberInput(req) { ws.transfer.keepPermissions }
-    var result by remember(req, dest) { mutableStateOf<DestinationCheck?>(null) }
-    var attempt by remember(req, dest) { mutableIntStateOf(0) }
-    val stale = unavailable(dest)
-    val check = destinationCheck(dest, source, stale, result)
-    val supportsTime = (check as? DestinationCheck.Ready)?.keepsTime == true
-    LaunchedEffect(req, dest, source, stale, attempt) {
-        result = null
-        if (dest == source || stale) return@LaunchedEffect
-        val target = dest
-        result = try {
-            DestinationCheck.Ready(fileIo {
-                checkTransfer(req, target)
-                FileSystems.of(target).capabilities(target).setModified
-            })
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            DestinationCheck.Failed(failureText(e))
-        }
-    }
-    if (picking) {
-        FolderPicker(req, if (stale) Workspace.home else dest, onPick = { dest = it; picking = false }, onCancel = { picking = false })
-        return
-    }
-    val title = rememberTitle("${if (req.move) "Move" else "Copy"} ${visibleName(Operations.describe(req.items.map { it.location }))}")
-    AlertDialog(onDismissRequest = close,
-        title = { ShieldTapsBehind(); TitleText(title) },
-        text = {
-            DialogBody(title) {
-                Text("Destination", color = Fx.muted, fontSize = 10.sp)
-                val browsed = dest != source && candidates.none { it.second == dest }
-                Column(Modifier.selectableGroup()) {
-                    candidates.forEach { (label, loc) ->
-                        val available = !unavailable(loc)
-                        ChoiceRow(dest == loc, { dest = loc }, Modifier.fillMaxWidth(), available) {
-                            Column {
-                                Text(if (available) label else "$label · unavailable", fontSize = 10.sp, color = if (available) Fx.muted else Fx.warn)
-                                Text(visibleName(loc.display), fontSize = 11.sp)
-                            }
-                        }
-                    }
-                    ChoiceRow(browsed, { picking = true }, Modifier.fillMaxWidth()) {
-                        Column { Text("Browse…", fontSize = 11.sp, color = Fx.accent); if (browsed) Text(visibleName(dest.display), fontSize = 11.sp) }
-                    }
-                }
-                DialogStatus(when (check) {
-                    DestinationCheck.Choose -> notice("Choose a destination.")
-                    DestinationCheck.Unavailable -> problem("Remote location unavailable. Choose \"Use current connection…\" in its tab or bookmark first.")
-                    DestinationCheck.Checking -> notice("Checking destination…")
-                    is DestinationCheck.Failed -> problem(check.reason)
-                    is DestinationCheck.Ready -> null
-                })
-                if (check is DestinationCheck.Failed) RetryButton { attempt++ }
-                CheckRow(if (check is DestinationCheck.Ready && !supportsTime) "This destination cannot preserve modification times"
-                    else "Keep modification times where supported", keepTime && supportsTime, enabled = supportsTime) { keepTime = it }
-                CheckRow("Keep permissions where possible", keepMode) { keepMode = it }
-                if (!req.move) CheckRow("Verify copies by SHA-256 read-back", verify) { verify = it }
-                if (req.move) Text("When a move copies a file, SHA-256 read-back verifies it before deletion.", fontSize = 10.sp, color = Fx.muted)
-                Text("Existing items are never silently replaced: you'll be asked to replace, skip or keep both.", fontSize = 10.sp, color = Fx.muted)
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = {
-                val d = dest
-                close(); AppState.clearSelection(req.tabId)
-                val o = Operations.TransferOptions(verify, keepTime && supportsTime, keepMode)
-                startFileJob(if (req.move) "Move" else "Copy") {
-                    val sources = req.items.map { it.location }
-                    if (req.move) Operations.move(sources, d, o, req.tabId) else Operations.copy(sources, d, o, req.tabId)
-                }
-            }, enabled = check is DestinationCheck.Ready) { Text(if (req.move) "Move" else "Copy") }
-        },
-        dismissButton = { TextButton(close) { Text("Cancel") } })
-}
-
-/** What the folder browser shows for the directory it is in. */
-internal sealed interface PickerState {
-    data object Loading : PickerState
-    data class Listed(val folders: List<Entry>, val note: String?) : PickerState
-    data class Failed(val reason: String) : PickerState
-}
-
-/** The directories of [listing]. An incomplete listing always says so. */
-internal fun pickerState(listing: Listing) = PickerState.Listed(
-    listing.entries.filter { it.isDirectory }.sortedBy { it.name.lowercase() },
-    if (listing.complete) null else listing.note ?: "Some items could not be read, so folders may be missing.",
-)
-
-/** Minimal folder browser used to pick a destination for [req]. */
-@Composable
-private fun FolderPicker(req: DialogRequest, start: Location, onPick: (Location) -> Unit, onCancel: () -> Unit) {
-    var current by rememberLocation(req) { start }
-    var attempt by remember { mutableIntStateOf(0) }
-    val folder = current
-    val state by key(folder, attempt) {
-        produceState<PickerState>(PickerState.Loading) {
-            value = try {
-                fileIo { pickerState(FileSystems.of(folder).list(folder)) }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                PickerState.Failed(failureText(e))
-            }
-        }
-    }
-    val parent = rememberParent(current)?.location
-    AlertDialog(onDismissRequest = onCancel, title = { Text("Choose folder", fontSize = 14.sp) },
-        text = {
-            Column {
-                // A long address must leave room for the folders at large font sizes.
-                Text(visibleName(current.display), fontSize = 11.sp, color = Fx.accent, modifier = Modifier.heightIn(max = 96.dp).verticalScroll(rememberScrollState()))
-                // The status keeps its place below the list, so rows do not move under a finger.
-                LazyColumn(Modifier.weight(1f, fill = false).heightIn(max = 380.dp)) {
-                    if (parent != null) item { PickerRow("../", Fx.accent) { current = parent } }
-                    items((state as? PickerState.Listed)?.folders.orEmpty()) { e -> PickerRow(visibleName(e.name) + "/", Fx.fg) { current = e.location } }
-                    item {
-                        Text("To use another storage or connection, open it in a tab or bookmark it first.",
-                            color = Fx.muted, fontSize = 10.sp, modifier = Modifier.padding(top = 6.dp))
-                    }
-                }
-                DialogStatus(when (val shown = state) {
-                    PickerState.Loading -> notice("Loading…")
-                    is PickerState.Failed -> problem(shown.reason)
-                    is PickerState.Listed -> shown.note?.let(::warning) ?: if (shown.folders.isEmpty()) notice("No folders here") else null
-                })
-                if (state is PickerState.Failed) RetryButton { attempt++ }
-            }
-        },
-        confirmButton = { TextButton({ onPick(folder) }, enabled = state is PickerState.Listed) { Text("Use this folder") } },
-        dismissButton = { TextButton(onCancel) { Text("Cancel") } })
-}
-
-@Composable
-private fun PickerRow(label: String, color: Color, onClick: () -> Unit) {
-    Box(Modifier.fillMaxWidth().clickable(role = Role.Button, onClick = onClick).padding(6.dp)) { Text(label, color = color, fontSize = 12.sp) }
 }
 
 /** One permission bit: a short [label] to see and the full meaning to hear. */

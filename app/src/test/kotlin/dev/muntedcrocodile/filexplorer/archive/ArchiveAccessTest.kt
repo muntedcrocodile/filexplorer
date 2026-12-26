@@ -19,7 +19,6 @@ import dev.muntedcrocodile.filexplorer.jobs.JobStatus
 import dev.muntedcrocodile.filexplorer.ops.ChecksumJob
 import dev.muntedcrocodile.filexplorer.ops.TransferJob
 import dev.muntedcrocodile.filexplorer.ui.DialogRequest
-import dev.muntedcrocodile.filexplorer.ui.checkTransfer
 import dev.muntedcrocodile.filexplorer.ui.currentEntry
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitCancellation
@@ -286,10 +285,14 @@ class ArchiveAccessTest {
 
     // --- copying out of an archive ---
 
+    /** As the check before a paste does it, with the password and copy of [tab]. */
+    private suspend fun checkDestination(tab: String, items: List<Entry>) =
+        ArchivePasswords.withTab(tab) { Operations.checkDestination(items, out.loc()) }
+
     @Test fun copiesFromAServerArchiveWithoutASecondDownload() = test {
         val archive = server(save("many.zip", zip(*both)))
         open("a", archive)
-        checkTransfer(DialogRequest.Transfer(entries("a", archive), false, "a"), out.loc())
+        checkDestination("a", entries("a", archive))
         val jobs = Jobs()
         val id = jobs.copy("a", members(archive))
         jobs.letRun()
@@ -312,7 +315,7 @@ class ArchiveAccessTest {
         val file = save(name, bytes)
         val archive = if (onServer) server(file) else file.loc()
         open("a", archive, "s3cret")
-        checkTransfer(DialogRequest.Transfer(entries("a", archive), false, "a"), out.loc())
+        checkDestination("a", entries("a", archive))
         val jobs = Jobs()
         val id = jobs.copy("a", members(archive))
         jobs.letRun()
@@ -332,7 +335,7 @@ class ArchiveAccessTest {
         assertNotNull("even the names need the password",
             ArchiveErrors.passwordNeeded(runCatching { entries("a", archive) }.exceptionOrNull()!!))
         open("a", archive, "s3cret")
-        checkTransfer(DialogRequest.Transfer(entries("a", archive), false, "a"), out.loc())
+        checkDestination("a", entries("a", archive))
         val jobs = Jobs()
         val id = jobs.copy("a", members(archive))
         ArchivePasswords.closeTab("a")
@@ -355,7 +358,7 @@ class ArchiveAccessTest {
     @Test fun asksWhenTheTabNeverHadThePassword() = test {
         val archive = save("private.zip", zip(*both, password = "s3cret")).loc()
         // The names are not encrypted, so the tab lists them and the dialog has nothing to ask.
-        checkTransfer(DialogRequest.Transfer(entries("a", archive), false, "a"), out.loc())
+        checkDestination("a", entries("a", archive))
         val jobs = Jobs()
         val id = jobs.copy("a", members(archive))
         jobs.letRun()
@@ -370,7 +373,7 @@ class ArchiveAccessTest {
     @Test fun copiesFromAnArchiveInADocumentFolder() = test {
         val archive = document(save("photos.zip", zip(*both)))
         open("a", archive)
-        checkTransfer(DialogRequest.Transfer(entries("a", archive), false, "a"), out.loc())
+        checkDestination("a", entries("a", archive))
         val jobs = Jobs()
         val id = jobs.copy("a", members(archive))
         jobs.letRun()
@@ -381,7 +384,7 @@ class ArchiveAccessTest {
 
     @Test fun copiesFromAnUnprotectedPhoneArchive() = test {
         val archive = save("plain.zip", zip(*both)).loc()
-        checkTransfer(DialogRequest.Transfer(entries("a", archive), false, "a"), out.loc())
+        checkDestination("a", entries("a", archive))
         val jobs = Jobs()
         val id = jobs.copy("a", members(archive))
         jobs.letRun()
@@ -403,7 +406,7 @@ class ArchiveAccessTest {
         val nested = Location.Archive(outer, "inner.zip")
         open("a", outer, "outer")
         open("a", nested, "inner")
-        checkTransfer(DialogRequest.Transfer(entries("a", nested), false, "a"), out.loc())
+        checkDestination("a", entries("a", nested))
         val jobs = Jobs()
         val id = jobs.copy("a", members(nested))
         jobs.letRun()
@@ -581,7 +584,7 @@ class ArchiveAccessTest {
         assertEquals("s3cret", jobPassword(id, archive))
         ArchivePasswords.withJob(id) { ArchiveStaging.resolve(archive).close() }
 
-        assertNotNull(runCatching { checkTransfer(DialogRequest.Transfer(chosen, false, "b"), out.loc()) }.exceptionOrNull())
+        assertNotNull(runCatching { checkDestination("b", chosen) }.exceptionOrNull())
         for (tab in listOf("b", null)) {
             assertTrue(runCatching { jobs.copy(tab, members(archive)) }.exceptionOrNull() is FsException)
         }

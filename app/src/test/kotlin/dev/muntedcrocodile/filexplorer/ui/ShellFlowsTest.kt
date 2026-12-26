@@ -5,8 +5,6 @@ import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.workspace.DirState
-import dev.muntedcrocodile.filexplorer.workspace.Tab
-import dev.muntedcrocodile.filexplorer.workspace.WorkspaceState
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
@@ -50,13 +48,6 @@ class ShellFlowsTest {
         assertEquals(BackAction.SELECTION, action(Page.EXPLORE, selected = true, history = true))
         assertEquals(BackAction.EXPLORE, action(Page.JOBS, selected = true))
         assertEquals(BackAction.OVERLAY, backAction(false, false, true, Page.SETTINGS, true, true))
-    }
-
-    @Test fun splitDestinationIsRelativeToInitiator() {
-        val tabs = listOf("a", "b", "c").map { Tab(it, Location.Local("/$it")) }
-        val ws = WorkspaceState(tabs, active = "b", split = "c")
-        assertEquals("Other pane" to tabs[1].location, transferDestinations(ws, "c").first())
-        assertEquals("Other pane" to tabs[2].location, transferDestinations(ws, "b").first())
     }
 
     @Test fun hiddenOrMissingSelectionCannotEnableActions() {

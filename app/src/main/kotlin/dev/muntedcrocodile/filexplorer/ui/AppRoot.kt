@@ -5,6 +5,8 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -25,17 +27,22 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
@@ -49,11 +56,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import dev.muntedcrocodile.filexplorer.fs.visibleName
 import dev.muntedcrocodile.filexplorer.jobs.JobManager
 import dev.muntedcrocodile.filexplorer.workspace.SaveStatus
 import dev.muntedcrocodile.filexplorer.workspace.Tab
 import dev.muntedcrocodile.filexplorer.workspace.Workspace
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 
 @Composable
@@ -62,6 +69,7 @@ internal fun AppRoot(shortcuts: PageShortcuts, onExit: () -> Unit) {
     val drawer = rememberDrawerState(DrawerValue.Closed)
     val leftPages = rememberSaveableStateHolder()
     var bottomBarHeight by remember { mutableIntStateOf(0) }
+    var folderBarHeight by remember { mutableIntStateOf(0) }
     val scope = rememberCoroutineScope()
     val overlay = AppState.overlays.lastOrNull()
     val active = ws.activeTab
@@ -110,7 +118,7 @@ internal fun AppRoot(shortcuts: PageShortcuts, onExit: () -> Unit) {
                         val named = if (page == Page.EXPLORE) Modifier else Modifier.semantics { paneTitle = page.label }
                         Box(Modifier.weight(1f).fillMaxWidth().then(named)) {
                             when (page) {
-                                Page.EXPLORE -> Workspace()
+                                Page.EXPLORE -> Workspace { folderBarHeight = it }
                                 Page.TERMINAL -> TerminalPage(active.id)
                                 Page.JOBS -> JobsScreen()
                                 // Text typed there must outlive a visit to another page.
@@ -144,35 +152,44 @@ internal fun AppRoot(shortcuts: PageShortcuts, onExit: () -> Unit) {
         FeatureScreens.GlobalHosts()
         val lift = with(LocalDensity.current) {
             messageLift(if (overlay == null) bottomBarHeight.toDp() else 0.dp,
-                selecting = overlay == null && AppState.page == Page.EXPLORE && selected != null, line = 24.sp.toDp(), fontScale = fontScale)
+                if (overlay == null && AppState.page == Page.EXPLORE) folderBarHeight.toDp() else 0.dp)
         }
         Box(Modifier.fillMaxSize().imePadding(), contentAlignment = Alignment.BottomCenter) { Box(Modifier.padding(bottom = lift)) { ToastHost() } }
     }
 }
 
-/** One or two visible directories (the two-directory workspace). */
+/** One or two visible directories (the two-directory workspace), and one bar for the active one. */
 @Composable
-private fun Workspace() {
+private fun Workspace(onBarHeight: (Int) -> Unit) {
     val ws by Workspace.state.collectAsState()
     val active = ws.activeTab ?: return
     val second = ws.tab(ws.split)
-    if (second == null) {
-        ExplorerPane(active.id, Modifier.fillMaxSize().semantics { paneTitle = folderPaneTitle(active.location) })
-        return
-    }
-    BoxWithConstraints(Modifier.fillMaxSize()) {
-        val wide = maxWidth > 600.dp
-        val panes = listOf(active, second)
-        if (wide) Row(Modifier.fillMaxSize()) {
-            panes.forEachIndexed { i, t -> PaneFrame(t, i == 0, Modifier.weight(1f).fillMaxHeight()) }
-        } else Column(Modifier.fillMaxSize()) {
-            panes.forEachIndexed { i, t -> PaneFrame(t, i == 0, Modifier.weight(1f).fillMaxWidth()) }
+    val contents = remember { HashMap<String, PaneContent>() }
+    contents.keys.retainAll(setOfNotNull(active.id, second?.id))
+    fun content(tab: Tab) = contents.getOrPut(tab.id) { PaneContent() }
+    Column(Modifier.fillMaxSize()) {
+        Box(Modifier.weight(1f).fillMaxWidth()) {
+            if (second == null) ExplorerPane(active.id, content(active), Modifier.fillMaxSize().semantics { paneTitle = folderPaneTitle(active.location) })
+            else BoxWithConstraints(Modifier.fillMaxSize()) {
+                val panes = remember(active.id, second.id) { paneOrder(AppState.panes, active.id, second.id).also { AppState.panes = it } }
+                    .mapNotNull(ws::tab)
+                if (maxWidth > 600.dp) Row(Modifier.fillMaxSize()) {
+                    panes.forEach { key(it.id) { PaneFrame(it, it.id == active.id, content(it), Modifier.weight(1f).fillMaxHeight()) } }
+                } else Column(Modifier.fillMaxSize()) {
+                    panes.forEach { key(it.id) { PaneFrame(it, it.id == active.id, content(it), Modifier.weight(1f).fillMaxWidth()) } }
+                }
+            }
         }
+        key(active.id) { FolderBar(active, content(active), Modifier.onSizeChanged { onBarHeight(it.height) }) }
     }
 }
 
 @Composable
-private fun PaneFrame(tab: Tab, isActive: Boolean, modifier: Modifier) {
+private fun PaneFrame(tab: Tab, isActive: Boolean, content: PaneContent, modifier: Modifier) {
+    // The bar belongs to the active pane, so selecting here with TalkBack makes this one active too.
+    LaunchedEffect(tab.id) {
+        snapshotFlow { AppState.selected(tab.id) }.drop(1).collect { if (it.isNotEmpty()) Workspace.activate(tab.id) }
+    }
     val activate = if (isActive) Modifier.semantics(mergeDescendants = true) {}
         else Modifier.clickable(onClickLabel = "Make this pane active", role = Role.Tab) { Workspace.activate(tab.id) }
     Column(modifier.border(if (isActive) 1.dp else 0.5.dp, if (isActive) Fx.accent else Fx.border)) {
@@ -185,7 +202,16 @@ private fun PaneFrame(tab: Tab, isActive: Boolean, modifier: Modifier) {
             Text(if (isActive) "● Active pane" else "○ Tap to make active", color = if (isActive) Fx.accent else Fx.muted, fontSize = 9.sp, modifier = Modifier.weight(1f))
             if (!isActive) Text("Close split", color = Fx.muted, fontSize = 9.sp, modifier = Modifier.clickable(role = Role.Button) { Workspace.setSplit(null) }.padding(horizontal = 4.dp))
         }
-        ExplorerPane(tab.id, Modifier.weight(1f).semantics { paneTitle = folderPaneTitle(tab.location) })
+        // The touch itself goes on to what is under the finger.
+        val touch = if (isActive) Modifier else Modifier.pointerInput(tab.id) {
+            awaitEachGesture {
+                awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                Workspace.activate(tab.id)
+            }
+        }
+        Box(Modifier.weight(1f).then(touch)) {
+            ExplorerPane(tab.id, content, Modifier.fillMaxSize().semantics { paneTitle = folderPaneTitle(tab.location) })
+        }
     }
 }
 

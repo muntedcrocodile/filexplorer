@@ -16,7 +16,7 @@ internal fun tapLabel(selecting: Boolean, selected: Boolean) = if (selecting) to
 internal const val ARCHIVE_READ_ONLY = "Archives are read-only. Extract the items to change them."
 
 /** Actions that write into the folder that holds the item. [DetailAction.EXTRACT] does too: it extracts beside the archive. */
-private val writesHere = setOf(DetailAction.RENAME, DetailAction.MOVE, DetailAction.DELETE, DetailAction.EXTRACT,
+private val writesHere = setOf(DetailAction.RENAME, DetailAction.CUT, DetailAction.DELETE, DetailAction.EXTRACT,
     DetailAction.CHMOD, DetailAction.CHOWN, DetailAction.SYMLINK, DetailAction.HARD_LINK)
 
 /** False for what can never work on an item at [location]. */
@@ -27,7 +27,7 @@ internal fun moreActions(dir: Location, items: List<Entry>): List<DetailAction> 
     DetailAction.RENAME, DetailAction.SHA256, DetailAction.SHA512, DetailAction.CHMOD, DetailAction.CHOWN,
     DetailAction.SYMLINK, DetailAction.HARD_LINK, DetailAction.SHARE,
 ).filter {
-    it.worksAt(dir) && when (it) {
+    items.isNotEmpty() && it.worksAt(dir) && when (it) {
         DetailAction.RENAME, DetailAction.SYMLINK -> items.size == 1
         DetailAction.HARD_LINK -> items.size == 1 && !items[0].isDirectory
         else -> true

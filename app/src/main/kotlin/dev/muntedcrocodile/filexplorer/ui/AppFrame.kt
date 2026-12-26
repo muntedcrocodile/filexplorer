@@ -52,17 +52,11 @@ internal fun navLabelAutoSize(fontScale: Float): TextAutoSize? =
     if (fontScale > 1f) TextAutoSize.StepBased(minFontSize = 6.sp, maxFontSize = 9.sp) else null
 
 /**
- * Space to leave below a message so that it does not cover the bottom bar ([bottomBar] is its measured
- * height, 0 behind a full-screen view). A selection bar is drawn inside the explorer pane, so its height
- * is only estimated from [line], one line of text at the user's font size. At a large font on a narrow
- * screen that bar can be taller, and a message can still cover its buttons.
+ * Space to leave below a message so that it does not cover the bars: the measured heights of the
+ * [bottomBar] and of the [folderBar] above it. Both are 0 behind a full-screen view.
  */
-internal fun messageLift(bottomBar: Dp, selecting: Boolean, line: Dp, fontScale: Float): Dp {
-    // The message keeps a 12 dp margin of its own.
-    val aboveBar = (bottomBar - 12.dp).coerceAtLeast(48.dp)
-    if (!selecting) return aboveBar
-    return aboveBar + line * (if (fontScale <= 1.15f) 1 else 3) + 12.dp
-}
+internal fun messageLift(bottomBar: Dp, folderBar: Dp): Dp =
+    (bottomBar + folderBar - 12.dp).coerceAtLeast(48.dp) // The message keeps a 12 dp margin of its own.
 
 /** Shown after a saved connection changed or was deleted, which ends the shells in [tabs]. */
 internal fun endedShellsMessage(tabs: List<String>): String {

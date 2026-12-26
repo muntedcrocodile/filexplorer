@@ -20,6 +20,8 @@ import dev.muntedcrocodile.filexplorer.jobs.JobStatus
 import dev.muntedcrocodile.filexplorer.jobs.jobNotices
 import dev.muntedcrocodile.filexplorer.search.SearchEvent
 import dev.muntedcrocodile.filexplorer.search.SearchQuery
+import dev.muntedcrocodile.filexplorer.ops.Noted
+import dev.muntedcrocodile.filexplorer.workspace.TransferDefaults
 import dev.muntedcrocodile.filexplorer.ui.Overlay
 import dev.muntedcrocodile.filexplorer.ui.SearchSession
 import dev.muntedcrocodile.filexplorer.ui.accountText
@@ -34,11 +36,9 @@ import dev.muntedcrocodile.filexplorer.ui.resultText
 import dev.muntedcrocodile.filexplorer.ui.shellStayedMessage
 import dev.muntedcrocodile.filexplorer.ui.staleDetails
 import dev.muntedcrocodile.filexplorer.ui.tabDescription
-import dev.muntedcrocodile.filexplorer.ui.transferDestinations
-import dev.muntedcrocodile.filexplorer.workspace.Bookmark
+import dev.muntedcrocodile.filexplorer.ui.waitingText
 import dev.muntedcrocodile.filexplorer.workspace.Field
 import dev.muntedcrocodile.filexplorer.workspace.ViewSettings
-import dev.muntedcrocodile.filexplorer.workspace.WorkspaceState
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -121,12 +121,13 @@ class VisibleNamesTest {
         assertEquals("The shell in \"$shown\" was ended because its connection changed.", endedShellsMessage(listOf(raw)))
     }
 
-    @Test fun gridAndDestinationsShowTheName() {
+    @Test fun gridAndWaitingItemsShowTheName() {
         val link = Entry(Location.Local("/$raw"), raw, EntryType.SYMLINK, linkTarget = "/to/$raw")
         assertEquals("$shown, link", tileDescription(link, selected = false))
         assertEquals("\u2192 /to/$shown", metaLine(link, ViewSettings()))
-        val at = Location.Local("/data/$raw")
-        assertEquals(listOf("Bookmark $shown" to at), transferDestinations(WorkspaceState(bookmarks = listOf(Bookmark(raw, at))), "none"))
+        assertEquals("$shown, link, cut", tileDescription(link, selected = false, cut = true))
+        val noted = Noted("n", cut = true, listOf(link), Location.Local("/data/$raw"), "a", TransferDefaults())
+        assertEquals("Cut $shown from $shown", waitingText(noted))
     }
 
     /** They share a line with the link target, which an unescaped one would reverse. */

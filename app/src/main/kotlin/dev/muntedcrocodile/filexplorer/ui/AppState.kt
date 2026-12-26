@@ -12,6 +12,7 @@ import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.jobs.CancelStatus
 import dev.muntedcrocodile.filexplorer.jobs.JobManager
+import dev.muntedcrocodile.filexplorer.ops.PasteCheck
 import dev.muntedcrocodile.filexplorer.workspace.Workspace
 import dev.muntedcrocodile.filexplorer.workspace.remoteOrigin
 import kotlinx.coroutines.CoroutineScope
@@ -41,7 +42,11 @@ sealed interface DialogRequest {
     data class Create(val dir: Location, val tabId: String) : DialogRequest
     data class Rename(val entry: Entry, val tabId: String) : DialogRequest
     data class Delete(val items: List<Entry>, val tabId: String) : DialogRequest
-    data class Transfer(val items: List<Entry>, val move: Boolean, val tabId: String) : DialogRequest
+    /** What was selected in [folder] when the list opened. Items stay in it after they are unticked. */
+    data class Selection(val items: List<Entry>, val folder: Location, val tabId: String) : DialogRequest
+    /** The items noted by Copy or Cut. */
+    data object Waiting : DialogRequest
+    data class PasteQuestion(val check: PasteCheck, val dest: Location) : DialogRequest
     data class Chmod(val items: List<Entry>, val tabId: String) : DialogRequest
     data class Chown(val items: List<Entry>, val tabId: String) : DialogRequest
     data class Link(val target: Entry, val hard: Boolean, val tabId: String) : DialogRequest
@@ -70,6 +75,8 @@ object AppState {
     internal var closedSections by mutableStateOf(emptySet<FolderSection>())
     /** Places and bookmarks whose list of tabs is closed. */
     internal var closedFolders by mutableStateOf(emptySet<Location>())
+    /** The two folders side by side, in their order on screen, see [paneOrder]. */
+    internal var panes = emptyList<String>()
     /** The group that a link to Settings leads to, until the page has it open and in view. */
     internal var settingsTarget by mutableStateOf<SettingsGroup?>(null)
 
