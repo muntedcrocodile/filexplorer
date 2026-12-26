@@ -59,6 +59,8 @@ from another storage app.
   app is closed completely or Android ends it.
 - Paste first checks every item. If some were changed or deleted, or can't be read, it names them
   and asks before it starts.
+  If the destination folder is replaced after that check, nothing is pasted. SFTP and WebDAV
+  servers don't tell such a folder from the old one, so there the paste goes on.
 - Pasting copied items into the folder they are in makes a second copy under a new name.
 - Tap **Selection** to see everything that is selected, untick items, or deselect all.
 
@@ -66,6 +68,21 @@ from another storage app.
 
 - On storage where a new file has to be copied to its final name, a job that was stopped could
   leave an empty file there without naming it in the result.
+- A cancelled move that was stuck in its last step on shared storage could still replace a file
+  that a later job had put under the same name. While it is stuck, other jobs now refuse that name.
+- A move could remove a file that another app had edited at the last moment, if the storage reports
+  times only to the second and the size stayed the same. Moving files from a server now takes at
+  least 3 seconds. The same goes for files on the phone that were changed just before.
+- A job that was stopped a second time while it put an original back could never go on.
+- The result names the hidden `.fx-stage-` copy in more cases: when a file could not get its final
+  name, also after a lost connection, and when the destination folder was renamed in the meantime.
+- If the connection is lost just after a job was resumed, the result still names the hidden
+  original of a file that was being replaced.
+- A new folder is named in the result if the app was closed before the job had recorded it.
+- A folder on a WebDAV server that was listed within a second of a change in it can be deleted,
+  copied or moved without **Refresh**.
+- Before a move deletes a document on Android's own storage, it checks once more that no other
+  file has taken its place.
 - Opening unsaved changes from the list first settles a save that was interrupted, so you can
   save to the same file again. If that save did finish, the saved file opens.
 - The unsaved changes you pick from the list are always the ones that open, also after another
@@ -95,6 +112,28 @@ from another storage app.
 - A copy or move from a server to the phone starts a file again if the server closed the
   connection during a pause. Before, that file failed.
 - Deleting or moving a folder that holds two hard links to one file removes both.
+- **Search** uses what is in the form when you tap it. A letter typed just before could be missed.
+- **Connection settings…** in a folder on a server opens that server instead of the list.
+- When an SFTP or SMB server stops answering, the message says so. Before, it said that the server
+  had refused or the connection was lost.
+- **Reset tab to defaults** also shows when the grid is all that differs.
+- A binary file named `.txt` shows its icon instead of a thumbnail full of symbols.
+- The files no longer move down and up again while thumbnails load.
+- If all-files access is still off after **Grant**, the yellow bar says where to find it in Android's
+  settings.
+- Changing the certificate of a WebDAV connection no longer clears the password you typed.
+- **Go to local path…** on a server says that it opens a folder on the phone.
+- With the phone on its side and the keyboard open, the terminal keeps a few lines. The bottom bar, the
+  folder line and, if needed, a row of keys are left out until the keyboard closes. What you type
+  always goes to the terminal. Before, it could press the app's buttons.
+- After the phone is turned, old lines in the terminal are no longer joined with lines they don't
+  belong to.
+- With the phone on its side and large text, dialogs scroll as a whole, so that you can read every
+  question and reach its buttons. Before, the text between title and buttons could be out of reach.
+- A second tap on a bookmark of a place closes the list of its tabs.
+- A copy setting that was damaged in storage is reported instead of silently turned off.
+- The labels of the bottom bar no longer touch each other with large text.
+- TalkBack reads each choice in the archive dialogs once, together with its name.
 
 ## [0.2.1]
 

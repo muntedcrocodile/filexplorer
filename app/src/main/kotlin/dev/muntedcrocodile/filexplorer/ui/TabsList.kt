@@ -100,10 +100,15 @@ internal sealed interface FolderTap {
     data object ShowList : FolderTap
 }
 
-internal fun tapOn(folder: ListedFolder): FolderTap = when {
+/** The same entry with the tabs that are there now, or null when it is gone. */
+internal fun TabsList.now(folder: ListedFolder): ListedFolder? =
+    folders(folder.section).firstOrNull { it.location == folder.location && it.name == folder.name }
+
+/** [listShown]: the earlier entry that has its tabs is on screen with its list open, so showing it would do nothing. */
+internal fun tapOn(folder: ListedFolder, listShown: Boolean): FolderTap = when {
     folder.tabs.isEmpty() -> FolderTap.OpenTab
     folder.tabs.size == 1 -> FolderTap.GoTo(folder.tabs.single().tab.id)
-    folder.listsItsTabs -> FolderTap.ToggleList
+    folder.listsItsTabs || listShown -> FolderTap.ToggleList
     else -> FolderTap.ShowList
 }
 

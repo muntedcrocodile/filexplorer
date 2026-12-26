@@ -87,8 +87,16 @@ class TextHeadTest {
         assertEquals(listOf("ab€"), TextHead.lines("ab".toByteArray() + euro))
     }
 
+    @Test fun binaryContentGivesNoLines() {
+        assertEquals(emptyList<String>(), TextHead.lines("readable\u0000start".toByteArray()))
+        assertEquals(emptyList<String>(), TextHead.lines(ByteArray(300) { (it * 37 % 255 + 1).toByte() }))
+        // A few Latin-1 letters or terminal colours are still text.
+        assertEquals(1, TextHead.lines("Gr\u00fc\u00dfe aus K\u00f6ln, sch\u00f6n".toByteArray(Charsets.ISO_8859_1)).size)
+        assertEquals(1, TextHead.lines("\u001b[31mred\u001b[0m and \u001b[32mgreen\u001b[0m".toByteArray()).size)
+    }
+
     @Test fun tabsControlsBomAndLongLines() {
-        assertEquals(listOf("    x·y"), TextHead.lines("﻿\tx\u0000y".toByteArray()))
+        assertEquals(listOf("    x·y"), TextHead.lines("﻿\tx\u0001y".toByteArray()))
         val long = TextHead.lines("z".repeat(500).toByteArray()).single()
         assertEquals(TextHead.MAX_COLUMNS, long.length)
         assertTrue(TextHead.lines("ab\tc".toByteArray()).single() == "ab  c")

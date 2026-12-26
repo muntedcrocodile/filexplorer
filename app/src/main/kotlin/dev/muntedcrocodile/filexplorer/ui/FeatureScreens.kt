@@ -7,7 +7,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -70,8 +69,9 @@ object FeatureScreens {
         return if (s.exitCode.value != null) "Shell exited" else s.cwd.value?.let { "Shell in $it" } ?: "Shell open"
     }
 
+    /** [low]: the terminal needs what little height there is. */
     @Composable
-    fun Terminal(tabId: String, location: Location) {
+    fun Terminal(tabId: String, location: Location, low: Boolean) {
         if (unavailable(location)) {
             RebindLocation(location) { Workspace.rebind(tabId, location, it); AppState.page = Page.EXPLORE }
             return
@@ -83,7 +83,7 @@ object FeatureScreens {
             if (asking) ReplaceSshShellDialog(location, onCancel = { AppState.page = Page.EXPLORE }) {
                 SshSessions.close(tabId)
                 asking = false
-            } else dev.muntedcrocodile.filexplorer.terminal.SshTerminalPane(tabId, location, Modifier.fillMaxSize())
+            } else dev.muntedcrocodile.filexplorer.terminal.SshTerminalPane(tabId, location, Modifier.fillMaxSize(), low)
             return
         }
         val (dir, reason) = Integration.shellDirectory(location)
@@ -97,7 +97,7 @@ object FeatureScreens {
             }
             return
         }
-        TerminalPane(tabId, dir, onCwdChanged = {}, modifier = Modifier.fillMaxSize(), onShown = { observe(it, tabId) })
+        TerminalPane(tabId, dir, onCwdChanged = {}, modifier = Modifier.fillMaxSize(), low = low, onShown = { observe(it, tabId) })
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)

@@ -143,6 +143,7 @@ class SmbSession private constructor(
         fun smbError(path: String, e: Throwable, connected: Boolean = true): FsException {
             if (e is FsException) return e
             if (e !is SMBApiException) {
+                if (Ssh.timedOut(e)) return FsException(Failure.TIMEOUT, path, e, THE_SERVER)
                 return FsException(FsError.DISCONNECTED, "The connection to the file share was lost while working on $path.", e)
             }
             val failure = when (e.status) {

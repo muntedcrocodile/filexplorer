@@ -2,9 +2,6 @@
 package dev.muntedcrocodile.filexplorer.ui
 
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -98,10 +95,10 @@ private fun EndShellDialog(question: EndShellQuestion, detail: String, confirm: 
     val asked = remember(question, detail) { Any() }
     val answers = remember { PromptGuard<Any>() }
     val cancel: () -> Unit = { answers.answer(asked, onCancel) }
-    AlertDialog(onDismissRequest = cancel,
+    AppDialog(onDismissRequest = cancel,
         title = { ReadInFront(answers, asked); Text(question.title, fontSize = 14.sp) },
         text = {
-            Column(Modifier.verticalScroll(rememberScrollState())) {
+            Column(Modifier.dialogScroll()) {
                 Text(visibleName(detail), color = Fx.muted, fontSize = 10.sp)
                 Text(question.text, fontSize = 12.sp)
             }

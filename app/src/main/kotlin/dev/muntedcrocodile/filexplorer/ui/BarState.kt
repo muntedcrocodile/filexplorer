@@ -87,8 +87,8 @@ internal fun waitingHint(noted: Noted): String {
     val start = if (noted.cut) "Nothing has moved yet. " else ""
     val pasted = when (noted.pastes) {
         0 -> ""
-        1 -> " Pasted once so far."
-        else -> " Pasted ${noted.pastes} times so far."
+        1 -> " Paste was started once so far."
+        else -> " Paste was started ${noted.pastes} times so far."
     }
     return "${start}Open the folder where these should go and tap Paste.$pasted"
 }

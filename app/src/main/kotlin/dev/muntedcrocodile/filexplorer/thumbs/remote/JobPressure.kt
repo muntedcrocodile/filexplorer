@@ -34,7 +34,7 @@ class SnapshotJobPressure(
 ) : JobPressure {
 
     fun isPressured(connectionId: String, snapshots: List<JobSnapshot> = jobs.value): Boolean =
-        snapshots.any { it.status in ACTIVE && (connectionsOf(it)?.contains(connectionId) ?: true) }
+        snapshots.any { it.status in ACTIVE && !it.outOfTime && (connectionsOf(it)?.contains(connectionId) ?: true) }
 
     override fun pressure(connectionId: String): Flow<Boolean> =
         jobs.map { isPressured(connectionId, it) }.distinctUntilChanged()
@@ -43,6 +43,7 @@ class SnapshotJobPressure(
         /**
          * Queued or running. Paused jobs hold nothing; a job waiting on a conflict question waits
          * for the user, and pressure returns (cancelling fetches) the moment it runs again.
+         * A cancelled job that ran out of time doesn't count: it has no connection and may never end.
          */
         val ACTIVE = setOf(JobStatus.QUEUED, JobStatus.RUNNING)
     }

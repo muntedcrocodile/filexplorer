@@ -70,8 +70,8 @@ data class ViewOverrides(
     val fields: Set<Field>? = null,
     val viewMode: ViewMode? = null,
 ) {
-    /** No metadata/sort overrides (the tab's view mode does not count: it is switched from the path bar). */
-    val isEmpty get() = copy(viewMode = null) == ViewOverrides()
+    /** Nothing differs from the defaults. A list is the default view, also when it was chosen. */
+    val isEmpty get() = copy(viewMode = null) == ViewOverrides() && effectiveViewMode == ViewMode.LIST
 
     val effectiveViewMode: ViewMode get() = viewMode ?: ViewMode.LIST
 

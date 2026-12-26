@@ -95,8 +95,8 @@ class BarStateTest {
         assertEquals("Cut 2 items from from", waitingText(noted(entry("x"), entry("y"), cut = true)))
         assertEquals("Cut: 1 item waiting", waitingTitle(noted(entry("x"), cut = true)))
         assertTrue(waitingHint(noted(entry("x"), cut = true)).startsWith("Nothing has moved yet."))
-        assertTrue(waitingHint(noted(entry("x"), pastes = 1)).endsWith("Pasted once so far."))
-        assertTrue(waitingHint(noted(entry("x"), pastes = 2)).endsWith("Pasted 2 times so far."))
+        assertTrue(waitingHint(noted(entry("x"), pastes = 1)).endsWith("Paste was started once so far."))
+        assertTrue(waitingHint(noted(entry("x"), pastes = 2)).endsWith("Paste was started 2 times so far."))
     }
 
     private fun check(unchanged: List<Entry> = emptyList(), changed: List<Entry> = emptyList(), gone: List<Entry> = emptyList(),

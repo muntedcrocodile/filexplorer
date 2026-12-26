@@ -11,6 +11,7 @@ import android.system.ErrnoException
 import android.system.Os
 import android.webkit.MimeTypeMap
 import dev.muntedcrocodile.filexplorer.jobs.SignOfLife
+import dev.muntedcrocodile.filexplorer.ops.externalPath
 import dev.muntedcrocodile.filexplorer.remote.RemoteCancellation
 import java.io.FileNotFoundException
 import java.io.FileOutputStream
@@ -280,6 +281,7 @@ class DocumentFileSystem internal constructor(
     ): Location {
         validateName(name)
         val d = doc(dir)
+        d.externalPath()?.let { ReservedNames.check(joinPath(it.path, name)) }
         val uri = guard(d) { DocumentsContract.createDocument(resolver, d.documentUri(), mime, name) }
             ?: throw FsException(FsError.IO, "Provider refused to create $name")
         val created = Location.Document(d.treeUri, DocumentsContract.getDocumentId(uri))

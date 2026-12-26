@@ -246,7 +246,7 @@ open class WorkspaceStore internal constructor(
         val split = field("split", String::class.java)
         val defaults = field("defaults", JSONObject::class.java)?.let { d -> each { ViewSettings.fromJson(d) } } ?: ViewSettings()
         // Files saved up to 0.2.1 have none.
-        val transfer = field("transfer", JSONObject::class.java)?.let(TransferDefaults::fromJson) ?: TransferDefaults()
+        val transfer = field("transfer", JSONObject::class.java)?.let { TransferDefaults.fromJson(it, dropped) } ?: TransferDefaults()
         return WorkspaceState(
             tabs = tabs, active = active.takeIf { id -> tabs.any { it.id == id } } ?: tabs.firstOrNull()?.id,
             split = split.takeIf { id -> tabs.any { it.id == id } },

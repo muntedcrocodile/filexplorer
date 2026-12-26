@@ -50,11 +50,14 @@ internal open class PromptGuard<T : Any> {
  * Lets [guard] pass on answers to [asked] once it has been in front of the user for long enough.
  * Call it inside one of the dialog's slots: outside them, the window is the activity's. A prompt or
  * another app in front takes the dialog's focus. A new prompt must not equal the one before it.
+ * In a dialog that scrolls as a whole, a new prompt starts at its top.
  * Taps that miss the dialog because it just closed are held back too, see [TapShield].
  */
 @Composable
 internal fun <T : Any> ReadInFront(guard: PromptGuard<T>, asked: T) {
     ShieldTapsBehind()
+    val dialog = LocalScrollingDialog.current
+    LaunchedEffect(asked) { dialog?.toTop() }
     val inFront = LocalWindowInfo.current.isWindowFocused
     LaunchedEffect(guard, asked, inFront) { if (inFront) guard.show(asked, { withFrameNanos { } }, { delay(it) }) else guard.covered() }
 }

@@ -15,6 +15,14 @@ import org.junit.rules.TemporaryFolder
 class AppFrameTest {
     @get:Rule val folder = TemporaryFolder()
 
+    @Test fun onlyATerminalWithTheKeyboardInALowWindowDropsTheBars() {
+        assertTrue(lowTerminal(Page.TERMINAL, keyboard = true, 160.dp))
+        assertFalse(lowTerminal(Page.TERMINAL, keyboard = false, 160.dp))
+        assertFalse(lowTerminal(Page.EXPLORE, keyboard = true, 160.dp))
+        assertFalse(lowTerminal(Page.TERMINAL, keyboard = true, 400.dp)) // A phone held upright.
+        assertFalse(lowTerminal(Page.TERMINAL, keyboard = true, null))
+    }
+
     @Test fun remoteTerminalGivesItsRealReason() {
         val store = ConnectionStore(folder.root, folder.root, null)
         Remote.init(store)

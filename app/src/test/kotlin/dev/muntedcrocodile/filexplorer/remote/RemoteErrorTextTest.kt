@@ -123,6 +123,16 @@ class RemoteErrorTextTest {
         assertEquals("Could not finish this with \"/x\". Try again.", raw.userMessage)
     }
 
+    @Test fun aSilentServerIsNamedAsSuch() {
+        val silent = "The server did not answer in time. Retry, or check that the server is running."
+        for (e in listOf(Ssh.sftpError("/x", SFTPException.chainer.chain(TimeoutException("limit"))), Ssh.sftpError("/x", SocketTimeoutException()),
+            SmbSession.smbError("/x", SmbTransportException(TimeoutException("limit"))))) {
+            assertEquals(FsError.DISCONNECTED, e.error)
+            assertEquals(silent, e.userMessage)
+        }
+        assertTrue("lost" in Ssh.sftpError("/x", IOException("reset")).userMessage)
+    }
+
     @Test fun terminalFailuresHideSshjText() {
         val lost = "The connection to the server was lost. Check your network and retry."
         assertEquals(lost, Ssh.failureText(TransportException("Broken transport"), "SSH terminal"))

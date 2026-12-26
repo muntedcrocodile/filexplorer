@@ -69,6 +69,7 @@ import dev.muntedcrocodile.filexplorer.workspace.Workspace
 import dev.muntedcrocodile.filexplorer.workspace.remoteOrigin
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 
 private fun places(context: Context): List<Pair<String, Location>> = listOf(
@@ -105,22 +106,30 @@ internal fun TabsDrawer(opening: () -> Boolean, onDone: () -> Unit) {
         Workspace.openTab(location)
         explore()
     }
-    fun showList(folder: ListedFolder) {
+    fun rowsNow(list: TabsList) = tabsRows(list, AppState.closedSections, AppState.closedFolders, Workspace.state.value.active)
+    fun listRow(rows: List<TabsRow>, folder: ListedFolder) =
+        rows.indexOfFirst { it is TabsRow.Folder && it.folder.location == folder.location && it.folder.listsItsTabs }
+    fun showList(folder: ListedFolder, list: TabsList) {
         AppState.closedSections -= checkNotNull(folder.listedUnder)
         AppState.closedFolders -= folder.location
-        val next = tabsRows(list, AppState.closedSections, AppState.closedFolders, ws.active)
-        val index = next.indexOfFirst { it is TabsRow.Folder && it.folder.location == folder.location && it.folder.listsItsTabs }
+        val next = rowsNow(list)
         scope.launch {
-            snapshotFlow { state.layoutInfo.totalItemsCount == next.size }.first { it }
-            state.bringIntoView(next, index)
+            // A tab that opens or closes meanwhile changes the count, so the wait has a limit.
+            withTimeoutOrNull(LAYOUT_WAIT_MS) { snapshotFlow { state.layoutInfo.totalItemsCount == next.size }.first { it } }
+            state.bringIntoView(next, listRow(next, folder))
         }
     }
-    fun tap(folder: ListedFolder) {
-        when (val tap = tapOn(folder)) {
+    fun tap(drawn: ListedFolder) {
+        // Tabs may have opened, moved or closed since this was drawn.
+        val latest = Workspace.state.value.let { tabsList(places, it.bookmarks, it.tabs) }
+        val folder = latest.now(drawn) ?: return
+        val now = rowsNow(latest)
+        val row = now.getOrNull(listRow(now, folder)) as? TabsRow.Folder
+        when (val tap = tapOn(folder, listShown = row != null && row.open && state.shows(row.key))) {
             FolderTap.OpenTab -> newTab(folder.location)
             is FolderTap.GoTo -> { Workspace.activate(tap.tabId); explore() }
             FolderTap.ToggleList -> AppState.closedFolders = AppState.closedFolders.toggled(folder.location)
-            FolderTap.ShowList -> showList(folder)
+            FolderTap.ShowList -> showList(folder, latest)
         }
     }
     fun run(action: FolderAction, folder: ListedFolder, profile: Connection?) {
@@ -165,15 +174,21 @@ internal fun TabsDrawer(opening: () -> Boolean, onDone: () -> Unit) {
     }
 }
 
+private const val LAYOUT_WAIT_MS = 500L
+
 private fun <T> Set<T>.toggled(item: T): Set<T> = if (item in this) this - item else this + item
 
 /** Scrolls only if the row is not completely on screen, and then leaves some rows above it. */
 private suspend fun LazyListState.bringIntoView(rows: List<TabsRow>, index: Int) {
     val key = rows.getOrNull(index)?.key ?: return
+    if (!shows(key)) scrollToItem(index, -layoutInfo.viewportSize.height / 3)
+}
+
+/** Whether the row is completely on screen. */
+private fun LazyListState.shows(key: String): Boolean {
     val info = layoutInfo
-    val item = info.visibleItemsInfo.firstOrNull { it.key == key }
-    if (item != null && item.offset >= info.viewportStartOffset && item.offset + item.size <= info.viewportEndOffset) return
-    scrollToItem(index, -info.viewportSize.height / 3)
+    val item = info.visibleItemsInfo.firstOrNull { it.key == key } ?: return false
+    return item.offset >= info.viewportStartOffset && item.offset + item.size <= info.viewportEndOffset
 }
 
 @Composable
@@ -216,11 +231,11 @@ private fun FolderRow(row: TabsRow.Folder, onTap: () -> Unit, onAdd: () -> Unit,
     val profile = origin?.let { o -> profiles.firstOrNull { it.id == o.connectionId } }
     val actions = folderActions(folder.bookmark != null, server = origin != null, outdated = missing && profile != null)
     var menu by remember { mutableStateOf(false) }
-    val tapLabel = when (tapOn(folder)) {
+    val tapLabel = when (tapOn(folder, listShown = false)) {
         FolderTap.OpenTab -> "Open in a new tab"
         is FolderTap.GoTo -> "Go to its tab"
         FolderTap.ToggleList -> if (row.open) "Close the list of its tabs" else "Open the list of its tabs"
-        FolderTap.ShowList -> "Show its tabs"
+        FolderTap.ShowList -> "Show or close the list of its tabs"
     }
     Row(Modifier.fillMaxWidth().padding(end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.weight(1f)) {
