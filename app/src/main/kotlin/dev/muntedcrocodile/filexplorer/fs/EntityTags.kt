@@ -28,3 +28,8 @@ internal fun sameValidator(
 
 /** [sameValidator] for two entries. */
 internal fun sameValidator(a: Entry, b: Entry) = sameValidator(a.etag, a.size, a.modified, b.etag, b.size, b.modified)
+
+/** The same for folders. They have no size, so there the same modification time is enough. */
+internal fun sameFolderValidator(a: Entry, b: Entry) = a.type == EntryType.DIRECTORY && b.type == EntryType.DIRECTORY &&
+    a.modified != null && a.modified == b.modified &&
+    opaqueEntityTag(a.etag) != null && opaqueEntityTag(a.etag) == opaqueEntityTag(b.etag)

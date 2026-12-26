@@ -293,7 +293,7 @@ internal fun Entry.matches(observed: Entry, childrenChanged: Boolean = false): B
     if (childrenChanged && type == EntryType.DIRECTORY) return true
     return size == now.size && modified == now.modified && changed == now.changed &&
         smbWriteTime == now.smbWriteTime && smbChangeTime == now.smbChangeTime &&
-        sameValidator(this, now) && linkTarget == now.linkTarget && mode == now.mode
+        (sameValidator(this, now) || sameFolderValidator(this, now)) && linkTarget == now.linkTarget && mode == now.mode
 }
 
 // A visible copy changes size and timestamps while the backend writes it.
@@ -1775,6 +1775,8 @@ private class TransferRun(
         item.checkParents()
         if (!item.matches(item.fs.stat(src.location)))
             return item.record(Outcome.CHANGED, "Source changed before copying. Source kept.")
+        // Local storage checks this again before each change.
+        if (dir is Location.Local) ReservedNames.check(joinPath(dir.path, name))
         // Only the local backend offers exclusive native moves with a reconcilable inode.
         // A recovered folder may now contain descendants outside the frozen plan.
         if (!(replay && src.type == EntryType.DIRECTORY) && legacy.isEmpty() &&
@@ -1796,8 +1798,6 @@ private class TransferRun(
                     invalid("Interrupted folder creation. Check $name before retrying.")
                 val folder = if (replace != null) {
                     if (replace.type != EntryType.DIRECTORY) invalid("Cannot safely replace a file with a folder. Choose Keep both.")
-        // Local storage checks this again before each change.
-        if (dir is Location.Local) ReservedNames.check(joinPath(dir.path, name))
                     replace.recheck()
                     replace
                 } else {
@@ -1855,6 +1855,8 @@ private class TransferRun(
             invalid("Cannot confirm the original. Check ${expected.name} and $savedName. $source.")
         job.checkpoint()
         try {
+            // The new file they describe is gone, and "restoring" with them would count as damaged.
+            for (key in listOf("created", "distinct")) item.receipt().remove(key)
             item.phase("restoring")
             targetParent(item)
             backup.recheck()
@@ -1876,8 +1878,6 @@ private class TransferRun(
         if (dir !is Location.Remote) return null
         val receipt = item.receipt()
         val final = child(fs, dir, receipt.getString("name")) ?: return null
-            // The new file they describe is gone, and "restoring" with them would count as damaged.
-            for (key in listOf("created", "distinct")) item.receipt().remove(key)
         val left = child(fs, dir, stage.name) ?: return null
         if (!stage.matches(left) || !stage.matches(final.copy(location = stage.location, name = stage.name))) return null
         if (final.type == EntryType.FILE) {
@@ -1944,6 +1944,12 @@ private class TransferRun(
             if (verifying && stage.location is Location.Document) return stage.name
             return removeStage(item, stage)
         }
+        /** The complete stage, if publication failed and may have left it. Null if [message] names it already. */
+        fun leftStage(message: String?): String? {
+            if (!publishing || receipt.optString("phase") !in setOf("publishing", "restoring")) return null
+            val stage = receipt.getString("stageName")
+            return if (message?.contains(stage) == true) null else unobservedStage(item, stage)
+        }
         try {
             val saved = receipt.optJSONObject("stage")?.entry()
             val stage = if (saved != null && orMissing { fs.stat(saved.location) } != null) {
@@ -1967,12 +1973,6 @@ private class TransferRun(
                         if (notes.isEmpty()) throw e
                         throw FsException(FsError.CANCELLED, "Cancelled")
                     }
-        /** The complete stage, if publication failed and may have left it. Null if [message] names it already. */
-        fun leftStage(message: String?): String? {
-            if (!publishing || receipt.optString("phase") !in setOf("publishing", "restoring")) return null
-            val stage = receipt.getString("stageName")
-            return if (message?.contains(stage) == true) null else unobservedStage(item, stage)
-        }
                 }
                 val temp = ".fx-stage-${UUID.randomUUID()}"
                 receipt.remove("stage")
@@ -2304,6 +2304,9 @@ private class TransferRun(
                 val expected = item.checkRemoval()
                 item.phase("deleting")
                 item.checkParents()
+                // The observation just made holds no identity for a document, but the plan can.
+                if (item.source.location is Location.Document && !item.matches(item.fs.stat(item.source.location), childrenChanged = item.hasChildren))
+                    invalid("Source changed. Original kept.")
                 item.fs.deleteObserved(expected)
                 linkChanged = links.removed(item)
             }
@@ -2320,21 +2323,18 @@ private class TransferRun(
     }
 }
 
-/** Notices a pause long enough for a server to close an idle stream. */
-private class PauseWatch(private val job: JobContext) : JobContext by job {
-    var paused = false
 /** Longer than any step in which storage reports times. FAT has the longest, two seconds. */
 private const val TIME_STEP_MS = 3_000L
 
+/** Notices a pause long enough for a server to close an idle stream. */
+private class PauseWatch(private val job: JobContext) : JobContext by job {
+    var paused = false
         private set
     /** The failed attempt left nothing at the destination, so it can start again. */
     var clean = false
 
     override suspend fun checkpoint() {
         // The monotonic clock can stop while the device sleeps, so ask both.
-                // The observation just made holds no identity for a document, but the plan can.
-                if (item.source.location is Location.Document && !item.matches(item.fs.stat(item.source.location), childrenChanged = item.hasChildren))
-                    invalid("Source changed. Original kept.")
         val ticks = System.nanoTime()
         val clock = System.currentTimeMillis()
         job.checkpoint()
