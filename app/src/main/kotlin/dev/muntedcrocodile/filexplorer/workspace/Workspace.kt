@@ -464,6 +464,16 @@ open class WorkspaceStore internal constructor(
         else s.copy(split = id)
     }
 
+    /** Shows a tab at [location] beside the active one: one that is there, else a new one. */
+    fun showBeside(location: Location) = mutate { s ->
+        val there = s.tabs.filter { it.location == location && it.id != s.active }
+        when {
+            there.any { it.id == s.split } -> s
+            there.isNotEmpty() -> s.copy(split = there.first().id)
+            else -> Tab(location = location).let { s.copy(tabs = s.tabs + it, split = it.id) }
+        }
+    }
+
     fun openSplit() {
         val s = state.value
         val other = s.tabs.firstOrNull { it.id != s.active }?.id ?: openTab(s.activeTab?.location ?: home, activate = false)
@@ -482,6 +492,8 @@ open class WorkspaceStore internal constructor(
     fun rebindBookmark(bookmark: Bookmark, next: Location) = mutate { s ->
         s.copy(bookmarks = s.bookmarks.map { if (it == bookmark) it.copy(location = next) else it })
     }
+    /** Only [bookmark]: another one can have the same location. */
+    fun removeBookmark(bookmark: Bookmark) = mutate { s -> s.copy(bookmarks = s.bookmarks - bookmark) }
     fun removeBookmark(location: Location) = mutate { s -> s.copy(bookmarks = s.bookmarks.filter { it.location != location }) }
 
     fun setTransfer(transfer: TransferDefaults) = mutate { it.copy(transfer = transfer) }

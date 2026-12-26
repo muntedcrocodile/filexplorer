@@ -129,7 +129,6 @@ fun ExplorerPane(tabId: String, modifier: Modifier = Modifier, compactHeader: Bo
             RebindLocation(tab.location) { Workspace.rebind(tabId, tab.location, it) }
             if (tab.back.isNotEmpty()) BarButton("Back") { Workspace.back(tabId) }
             BarButton(ListingHelp.CONNECTION.label) { AppState.push(Overlay.Connections) }
-            BarButton("Locations & access…") { AppState.push(Overlay.Locations(tabId)) }
         }
         return
     }
@@ -171,7 +170,7 @@ fun ExplorerPane(tabId: String, modifier: Modifier = Modifier, compactHeader: Bo
 
     Column(modifier.background(Fx.bg)) {
         PathBar(tabId, tab.location, ws.bookmarks.any { it.location == tab.location }, tab.back.isNotEmpty(), tab.forward.isNotEmpty(), path.crumbs,
-            tab.overrides.effectiveViewMode, ::selectAll)
+            tab.overrides.effectiveViewMode, ws.split != null, ::selectAll)
         val waiting = pendingTargets[tabId]
         if (waiting != null) Banner("Waiting for the shell prompt to open ${visibleName(waiting.name.ifEmpty { waiting.display })}", "Cancel") {
             Workspace.cancelPending(tabId)
@@ -365,7 +364,7 @@ private fun pathInfo(location: Location): PathInfo = key(location) {
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun PathBar(tabId: String, location: Location, bookmarked: Boolean, canBack: Boolean, canForward: Boolean,
-                    crumbs: List<Pair<Location, String>>, viewMode: ViewMode, selectAll: () -> Unit) {
+                    crumbs: List<Pair<Location, String>>, viewMode: ViewMode, split: Boolean, selectAll: () -> Unit) {
     val context = LocalContext.current
     var menu by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().background(Fx.panel).padding(horizontal = 6.dp, vertical = 3.dp)) {
@@ -392,8 +391,9 @@ private fun PathBar(tabId: String, location: Location, bookmarked: Boolean, canB
                 ToolIcon(Icons.Default.MoreVert, "More") { menu = true }
                 DropdownMenu(menu, onDismissRequest = { menu = false }) {
                     DropdownMenuItem(text = { Text("Go to local path…") }, onClick = { menu = false; AppState.dialog = DialogRequest.GoToPath(tabId) })
-                    DropdownMenuItem(text = { Text("Locations & access…") }, onClick = { menu = false; AppState.push(Overlay.Locations(tabId)) })
                     DropdownMenuItem(text = { Text("Open in new tab") }, onClick = { menu = false; Workspace.openTab(location) })
+                    if (split) DropdownMenuItem(text = { Text("Close split") }, onClick = { menu = false; Workspace.setSplit(null) })
+                    else DropdownMenuItem(text = { Text("Split view") }, onClick = { menu = false; Workspace.openSplit() })
                     DropdownMenuItem(text = { Text("Copy address") }, onClick = {
                         menu = false
                         context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("address", location.display))

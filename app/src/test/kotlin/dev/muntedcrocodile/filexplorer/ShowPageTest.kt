@@ -22,13 +22,11 @@ class ShowPageTest {
     }
 
     @Test fun overlaysThatHoldNothingCloseSoThePageIsInFront() {
-        for (overlay in listOf(Overlay.Locations("t"), Overlay.About)) {
-            AppState.push(overlay)
-            showPage(Page.JOBS)
-            assertTrue(AppState.overlays.isEmpty())
-            assertEquals(Page.JOBS, AppState.page)
-            assertNull(AppState.toast)
-        }
+        AppState.push(Overlay.About)
+        showPage(Page.JOBS)
+        assertTrue(AppState.overlays.isEmpty())
+        assertEquals(Page.JOBS, AppState.page)
+        assertNull(AppState.toast)
     }
 
     @Test fun overlaysWithTypedTextOrASearchStayOpen() {
@@ -52,7 +50,7 @@ class ShowPageTest {
     @Test fun theMessageNamesEverythingInFrontOfThePage() {
         val search = Overlay.Search(Location.Local("/"), "t")
         val editor = Overlay.Editor(Location.Local("/note.txt"), "t")
-        listOf(Overlay.Locations("t"), search, editor).forEach(AppState::push)
+        listOf(Overlay.About, search, editor).forEach(AppState::push)
         showPage(Page.TERMINAL)
         assertEquals(listOf(search, editor), AppState.overlays.toList())
         assertEquals("Close the editor and Search to see Terminal.", AppState.toast)
@@ -76,7 +74,7 @@ class ShowPageTest {
         val activated = mutableListOf<String>()
         showShell({ activated += it }) { null }
         assertEquals(Page.EXPLORE, AppState.page)
-        AppState.push(Overlay.Locations("t"))
+        AppState.push(Overlay.About)
         showShell({ activated += it }) { home }
         assertEquals(listOf("home"), activated)
         assertEquals(Page.TERMINAL, AppState.page)

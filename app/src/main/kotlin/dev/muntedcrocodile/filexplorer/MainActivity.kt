@@ -118,7 +118,7 @@ private fun kept(overlay: Overlay): String? = when (overlay) {
     is Overlay.Drafts -> "\"Unsaved changes\"" // Opens drafts in an editor of its own.
     is Overlay.Search -> "Search"
     is Overlay.Connections -> "Connections"
-    is Overlay.Locations, is Overlay.About -> null
+    is Overlay.About -> null
 }
 
 /** Brings [page] to the front, or says what is in front of it: only the user may close typed text or a search. */

@@ -30,13 +30,14 @@ sealed interface Overlay {
     data class Search(val root: Location, val tabId: String) : Overlay { internal val session = AppState.searches.open(tabId) }
     data object Connections : Overlay
     data object Drafts : Overlay
-    data class Locations(val tabId: String) : Overlay
     data object About : Overlay
 }
 
 /** Dialogs opened from the explorer. */
 sealed interface DialogRequest {
     data class Details(val entry: Entry, val tabId: String) : DialogRequest
+    /** A place or bookmark, called [name] in the tabs list. An archive is read with the copy and password of [tabId]. */
+    data class FolderInfo(val name: String, val location: Location, val tabId: String) : DialogRequest
     data class Create(val dir: Location, val tabId: String) : DialogRequest
     data class Rename(val entry: Entry, val tabId: String) : DialogRequest
     data class Delete(val items: List<Entry>, val tabId: String) : DialogRequest
@@ -65,6 +66,10 @@ object AppState {
     /** Selected entries per tab. */
     val selection = mutableStateMapOf<String, Set<Location>>()
     var toast by mutableStateOf<String?>(null)
+    /** What is closed in the tabs list. Everything starts open. */
+    internal var closedSections by mutableStateOf(emptySet<FolderSection>())
+    /** Places and bookmarks whose list of tabs is closed. */
+    internal var closedFolders by mutableStateOf(emptySet<Location>())
     /** The group that a link to Settings leads to, until the page has it open and in view. */
     internal var settingsTarget by mutableStateOf<SettingsGroup?>(null)
 

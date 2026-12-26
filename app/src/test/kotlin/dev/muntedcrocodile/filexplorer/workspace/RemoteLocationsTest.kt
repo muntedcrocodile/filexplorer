@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.workspace
 
+import dev.muntedcrocodile.filexplorer.fs.Listing
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.remote.Connection
 import dev.muntedcrocodile.filexplorer.remote.ConnectionStore
@@ -41,6 +42,37 @@ class RemoteLocationsTest {
             assertEquals(before.last(), current.last())
             assertFalse(store.matches(current.last().location.remoteOrigin()!!))
         } finally { scope.cancel() }
+    }
+
+    @Test fun removingABookmarkLeavesAnotherOneOfTheSameFolder() = withWorkspace { workspace ->
+        workspace.addBookmark("one", Location.Local("/a"))
+        workspace.addBookmark("two", Location.Local("/b"))
+        val two = workspace.state.value.bookmarks.last()
+        workspace.rebindBookmark(two, Location.Local("/a"))
+        workspace.removeBookmark(workspace.state.value.bookmarks.last())
+        assertEquals(listOf(Bookmark("one", Location.Local("/a"))), workspace.state.value.bookmarks)
+    }
+
+    @Test fun aFolderIsShownBesideTheActiveTabWithoutLeavingIt() = withWorkspace { workspace ->
+        val a = Location.Local("/a")
+        val active = workspace.openTab(a)
+        workspace.showBeside(a)
+        val second = checkNotNull(workspace.state.value.split) // The active tab cannot be beside itself.
+        assertEquals(active, workspace.state.value.active)
+        assertEquals(a, workspace.state.value.tab(second)?.location)
+        workspace.setSplit(null)
+        workspace.showBeside(a)
+        workspace.showBeside(a)
+        assertEquals(second, workspace.state.value.split)
+        assertEquals(2, workspace.state.value.tabs.size)
+        workspace.showBeside(Location.Local("/b"))
+        assertEquals(Location.Local("/b"), workspace.state.value.run { tab(split) }?.location)
+        assertEquals(active, workspace.state.value.active)
+    }
+
+    private fun withWorkspace(test: (WorkspaceStore) -> Unit) {
+        val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+        try { test(WorkspaceStore(scope, { "/" }, { _, _ -> Listing(emptyList()) })) } finally { scope.cancel() }
     }
 
     @Test fun legacyAddressRequiresExplicitChoiceAndRejectsAnotherProfile() {

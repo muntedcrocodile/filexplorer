@@ -41,6 +41,9 @@ The agreed layout below still calls for the path first and no Back button.
 - The first content at the very top of the app is the exact full location path/address. Each path segment is a clickable navigation control; endpoint/provider identity must stay truthful and complete.
 - Remove the back button; use the `..` list entry for parent navigation instead.
 - Use bottom navigation with Tabs as the far-left button, opening a left-side drawer containing all tabs. Do not use a persistent top tab strip.
+- The drawer has one list: Places, Bookmarks, then Tabs, with New tab last. Each tab is in it once: under the first place, otherwise the first bookmark, with exactly its location, otherwise under Tabs. The headings Places and Bookmarks open and close, and a closed one says how many tabs it hides. The list opens with the active tab in view.
+- A tap on a place or bookmark opens a tab there, goes to its only tab, or opens and closes the list of its tabs if it has several. Its plus button adds a tab. Holding it opens a menu, which is also available as accessibility actions: show beside the active tab, info, connection settings (servers), use the current connection (a bookmark whose saved address no longer fits), and remove (bookmarks).
+- Holding a tab shows it beside the active one. "Split view" is also in the folder's three-dots menu.
 - Reduce other top chrome so directory contents get substantially more vertical space. Use Wrap's compact layout with fuller metadata values on wrapping lines.
 - The terminal is a directly typed live shell surface, with no separate command field or Send button. If a real shell is unavailable for the selected location, grey out and disable Terminal.
 - The Wrap prototype, with its direct terminal and extra keys, is the approved template for the native implementation. Preserve its structure and interaction.

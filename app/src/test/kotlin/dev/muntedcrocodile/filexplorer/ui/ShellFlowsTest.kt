@@ -111,10 +111,10 @@ class ShellFlowsTest {
             restoreRoute(saveRoute(Page.EXPLORE, null, rename))
             assertEquals(rename, AppState.dialog)
             AppState.dialog = null
-            restoreRoute(saveRoute(Page.SETTINGS, Overlay.Locations("peer"),
+            restoreRoute(saveRoute(Page.SETTINGS, Overlay.Search(Location.Local("/"), "peer"),
                 DialogRequest.ArchivePassword(Location.Local("/sensitive"), false, "peer")))
             assertEquals(Page.SETTINGS, AppState.page)
-            assertEquals(Overlay.Locations("peer"), AppState.overlays.single())
+            assertEquals(Overlay.Search(Location.Local("/"), "peer"), AppState.overlays.single())
             assertNull(AppState.dialog)
         } finally {
             AppState.overlays.clear()
@@ -136,6 +136,10 @@ class ShellFlowsTest {
                 assertEquals(SettingsGroup.ACCESS, AppState.settingsTarget)
                 assertTrue(AppState.overlays.isEmpty())
             }
+            // The screen with only the places and bookmarks, which came after 0.2.1.
+            restoreRoute("{\"page\":\"SETTINGS\",\"places\":\"peer\"}")
+            assertEquals(Page.EXPLORE, AppState.page)
+            assertTrue(AppState.overlays.isEmpty())
             restoreRoute("{\"page\":\"A_PAGE_THAT_IS_GONE\"}")
             assertEquals(Page.EXPLORE, AppState.page)
         } finally {
