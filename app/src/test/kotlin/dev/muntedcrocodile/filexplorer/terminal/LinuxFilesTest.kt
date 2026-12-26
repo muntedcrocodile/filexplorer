@@ -85,10 +85,14 @@ class LinuxFilesTest {
         val base = File(temp.root, "linux")
         var stopAt = ""
         val files = LinuxFiles(base, "one", lost, { system().inputStream() }) { if (it == stopAt) throw Stopped() }
+        assertEquals(0, files.size())
         files.prepare()
+        val size = files.size()
+        assertTrue(size > 0)
         Files.createSymbolicLink(File(files.root, "folder").toPath(), outside.toPath())
         Files.createSymbolicLink(File(files.root, "file").toPath(), File(outside, "photo").toPath())
         Files.createSymbolicLink(File(base, "beside").toPath(), outside.toPath())
+        assertEquals("links count for nothing", size, files.size())
         val closed = File(files.root, "closed").apply { mkdir(); File(this, "x").writeText("x") }
         Files.setPosixFilePermissions(closed.toPath(), emptySet())
         stopAt = "delete"
@@ -97,6 +101,7 @@ class LinuxFilesTest {
         assertTrue(files.wasRemoved)
         stopAt = ""
         files.remove()
+        assertEquals(0, files.size())
         assertEquals("photo", File(outside, "photo").readText())
         assertEquals(setOf("removed", "beside"), base.list()!!.toSet())
         files.prepare()

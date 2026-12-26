@@ -17,6 +17,11 @@ import dev.muntedcrocodile.filexplorer.workspace.ViewSettings
 /** What to ask before something is removed or replaced for good. [action] names the button that does it. */
 internal data class Confirmation(val title: String, val text: String?, val action: String)
 
+/** [size] is what the removal frees, as shown. */
+internal fun removeLinuxQuestion(size: String) = Confirmation("Remove the Linux system?",
+    "This deletes the system of the Linux terminal and every program you installed in it, and frees $size. " +
+        "Your home folder with your settings and the command history stays. The next Linux terminal sets up a new system.", "Remove")
+
 /** Null when saving [settings] as [name] loses nothing. */
 internal fun replacePresetQuestion(presets: Map<String, ViewSettings>, name: String, settings: ViewSettings): Confirmation? =
     if (presets[name].let { it == null || it == settings }) null

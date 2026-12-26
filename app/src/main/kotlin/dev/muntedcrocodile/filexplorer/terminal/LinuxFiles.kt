@@ -9,12 +9,15 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.nio.channels.FileChannel
+import java.nio.file.FileVisitResult
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.nio.file.Paths
+import java.nio.file.SimpleFileVisitor
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.PosixFilePermission
 import java.util.UUID
 
@@ -81,6 +84,9 @@ internal class LinuxFiles(
             TarFiles.deleteTree(old.toPath())
         }
     }
+
+    /** The space that the system takes, also one that is only half there. 0 if there is none. */
+    fun size(): Long = (leftovers() + root).sumOf { TarFiles.size(it.toPath()) }
 
     /** The user's programs of an earlier system that this one does not have. They stay on the list until they are back. */
     fun missingPrograms(): List<String> = synchronized(LOCK) {
@@ -241,6 +247,22 @@ internal object TarFiles {
             if (++hops > 40) return // a loop goes nowhere
             todo.addAll(0, Files.readSymbolicLink(next).toString().split('/'))
         }
+    }
+
+    /** The bytes in all files below [path], without following links. 0 if it is not there. */
+    fun size(path: Path): Long {
+        if (!Files.isDirectory(path, NOFOLLOW_LINKS)) return 0
+        var bytes = 0L
+        Files.walkFileTree(path, object : SimpleFileVisitor<Path>() {
+            override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+                if (attrs.isRegularFile) bytes += attrs.size()
+                return FileVisitResult.CONTINUE
+            }
+            // What can't be read, or went away meanwhile, is left out.
+            override fun visitFileFailed(file: Path, e: IOException) = FileVisitResult.CONTINUE
+            override fun postVisitDirectory(dir: Path, e: IOException?) = FileVisitResult.CONTINUE
+        })
+        return bytes
     }
 
     /** Never follows links. PRoot leaves folders without permissions, so they are opened up first. */

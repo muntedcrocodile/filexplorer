@@ -24,7 +24,7 @@ The app is excluded from Android's cloud backup and device-to-device transfer.
 | **Copies of archives** from servers and document providers, and of archives inside other archives, made so they can be read. An archive taken out of an encrypted archive is stored without that encryption | Oldest removed first, at most 4 GiB. Copies that an unfinished job needs stay until it ends | **Settings** → Cache → Clear, beside archive copies. Finish or cancel unfinished jobs first |
 | **Terminal history:** the commands you type in a local terminal, with the time, the folder, how long they ran and whether they worked. Commands that start with a space are not saved | Until you delete it | In the terminal: `rm -rf ~/.atuin ~/.local/share/fish/fish_history`, then close the terminal |
 | **Shell home folder:** anything you or your commands put there, such as settings | Until you delete it | Delete the files |
-| **The Linux system:** its programs, and those you install in it | Until a new version of the app replaces the system | Clear the app's storage, which also deletes everything else in this table |
+| **The Linux system:** its programs, and those you install in it | Until a new version of the app replaces the system | **Settings** → Cache → Remove. Your home folder and the history stay |
 | **Temporary files** from terminal commands, thumbnails and archive jobs, and a list of which connections have thumbnails | Usually removed after use. Files left by terminal commands stay | **Clear cache** in Android's settings |
 | **Settings:** view, editor, copy and move, and terminal settings, and whether notifications were requested | Until you change them | Clear the app's storage |
 
