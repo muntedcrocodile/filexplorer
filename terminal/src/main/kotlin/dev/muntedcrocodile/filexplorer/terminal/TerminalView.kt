@@ -190,8 +190,11 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
         super.onDetachedFromWindow()
     }
 
-    /** Height of one line of text in pixels, at the current text size. */
-    val lineHeight: Int get() = renderer.fontLineSpacing
+    /** The height in which [lines] lines of text fit, in pixels, at the current text size. */
+    fun heightOf(lines: Int): Int = lines * renderer.fontLineSpacing + 2 * pad
+
+    /** Called after a pinch changed the text size. */
+    var onTextSize: (() -> Unit)? = null
 
     private val emulator: TerminalEmulator? get() = session?.emulator
 
@@ -222,6 +225,7 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
         renderer = TerminalRenderer(clamped, Typeface.MONOSPACE)
         prefs.edit().putInt(PREF_TEXT_SIZE, clamped).apply()
         updateSize()
+        onTextSize?.invoke()
     }
 
     private fun onScreenUpdated() {
