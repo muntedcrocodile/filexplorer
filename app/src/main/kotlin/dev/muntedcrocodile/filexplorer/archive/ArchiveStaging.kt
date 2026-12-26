@@ -178,7 +178,10 @@ object ArchiveStaging {
                 val sha256 = meta.getString("sha256")
                 val value = Copy(file, meta.getString("version"), length, sha256, ticket)
                 value.verified = false
-                generation.list().orEmpty().filter { it.startsWith(JOB) }.mapTo(value.jobs) { it.removePrefix(JOB) }
+                val (notes, jobs) = generation.list().orEmpty().filter { it.startsWith(JOB) }
+                    .partition { it.startsWith(JOB + ArchiveAccess.NOTE) }
+                notes.forEach { File(generation, it).delete() } // noted items end with the process
+                jobs.mapTo(value.jobs) { it.removePrefix(JOB) }
                 // A tab's consent ends with the process. The jobs it gave the copy to keep it.
                 val owners = if (ticket == null || jobOf(owner) != null) listOf(owner) else value.jobs.map { JOB + it }
                 require(owners.isNotEmpty())

@@ -40,6 +40,25 @@ object ArchiveAccess {
     internal suspend fun start(
         tabId: String?, sources: List<Location>, spec: JSONObject, recordVersions: Boolean = true,
         submit: suspend (id: String) -> String,
+    ): String = begin(sources, { give -> if (tabId != null) ArchivePasswords.withTab(tabId) { give() } }, { containers ->
+        if (recordVersions) spec.put(VERSIONS, versionList(observe(containers)))
+    }, submit)
+
+    /** As above, with what [hold] keeps for [note]. The archives must still have the [accepted] versions. */
+    internal suspend fun start(
+        note: String, accepted: Map<Location, String>, sources: List<Location>, spec: JSONObject,
+        submit: suspend (id: String) -> String,
+    ): String = begin(sources, { give -> ArchivePasswords.withJob(note) { give() } }, { containers ->
+        val now = observe(containers)
+        for (container in containers) if (now[container] != accepted[container])
+            throw FsException(FsError.INVALID, "${container.name} changed. Choose Paste again.")
+        spec.put(VERSIONS, versionList(now))
+    }, submit)
+
+    /** [lend] calls its argument as the owner whose passwords and copies the job gets. */
+    private suspend fun begin(
+        sources: List<Location>, lend: suspend (() -> Unit) -> Unit, record: (List<Location>) -> Unit,
+        submit: suspend (id: String) -> String,
     ): String {
         val id = UUID.randomUUID().toString()
         val containers = containersOf(sources)
@@ -47,11 +66,8 @@ object ArchiveAccess {
         var submitted = false
         try {
             withContext(Dispatchers.IO) {
-                if (tabId != null) ArchivePasswords.withTab(tabId) {
-                    ArchivePasswords.give(containers, id)
-                    ArchiveStaging.give(containers, id)
-                }
-                if (recordVersions) spec.put(VERSIONS, ArchivePasswords.withJob(id) { observe(containers) })
+                lend { give(containers, id) }
+                ArchivePasswords.withJob(id) { record(containers) }
             }
             // The queue may keep a job whose submitter is cancelled, so wait for its answer.
             return withContext(NonCancellable) { submit(id).also { submitted = true } }
@@ -60,17 +76,41 @@ object ArchiveAccess {
         }
     }
 
-    private fun observe(containers: List<Location>) = JSONArray().apply {
-        for (container in containers) {
-            val version = try {
-                ArchiveStaging.resolve(container).use { it.version }
-            } catch (e: FsException) {
-                val name = ArchiveErrors.stagingNeeded(e)?.name ?: throw e
-                throw FsException(FsError.INVALID, "The copy of $name is gone, or the archive changed. Open the archive again.", e)
-            }
-            put(JSONObject().put("container", container.toJson()).put("version", version))
+    private fun give(containers: List<Location>, to: String) {
+        ArchivePasswords.give(containers, to)
+        ArchiveStaging.give(containers, to)
+    }
+
+    private fun observe(containers: List<Location>): Map<Location, String> = containers.associateWith { container ->
+        try {
+            ArchiveStaging.resolve(container).use { it.version }
+        } catch (e: FsException) {
+            val name = ArchiveErrors.stagingNeeded(e)?.name ?: throw e
+            throw FsException(FsError.INVALID, "The copy of $name is gone, or the archive changed. Open the archive again.", e)
         }
     }
+
+    private fun versionList(versions: Map<Location, String>) = JSONArray(versions.map { (container, version) ->
+        JSONObject().put("container", container.toJson()).put("version", version)
+    })
+
+    /** Owner names of noted items. A copy they hold must not outlive the process, see [ArchiveStaging.init]. */
+    internal const val NOTE = "note-"
+
+    /**
+     * Keeps the passwords and copies that the tab [tabId] has for [items] under the name [note], until
+     * [release]. Returns the versions of the archives.
+     */
+    internal suspend fun hold(tabId: String, note: String, items: List<Location>): Map<Location, String> {
+        val containers = containersOf(items)
+        if (containers.isEmpty()) return emptyMap()
+        ArchivePasswords.withTab(tabId) { give(containers, note) }
+        return ArchivePasswords.withJob(note) { observe(containers) }
+    }
+
+    /** The versions now of the archives that [item] is in, read with what [note] holds. */
+    internal suspend fun versions(note: String, item: Location): Map<Location, String> =
+        ArchivePasswords.withJob(note) { observe(containersOf(listOf(item))) }
 
     /** Runs a job that reads [sources] with what [start] gave it. */
     internal suspend fun reading(spec: JSONObject, ctx: JobContext, sources: List<Location>, block: suspend () -> Unit) {

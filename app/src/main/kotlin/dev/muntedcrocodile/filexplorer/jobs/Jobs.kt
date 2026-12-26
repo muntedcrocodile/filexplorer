@@ -184,6 +184,8 @@ interface JobKind {
     fun onTerminal(spec: JSONObject) = Unit
     /** As [onTerminal], for resources held under the job's own [id]. */
     fun onEnded(id: String) = Unit
+    /** As [onTerminal], with the end result and what the job last saved. Runs on the queue's thread. */
+    fun onEnded(job: JobSnapshot, state: JSONObject) = Unit
 }
 
 /** Runs [refresh] however a run of [job] ends: a failed or cancelled one may have changed files too. */
@@ -585,7 +587,11 @@ internal class JobQueue(
     private fun release(task: Task) {
         try {
             val kind = kinds[task.snapshot.kind] ?: return
-            try { kind.onEnded(task.snapshot.id) } finally { kind.onTerminal(task.record.spec) }
+            try {
+                try { kind.onEnded(task.snapshot.id) } finally { kind.onTerminal(task.record.spec) }
+            } finally {
+                kind.onEnded(task.snapshot, task.record.state)
+            }
         } catch (e: Exception) {
             Logger.getLogger("FXJobs").warning("Job cleanup failed for ${task.snapshot.id}: ${e.javaClass.simpleName}")
         }

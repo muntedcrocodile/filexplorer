@@ -29,6 +29,8 @@ import dev.muntedcrocodile.filexplorer.jobs.JobContext
 import dev.muntedcrocodile.filexplorer.jobs.JobKind
 import dev.muntedcrocodile.filexplorer.jobs.Leftovers
 import dev.muntedcrocodile.filexplorer.jobs.JobManager
+import dev.muntedcrocodile.filexplorer.jobs.JobSnapshot
+import dev.muntedcrocodile.filexplorer.jobs.JobStatus
 import dev.muntedcrocodile.filexplorer.jobs.Transfer
 import dev.muntedcrocodile.filexplorer.remote.Connection
 import dev.muntedcrocodile.filexplorer.remote.Protocol
@@ -61,6 +63,10 @@ object Operations {
 
     data class TransferOptions(val verify: Boolean = false, val preserveTime: Boolean = true, val preserveMode: Boolean = true)
 
+    /** How a test without the app's queue submits a transfer: kind, title, spec and ID. */
+    @Volatile internal var submit: suspend (String, String, JSONObject, String) -> String =
+        { kind, title, spec, id -> JobManager.submit(kind, title, spec, id) }
+
     /** Here and below, [tabId] is the tab the items were chosen in. */
     suspend fun copy(sources: List<Location>, dest: Location, options: TransferOptions = TransferOptions(), tabId: String? = null) =
         submitTransfer(sources, dest, false, options, tabId)
@@ -68,14 +74,26 @@ object Operations {
     suspend fun move(sources: List<Location>, dest: Location, options: TransferOptions = TransferOptions(), tabId: String? = null) =
         submitTransfer(sources, dest, true, options, tabId)
 
+    /** Copies exactly the versions in [accepted]. The job compares them again when it makes its plan. */
+    internal suspend fun copy(accepted: Accepted, dest: Location, options: TransferOptions) =
+        submitTransfer(accepted.entries.map { it.location }, dest, false, options, null, accepted)
+
+    /** As [copy], but moves. */
+    internal suspend fun move(accepted: Accepted, dest: Location, options: TransferOptions) =
+        submitTransfer(accepted.entries.map { it.location }, dest, true, options, null, accepted)
+
     private suspend fun submitTransfer(
-        sources: List<Location>, dest: Location, move: Boolean, o: TransferOptions, tabId: String?,
+        sources: List<Location>, dest: Location, move: Boolean, o: TransferOptions, tabId: String?, accepted: Accepted? = null,
     ): String {
         val title = (if (move) "Move " else "Copy ") + describe(sources) + " → " + dest.display
         val spec = JSONObject()
             .put("sources", JSONArray(sources.map { it.toJson() })).put("dest", dest.toJson()).put("move", move)
             .put("verify", o.verify).put("preserveTime", o.preserveTime).put("preserveMode", o.preserveMode)
-        return ArchiveAccess.start(tabId, sources, spec) { id -> JobManager.submit(TransferJob.kind, title, spec, id) }
+        if (accepted == null) return ArchiveAccess.start(tabId, sources, spec) { id -> submit(TransferJob.kind, title, spec, id) }
+        spec.put(ACCEPTED, JSONArray(accepted.entries.map { it.snapshot() }))
+        return ArchiveAccess.start(accepted.note, accepted.archives, sources, spec) { id ->
+            accepted.submitting(id) { submit(TransferJob.kind, title, spec, id) }
+        }
     }
 
     /** The scope is frozen before confirmation, even if admission to the worker is delayed. */
@@ -104,8 +122,9 @@ object Operations {
 
     internal fun locations(a: JSONArray) = (0 until a.length()).map { Location.fromJson(a.getJSONObject(it)) }
 
+    /** With [newNames], items may already be in [dest]. They are then copied under a new name. */
     suspend fun checkDestination(
-        items: List<Entry>, dest: Location,
+        items: List<Entry>, dest: Location, newNames: Boolean = false,
         checkpoint: suspend () -> Unit = { currentCoroutineContext().ensureActive() },
         fs: FileSystem = destinationFs(dest),
     ): Entry {
@@ -124,6 +143,7 @@ object Operations {
         for (item in items) {
             checkpoint()
             if (ancestors.any { aliases(item, it) }) invalid("Cannot transfer a folder into itself")
+            if (newNames) continue
             val parent = FileSystems.of(item.location).parent(item.location)
             if (parent != null && aliases(FileSystems.of(parent).stat(parent), directory)) invalid(ALIAS)
             if (child(fs, dest, item.name)?.let { aliases(item, it) } == true) invalid(ALIAS)
@@ -131,6 +151,9 @@ object Operations {
         return directory
     }
 }
+
+/** The versions of the items that the user pasted, in the spec of the job. Missing in jobs from before Paste. */
+private const val ACCEPTED = "accepted"
 
 private const val ALIAS = "Source and destination refer to the same item. Choose a different folder."
 private fun invalid(message: String): Nothing = throw FsException(FsError.INVALID, message)
@@ -145,7 +168,7 @@ internal fun Location.Document.isExternalStorage() =
 
 // ExternalStorageProvider IDs are paths. Keep stronger local evidence in
 // the confirmation when scoped-storage permissions permit a local stat.
-private fun Entry.bindExternalIdentity(): Entry {
+internal fun Entry.bindExternalIdentity(): Entry {
     val doc = location as? Location.Document ?: return this
     val local = try {
         val file = doc.externalPath() ?: return this
@@ -258,7 +281,7 @@ private fun JSONObject.entry(): Entry {
         device = number("device"), inode = number("inode"), changed = number("changed"), etag = opt("etag") as? String)
 }
 
-private fun Entry.matches(observed: Entry, childrenChanged: Boolean = false): Boolean {
+internal fun Entry.matches(observed: Entry, childrenChanged: Boolean = false): Boolean {
     val now = if (location is Location.Document && inode != null) observed.bindExternalIdentity() else observed
     if (type != now.type || location != now.location || name != now.name ||
         device != now.device || inode != now.inode) return false
@@ -284,7 +307,11 @@ private fun Entry.contents(): List<Entry> {
 }
 
 /** Preorder, with each item anchored to a parent index and an immutable source observation. */
-private suspend fun plan(roots: List<Location>, selected: List<Entry>? = null, check: suspend () -> Unit): JSONArray {
+private suspend fun plan(
+    roots: List<Location>, selected: List<Entry>? = null,
+    /** Whether a selected folder may have other contents by now, and whether the plan keeps the identity [selected] had. */
+    newContents: Boolean = false, bind: Boolean = selected != null, check: suspend () -> Unit,
+): JSONArray {
     val result = JSONArray()
     val active = LinkedHashMap<Location, Entry>()
     suspend fun visit(location: Location, observed: Entry?, parent: Int, depth: Int) {
@@ -292,9 +319,9 @@ private suspend fun plan(roots: List<Location>, selected: List<Entry>? = null, c
         if (depth > 512 || location in active) invalid("Folder cycle or path too deep")
         for (ancestor in active.values) ancestor.recheck()
         val entry = FileSystems.of(location).stat(location)
-        if (observed != null && !observed.matches(entry)) invalid("Item changed. Kept ${observed.name}")
+        if (observed != null && !observed.matches(entry, childrenChanged = newContents && parent < 0)) invalid("Item changed. Kept ${observed.name}")
         val index = result.length()
-        val planned = if (selected != null) entry.bindExternalIdentity() else entry
+        val planned = if (bind) entry.bindExternalIdentity() else entry
         result.put(planned.snapshot().put("parent", parent))
         if (entry.type == EntryType.DIRECTORY) {
             check()
@@ -551,6 +578,8 @@ object TransferJob : JobKind {
 
     override fun onEnded(id: String) = ArchiveAccess.release(id)
 
+    override fun onEnded(job: JobSnapshot, state: JSONObject) = NotedItems.jobEnded(job.id, changedNothing(job, state))
+
     override suspend fun run(spec: JSONObject, ctx: JobContext) =
         ArchiveAccess.reading(spec, ctx, Operations.locations(spec.getJSONArray("sources"))) {
             val notes = mutableListOf<String>()
@@ -584,10 +613,11 @@ object TransferJob : JobKind {
             }
             if (done.length() > 0) state.put("done", done)
             ArchiveAccess.unlock(ctx, sources)
-            val plan = plan(sources, check = ctx::checkpoint)
+            val accepted = spec.accepted(sources)
+            val plan = plan(sources, accepted, newContents = !spec.getBoolean("move"), bind = false, ctx::checkpoint)
             ctx.checkpoint()
             val items = plan.items()
-            val directory = Operations.checkDestination(items.filter { it.parent == null }.map { it.source }, dest, ctx::checkpoint, targetFs)
+            val directory = Operations.checkDestination(items.filter { it.parent == null }.map { it.source }, dest, spec.newNames(), ctx::checkpoint, targetFs)
             if (items.any { aliases(it.source, directory) }) invalid("Cannot transfer a folder into itself")
             // Outcomes and done lists from the oldest journals lack identity. Carry them as exclusions only.
             if (oldOutcomes.length() != 0) state.put("legacyOutcomes", oldOutcomes)
@@ -609,6 +639,17 @@ object TransferJob : JobKind {
         TransferRun(spec, ctx, destination, targetFs, items, sync, replay, missing, notes).run()
     }
 }
+
+private fun JSONObject.accepted(sources: List<Location>): List<Entry>? {
+    if (!has(ACCEPTED)) return null
+    return decode {
+        val saved = getJSONArray(ACCEPTED)
+        (0 until saved.length()).map { saved.getJSONObject(it).checkedEntry() }.also { valid(it.map(Entry::location) == sources) }
+    }
+}
+
+/** Whether a copy into the folder its items are in makes new names, instead of being refused. */
+private fun JSONObject.newNames() = has(ACCEPTED) && !getBoolean("move")
 
 private enum class Outcome(val result: ItemOutcome) {
     DONE(ItemOutcome.DONE), SKIPPED(ItemOutcome.SKIPPED), FAILED(ItemOutcome.FAILED), CHANGED(ItemOutcome.FAILED)
@@ -1037,6 +1078,28 @@ private fun JSONObject.validateReceipt(item: Item, dir: Location?, outcome: Any?
     if (phase == "deleted") valid(outcome == "DONE")
     if (phase == "deleting") valid(outcome == "DONE" || outcome == "FAILED")
     if (outcome == "SKIPPED") valid(phase.isEmpty())
+}
+
+/**
+ * Whether an ended transfer left every place as it was, judged by what it saved before each step.
+ * Anything doubtful counts as a change. A stage that may remain is always named in a result.
+ */
+internal fun changedNothing(job: JobSnapshot, state: JSONObject): Boolean {
+    if (job.results.any { it.outcome == ItemOutcome.DONE }) return false
+    val outcomes = state.optJSONObject("outcomes")
+    return state.keys().asSequence().filter { it.startsWith("item") }.all { key ->
+        val receipt = state.optJSONObject(key) ?: return false
+        when (receipt.optString("phase")) {
+            "" -> true
+            // Removed with the stage, or named, before the item got its result or the worker cancelled.
+            "writing", "copied", "verified" -> {
+                val stage = receipt.optString("stageName")
+                (outcomes?.has(key.removePrefix("item")) == true || job.status == JobStatus.CANCELLED) &&
+                    stage.isNotEmpty() && job.results.none { it.message?.contains(stage) == true }
+            }
+            else -> false
+        }
+    }
 }
 
 private class TransferRun(
@@ -1490,9 +1553,11 @@ private class TransferRun(
             if (!src.matches(item.fs.stat(src.location)))
                 return item.record(Outcome.CHANGED, "Source changed before copying. Source kept.")
             var name = src.name
-            checkAlias(src.location, dir, name)
+            val newName = item.parent == null && spec.newNames()
+            if (!newName) checkAlias(src.location, dir, name)
             val existing = child(fs, dir, name)
-            if (existing != null) {
+            if (existing != null && newName && aliases(src, existing)) name = available(dir, name)
+            else if (existing != null) {
                 if (aliases(src, existing)) invalid(ALIAS)
                 val decision = job.resolveConflict(existing, name, src)
                 job.checkpoint()
