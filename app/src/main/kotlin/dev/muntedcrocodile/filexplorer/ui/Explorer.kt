@@ -128,6 +128,7 @@ fun ExplorerPane(tabId: String, modifier: Modifier = Modifier, compactHeader: Bo
             Text(visibleName(tab.location.display), color = Fx.muted, fontSize = 11.sp)
             RebindLocation(tab.location) { Workspace.rebind(tabId, tab.location, it) }
             if (tab.back.isNotEmpty()) BarButton("Back") { Workspace.back(tabId) }
+            BarButton(ListingHelp.CONNECTION.label) { AppState.push(Overlay.Connections) }
             BarButton("Locations & access…") { AppState.push(Overlay.Locations(tabId)) }
         }
         return
@@ -206,7 +207,7 @@ fun ExplorerPane(tabId: String, modifier: Modifier = Modifier, compactHeader: Bo
                     else listState.scrollToItem(decision.index + 1) // parent row
                     AppState.selection[tabId] = setOf(reveal.target)
                 }
-                RevealDecision.Hidden -> AppState.show("This match is hidden. Enable Show hidden entries in View.")
+                RevealDecision.Hidden -> AppState.show("This match is hidden. Enable Show hidden entries in Settings.")
                 RevealDecision.Missing -> AppState.show("Match no longer listed")
             }
             Workspace.consumedReveal(tabId, reveal)
@@ -218,7 +219,10 @@ fun ExplorerPane(tabId: String, modifier: Modifier = Modifier, compactHeader: Bo
         fun help(way: ListingHelp) {
             when (way) {
                 ListingHelp.RETRY -> Workspace.refresh(tabId)
-                ListingHelp.ACCESS -> AppState.push(Overlay.Locations(tabId))
+                ListingHelp.ACCESS -> {
+                    Workspace.activate(tabId) // Settings opens a granted folder in the active tab.
+                    way.settings?.let(AppState::openSettings)
+                }
                 ListingHelp.CONNECTION -> AppState.push(Overlay.Connections)
                 ListingHelp.PARENT -> parent?.let { Workspace.navigate(tabId, it) }
                 ListingHelp.GRANT -> Permissions.requestAllFiles(context)

@@ -675,9 +675,9 @@ private fun TransferDialog(req: DialogRequest.Transfer, close: () -> Unit) {
         defaultDestination(candidates, source) { it.remoteOrigin()?.let(Remote.store::matches) ?: true } ?: Workspace.home
     }
     var picking by rememberInput(req) { false }
-    var verify by rememberInput(req) { false }
-    var keepTime by rememberInput(req) { true }
-    var keepMode by rememberInput(req) { true }
+    var verify by rememberInput(req) { ws.transfer.verify }
+    var keepTime by rememberInput(req) { ws.transfer.keepTimes }
+    var keepMode by rememberInput(req) { ws.transfer.keepPermissions }
     var result by remember(req, dest) { mutableStateOf<DestinationCheck?>(null) }
     var attempt by remember(req, dest) { mutableIntStateOf(0) }
     val stale = unavailable(dest)

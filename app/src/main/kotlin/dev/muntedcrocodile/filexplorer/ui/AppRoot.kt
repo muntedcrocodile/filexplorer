@@ -125,7 +125,7 @@ internal fun AppRoot(shortcuts: PageShortcuts, onExit: () -> Unit) {
                                 Page.TERMINAL -> TerminalPage(active.id)
                                 Page.JOBS -> JobsScreen()
                                 // Text typed there must outlive a visit to another page.
-                                Page.VIEW -> leftPages.SaveableStateProvider(page.name) { ViewScreen() }
+                                Page.SETTINGS -> leftPages.SaveableStateProvider(page.name) { SettingsScreen(pickTree) }
                             }
                         }
                         Box(Modifier.onSizeChanged { bottomBarHeight = it.height }) {
@@ -140,7 +140,7 @@ internal fun AppRoot(shortcuts: PageShortcuts, onExit: () -> Unit) {
                         when (overlay) {
                             is Overlay.Editor -> FeatureScreens.Editor(overlay.location, overlay.tabId) { AppState.pop() }
                             is Overlay.Search -> SearchScreen(overlay) { AppState.pop() }
-                            is Overlay.Locations -> LocationsScreen(overlay.tabId, pickTree) { AppState.pop() }
+                            is Overlay.Locations -> LocationsScreen(overlay.tabId) { AppState.pop() }
                             is Overlay.Connections -> FeatureScreens.Connections { AppState.pop() }
                             is Overlay.Drafts -> FeatureScreens.Drafts { AppState.pop() }
                             is Overlay.About -> AboutScreen { AppState.pop() }
@@ -218,7 +218,7 @@ private fun BottomBar(shortcuts: PageShortcuts, reachable: () -> Boolean, onTabs
             disabledReason = reason) { AppState.page = Page.TERMINAL },
         BarItem(if (waiting) "!" else "⇅", if (activeJobs > 0) "Jobs $activeJobs" else "Jobs", AppState.page == Page.JOBS,
             highlight = waiting) { AppState.page = Page.JOBS; answerConflict() },
-        BarItem("◫", "View", AppState.page == Page.VIEW) { AppState.page = Page.VIEW },
+        BarItem("⚙\uFE0E", "Settings", AppState.page == Page.SETTINGS) { AppState.page = Page.SETTINGS },
     )
     SideEffect { shortcuts.bar = ShownBar(items, reachable) }
     DisposableEffect(shortcuts) { onDispose { shortcuts.bar = null } }

@@ -16,6 +16,19 @@ from another storage app.
   still wait for up to 4 MB.
 - A cancelled job shows **Cancelling…** until it has really stopped changing files. Before, it
   could show **Cancelled** after 35 seconds while it was still writing.
+- The page **View** is now **Settings** and holds all settings, in groups that open and close:
+  View, Editor, Copy and move, Cache, Remote, About and Storage access. Only View is open at the
+  start.
+- All-files access and document folders moved from **Locations & access** to **Settings → Storage
+  access**, connections to **Settings → Remote**, and recovery drafts to **Settings → Editor**.
+  **Locations & access** still has the places and bookmarks.
+- Adding a document folder, or opening one or a server from Settings, shows it in Explore.
+
+### Added
+
+- **Settings → Copy and move** sets what a copy or move starts with: keeping modification times,
+  keeping permissions, and verifying copies by SHA-256. You can still change them for each copy
+  or move.
 
 ### Fixed
 

@@ -44,6 +44,7 @@ object FeatureScreens {
             onClose()
             val tab = Workspace.state.value.activeTab
             if (tab != null) Workspace.navigate(tab.id, loc) else Workspace.openTab(loc)
+            AppState.leaveSettings()
         }, onClose = onClose)
     }
 

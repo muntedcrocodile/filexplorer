@@ -21,7 +21,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
-enum class Page(val label: String) { EXPLORE("Explore"), TERMINAL("Terminal"), JOBS("Jobs"), VIEW("View") }
+enum class Page(val label: String) { EXPLORE("Explore"), TERMINAL("Terminal"), JOBS("Jobs"), SETTINGS("Settings") }
 
 /** Full-screen views stacked above the workspace. */
 sealed interface Overlay {
@@ -65,6 +65,16 @@ object AppState {
     /** Selected entries per tab. */
     val selection = mutableStateMapOf<String, Set<Location>>()
     var toast by mutableStateOf<String?>(null)
+    /** The group that a link to Settings leads to, until the page has it open and in view. */
+    internal var settingsTarget by mutableStateOf<SettingsGroup?>(null)
+
+    internal fun openSettings(group: SettingsGroup) {
+        settingsTarget = group
+        page = Page.SETTINGS
+    }
+
+    /** Something in Settings opened a folder in the active tab, so Explore comes to the front. */
+    internal fun leaveSettings() { if (page == Page.SETTINGS) page = Page.EXPLORE }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     internal val cancellations = mutableStateMapOf<String, StateFlow<CancelStatus>>()

@@ -50,6 +50,7 @@ internal fun writeWorkspace(file: File, s: WorkspaceState) {
         .put("split", s.split ?: "").put("defaults", s.defaults.toJson())
         .put("bookmarks", JSONArray(s.bookmarks.map { JSONObject().put("name", it.name).put("location", it.location.toJson()) }))
         .put("presets", JSONObject().also { p -> s.presets.forEach { (k, v) -> p.put(k, v.toJson()) } })
+        .put("transfer", s.transfer.toJson())
     val tmp = File(file.parentFile, file.name + ".tmp")
     tmp.outputStream().use {
         it.write(json.toString().toByteArray())

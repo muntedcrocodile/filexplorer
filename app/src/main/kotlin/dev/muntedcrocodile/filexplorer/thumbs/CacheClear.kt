@@ -4,11 +4,11 @@ package dev.muntedcrocodile.filexplorer.thumbs
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
-/** Bytes shown by View's "Editor & cache" section. */
+/** Bytes shown under Cache in Settings. */
 data class CacheUsage(val staging: Long, val thumbnails: Long)
 
 /**
- * View's Clear cache: one button clears both the staging copies made for other apps and the
+ * Clear cache in Settings: one button clears both the staging copies made for other apps and the
  * thumbnail caches, then reports what is left. The callbacks block, so they always run on the IO
  * dispatcher, never the caller's. The thumbnail clear runs even when the staging clear fails.
  */

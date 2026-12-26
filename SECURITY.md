@@ -17,7 +17,8 @@ read the report.
 
 Please include:
 
-- the app version, from **View → About & licences**;
+- the app version, from **Settings → About → About & licences** (**View → About & licences** in
+  0.2.1);
 - the Android version, the ROM and the device;
 - what an attacker needs, and what they gain;
 - steps, or a small file or server set-up, that show the problem.

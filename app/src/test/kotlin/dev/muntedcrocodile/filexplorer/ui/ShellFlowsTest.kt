@@ -49,7 +49,7 @@ class ShellFlowsTest {
         assertEquals(BackAction.HISTORY, action(Page.EXPLORE, history = true))
         assertEquals(BackAction.SELECTION, action(Page.EXPLORE, selected = true, history = true))
         assertEquals(BackAction.EXPLORE, action(Page.JOBS, selected = true))
-        assertEquals(BackAction.OVERLAY, backAction(false, false, true, Page.VIEW, true, true))
+        assertEquals(BackAction.OVERLAY, backAction(false, false, true, Page.SETTINGS, true, true))
     }
 
     @Test fun splitDestinationIsRelativeToInitiator() {
@@ -111,15 +111,37 @@ class ShellFlowsTest {
             restoreRoute(saveRoute(Page.EXPLORE, null, rename))
             assertEquals(rename, AppState.dialog)
             AppState.dialog = null
-            restoreRoute(saveRoute(Page.VIEW, Overlay.Locations("peer"),
+            restoreRoute(saveRoute(Page.SETTINGS, Overlay.Locations("peer"),
                 DialogRequest.ArchivePassword(Location.Local("/sensitive"), false, "peer")))
-            assertEquals(Page.VIEW, AppState.page)
+            assertEquals(Page.SETTINGS, AppState.page)
             assertEquals(Overlay.Locations("peer"), AppState.overlays.single())
             assertNull(AppState.dialog)
         } finally {
             AppState.overlays.clear()
             AppState.page = Page.EXPLORE
             AppState.dialog = null
+        }
+    }
+
+    /** As 0.2.1 wrote them: `{"page":"VIEW"}`, with "locations" while that screen was open. */
+    @Test fun routesSavedByEarlierVersionsOpenSettings() {
+        try {
+            restoreRoute("{\"page\":\"VIEW\"}")
+            assertEquals(Page.SETTINGS, AppState.page)
+            assertNull(AppState.settingsTarget)
+            for (page in listOf("EXPLORE", "VIEW", "JOBS")) {
+                AppState.settingsTarget = null
+                restoreRoute("{\"page\":\"$page\",\"locations\":\"peer\"}")
+                assertEquals(Page.SETTINGS, AppState.page)
+                assertEquals(SettingsGroup.ACCESS, AppState.settingsTarget)
+                assertTrue(AppState.overlays.isEmpty())
+            }
+            restoreRoute("{\"page\":\"A_PAGE_THAT_IS_GONE\"}")
+            assertEquals(Page.EXPLORE, AppState.page)
+        } finally {
+            AppState.overlays.clear()
+            AppState.settingsTarget = null
+            AppState.page = Page.EXPLORE
         }
     }
 }
