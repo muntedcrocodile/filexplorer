@@ -25,6 +25,8 @@ from another storage app.
   save to the same file again. If that save did finish, the saved file opens.
 - When unsaved changes to a file change while it is being saved, the message says to save again
   instead of telling you to look for an interrupted save.
+- Large files in encodings such as ISO-2022-JP can be saved in place. They were reported as
+  changed elsewhere and too large to check.
 
 ## [0.2.1]
 

@@ -420,6 +420,32 @@ class DocumentsTest {
         assertEquals(1025, reads)
     }
 
+    @Test fun statefulCharsetsStayCheckableAtTheCharacterLimit() {
+        val budget = EditBudget()
+        for (encoding in TextEncoding.legacyChoices() + TextEncoding.unicodeChoices) {
+            val worst = encoding.charset().newEncoder().maxBytesPerChar().toDouble() * budget.maxChars + encoding.bomBytes().size
+            assertTrue("${encoding.label} needs $worst", worst <= Documents.checkCap)
+        }
+        // Each switch between ASCII and kanji writes an escape sequence, about 4.5 bytes per character.
+        val sample = "a日".repeat(1000)
+        val encoded = (TextCodec.encode(sample, TextEncoding("ISO-2022-JP")) as EncodeResult.Ok).bytes.size.toLong()
+        assertTrue(encoded > 4L * sample.length)
+        val saved = encoded * (budget.maxChars / sample.length)
+        val fs = fsWith("old".toByteArray())
+        val source = object : FileSystem by fs {
+            override fun stat(location: Location) = fs.stat(location).copy(size = saved)
+            override fun openInput(location: Location, offset: Long) = object : InputStream() {
+                var left = saved
+                override fun read() = if (left-- > 0) 1 else -1
+                override fun read(b: ByteArray, off: Int, len: Int): Int {
+                    if (left <= 0) return -1
+                    return minOf(left, len.toLong()).toInt().also { left -= it }
+                }
+            }
+        }
+        assertEquals(saved, Documents.observe(source, loc, saved)!!.size)
+    }
+
     @Test fun sizeChangeWithinTheBoundIsAConflictNotSaveAs() {
         val fs = fsWith("old".toByteArray())
         val opened = Documents.open(fs, loc, limit) as Opened.Text
