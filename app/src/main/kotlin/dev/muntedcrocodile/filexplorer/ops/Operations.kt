@@ -1210,6 +1210,8 @@ private class TransferRun(
     /** What the user must know about storage, until the next result tells it. */
     private val notes: MutableList<String>,
 ) {
+    /** Not before the sources were last observed for the plan. */
+    private val started = System.nanoTime()
     private val move = spec.getBoolean("move")
     private val verify = move || spec.optBoolean("verify")
     private val state = job.state
@@ -1571,6 +1573,23 @@ private class TransferRun(
             same(source.modified?.div(1000), replace.modified?.div(1000))
     }
 
+    /**
+     * Storage can report times in steps of up to two seconds, so a file edited again within one step
+     * looks unchanged. Waits until every further edit of [seen] shows in its time. That is
+     * [TIME_STEP_MS] after [observed], or sooner for a file on this device that was last changed
+     * before. The clock of a server can differ from ours, so there its time says nothing.
+     */
+    private suspend fun waitForNewTime(seen: Entry, observed: Long = started) {
+        var left = TIME_STEP_MS - (System.nanoTime() - observed) / 1_000_000
+        val location = seen.location
+        if (seen.modified != null && (location is Location.Local || location is Location.Document && location.isExternalStorage()))
+            left = minOf(left, seen.modified + TIME_STEP_MS - System.currentTimeMillis())
+        if (left <= 0) return
+        job.checkpoint()
+        job.waitFor(left)
+        job.checkpoint()
+    }
+
     private fun notMovedYet(other: Item): Nothing = invalid("The file to replace may be ${other.rel}, which this job " +
         "has not ${if (move) "moved" else "copied"} yet. Both files were kept.")
 
@@ -1602,15 +1621,17 @@ private class TransferRun(
                 now.device != null && now.device == replace.device))
         }
         if (found == null) return pending
-        if (!sameContents(item, stage, replace)) notMovedYet(found)
+        if (!sameContents(item, stage, replace, found)) notMovedYet(found)
         return emptyList()
     }
 
-    /** Whether [replace] already holds what [stage] does. False if that can't be read. */
-    private suspend fun sameContents(item: Item, stage: Entry, replace: Entry): Boolean {
+    /** Whether [replace], which may be [other], already holds what [stage] does. False if that can't be read. */
+    private suspend fun sameContents(item: Item, stage: Entry, replace: Entry, other: Item): Boolean {
         if (stage.type != replace.type) return false
         if (stage.type == EntryType.SYMLINK) return stage.linkTarget != null && stage.linkTarget == replace.linkTarget
         if (stage.size != null && replace.size != null && stage.size != replace.size) return false
+        // Edited since the plan was made, it was seen only now.
+        waitForNewTime(replace, if (replace.modified == other.source.modified) started else System.nanoTime())
         return try {
             val actual = sha256 { fs.openInput(replace.location) }
             replace.recheck()
@@ -2266,7 +2287,9 @@ private class TransferRun(
                 final.checkDestinationFolder()
                 if (src.type == EntryType.FILE) {
                     verifyBytes(item, final)
-                    // Some backends expose only coarse timestamps or no validators at all.
+                    // Some backends expose only coarse timestamps or no validators at all. The contents
+                    // show an edit before this check, and the time shows one after it.
+                    waitForNewTime(src)
                     item.checkParents()
                     item.recheck()
                     val current = sha256 { item.fs.openInput(src.location) }
@@ -2300,6 +2323,9 @@ private class TransferRun(
 /** Notices a pause long enough for a server to close an idle stream. */
 private class PauseWatch(private val job: JobContext) : JobContext by job {
     var paused = false
+/** Longer than any step in which storage reports times. FAT has the longest, two seconds. */
+private const val TIME_STEP_MS = 3_000L
+
         private set
     /** The failed attempt left nothing at the destination, so it can start again. */
     var clean = false
