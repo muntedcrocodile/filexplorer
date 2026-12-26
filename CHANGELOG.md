@@ -47,7 +47,8 @@ from another storage app.
   app is closed completely or Android ends it.
 - Paste first checks every item. If some were changed or deleted, or can't be read, it names them
   and asks before it starts.
-  If the destination folder is replaced after that check, nothing is pasted.
+  If the destination folder is replaced after that check, nothing is pasted. SFTP and WebDAV
+  servers don't tell such a folder from the old one, so there the paste goes on.
 - Pasting copied items into the folder they are in makes a second copy under a new name.
 - Tap **Selection** to see everything that is selected, untick items, or deselect all.
 

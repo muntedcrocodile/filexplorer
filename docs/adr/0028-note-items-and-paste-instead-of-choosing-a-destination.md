@@ -27,7 +27,9 @@ also checked the destination and the items just before the job started.
   but only after one question that names both. If nothing is left, Paste says so.
 - The job receives the versions that Paste accepted and compares them again when it
   makes its plan. The time between the check and the start of the job is therefore
-  covered too. The same goes for the identity of the destination folder. The later checks of [ADR 0018](0018-bind-identity-where-available-and-recheck-the-chosen-address.md)
+  covered too. The same goes for the identity of the destination folder, where the
+  storage gives one. SFTP and WebDAV don't, so a folder replaced there is accepted.
+  The later checks of [ADR 0018](0018-bind-identity-where-available-and-recheck-the-chosen-address.md)
   and the conflict questions stay as they are.
 - Paste refuses what can never work: a folder into itself, a read-only place, and cut
   items into the folder they are in. Copying into the same folder makes a new name.
