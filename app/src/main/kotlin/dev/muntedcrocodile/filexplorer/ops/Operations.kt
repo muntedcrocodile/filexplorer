@@ -95,7 +95,7 @@ object Operations {
             .put("sources", JSONArray(sources.map { it.toJson() })).put("dest", dest.toJson()).put("move", move)
             .put("verify", o.verify).put("preserveTime", o.preserveTime).put("preserveMode", o.preserveMode)
         if (accepted == null) return ArchiveAccess.start(tabId, sources, spec) { id -> submit(TransferJob.kind, title, spec, id) }
-        spec.put(ACCEPTED, JSONArray(accepted.entries.map { it.snapshot() }))
+        spec.put(ACCEPTED, JSONArray(accepted.entries.map { it.snapshot() })).put(ACCEPTED_FOLDER, accepted.folder.snapshot())
         return ArchiveAccess.start(accepted.note, accepted.archives, sources, spec) { id ->
             accepted.submitting(id) { submit(TransferJob.kind, title, spec, id) }
         }
@@ -159,6 +159,8 @@ object Operations {
 
 /** The versions of the items that the user pasted, in the spec of the job. Missing in jobs from before Paste. */
 private const val ACCEPTED = "accepted"
+/** The destination folder that was checked before the job. Also missing in jobs of the first versions with Paste. */
+private const val ACCEPTED_FOLDER = "acceptedFolder"
 
 private const val ALIAS = "Source and destination refer to the same item. Choose a different folder."
 private fun invalid(message: String): Nothing = throw FsException(FsError.INVALID, message)
@@ -703,6 +705,8 @@ object TransferJob : JobKind {
             if (items.any { aliases(it.source, directory) }) invalid("Cannot transfer a folder into itself")
             // Outcomes and done lists from the oldest journals lack identity. Carry them as exclusions only.
             if (oldOutcomes.length() != 0) state.put("legacyOutcomes", oldOutcomes)
+            if (spec.acceptedFolder(dest)?.matches(directory, childrenChanged = true) == false)
+                invalid("The destination folder was replaced after this job was started. Start a new job.")
             state.put("plan", plan).put("destination", directory.snapshot())
             state.put("outcomes", JSONObject())
             ctx.saveState()
@@ -732,6 +736,9 @@ private fun JSONObject.accepted(sources: List<Location>): List<Entry>? {
 
 /** Whether a copy into the folder its items are in makes new names, instead of being refused. */
 private fun JSONObject.newNames() = has(ACCEPTED) && !getBoolean("move")
+
+private fun JSONObject.acceptedFolder(dest: Location): Entry? = if (!has(ACCEPTED_FOLDER)) null
+    else decode { getJSONObject(ACCEPTED_FOLDER).checkedEntry().also { valid(it.location == dest) } }
 
 private enum class Outcome(val result: ItemOutcome) {
     DONE(ItemOutcome.DONE), SKIPPED(ItemOutcome.SKIPPED), FAILED(ItemOutcome.FAILED), CHANGED(ItemOutcome.FAILED)

@@ -74,6 +74,8 @@ internal class Accepted(
     /** The owner name under which passwords and copies of archives are kept. */
     val note: String,
     val archives: Map<Location, String>,
+    /** The destination as it was checked. */
+    val folder: Entry,
     /** Wraps the submission of the job with the given ID. */
     val submitting: suspend (id: String, submit: suspend () -> String) -> String,
 )
@@ -342,12 +344,12 @@ object NotedItems {
     private suspend fun start(check: PasteCheck, dest: Location): String {
         val note = check.noted
         pasteProblem(note, dest, FileSystems.of(dest).capabilities(dest), matches)?.let(::refuse)
-        ArchivePasswords.withJob(note.id) { Operations.checkDestination(check.accepted, dest, newNames = !note.cut) }
+        val folder = ArchivePasswords.withJob(note.id) { Operations.checkDestination(check.accepted, dest, newNames = !note.cut) }.bindExternalIdentity()
         val options = synchronized(this) {
             val now = state.value?.takeIf { it.id == note.id } ?: refuse("These items are no longer waiting to be pasted.")
             now.options.run { Operations.TransferOptions(verify, keepTimes, keepPermissions) }
         }
-        val accepted = Accepted(check.accepted, note.id, check.archives) { id, submit -> submitting(check, id, submit) }
+        val accepted = Accepted(check.accepted, note.id, check.archives, folder) { id, submit -> submitting(check, id, submit) }
         return if (note.cut) Operations.move(accepted, dest, options) else Operations.copy(accepted, dest, options)
     }
 

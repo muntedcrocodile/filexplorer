@@ -47,6 +47,7 @@ from another storage app.
   app is closed completely or Android ends it.
 - Paste first checks every item. If some were changed or deleted, or can't be read, it names them
   and asks before it starts.
+  If the destination folder is replaced after that check, nothing is pasted.
 - Pasting copied items into the folder they are in makes a second copy under a new name.
 - Tap **Selection** to see everything that is selected, untick items, or deselect all.
 

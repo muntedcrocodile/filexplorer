@@ -395,6 +395,37 @@ class PasteTest {
     }
 
     private fun everyKind(block: suspend (Kind, (Path) -> Location) -> Unit) {
+    /** The folder is replaced while the job waits in the queue. */
+    @Test fun aReplacedDestinationFolderIsNotUsed() {
+        for (kind in listOf(Kind.PHONE, Kind.SMB)) for (cut in listOf(false, true)) for (known in listOf(true, false)) test {
+            val where = "$kind, cut: $cut, folder saved: $known"
+            for (dir in listOf(home, out)) dir.toFile().listFiles()!!.forEach { it.deleteRecursively() }
+            val at = storage(kind)
+            val a = write(home.resolve("a.txt"), old)
+            val chosen = Files.createDirectory(out.resolve("chosen"))
+            note(cut, a)
+            Operations.submit = { type, title, spec, id ->
+                if (!known) assertNotNull(where, spec.remove("acceptedFolder")) // as saved by an earlier version
+                queue.submit(type, title, spec, id)
+            }
+            beforePlan = {
+                Files.move(chosen, out.resolve("aside"))
+                Files.createDirectory(chosen)
+            }
+            val job = ended(pasteAll(at(chosen)))
+            if (known) {
+                assertEquals(where, "The destination folder was replaced after this job was started. Start a new job.", job.error)
+                assertEquals(where, emptyList<String>(), names(chosen))
+                assertEquals(where, old, Files.readString(a))
+                assertEquals(where, listOf("a.txt"), NotedItems.noted.value?.items?.map { it.name })
+            } else {
+                assertEquals("$where: ${job.error} ${job.results}", JobStatus.COMPLETED, job.status)
+                assertEquals(where, old, Files.readString(chosen.resolve("a.txt")))
+            }
+            NotedItems.drop()
+        }
+    }
+
         for (kind in Kind.entries) test {
             for (dir in listOf(home, out)) dir.toFile().listFiles()!!.forEach { it.deleteRecursively() }
             block(kind, storage(kind))
@@ -424,7 +455,11 @@ class PasteTest {
     /** The job's title needs Android for a document's address, so the spec gets this destination here. */
     private suspend fun pasteDocuments(dest: Location): String {
         val submit = Operations.submit
-        Operations.submit = { kind, title, spec, id -> submit(kind, title, spec.put("dest", dest.toJson()), id) }
+        Operations.submit = { kind, title, spec, id ->
+            spec.getJSONObject("acceptedFolder").put("location", dest.toJson()).put("name", runBlocking { FileSystems.of(dest).stat(dest) }.name)
+                .run { for (key in listOf("device", "inode", "mode")) remove(key) }
+            submit(kind, title, spec.put("dest", dest.toJson()), id)
+        }
         try {
             Operations.checkDestination(NotedItems.check(NotedItems.noted.value!!).accepted, dest, newNames = true)
             return pasteAll()
