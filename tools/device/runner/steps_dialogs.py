@@ -21,13 +21,14 @@ def quoted(text):
     return re.escape(text)
 
 
-# Each part is a pattern for a whole label. "Rename" is both the title and the button, so it must be there twice.
+# Each part is a pattern for a whole label. "Rename" is both the title and the button. The two need not be on the screen together,
+# because the whole question can scroll, so each is told by its side of the field.
 CONFLICT = [r"Existing: .+", r"Incoming: .+", rf"{quoted(f'{SHOWN_WORK}/{INTO}')}/(one|two)\.txt", quoted(ALL_CONFLICTS),
             "Skip", "Keep both", "Replace", "Cancel job", "Decide later"]
 DIFFERENT = ["Some items are different since Copy", r"Paste into .+", r"one\.txt", r"Changed since Copy\. The present version is pasted\.", "Paste 2 items", "Cancel"]
 DIALOGS = {
     "new": ("New file or folder", ["Folder", "Empty file", "Name", "Create", "Cancel"]),
-    "rename": ("Rename…", ["New name", ("Rename", 2), "Cancel"]),
+    "rename": ("Rename…", ["New name", ("Rename", "above", "New name"), ("Rename", "below", "New name"), "Cancel"]),
     "waiting": ("Copy", [r"Copied: 1 item waiting", quoted("Keep modification times where supported"), quoted("Keep permissions where possible"),
                          quoted("Verify copies by SHA-256 read-back"), r"For these items only\..*", "Cancel copy", "Close"]),
     "permissions": ("Permissions (chmod)…", ["Owner read", "Group write", "Others execute", "Octal", "Apply", "Cancel"]),
@@ -39,11 +40,15 @@ def missing_parts(d, parts, tries=20):
     """The patterns in [parts] of which no whole label comes onto the screen, not even cut to one line, while everything is scrolled
     down and then up. It does not stop where a scroll changes nothing: a text that is taller than its room looks the same all the
     time that it goes by, and the next part comes after it."""
-    left = [part if isinstance(part, tuple) else (part, 1) for part in parts]
+    left = [part if isinstance(part, tuple) else (part, None, None) for part in parts]
 
-    def seen(screen, pattern, count):
+    def seen(screen, pattern, side, other):
         labels = {word for node in screen.nodes for word in node.words if re.fullmatch(pattern, word, re.S)}
-        return sum(node.box[3] >= d.pixels(12) for label in labels for node in screen.all(label)) >= count
+        found = [node.box[1] for label in labels for node in screen.all(label) if node.box[3] >= d.pixels(12)]
+        if side is None:
+            return bool(found)
+        lines = [node.box[1] for node in screen.all(other)]
+        return any(y < line if side == "above" else y > line for y in found for line in lines)
     for direction in ("down",) * tries + ("up",) * tries:
         screen = d.look()
         left = [part for part in left if not seen(screen, *part)]
@@ -52,7 +57,7 @@ def missing_parts(d, parts, tries=20):
         d.run("scroll", direction, "0.4", check=False)
         d.pause(0.5)
     screen = d.look()
-    return [pattern.replace("\\", "") for pattern, count in left if not seen(screen, pattern, count)]
+    return [pattern.replace("\\", "") + (f" {side} {other}" if side else "") for pattern, side, other in left if not seen(screen, pattern, side, other)]
 
 
 def one_dialog(run, name):

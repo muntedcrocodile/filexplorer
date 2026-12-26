@@ -100,7 +100,8 @@ class Phone:
         self.shell(f"tar -xf - -C {quote(path)}", stdin=packed.getvalue(), timeout=300)
 
     def make_big(self, path, megabytes):
-        self.shell(f"head -c {megabytes * 1024 * 1024} /dev/urandom > {quote(check_write(path))}", timeout=300)
+        # `head` writes 4 kB at a time, and needed more than a second for each MB on a phone.
+        self.shell(f"dd if=/dev/urandom of={quote(check_write(path))} bs=262144 count={megabytes * 4} 2>/dev/null", timeout=900)
 
     def fetch(self, path, file):
         """Copy one file of the work folder off the phone."""

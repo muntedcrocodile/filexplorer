@@ -277,7 +277,7 @@ def documents(run):
             moved = world.part("phone", "paste/document/tree")
             for name in ("tree", "single.txt"):
                 world.drop("phone", f"paste/document/{name}")
-            left = stays_empty(run, "phone", "paste/document/tree", moved, notes)
+            left = stays_empty(run, "phone", "paste/document/tree", moved, notes, must=True)
             world.check("the move out of the document folder")
             judge(line, notes)
             told = "\n".join(app.results())

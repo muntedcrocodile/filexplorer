@@ -300,12 +300,13 @@ def delete_auto(run, name, notes):
         raise StepFailed(f"{name}: " + "; ".join(wrong))
 
 
-def stays_empty(run, place, folder, moved, notes):
-    """The README says that a move from WebDAV or a document folder leaves the empty source folders. So exactly these may stay, and no file."""
+def stays_empty(run, place, folder, moved, notes, must=False):
+    """The README says that a move from WebDAV or a document folder leaves the empty source folders. So exactly these may stay, and
+    no file. With [must] every one of them has to: ADR 0013 forbids the app to delete them."""
     now = run.phone.tree() if place == "phone" else run.server_tree(place)
     left = [path for path in now if path == folder or path.startswith(folder + "/")]
     allowed = {folder, *(f"{folder}/{path}" for path, value in moved.items() if value == DIR)}
-    run.world.expected[place].update({path: DIR for path in left if path in allowed})     # a file, or another name, still fails
+    run.world.expected[place].update({path: DIR for path in (allowed if must else allowed.intersection(left))})     # a file, or another name, still fails
     notes.append(f"empty source folders that stay, as the README says: {', '.join(left) or 'none'}")
     return left
 

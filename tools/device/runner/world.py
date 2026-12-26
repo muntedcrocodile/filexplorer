@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """What every file at every place must be, and the comparison with what is really there."""
+from concurrent.futures import ThreadPoolExecutor
+
 from checks import DIR, OTHER, Unclear, below, differences, leftovers, losses, temporary, under, without
 
 
@@ -11,12 +13,18 @@ class FilesLost(Exception):
     """A file is lost or changed that should not be. The whole run stops and keeps everything."""
 
 
+def read_all(readers):
+    """What each of [readers] gives, by its place. They read other machines, so all of them at once take no longer than the slowest."""
+    with ThreadPoolExecutor(max(1, len(readers))) as pool:
+        return dict(zip(readers, pool.map(lambda read: read(), readers.values())))
+
+
 class World:
     """[readers] maps a place, such as "phone" or "smb", to a function that reads its tree now."""
 
     def __init__(self, readers):
         self.readers = readers
-        self.expected = {place: read() for place, read in readers.items()}
+        self.expected = read_all(readers)
         self.actual = {place: dict(tree) for place, tree in self.expected.items()}
         self.known = set()        # the app's own files that a failed step left: that step told of them
 
@@ -31,7 +39,7 @@ class World:
 
     def check(self, step, optional=()):
         """Compare all places with what is expected. [optional] are (place, path) that may be missing."""
-        now = {place: read() for place, read in self.readers.items()}
+        now = read_all(self.readers)
         for place, path in optional:
             if path not in now[place]:
                 self.expected[place].pop(path, None)
@@ -54,7 +62,7 @@ class World:
 
         [may_go] tells for a place and a path whether an answer allowed it.
         """
-        now = {place: read() for place, read in self.readers.items()}
+        now = read_all(self.readers)
         there = {value for tree in now.values() for value in tree.values()}
         lost = sorted(f"{place}: {path}" for place, tree in self.actual.items() for path, value in tree.items()
                       if value not in (DIR, OTHER) and not temporary(path)

@@ -4,18 +4,23 @@
 # remote-route-up.sh recorded. Connections stay open, but no data moves on any port.
 # Usage: remote-route-stall.sh start|end
 #        remote-route-stall.sh start --when-backup FOLDER
+#        remote-route-stall.sh start --when-told
 # --when-backup waits up to 60 seconds until the app has moved an original aside in FOLDER on
 # the phone (a file named .fx-backup-*), and stalls at that moment.
+# --when-told waits up to 120 seconds for the line "seen" on standard input, and stalls at that moment.
 set -euo pipefail
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=lib.sh
 source "$here/lib.sh"
 # shellcheck source=route.sh
 source "$here/route.sh"
-usage='usage: remote-route-stall.sh start|end, or start --when-backup FOLDER'
+usage='usage: remote-route-stall.sh start|end, or start --when-backup FOLDER, or start --when-told'
 case ${1:-} in start) signal=STOP ;; end) signal=CONT ;; *) die "$usage" ;; esac
 folder=
-if (( $# > 1 )); then
+told=
+if [[ $# -eq 2 && $1 == start && $2 == --when-told ]]; then
+  told=no
+elif (( $# > 1 )); then
   [[ $1 == start && $2 == --when-backup && $# -eq 3 ]] || die "$usage"
   folder=${3%/}
   [[ $folder =~ ^/sdcard/[A-Za-z0-9._/-]+$ ]] || die 'give a folder under /sdcard, with only letters, digits, dots, dashes and underscores'
@@ -32,6 +37,10 @@ if [[ -n $folder ]]; then
     done" | tr -d '\r') || die 'cannot watch the folder'
   [[ $seen != missing ]] || die "no folder $folder on the phone"
   [[ $seen == seen ]] || die 'no backup file appeared; nothing was stalled'
+fi
+if [[ -n $told ]]; then
+  read -r -t 120 told || true
+  [[ $told == seen ]] || die 'the moment did not come; nothing was stalled'
 fi
 kill "-$signal" "$pid" || die "cannot signal process $pid"
 for _ in {1..50}; do

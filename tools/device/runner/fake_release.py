@@ -2,6 +2,7 @@
 """The stand-in app's private data, terminal home, Settings, drafts, grid and About page, and an update of it."""
 import os
 import re
+import shlex
 import subprocess
 
 from fake_archives import ArchiveApp
@@ -134,7 +135,7 @@ class ReleaseApp(ArchiveApp):
         command = command.replace("/data/user_de/0/dev.muntedcrocodile.filexplorer", f"{self.root}/data/de")
         command = re.sub(r"(?<![\w/])/sdcard", str(self.root / "sdcard"), command)
         if "tar -cf" in command and "/appdata.tar" in command:
-            return self.copy_data(command)
+            return self.copy_data(shlex.split(command)[2])        # what sh -c gets
         return self.shell_line(command)
 
     def shell_line(self, command):

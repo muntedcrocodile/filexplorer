@@ -46,21 +46,27 @@ def own(path):
     return f"/data/phone-test/{path}"
 
 
+MOMENT = 90                       # seconds in which a Replace must come to the phase that is waited for
+
+
 class Checker:
     def __init__(self, bundle, port, via=None):
         self.bundle, self.port, self.via = Path(bundle), port, via or port
 
-    def ssh(self, command, timeout=120, check=True, stdin=None, again=False):
-        """Run a command on the SFTP server. With [again] it only reads, so it may be repeated when the network was away."""
+    def line(self, command):
         options = ["IdentityAgent=none", "IdentitiesOnly=yes", "StrictHostKeyChecking=yes", "BatchMode=yes",
                    f"UserKnownHostsFile={self.bundle / 'known_hosts'}", "GlobalKnownHostsFile=/dev/null",
                    f"HostKeyAlias=[127.0.0.1]:{self.port}", "ConnectTimeout=20"]
         line = ["ssh", "-F", "/dev/null", "-p", str(self.via), "-i", str(self.bundle / "client_key")]
         for option in options:
             line += ["-o", option]
+        return [*line, "fixture@127.0.0.1", command]
+
+    def ssh(self, command, timeout=120, check=True, stdin=None, again=False):
+        """Run a command on the SFTP server. With [again] it only reads, so it may be repeated when the network was away."""
         for attempt in range(3):
             try:
-                done = subprocess.run([*line, "fixture@127.0.0.1", command], input=stdin or b"",
+                done = subprocess.run(self.line(command), input=stdin or b"",
                                       capture_output=True, timeout=timeout)
             except subprocess.TimeoutExpired:
                 raise Unclear(f"the server did not answer in {timeout} s") from None
@@ -87,6 +93,22 @@ class Checker:
     def hash(self, server, path):
         return self.ssh(f"sha256sum {quote(f'/check/{server.key}/phone-test/{path}')}", 300, again=True).split()[0]
 
+    def moment(self, server, path, phase, size):
+        """The command that waits on the SFTP server until a Replace of big.bin, with [size] bytes, in [path] has come to [phase]. It only looks.
+        "writing": the server has the first bytes; "whole": the new file is written; "aside": the older one has its other name; "installed": the new one is in its place."""
+        whole = f'[ "$(stat -c %s "$each" 2>/dev/null || echo 0)" -ge {size} ]'
+        # Apache writes an upload into a file of its own first, and gives it the asked name at the end.
+        look = {"writing": 'for each in .fx-stage-* .davfs.tmp*; do [ -s "$each" ] && found; done',
+                "whole": f"for each in .fx-stage-*; do {whole} && found; done",
+                "aside": 'for each in .fx-backup-*; do [ -e "$each" ] && found; done',
+                "installed": f'each=big.bin; {whole} && for each in .fx-backup-*; do [ -e "$each" ] && found; done'}[phase]
+        return (f"cd {quote(f'/check/{server.key}/phone-test/{path}')} || exit 1; found() {{ echo seen; exit 0; }}; echo ready; "
+                f"end=$(($(date +%s) + {MOMENT})); while [ $(date +%s) -lt $end ]; do {look}; done; echo over")
+
+    def start(self, command):
+        """Start a command that only looks, and go on. Its output is a pipe."""
+        return subprocess.Popen(self.line(command), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+
     # What the runner itself changes on the servers: only its own folder, phone-test/auto
 
     def make_big(self, path, megabytes):
@@ -99,14 +121,16 @@ class Checker:
             self.change(name, server, password, "mkdir /data/phone-test/auto", lambda: [f'mkdir "{server.folder}/auto"\n'], "MKCOL", "mkdir phone-test/auto")
         return self.exists(server, "auto")
 
-    def clean(self, name, server, password):
-        """Delete phone-test/auto on [server] without the app, which would need a minute for it. Gives whether it is gone now."""
-        if self.exists(server, "auto"):
-            self.change(name, server, password, "rm -rf /data/phone-test/auto", lambda: self.removing(server), "DELETE", "deltree phone-test/auto")
-        return not self.exists(server, "auto")
+    def clean(self, name, server, password, folder="auto"):
+        """Delete phone-test/auto, or the [folder] in it, on [server] without the app, which would need a minute for it. Gives whether it is gone now."""
+        if not re.fullmatch(r"auto(/[A-Za-z0-9-]+)?", folder):
+            raise Unclear(f"the runner never deletes {folder}")
+        if self.exists(server, folder):
+            self.change(name, server, password, f"rm -rf /data/phone-test/{folder}", lambda: self.removing(server, folder), "DELETE", f"deltree phone-test/{folder}", folder)
+        return not self.exists(server, folder)
 
-    def change(self, name, server, password, shell, sftp, web, smb):
-        """One change with the program that fits [server]. Whoever calls this looks at the result, so a failure only means that nothing happened."""
+    def change(self, name, server, password, shell, sftp, web, smb, folder="auto"):
+        """One change of [folder] with the program that fits [server]. Whoever calls this looks at the result, so a failure only means that nothing happened."""
         try:
             if name == "sftp":
                 self.ssh(shell)
@@ -114,7 +138,7 @@ class Checker:
                 self.tool(self.sftp(server), "".join(sftp()))
             elif server.kind.startswith("WebDAV"):
                 self.tool(["curl", "--silent", "--show-error", "--fail", "--cacert", str(self.bundle / "ca.crt"), "--config", "-", "--request", web,
-                           f"{server.address}/auto/"], f'user = "fixture:{password}"\n')
+                           f"{server.address}/{folder}/"], f'user = "fixture:{password}"\n')
             elif shutil.which("smbclient"):
                 self.tool(["smbclient", "//127.0.0.1/files", "--port", str(server.port), "--user", "fixture", "--command", smb], "", {"PASSWD": password})
         except Unclear:
@@ -127,10 +151,10 @@ class Checker:
             line += ["-o", option]
         return [*line, "fixture@127.0.0.1"]
 
-    def removing(self, server):
+    def removing(self, server, folder="auto"):
         """sftp has no command for a whole folder: first every file, then the folders from the inside."""
-        tree = self.tree(server, "auto")
-        base = f"{server.folder}/auto"
+        tree = self.tree(server, folder)
+        base = f"{server.folder}/{folder}"
         shown = lambda path: '"' + re.sub(r'(["\\*?\[\]])', r"\\\1", f"{base}/{path}") + '"'
         for path, value in tree.items():
             if value != DIR:

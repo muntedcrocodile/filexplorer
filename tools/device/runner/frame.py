@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """What every section shares: the step frame, the helper scripts, and the state of the run."""
+import contextlib
 import fnmatch
 import os
 import re
+import select
 import subprocess
 import time
 from contextlib import contextmanager
@@ -11,7 +13,7 @@ from checks import Unclear, differences, without
 from phone import FIXTURES, SHOWN_WORK, WORK, Refused
 from report import FAIL, PASS, UNCLEAR
 from screen import ScreenError
-from world import FilesLost, StepFailed, World
+from world import FilesLost, StepFailed, World, read_all
 
 
 CODE_WORDS = re.compile(r"\b\w+(Exception|Error)\b|\bE[A-Z]{4,}\b|\berrno\b|\b(java|javax|kotlin|android)\.\w+|\bnull\b|\bSTATUS_\w+")
@@ -19,6 +21,29 @@ CODE_WORDS = re.compile(r"\b\w+(Exception|Error)\b|\bE[A-Z]{4,}\b|\berrno\b|\b(j
 
 class SectionOver(Exception):
     """A step failed, and the rest of the section builds on it."""
+
+
+NOT_STALLED = "nothing was stalled"       # the script's words when the moment did not come
+
+
+READY = 30                    # seconds in which the command on the server must say that it watches
+
+
+def first_line(stream, seconds):
+    """The first line of a pipe without a buffer, or what came of it in this time."""
+    end, line = time.monotonic() + seconds, b""
+    while not line.endswith(b"\n") and select.select([stream], [], [], max(0, end - time.monotonic()))[0]:
+        if not (more := stream.read(1)):
+            break
+        line += more
+    return line.strip()
+
+
+def end_processes(*processes):
+    for each in processes:
+        if each and each.poll() is None:
+            each.kill()
+            each.wait()
 
 
 class Run:
@@ -33,6 +58,7 @@ class Run:
         self.section = None       # the name of the one that runs now, which its log has too
         self.connected = set()
         self.made = []            # what this run made on the phone and must not stay there: a key, or a copy of the app's data
+        self.replacing = None     # while a Replace is cut off: a look at the server that fails when neither file is complete there
         self.unsettled = False    # a step failed, so a job may still have changed files after the look
         self.short = False        # --short: some steps are not repeated on every server
         self.no_access = False    # all-files access was taken from the app, and did not come back yet
@@ -68,12 +94,20 @@ class Run:
             self.settle()
         except FilesLost as lost:
             return FilesLost(f"{problem}; {lost}")
-        except (Unclear, OSError, subprocess.SubprocessError) as unread:
+        except (StepFailed, Unclear, OSError, subprocess.SubprocessError) as unread:
             return StepFailed(f"{problem}; and the files could not be compared: {unread}")
         return problem
 
     def settle(self):
         """Look for lost files, and go on from the files that are there."""
+        # The answer "Replace" allows that the older file is gone, so only this look tells when the new one is not there either.
+        look, self.replacing = self.replacing, None
+        try:
+            if look:
+                look()
+        except Unclear:
+            self.replacing = look        # the server could not be read, so the next look still has to answer this
+            raise
         base = {name: f"{server.address}/auto" for name, server in self.servers.items()} | {"phone": SHOWN_WORK}
         known = self.world.known
         self.world.after_failure(lambda place, path: self.app.may_go(f"{base[place]}/{path}"))
@@ -114,6 +148,30 @@ class Run:
             raise Unclear(f"{script}: {words[-400:]}")
         return words
 
+    def stall_at(self, command, act):
+        """Do [act], and stall the route as soon as [command], from Checker.moment, sees what it waits for on the server.
+        Gives whether that came. The word goes straight to the script, because a phase can last only milliseconds."""
+        watcher = self.checker.start(command)
+        stall = None
+        try:
+            if first_line(watcher.stdout, READY) != b"ready":
+                raise Unclear("cannot watch the folder on the server")
+            stall = subprocess.Popen(["bash", str(self.helpers / "remote-route-stall.sh"), "start", "--when-told"],
+                                     stdin=watcher.stdout, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            act()
+            words = stall.communicate(timeout=180)[0].decode("utf-8", "replace").strip()
+            if stall.returncode and NOT_STALLED not in words:
+                raise Unclear(f"remote-route-stall.sh: {words[-400:]}")
+            return stall.returncode == 0
+        except BaseException:                    # also a signal: the route must not stand still when nobody knows of it
+            end_processes(stall)                 # first the script, or it could still stop the route after this
+            if stall:
+                with contextlib.suppress(StepFailed, Unclear, OSError, subprocess.SubprocessError):
+                    self.helper("remote-route-stall.sh", "end")
+            raise
+        finally:
+            end_processes(watcher)               # it can't end by itself while the route stands still
+
     def remove_made(self):
         """Remove [made] from the phone, and nothing that was there before."""
         left = []
@@ -149,10 +207,9 @@ class Run:
 
     def outside(self):
         """Everything the run must not change: the other fixtures on the phone and on the servers."""
-        found = {"phone": without(self.phone.tree(FIXTURES, timeout=900), WORK[len(FIXTURES) + 1:])}
+        found = read_all({"phone": lambda: self.phone.tree(FIXTURES, timeout=900)} | {name: lambda server=server: self.checker.tree(server) for name, server in self.servers.items()})
+        found = {place: without(tree, "auto" if place != "phone" else WORK[len(FIXTURES) + 1:]) for place, tree in found.items()}
         found["phone"].pop("test-work", None)
-        for name, server in self.servers.items():
-            found[name] = without(self.checker.tree(server), "auto")
         return found
 
     @staticmethod
