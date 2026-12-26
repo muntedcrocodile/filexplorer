@@ -139,4 +139,11 @@ class PasteStarterTest {
         NotedItems.drop(newer.id)
         assertNull(NotedItems.noted.value)
     }
+
+    @Test fun closingTheAppForgetsTheItems() = test {
+        AppState.dialog = DialogRequest.PasteQuestion(found(note(cut = true), changed = true), dest)
+        Integration.close()
+        assertNull(NotedItems.noted.value)
+        assertNull(AppState.dialog)
+    }
 }

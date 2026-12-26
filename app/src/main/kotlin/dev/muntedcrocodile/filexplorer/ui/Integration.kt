@@ -3,6 +3,7 @@ package dev.muntedcrocodile.filexplorer.ui
 
 import android.content.Context
 import android.webkit.MimeTypeMap
+import dev.muntedcrocodile.filexplorer.ops.NotedItems
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.Location
@@ -138,7 +139,10 @@ object Integration {
         }
     }
 
+    /** The app was closed completely, although its process can live on. Turning the phone does not come here. */
     fun close() {
+        NotedItems.drop()
+        if (AppState.dialog is DialogRequest.PasteQuestion || AppState.dialog == DialogRequest.Waiting) AppState.dialog = null
         scope.coroutineContext.cancelChildren()
         admissions.clear()
         Consent.dismissAll()
