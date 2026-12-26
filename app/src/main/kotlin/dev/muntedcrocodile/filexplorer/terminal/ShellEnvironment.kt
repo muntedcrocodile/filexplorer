@@ -17,7 +17,18 @@ internal class ShellEnvironment(
     variables: Map<String, String>,
     /** Where the shell looks for directory requests, if not in its pipe. */
     val requestFile: File? = null,
+    /** Set if the shell sees other paths than the app. */
+    val paths: LinuxPaths? = null,
+    /** What PRoot runs. */
+    private val command: List<String> = emptyList(),
 ) {
+    /** The arguments for a shell that starts in [dir], a folder of the phone. */
+    fun argv(dir: String): List<String> {
+        if (paths == null) return argv
+        val home = environment.first { it.startsWith("HOME=") }.removePrefix("HOME=")
+        return argv + listOf("-w", paths.inside(dir) ?: home) + command
+    }
+
     val environment: List<String> = variables.map { (k, v) -> "$k=$v" }
 }
 

@@ -97,8 +97,7 @@ object FeatureScreens {
             }
             return
         }
-        TerminalPane(tabId, dir, onCwdChanged = {}, modifier = Modifier.fillMaxSize())
-        SideEffect { TerminalRegistry.get(tabId)?.let { observe(it, tabId) } }
+        TerminalPane(tabId, dir, onCwdChanged = {}, modifier = Modifier.fillMaxSize(), onShown = { observe(it, tabId) })
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)

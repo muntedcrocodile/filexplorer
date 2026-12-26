@@ -1,0 +1,294 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package dev.muntedcrocodile.filexplorer.terminal
+
+import java.io.BufferedInputStream
+import java.io.DataInputStream
+import java.io.EOFException
+import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.io.InputStream
+import java.nio.channels.FileChannel
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.Path
+import java.nio.file.Paths
+import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.PosixFilePermission
+import java.util.UUID
+
+/**
+ * The folder of the small Linux inside the app's own data. The system is unpacked beside its final
+ * place and renamed when it is complete, so a folder with the name of a version is always whole.
+ * The home folder is elsewhere and never touched here.
+ */
+internal class LinuxFiles(
+    private val base: File,
+    private val version: String,
+    private val open: () -> InputStream,
+    /** Called before every step, so that a test can stop there. */
+    private val step: (String) -> Unit = {},
+) {
+    /** The unpacked system. Everything in it belongs to the user of the Linux terminal. */
+    val root = File(base, version)
+    private val removed = File(base, "removed")
+    private val packages = File(base, "packages")
+
+    val ready: Boolean get() = root.isDirectory
+
+    /** True after [remove], until the user opens a Linux terminal again. */
+    val wasRemoved: Boolean get() = removed.exists()
+
+    /** Unpacks the system if this version is not there yet, then deletes older ones. */
+    @Throws(IOException::class)
+    fun prepare() = synchronized(LOCK) {
+        if (!ready) {
+            if (!base.isDirectory && !base.mkdirs()) throw IOException("cannot create the Linux folder")
+            val fresh = File(base, "new-${UUID.randomUUID()}").toPath()
+            step("unpack")
+            open().use { TarFiles.unpack(it, fresh, step) }
+            sync(fresh)
+            step("rename")
+            Files.move(fresh, root.toPath(), StandardCopyOption.ATOMIC_MOVE)
+            sync(base.toPath())
+        }
+        step("clean")
+        removed.delete()
+        for (old in leftovers()) {
+            step("packages")
+            rememberPackages(old)
+            step("delete")
+            TarFiles.deleteTree(old.toPath())
+        }
+    }
+
+    /** Deletes every Linux system. Only while none of its shells is running. */
+    @Throws(IOException::class)
+    fun remove() = synchronized(LOCK) {
+        if (!base.isDirectory) return@synchronized
+        removed.writeText("")
+        // Renamed first, so that an interrupted removal never leaves half a system in place.
+        if (ready) {
+            step("rename")
+            Files.move(root.toPath(), File(base, "old-${UUID.randomUUID()}").toPath(), StandardCopyOption.ATOMIC_MOVE)
+        }
+        packages.delete()
+        for (old in leftovers()) {
+            step("delete")
+            TarFiles.deleteTree(old.toPath())
+        }
+    }
+
+    /** Packages that the user had added to an earlier system and that this one does not have. */
+    fun missingPackages(): List<String> = synchronized(LOCK) {
+        if (!packages.isFile) return emptyList()
+        val missing = packages.readLines() - world(root)
+        if (missing.isEmpty()) packages.delete()
+        missing
+    }
+
+    fun forgetMissingPackages() = synchronized(LOCK) { packages.delete() }
+
+    private fun leftovers() = base.listFiles { f -> f != root && Files.isDirectory(f.toPath(), NOFOLLOW_LINKS) }.orEmpty().toList()
+
+    private fun rememberPackages(old: File) {
+        if (old.name.startsWith("new-")) return
+        val known = if (packages.isFile) packages.readLines() else emptyList()
+        val all = (known + (world(old) - world(root))).distinct()
+        if (all.isNotEmpty()) ShellFiles.writeAtomically(packages, (all.joinToString("\n") + "\n").toByteArray())
+    }
+
+    /** The list of packages that the user asked for. A system changed beyond recognition has none. */
+    private fun world(system: File): List<String> = try {
+        val file = system.toPath().resolve("etc/apk/world")
+        if (file.toRealPath().startsWith(system.toPath().toRealPath()) && Files.size(file) < 100_000) {
+            Files.readAllLines(file).map { it.trim() }.filter { PACKAGE.matches(it) }
+        } else emptyList()
+    } catch (_: IOException) {
+        emptyList()
+    }
+
+    private fun sync(folder: Path) = try {
+        FileChannel.open(folder, StandardOpenOption.READ).use { it.force(true) }
+    } catch (_: IOException) {
+        // Not every file system allows this for a folder.
+    }
+
+    private companion object {
+        val LOCK = Any()
+        val PACKAGE = Regex("[A-Za-z0-9][A-Za-z0-9._+=<>~@:-]*")
+    }
+}
+
+/** Unpacks and deletes trees without ever leaving them through a link. */
+internal object TarFiles {
+    private const val MAX_BYTES = 400L shl 20
+    private const val MAX_ENTRIES = 50_000
+    private const val BLOCK = 512
+
+    @Throws(IOException::class)
+    fun unpack(tar: InputStream, target: Path, step: (String) -> Unit = {}) {
+        Files.createDirectories(target)
+        val root = target.toRealPath()
+        val input = DataInputStream(BufferedInputStream(tar, 1 shl 16))
+        val header = ByteArray(BLOCK)
+        val buffer = ByteArray(1 shl 16)
+        val folderModes = LinkedHashMap<Path, Int>()
+        var total = 0L
+        var count = 0
+        while (true) {
+            input.readFully(header)
+            if (header[0].toInt() == 0) break
+            val sum = header.indices.sumOf { if (it in 148..155) ' '.code else header[it].toInt() and 255 }
+            if (sum.toLong() != octal(header, 148, 8)) throw IOException("damaged archive header")
+            val size = octal(header, 124, 12)
+            total += size
+            if (size < 0 || total > MAX_BYTES || ++count > MAX_ENTRIES) throw IOException("archive too large")
+            val prefix = text(header, 345, 155)
+            val name = (if (prefix.isEmpty()) "" else "$prefix/") + text(header, 0, 100)
+            val type = header[156].toInt().toChar()
+            if (type != '0' && size != 0L) throw IOException("unexpected data: $name")
+            val mode = octal(header, 100, 8).toInt() and 0x1ff
+            val relative = inside(name)
+            val file = root.resolve(relative)
+            step("entry")
+            checkParent(root, file, name)
+            if (Files.exists(file, NOFOLLOW_LINKS)) throw IOException("listed twice: $name")
+            when (type) {
+                '5' -> { Files.createDirectory(file); folderModes[file] = mode }
+                '2' -> Files.createSymbolicLink(file, linkTarget(relative, text(header, 157, 100)))
+                '0' -> {
+                    FileOutputStream(file.toFile()).use { out ->
+                        var left = size
+                        while (left > 0) {
+                            val n = input.read(buffer, 0, minOf(left, buffer.size.toLong()).toInt())
+                            if (n < 0) throw EOFException("archive ends early")
+                            out.write(buffer, 0, n)
+                            left -= n
+                        }
+                        // The final rename must not reach the disk before the contents.
+                        out.fd.sync()
+                    }
+                    input.skipNBytes((BLOCK - size % BLOCK) % BLOCK)
+                    chmod(file, mode)
+                }
+                else -> throw IOException("unsupported entry type '$type': $name")
+            }
+        }
+        for ((folder, mode) in folderModes) chmod(folder, mode)
+        checkLinks(root)
+    }
+
+    /** The name as a relative path without any way up. */
+    private fun inside(name: String): Path {
+        val parts = name.split('/').filter { it.isNotEmpty() && it != "." }
+        if (name.startsWith("/") || parts.isEmpty() || ".." in parts) throw IOException("bad name: $name")
+        return Paths.get(parts.joinToString("/"))
+    }
+
+    /** Absolute targets mean "from the Linux root", so they become relative ones. */
+    private fun linkTarget(link: Path, target: String): Path {
+        if (target.isEmpty()) throw IOException("bad link: $link")
+        val depth = link.nameCount - 1
+        val at = ArrayDeque<String>()
+        if (!target.startsWith("/")) for (i in 0 until depth) at.addLast(link.getName(i).toString())
+        for (part in target.split('/')) when (part) {
+            "", "." -> Unit
+            ".." -> at.removeLastOrNull() ?: throw IOException("link leads outside: $link")
+            else -> at.addLast(part)
+        }
+        if (!target.startsWith("/")) return Paths.get(target)
+        return Paths.get(("../".repeat(depth) + at.joinToString("/")).ifEmpty { "." })
+    }
+
+    private fun checkParent(root: Path, file: Path, name: String) {
+        var parent = file.parent
+        while (parent != root) {
+            if (!Files.isDirectory(parent, NOFOLLOW_LINKS)) throw IOException("parent is not a folder: $name")
+            parent = parent.parent
+        }
+    }
+
+    /** Second check on the finished tree: chains of links must not add up to a way out. */
+    private fun checkLinks(root: Path) = Files.walk(root).use { all ->
+        for (path in all) if (Files.isSymbolicLink(path)) follow(root, path)
+    }
+
+    private fun follow(root: Path, link: Path) {
+        val todo = ArrayDeque(root.relativize(link).map { it.toString() })
+        var at = root
+        var hops = 0
+        while (todo.isNotEmpty()) {
+            val part = todo.removeFirst()
+            if (part.isEmpty() || part == ".") continue
+            if (part == "..") {
+                if (at == root) throw IOException("link leads outside: ${root.relativize(link)}")
+                at = at.parent
+                continue
+            }
+            val next = at.resolve(part)
+            if (!Files.isSymbolicLink(next)) { at = next; continue }
+            if (++hops > 40) return // a loop goes nowhere
+            todo.addAll(0, Files.readSymbolicLink(next).toString().split('/'))
+        }
+    }
+
+    /** Never follows links. PRoot leaves folders without permissions, so they are opened up first. */
+    @Throws(IOException::class)
+    fun deleteTree(path: Path) {
+        if (Files.isDirectory(path, NOFOLLOW_LINKS)) {
+            chmod(path, 0x1c0)
+            val children = Files.newDirectoryStream(path).use { it.toList() }
+            children.forEach(::deleteTree)
+        }
+        Files.deleteIfExists(path)
+    }
+
+    private fun chmod(path: Path, mode: Int) {
+        // PosixFilePermission lists the nine bits from the owner's read down.
+        val bits = PosixFilePermission.entries.filterTo(HashSet()) { mode shr (8 - it.ordinal) and 1 == 1 }
+        Files.setPosixFilePermissions(path, bits)
+    }
+
+    private fun text(header: ByteArray, at: Int, max: Int): String {
+        var n = 0
+        while (n < max && header[at + n].toInt() != 0) n++
+        return String(header, at, n, Charsets.UTF_8)
+    }
+
+    private fun octal(header: ByteArray, at: Int, length: Int): Long {
+        val digits = text(header, at, length).trim()
+        return if (digits.isEmpty()) 0 else digits.toLongOrNull(8) ?: throw IOException("damaged archive number")
+    }
+}
+
+/**
+ * Where a folder of the phone is inside the Linux terminal and the other way round. [shared]
+ * folders have the same path in both. Everything else inside belongs to [root].
+ */
+internal class LinuxPaths(root: File, shared: List<File>, private val aliases: Map<String, String> = emptyMap()) {
+    private val root = root.path
+    private val shared = shared.map { it.path }
+
+    /** Null if Linux cannot see the folder. */
+    fun inside(path: String): String? = when {
+        shared.any { path.isIn(it) } -> path
+        path.isIn(root) -> path.removePrefix(root).ifEmpty { "/" }
+        else -> null
+    }
+
+    fun outside(path: String): String {
+        val real = aliases.entries.firstOrNull { path.isIn(it.key) }?.let { it.value + path.removePrefix(it.key) } ?: path
+        return if (shared.any { real.isIn(it) }) real else if (real == "/") root else root + real
+    }
+
+    fun outside(message: ShellProtocol.Message) = when (message) {
+        is ShellProtocol.Message.Cwd -> message.copy(path = outside(message.path))
+        is ShellProtocol.Message.CdOk -> message.copy(path = outside(message.path))
+        is ShellProtocol.Message.CdError -> message.copy(path = outside(message.path))
+        else -> message
+    }
+
+    private fun String.isIn(folder: String) = this == folder || startsWith("$folder/")
+}

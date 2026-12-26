@@ -17,10 +17,13 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -66,7 +69,7 @@ private val Danger = Color(TerminalTheme.DANGER)
  * directory the shell confirms (including the current one when the pane is shown).
  */
 @Composable
-fun TerminalPane(tabId: String, startDir: String, onCwdChanged: (String) -> Unit, modifier: Modifier = Modifier) {
+fun TerminalPane(tabId: String, startDir: String, onCwdChanged: (String) -> Unit, modifier: Modifier = Modifier, onShown: (ShellSession) -> Unit = {}) {
     val context = LocalContext.current
     var session by remember(tabId) { mutableStateOf(TerminalRegistry.getOrStart(context, tabId, startDir)) }
     val cwd by session.cwd.collectAsState()
@@ -74,6 +77,7 @@ fun TerminalPane(tabId: String, startDir: String, onCwdChanged: (String) -> Unit
     val exitCode by session.exitCode.collectAsState()
     val cdError by session.lastCdError.collectAsState()
     val latestOnCwd by rememberUpdatedState(onCwdChanged)
+    SideEffect { onShown(session) }
     LaunchedEffect(session) { session.cwd.filterNotNull().collect { latestOnCwd(it) } }
     RequestNotificationPermissionOnce()
 
@@ -86,6 +90,10 @@ fun TerminalPane(tabId: String, startDir: String, onCwdChanged: (String) -> Unit
                 visibleName(cwd ?: if (exitCode != null) "Shell stopped" else if (cdError != null) startDir else "Starting shell…"), color = Muted, fontSize = 10.sp, fontFamily = FontFamily.Monospace,
                 maxLines = 1, overflow = TextOverflow.StartEllipsis, modifier = Modifier.weight(1f),
             )
+            KindChoice(TerminalRegistry.kind(tabId)) { kind ->
+                TerminalRegistry.choose(context, tabId, kind)
+                session = TerminalRegistry.getOrStart(context, tabId, cwd ?: startDir)
+            }
         }
         pending?.let { Banner("Waiting for an idle prompt to cd to ${visibleName(it)} — typing still goes to the running program", Warn) }
         cdError?.let { Banner("Directory sync failed: ${visibleName(it)}", Danger) }
@@ -113,6 +121,19 @@ fun TerminalPane(tabId: String, startDir: String, onCwdChanged: (String) -> Unit
                 }
             },
             modifier = Modifier.weight(1f).fillMaxWidth(),
+        )
+    }
+}
+
+/** Android or Linux, in the look of the other choices of the app. */
+@Composable
+private fun KindChoice(selected: ShellKind, onSelect: (ShellKind) -> Unit) {
+    Row(Modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        for (kind in ShellKind.entries) Text(
+            kind.label, color = if (kind == selected) Bg else Fg, fontSize = 11.sp,
+            modifier = Modifier.background(if (kind == selected) Fg else Bg, RoundedCornerShape(5.dp))
+                .selectable(kind == selected, role = Role.RadioButton) { if (kind != selected) onSelect(kind) }
+                .padding(horizontal = 10.dp, vertical = 6.dp),
         )
     }
 }

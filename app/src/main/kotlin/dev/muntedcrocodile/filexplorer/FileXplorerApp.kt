@@ -32,6 +32,7 @@ class FileXplorerApp : Application() {
         ThumbnailStartup.start(this)
         registerActivityLifecycleCallbacks(JobNotificationPermission())
         dev.muntedcrocodile.filexplorer.jobs.JobNotifications.start(this)
+        dev.muntedcrocodile.filexplorer.terminal.ShellWarmUp.start(this)
     }
 
     companion object {

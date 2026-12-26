@@ -11,6 +11,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -33,7 +34,7 @@ internal data class LiveShells(val local: Boolean, val ssh: Boolean)
 internal fun liveShells(local: ShellSession?, ssh: SshSession?) =
     LiveShells(local = local?.terminal?.isRunning == true, ssh = ssh?.isLive == true)
 
-internal fun liveShells(tabId: String) = liveShells(TerminalRegistry.get(tabId), SshSessions.get(tabId))
+internal fun liveShells(tabId: String) = liveShells(null, SshSessions.get(tabId)).copy(local = TerminalRegistry.isRunning(tabId))
 
 internal data class EndShellQuestion(val title: String, val text: String)
 
@@ -75,7 +76,7 @@ internal fun CloseTabHost() {
         return
     }
     // A shell can connect or exit while the question is open. Reading these states asks again then.
-    TerminalRegistry.get(tab.id)?.exitCode?.collectAsState()?.value
+    TerminalRegistry.all(tab.id).forEach { key(it) { it.exitCode.collectAsState().value } }
     SshSessions.get(tab.id)?.let { ssh -> ssh.connected.collectAsState().value; ssh.exitCode.collectAsState().value }
     val question = closeTabQuestion(liveShells(tab.id)) ?: EndShellQuestion("Close tab?", "Its shell has ended.")
     EndShellDialog(question, tab.location.display, "Close tab", onCancel = { CloseTab.answer(false) }) { CloseTab.answer(true) }

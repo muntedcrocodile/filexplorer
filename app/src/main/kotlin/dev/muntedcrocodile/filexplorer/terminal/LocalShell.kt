@@ -13,12 +13,21 @@ internal abstract class LocalShell(val name: String) {
     @Throws(IOException::class)
     abstract fun prepare(context: Context): ShellEnvironment
 
+    /** False if [makeReady] has long work to do first. */
+    open fun ready(context: Context): Boolean = true
+
+    /** Long file IO, away from the main thread. */
+    @Throws(IOException::class)
+    open fun makeReady(context: Context) = Unit
+
+    /** Something the user should know before the prompt. */
+    open fun notice(context: Context): String? = null
+
     data object Fish : LocalShell("fish") {
         private const val LIBRARY = "libfilexplorer_fish.so"
         private const val ATUIN_LIBRARY = "libfilexplorer_atuin.so"
         private const val ATUIN_HOOKS = "filexplorer-atuin/atuin.fish"
 
-        /** Main thread only, like every session. */
         private var cleaned = false
 
         // enter_accept: Enter puts the command on the line, where it can still be changed.
@@ -34,6 +43,8 @@ show_help = false
 enabled = false
 """
 
+        // Also called ahead of the first terminal, on another thread.
+        @Synchronized
         override fun prepare(context: Context): ShellEnvironment {
             val libraries = File(context.applicationInfo.nativeLibraryDir)
             val exe = ShellFiles.program(libraries, LIBRARY)

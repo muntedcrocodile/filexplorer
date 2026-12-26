@@ -13,7 +13,11 @@ import kotlinx.coroutines.flow.asStateFlow
  * Main thread only.
  */
 object TerminalRegistry {
-    private val sessions = LinkedHashMap<String, LocalShellSession>()
+    private data class Key(val tabId: String, val kind: ShellKind)
+
+    private val sessions = LinkedHashMap<Key, LocalShellSession>()
+    /** The kind each tab shows. A tab can keep a running shell of the other kind. */
+    private val shown = mutableMapOf<String, ShellKind>()
     // Hold closing sessions (and the service) until the transport has reaped its supervisor.
     private val retiring = mutableSetOf<LocalShellSession>()
     private var appContext: Context? = null
@@ -22,27 +26,55 @@ object TerminalRegistry {
     /** Number of sessions whose shell is currently running. */
     val liveCount: StateFlow<Int> = _liveCount.asStateFlow()
 
-    /** Returns the tab's session, ready to start in [startDir] after layout. */
+    /** Returns the session of the kind that the tab shows, ready to start in [startDir] after layout. */
     fun getOrStart(context: Context, tabId: String, startDir: String): ShellSession {
         checkMain()
-        sessions[tabId]?.let { return it }
+        val key = Key(tabId, shown.getOrPut(tabId) { ShellKind.preferred(context) })
+        sessions[key]?.let { return it }
         val app = context.applicationContext
         appContext = app
-        val session = LocalShellSession(app, tabId, startDir) { changed() }
-        sessions[tabId] = session
+        val session = LocalShellSession(app, tabId, startDir, key.kind.shells, { changed() }, key.kind)
+        sessions[key] = session
         changed()
         return session
     }
 
-    fun get(tabId: String): ShellSession? {
+    /** Shows the other kind in this tab, and first in new ones. A shell that runs keeps running. */
+    fun choose(context: Context, tabId: String, kind: ShellKind) {
         checkMain()
-        return sessions[tabId]?.takeUnless { it.exitCode.value == LocalShellSession.CLOSED }
+        shown[tabId] = kind
+        ShellKind.prefer(context, kind)
     }
 
-    /** Hangs up the tab's shell and forgets the session. */
+    fun kind(tabId: String): ShellKind = shown[tabId] ?: ShellKind.ANDROID
+
+    /** The session that the tab shows. */
+    fun get(tabId: String): ShellSession? {
+        checkMain()
+        return sessions[Key(tabId, kind(tabId))]?.takeUnless { it.exitCode.value == LocalShellSession.CLOSED }
+    }
+
+    /** Every session of the tab, also one that is not shown. */
+    fun all(tabId: String): List<ShellSession> {
+        checkMain()
+        return sessions.filterKeys { it.tabId == tabId }.values.toList()
+    }
+
+    fun isRunning(tabId: String) = all(tabId).any { it.terminal.isRunning }
+
+    /** True while a shell of this kind runs, starts or is still being stopped. */
+    internal fun inUse(kind: ShellKind): Boolean {
+        checkMain()
+        return (retiring + sessions.values).any { it.kind == kind && (it.isAlive || it.isPreparing) }
+    }
+
+    /** Hangs up the tab's shells and forgets the sessions. */
     fun close(tabId: String) {
         checkMain()
-        retire(sessions.remove(tabId) ?: return)
+        shown.remove(tabId)
+        val ending = sessions.keys.filter { it.tabId == tabId }.mapNotNull(sessions::remove)
+        if (ending.isEmpty()) return
+        ending.forEach(::retire)
         changed()
     }
 
@@ -56,7 +88,12 @@ object TerminalRegistry {
 
     internal fun restartClosed(context: Context, tabId: String, startDir: String): ShellSession {
         checkMain()
-        if (sessions[tabId]?.exitCode?.value == LocalShellSession.CLOSED) close(tabId)
+        val key = Key(tabId, kind(tabId))
+        sessions[key]?.takeIf { it.exitCode.value == LocalShellSession.CLOSED }?.let {
+            sessions.remove(key)
+            retire(it)
+            changed()
+        }
         return getOrStart(context, tabId, startDir)
     }
 
