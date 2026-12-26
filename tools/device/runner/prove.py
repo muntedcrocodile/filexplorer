@@ -17,11 +17,13 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import zipfile
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
+import frame
 import pictures
 import run as runner
 import steps_thumbnails
@@ -797,6 +799,7 @@ def stall_problems():
         checker.start = lambda command: subprocess.Popen(["sh", "-c", command.replace("/check/", f"{temporary}/check/").replace("+ 90)", "+ 2)")],
                                                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, bufsize=0)
         run = SimpleNamespace(checker=checker, helpers=HELPERS)
+        run.helper = lambda *args: Run.helper(run, *args)
         stage, backup, goal = place / ".fx-stage-1", place / ".fx-backup-1", place / "big.bin"
 
         def begin():
@@ -831,6 +834,34 @@ def stall_problems():
                     if came is not right or (state_of() == "T") is not right:
                         wrong.append(f"{phase} after {act.__name__}: {came}, and the process is in the state {state_of()}")
                     process.send_signal(signal.SIGCONT)
+
+                def stopped_late():
+                    installed()
+                    end = time.monotonic() + 10
+                    while state_of() != "T" and time.monotonic() < end:
+                        time.sleep(0.01)
+                    if state_of() != "T":
+                        wrong.append("the process did not stand still before the signal")
+                    raise runner.Stopped("the runner was asked to stop")
+                begin()
+                try:
+                    Run.stall_at(run, checker.moment(SimpleNamespace(key="ssh"), "auto/cut", "installed", 9), stopped_late)
+                    wrong.append("the signal got lost")
+                except runner.Stopped:
+                    pass
+                if state_of() == "T":
+                    wrong.append("after a signal the route still stands still")
+                process.send_signal(signal.SIGCONT)
+                # A server that never answers
+                checker.start = lambda command: subprocess.Popen(["sleep", "8"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, bufsize=0)
+                began, frame.READY = time.monotonic(), 1
+                try:
+                    Run.stall_at(run, "", lambda: wrong.append("the Replace started, although nobody watches the server"))
+                    wrong.append("a server that never answers is taken for one that does")
+                except Unclear:
+                    pass
+                if time.monotonic() - began > 5:
+                    wrong.append("the runner waits without end for a server that never answers")
             finally:
                 process.send_signal(signal.SIGCONT)
                 process.kill()

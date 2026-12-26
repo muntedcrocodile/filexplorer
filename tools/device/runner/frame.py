@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """What every section shares: the step frame, the helper scripts, and the state of the run."""
+import contextlib
 import fnmatch
 import os
 import re
+import select
 import subprocess
 import time
 from contextlib import contextmanager
@@ -22,6 +24,26 @@ class SectionOver(Exception):
 
 
 NOT_STALLED = "nothing was stalled"       # the script's words when the moment did not come
+
+
+READY = 30                    # seconds in which the command on the server must say that it watches
+
+
+def first_line(stream, seconds):
+    """The first line of a pipe without a buffer, or what came of it in this time."""
+    end, line = time.monotonic() + seconds, b""
+    while not line.endswith(b"\n") and select.select([stream], [], [], max(0, end - time.monotonic()))[0]:
+        if not (more := stream.read(1)):
+            break
+        line += more
+    return line.strip()
+
+
+def end_processes(*processes):
+    for each in processes:
+        if each and each.poll() is None:
+            each.kill()
+            each.wait()
 
 
 class Run:
@@ -132,7 +154,7 @@ class Run:
         watcher = self.checker.start(command)
         stall = None
         try:
-            if watcher.stdout.readline().strip() != b"ready":
+            if first_line(watcher.stdout, READY) != b"ready":
                 raise Unclear("cannot watch the folder on the server")
             stall = subprocess.Popen(["bash", str(self.helpers / "remote-route-stall.sh"), "start", "--when-told"],
                                      stdin=watcher.stdout, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -141,11 +163,14 @@ class Run:
             if stall.returncode and NOT_STALLED not in words:
                 raise Unclear(f"remote-route-stall.sh: {words[-400:]}")
             return stall.returncode == 0
+        except BaseException:                    # also a signal: the route must not stand still when nobody knows of it
+            end_processes(stall)                 # first the script, or it could still stop the route after this
+            if stall:
+                with contextlib.suppress(StepFailed, Unclear, OSError, subprocess.SubprocessError):
+                    self.helper("remote-route-stall.sh", "end")
+            raise
         finally:
-            for each in (stall, watcher):        # the watcher can't end by itself while the route stands still
-                if each and each.poll() is None:
-                    each.kill()
-                    each.wait()
+            end_processes(watcher)               # it can't end by itself while the route stands still
 
     def remove_made(self):
         """Remove [made] from the phone, and nothing that was there before."""
