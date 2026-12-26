@@ -94,10 +94,18 @@ internal fun TabsDrawer(opening: () -> Boolean, onDone: () -> Unit) {
     val scope = rememberCoroutineScope()
     var rebinding by remember { mutableStateOf<Pair<Bookmark, Connection>?>(null) }
 
+    /** The place whose list a tap on a bookmark last showed, since the drawer opened. */
+    var lastShown by remember { mutableStateOf<Location?>(null) }
+
     // The drawer's content stays composed while it is closed, and the active tab can change meanwhile.
     val shown by rememberUpdatedState(rows to ws.active)
     LaunchedEffect(state) {
-        snapshotFlow(opening).collect { if (it) state.bringIntoView(shown.first, activeRow(shown.first, shown.second)) }
+        snapshotFlow(opening).collect {
+            if (it) {
+                lastShown = null
+                state.bringIntoView(shown.first, activeRow(shown.first, shown.second))
+            }
+        }
     }
 
     fun explore() { AppState.page = Page.EXPLORE; onDone() }
@@ -106,7 +114,6 @@ internal fun TabsDrawer(opening: () -> Boolean, onDone: () -> Unit) {
         Workspace.openTab(location)
         explore()
     }
-    var lastShown by remember { mutableStateOf<Location?>(null) }
     fun rowsNow(list: TabsList) = tabsRows(list, AppState.closedSections, AppState.closedFolders, Workspace.state.value.active)
     fun listRow(rows: List<TabsRow>, folder: ListedFolder) =
         rows.indexOfFirst { it is TabsRow.Folder && it.folder.location == folder.location && it.folder.listsItsTabs }
