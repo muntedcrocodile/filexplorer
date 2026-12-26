@@ -74,6 +74,8 @@ internal class Accepted(
     /** The owner name under which passwords and copies of archives are kept. */
     val note: String,
     val archives: Map<Location, String>,
+    /** The destination as it was checked. */
+    val folder: Entry,
     /** Wraps the submission of the job with the given ID. */
     val submitting: suspend (id: String, submit: suspend () -> String) -> String,
 )
@@ -148,7 +150,8 @@ object NotedItems {
     // All below is guarded by this object's lock, which is never held during IO.
     private val holds = HashMap<String, Hold>()
     private val flights = HashMap<String, Flight>()
-    private var cutting: String? = null
+    /** Cuts that are being pasted. One whose destination doesn't answer must not hold up the next. */
+    private val cutting = HashSet<String>()
     /** Counts the notes and drops, so that a failed move can tell whether something newer came. */
     private var turn = 0
     private var taps = 0
@@ -251,7 +254,14 @@ object NotedItems {
     }
 
     /** Reads every item of [note] again. Changes nothing, and the items stay noted. */
-    suspend fun check(note: Noted): PasteCheck = using(note) { compare(note) }
+    suspend fun check(note: Noted): PasteCheck = using(note) {
+        // An archive replaced during the check would give its items two versions.
+        try { compare(note) } catch (_: ArchiveReplaced) {
+            try { compare(note) } catch (e: ArchiveReplaced) { throw e.failure ?: FsException(FsError.INVALID, "${e.archive.name} changed. Choose Paste again.") }
+        }
+    }
+
+    private class ArchiveReplaced(val archive: Location, val failure: FsException? = null) : Exception()
 
     private suspend fun compare(note: Noted): PasteCheck {
         val unchanged = ArrayList<Entry>()
@@ -260,6 +270,9 @@ object NotedItems {
         val unreadable = ArrayList<PasteCheck.Unreadable>()
         val accepted = ArrayList<Entry>()
         val archives = HashMap<Location, String>()
+        fun oneVersion(versions: Map<Location, String>) {
+            for ((at, version) in versions) if (archives.getOrPut(at) { version } != version) throw ArchiveReplaced(at)
+        }
         // A server that doesn't answer is asked once, not once for each item.
         val silent = HashMap<String, String>()
         for (item in note.items) {
@@ -272,19 +285,28 @@ object NotedItems {
             }
             try {
                 val versions = ArchiveAccess.versions(note.id, item.location)
+                oneVersion(versions)
                 val now = ArchivePasswords.withJob(note.id) { FileSystems.of(item.location).stat(item.location) }
-                // A folder's own size and time change with its contents. That matters only before a move.
-                val same = item.matches(now, childrenChanged = !note.cut) && versions.all { (at, version) -> note.archives[at] == version }
+                // Bound once. A second look could find another file.
                 val bound = now.bindExternalIdentity()
+                // A folder's own size and time change with its contents. That matters only before a move.
+                val same = item.matchesBound(if (item.inode == null) now else bound, childrenChanged = !note.cut) && versions.all { (at, version) -> note.archives[at] == version }
                 (if (same) unchanged else changed).add(bound)
                 accepted.add(bound)
-                archives.putAll(versions)
             } catch (e: FsException) {
                 if (e.error == FsError.CANCELLED) throw e
                 if (isGone(note, item, e)) gone.add(item) else {
                     unreadable.add(PasteCheck.Unreadable(item, e.userMessage))
                     if (origin != null && e.error == FsError.DISCONNECTED) silent[origin.connectionId] = e.userMessage
                 }
+            }
+        }
+        // The items were read after their archive's version was. Each archive is asked once more, not for each item.
+        for (item in note.items.distinctBy { (it.location as? Location.Archive)?.container }) {
+            val container = (item.location as? Location.Archive)?.container ?: continue
+            if (container !in archives) continue
+            try { oneVersion(ArchiveAccess.versions(note.id, item.location)) } catch (e: FsException) {
+                throw if (e.error == FsError.CANCELLED) e else ArchiveReplaced(container, e)
             }
         }
         return PasteCheck(note, unchanged, changed, gone, unreadable, accepted, archives)
@@ -328,13 +350,12 @@ object NotedItems {
         if (check.accepted.isEmpty()) refuse("There is nothing left to paste.")
         return using(note) {
             if (note.cut) synchronized(this) {
-                if (cutting != null) refuse("These items are already being pasted.")
-                cutting = note.id
+                if (!cutting.add(note.id)) refuse("These items are already being pasted.")
             }
             try {
                 Pasted(start(check, dest), check.unreadable)
             } finally {
-                if (note.cut) synchronized(this) { cutting = null }
+                if (note.cut) synchronized(this) { cutting.remove(note.id) }
             }
         }
     }
@@ -342,12 +363,12 @@ object NotedItems {
     private suspend fun start(check: PasteCheck, dest: Location): String {
         val note = check.noted
         pasteProblem(note, dest, FileSystems.of(dest).capabilities(dest), matches)?.let(::refuse)
-        ArchivePasswords.withJob(note.id) { Operations.checkDestination(check.accepted, dest, newNames = !note.cut) }
+        val folder = ArchivePasswords.withJob(note.id) { Operations.checkDestination(check.accepted, dest, newNames = !note.cut) }.bindExternalIdentity()
         val options = synchronized(this) {
             val now = state.value?.takeIf { it.id == note.id } ?: refuse("These items are no longer waiting to be pasted.")
             now.options.run { Operations.TransferOptions(verify, keepTimes, keepPermissions) }
         }
-        val accepted = Accepted(check.accepted, note.id, check.archives) { id, submit -> submitting(check, id, submit) }
+        val accepted = Accepted(check.accepted, note.id, check.archives, folder) { id, submit -> submitting(check, id, submit) }
         return if (note.cut) Operations.move(accepted, dest, options) else Operations.copy(accepted, dest, options)
     }
 
