@@ -183,7 +183,7 @@ private fun SectionHeading(row: TabsRow.Heading, toggle: () -> Unit) {
     if (row.section != FolderSection.PLACES) HorizontalDivider(color = Fx.border)
     Row(Modifier.fillMaxWidth().heightIn(min = 44.dp)
         .clickable(role = Role.Button, onClickLabel = if (row.open) "Close" else "Open", onClick = toggle)
-        .semantics { heading(); stateDescription = if (row.open) "Open" else "Closed" }
+        .semantics { heading(); contentDescription = headingDescription(row); stateDescription = if (row.open) "Open" else "Closed" }
         .padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) {
         HeadingText(row.section.title, Modifier.weight(1f))
         if (row.hidden > 0) TabCount(row.hidden, row.hidesActive)
@@ -194,7 +194,7 @@ private fun SectionHeading(row: TabsRow.Heading, toggle: () -> Unit) {
 
 @Composable
 private fun TabCount(tabs: Int, hasActive: Boolean) =
-    Text(count(tabs, "tab"), color = if (hasActive) Fx.accentText else Fx.muted, fontSize = 10.sp)
+    Text(hiddenTabs(tabs, hasActive), color = if (hasActive) Fx.accentText else Fx.muted, fontSize = 10.sp)
 
 @Composable
 private fun RowButton(icon: ImageVector, description: String, tint: Color, iconSize: Dp, onClick: () -> Unit) {

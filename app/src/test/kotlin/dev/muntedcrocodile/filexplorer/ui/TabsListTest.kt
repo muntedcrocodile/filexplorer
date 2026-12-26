@@ -132,6 +132,16 @@ class TabsListTest {
         assertEquals(always + "Connection settings…" + "Use current connection…" + "Remove bookmark", labels(bookmark = true, server = true, outdated = true))
     }
 
+    @Test fun closedEntriesSayThatTheyHideTheActiveTab() {
+        val list = list(emptyList(), "a" to downloads, "b" to downloads)
+        fun heading(active: String?, vararg closed: FolderSection) = rows(list, active, closed.toSet()).first() as TabsRow.Heading
+        assertEquals("Places, 2 tabs with the active one", headingDescription(heading("a", FolderSection.PLACES)))
+        assertEquals("Places, 2 tabs", headingDescription(heading("other", FolderSection.PLACES)))
+        assertEquals("Places", headingDescription(heading("a")))
+        assertEquals("2 tabs  ●", hiddenTabs(2, hasActive = true))
+        assertEquals("1 tab", hiddenTabs(1, hasActive = false))
+    }
+
     @Test fun foldersSpeakWhatOnlyColourShows() {
         val list = list(listOf(Bookmark("DL", downloads)), "a" to downloads, "b" to downloads)
         assertEquals("Shared storage, /shared", folderDescription(list.places[0], "/shared", unavailable = false, hasActive = false))
