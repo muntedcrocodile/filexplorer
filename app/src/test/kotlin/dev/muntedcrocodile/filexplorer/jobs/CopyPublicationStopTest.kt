@@ -79,9 +79,15 @@ class CopyPublicationStopTest {
         private var done = false
         @Volatile var killed = false
         @Volatile var held: String? = null
+        /** Makes a step fail, as on a full or broken card. */
+        @Volatile var failAt: (count: Int, step: String) -> Boolean = { _, _ -> false }
         fun step(name: String) {
             if (killed) throw Killed()
             count++
+            if (failAt(count, name)) {
+                held = name
+                throw if ("write" in name) java.io.IOException("No space left") else FsException(FsError.IO, "No space left")
+            }
             if (done || !holdAt(count, name)) return
             done = true
             held = name
@@ -101,6 +107,7 @@ class CopyPublicationStopTest {
             return action().also { gate.step("after $what $name") }
         }
         override fun capabilities(location: Location) = super.capabilities(location).copy(publishByCopy = !exclusive, nativeMove = direct)
+        override fun createDirectory(dir: Location, name: String) = change("mkdir", name) { super.createDirectory(dir, name) }
         override fun createFile(dir: Location, name: String) = change("create", name) { super.createFile(dir, name) }
         override fun delete(location: Location) = change("delete", location.name) { super.delete(location) }
         override fun openOutput(location: Location): OutputStream = object : FilterOutputStream(super.openOutput(location)) {
@@ -124,13 +131,22 @@ class CopyPublicationStopTest {
             override fun fail(path: String, code: Int): Nothing = throw FsException(FsError.IO, "$path: $code")
             override fun reserve(name: String, directory: Boolean): Reservation {
                 val file = File(name)
-                return stat(path(createFile(Location.Local(file.parent), file.name))).let { Reservation(it.device!!, it.inode!!, false) }
+                val existed = file.exists()
+                val created = try { createFile(Location.Local(file.parent), file.name) } catch (e: FsException) {
+                    // As the app does when it can't identify the file that it has just made.
+                    throw if (!existed && file.exists()) FsException(FsError.IO, "Ambiguous destination. Check $name", e) else e
+                }
+                return stat(path(created)).let { Reservation(it.device!!, it.inode!!, false) }
             }
             override fun writeExclusive(name: String, restore: RollbackMetadata?, write: (Reservation, OutputStream) -> Unit) {
                 val created = reserve(name, false)
-                openOutput(Location.Local(name)).use { write(created, it) }
-                if (restore != null) change("set time", File(name).name) {
-                    Files.setLastModifiedTime(Path.of(name), FileTime.fromMillis(restore.modified))
+                try {
+                    openOutput(Location.Local(name)).use { write(created, it) }
+                    if (restore != null) change("set time", File(name).name) {
+                        Files.setLastModifiedTime(Path.of(name), FileTime.fromMillis(restore.modified))
+                    }
+                } catch (e: Exception) {
+                    throw FsException(FsError.IO, "Ambiguous destination. Check $name", e) // as the app does
                 }
             }
             override fun open(name: String, expected: Entry?) = openInput(Location.Local(name), 0)
@@ -178,7 +194,8 @@ class CopyPublicationStopTest {
     /** One folder with a source, a ZIP of it and a destination. */
     private inner class Place {
         val root: Path = temp.newFolder().toPath()
-        val source: Path = Files.write(root.resolve("a.txt"), content)
+        // Older than the job, or a move would wait before it removes the file.
+        val source: Path = Files.write(root.resolve("a.txt"), content).also { Files.setLastModifiedTime(it, FileTime.fromMillis(1_700_000_000_000)) }
         val out: Path = Files.createDirectory(root.resolve("out"))
         val journal: File = Files.createDirectory(root.resolve("jobs")).toFile()
         val zip = zip("in.zip", content)
@@ -257,7 +274,8 @@ class CopyPublicationStopTest {
             val queue = queue(place.journal, kind)
             val id = queue.submit(kind.kind, "Job", case.spec(place))
             while (gate.held == null) {
-                if (exited.await(1, TimeUnit.MILLISECONDS)) {
+                delay(1) // so that the time limit also ends this loop
+                if (exited.count == 0L) {
                     assertEquals(JobStatus.COMPLETED, queue.await(id) { it.status.finished }.status)
                     assertEquals(emptyList<String>(), place.unfinished())
                     return@withTimeout null
@@ -302,6 +320,134 @@ class CopyPublicationStopTest {
     @Test fun aPasteAfterCopyNamesWhatItLeaves() = stopEverywhere("paste after copy")
     @Test fun aPasteAfterCutKeepsTheOriginalUntilTheNewFileIsComplete() = stopEverywhere("paste after cut")
     @Test fun aDirectPasteAfterCutNamesItsPlaceholder() = stopEverywhere("direct paste after cut")
+
+    /** Storage fails at step [step], or from there on. Returns the step, or null when the job has fewer steps. */
+    private fun fail(case: Case, step: Int, onwards: Boolean): String? = runBlocking {
+        withTimeout(60_000) {
+            val place = Place()
+            val gate = Gate { _, _ -> false }
+            gate.failAt = { count, _ -> if (onwards) count >= step else count == step }
+            FileSystems.register(Storage(place.root, case.direct, gate))
+            val queue = queue(place.journal, case.kind)
+            val id = queue.submit(case.kind.kind, "Job", case.spec(place))
+            val job = queue.await(id) { it.status.finished }
+            val where = "${case.name}, failed${if (onwards) " from" else ""} ${gate.held}"
+            place.checkContent(where)
+            for (file in place.unfinished()) assertTrue("$where: $file is not named in ${job.results}", listOf(job).names(file))
+            gate.held?.let { where }
+        }
+    }
+
+    /** An incomplete file has its final name here, so only the result can say that it is incomplete. */
+    @Test fun aFailedJobNamesEveryUnfinishedFile() {
+        for (case in cases) for (onwards in listOf(false, true)) {
+            val steps = generateSequence(1) { it + 1 }.map { fail(case, it, onwards) }.takeWhile { it != null }.toList()
+            assertTrue("$steps", steps.size >= 4)
+        }
+    }
+
+    /** Runs a copy or move of [sources] and stops it at [step]. [meanwhile] happens while it is stopped. */
+    private fun stopped(place: Place, sources: List<Path>, step: String, move: Boolean = false, kill: Boolean = false, meanwhile: () -> Unit = {}) =
+        runBlocking {
+            withTimeout(60_000) {
+                val gate = Gate { _, name -> Regex(step).containsMatchIn(name) }
+                FileSystems.register(Storage(place.root, false, gate))
+                val queue = queue(place.journal, TransferJob)
+                val id = queue.submit(TransferJob.kind, "Job", transfer(place, move)
+                    .put("sources", JSONArray().apply { sources.forEach { put(it.loc().toJson()) } }))
+                while (gate.held == null) delay(1)
+                meanwhile()
+                queue.cancel(id)
+                queue.await(id) { it.cancelling }
+                if (kill) {
+                    val saved = place.savedJobs()
+                    gate.killed = true
+                    gate.open()
+                    queue(saved, TransferJob).await(id) { it.status.finished }
+                } else {
+                    gate.open()
+                    queue.await(id) { it.status.finished }
+                }
+            }
+        }
+
+    /** The stage is in the renamed folder. The new folder with the old name says nothing about it. */
+    @Test fun aStageInARenamedFolderIsNamed() {
+        for (step in listOf("inside write .fx-stage-", "after write .fx-stage-", "before create a.txt")) {
+            val place = Place()
+            val renamed = place.root.resolve("renamed")
+            val job = stopped(place, listOf(place.source), step) {
+                Files.move(place.out, renamed)
+                Files.createDirectory(place.out)
+            }
+            val left = renamed.toFile().list()!!.toList()
+            assertTrue("$step: $left", left.any { it.startsWith(".fx-stage-") })
+            for (file in left) assertTrue("$step: $file is not named in ${job.results}", listOf(job).names(file))
+        }
+    }
+
+    @Test fun aNewFolderIsNamedWhenTheAppDiesBeforeItIsSaved() {
+        for (move in listOf(false, true)) for (kill in listOf(false, true)) for (step in listOf("before mkdir", "after mkdir")) {
+            val place = Place()
+            val job = stopped(place, listOf(Files.createDirectory(place.root.resolve("folder"))), "$step folder", move, kill)
+            val where = "$step, move: $move, killed: $kill: ${job.results}"
+            if (kill) assertTrue(where, listOf(job).names("folder"))
+            // A worker that returns looks for itself.
+            else if (step == "before mkdir") assertEquals(where, emptyList<ItemResult>(), job.results.toList())
+            assertTrue(where, Files.isDirectory(place.root.resolve("folder")))
+        }
+    }
+
+    /**
+     * The first job hangs in the last rename of a direct move, after Cancel and after its time is up.
+     * A second job with the same name must not put a file there, because that rename would replace it.
+     */
+    private fun heldRename(secondKind: String, move: Boolean, emptied: Boolean, spelling: String) = runBlocking {
+        withTimeout(60_000) {
+            val place = Place()
+            var holding = true
+            val gate = Gate { _, step -> holding && step == "before rename to a.txt" }
+            FileSystems.register(Storage(place.root, true, gate))
+            val both = object : JobKind {
+                override val kind = "either"
+                private fun of(spec: JSONObject) = if (spec.has("dest") && spec.has("sources")) TransferJob else ExtractJob
+                override suspend fun run(spec: JSONObject, ctx: JobContext) = of(spec).run(spec, ctx)
+                override fun onEnded(id: String) { TransferJob.onEnded(id); ExtractJob.onEnded(id) }
+            }
+            val queue = queue(place.journal, both, patience = 0)
+            val first = queue.submit(both.kind, "First", transfer(place, move = true))
+            while (gate.held == null) delay(1)
+            holding = false
+            val cancel = queue.cancel(first)
+            queue.await(first) { it.current == "Waiting for storage to answer. Other jobs can start." }
+            if (emptied) Files.delete(place.out.resolve("a.txt"))
+
+            val source = Files.write(Files.createDirectory(place.root.resolve("two")).resolve(spelling), other)
+            val answers = launch { queue.jobs.collect { all -> all.forEach { it.question?.answer?.complete(ConflictDecision(ConflictChoice.REPLACE)) } } }
+            val second = queue.submit(both.kind, "Second",
+                if (secondKind == "transfer") transfer(place, move).put("sources", JSONArray().put(source.loc().toJson()))
+                else ExtractJob.spec(place.zip("second.zip", other).loc(), null, place.out.loc(), null, null))
+            val next = queue.await(second) { it.status.finished }
+            answers.cancel()
+            gate.open()
+            assertEquals(CancelStatus.CANCELLED, cancel.first { it != CancelStatus.CANCELLING })
+
+            val where = "$secondKind, move: $move, emptied: $emptied, $spelling: ${next.results}"
+            assertArrayEquals(where, content, Files.readAllBytes(place.out.resolve("a.txt")))
+            assertTrue(where, Files.exists(source))
+            assertTrue(where, next.results.any { it.outcome == ItemOutcome.FAILED && "Another job is still moving an item to this name" in it.message.orEmpty() })
+            for (file in place.unfinished()) assertTrue("$where: $file is not named", listOf(next).names(file))
+        }
+    }
+
+    @Test fun noJobTakesANameThatAHangingMoveHasReserved() {
+        for (emptied in listOf(false, true)) {
+            for (move in listOf(false, true)) heldRename("transfer", move, emptied, "a.txt")
+            heldRename("extract", false, emptied, "a.txt")
+        }
+        // On shared storage this is the same name.
+        heldRename("transfer", true, true, "A.TXT")
+    }
 
     /** Storage on which a Replace must put the original back: the source looks edited while the original is away. */
     private fun rollbackStorage(place: Place, gate: Gate, exclusive: Boolean) = object : Storage(place.root, false, gate, exclusive) {
@@ -389,6 +535,63 @@ class CopyPublicationStopTest {
 
     @Test fun aReplaceKilledTwiceWhileItRollsBackPutsTheOriginalBack() = killReplaceEverywhere(exclusive = true)
     @Test fun aReplaceKilledTwiceNeverLosesTheOriginalWhereFilesAreCopied() = killReplaceEverywhere(exclusive = false)
+
+    /**
+     * The app ends after the new file is checked and recorded, but before the backup is removed. Then
+     * the new file disappears. The app ends once more at step [second] of putting the original back.
+     */
+    private fun killedAfterCommit(exclusive: Boolean, second: Int): String? = runBlocking {
+        withTimeout(60_000) {
+            val place = Place()
+            val target = Files.write(place.out.resolve("a.txt"), other)
+            var journal = place.journal
+            var id: String? = null
+            var where: String? = "exclusive $exclusive"
+            for (run in 0..2) {
+                val gate = Gate { count, step -> if (run == 0) step.startsWith("before delete .fx-backup-") else run == 1 && count == second }
+                FileSystems.register(Storage(place.root, false, gate, exclusive))
+                val exited = CountDownLatch(1)
+                val kind = object : JobKind by TransferJob {
+                    override suspend fun run(spec: JSONObject, ctx: JobContext) =
+                        try { TransferJob.run(spec, ctx) } finally { exited.countDown() }
+                }
+                val queue = queue(journal, kind)
+                val answers = launch {
+                    queue.jobs.collect { all -> all.forEach { it.question?.answer?.complete(ConflictDecision(ConflictChoice.REPLACE)) } }
+                }
+                val job = id ?: queue.submit(kind.kind, "Job", transfer(place, move = false)).also { id = it }
+                while (run < 2 && gate.held == null && exited.count > 0) delay(1)
+                answers.cancel()
+                val held = gate.held
+                if (held != null) {
+                    where += ", killed $held"
+                    val saved = File(place.journal.path + "-$run").also { journal.copyRecursively(it) }
+                    gate.killed = true
+                    gate.open()
+                    assertTrue(exited.await(30, TimeUnit.SECONDS))
+                    journal = saved
+                    if (run == 0) Files.delete(target)
+                } else {
+                    val done = queue.await(job) { it.status.finished || it.status == JobStatus.PAUSED }
+                    assertEquals("$where: ${done.current}", JobStatus.COMPLETED_WITH_ISSUES, done.status)
+                    assertArrayEquals(where, content, Files.readAllBytes(place.source))
+                    val left = place.out.toFile().list()!!.toList()
+                    assertTrue("$where: the original is gone, left: $left", left.any { Files.readAllBytes(place.out.resolve(it)).contentEquals(other) })
+                    for (file in place.unfinished()) assertTrue("$where: $file is not named in ${done.results}", listOf(done).names(file))
+                    if (exclusive) assertEquals(where, listOf("a.txt"), left)
+                    if (run == 1) return@withTimeout null
+                }
+            }
+            where
+        }
+    }
+
+    @Test fun aReplaceStoppedAfterItsCommitAndAgainWhileRestoringGoesOn() {
+        for (exclusive in listOf(true, false)) {
+            val steps = generateSequence(1) { it + 1 }.map { killedAfterCommit(exclusive, it) }.takeWhile { it != null }.toList()
+            assertTrue("$steps", steps.any { (if (exclusive) "after rename to a.txt" else "after create a.txt") in it!! })
+        }
+    }
 
     /** Stops a direct move at [step] and ends the app, as Android can after a Cancel. Returns the job after the restart. */
     private fun killedMove(place: Place, sources: List<Path>, step: String, refused: Path? = null) = runBlocking {
