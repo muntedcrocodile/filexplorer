@@ -35,6 +35,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import dev.muntedcrocodile.filexplorer.fs.visibleName
+import dev.muntedcrocodile.filexplorer.fs.visibleText
 import dev.muntedcrocodile.filexplorer.ui.Fx
 import dev.muntedcrocodile.filexplorer.ui.PromptGuard
 import dev.muntedcrocodile.filexplorer.ui.ReadInFront
@@ -49,8 +51,8 @@ internal fun EditorTopBar(title: String, subtitle: String?, onBack: () -> Unit, 
     ) {
         IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Close", tint = Fx.fg) }
         Column(Modifier.weight(1f)) {
-            Text(title, style = MaterialTheme.typography.titleSmall, color = Fx.fg, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold)
-            if (subtitle != null) Text(subtitle, style = MaterialTheme.typography.labelSmall, color = Fx.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(visibleName(title), style = MaterialTheme.typography.titleSmall, color = Fx.fg, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold)
+            if (subtitle != null) Text(visibleName(subtitle), style = MaterialTheme.typography.labelSmall, color = Fx.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         actions()
     }
@@ -63,7 +65,7 @@ internal fun Banner(text: String, color: Color = Fx.warn, action: String? = null
         Modifier.fillMaxWidth().background(Fx.panel2).padding(horizontal = 12.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(text, style = MaterialTheme.typography.bodyMedium, color = color, modifier = Modifier.weight(1f))
+        Text(visibleText(text), style = MaterialTheme.typography.bodyMedium, color = color, modifier = Modifier.weight(1f))
         if (action != null) TextButton(onClick = onAction) { Text(action, color = Fx.focus) }
     }
 }
@@ -77,7 +79,7 @@ internal fun MessageDialog(title: String, text: String, onDismiss: () -> Unit) {
     AlertDialog(
         onDismissRequest = dismiss,
         title = { ReadInFront(answers, shown); Text(title) },
-        text = { Text(text) },
+        text = { Text(visibleText(text)) },
         confirmButton = { TextButton(onClick = dismiss) { Text("OK") } },
         containerColor = Fx.panel,
     )
@@ -173,7 +175,7 @@ internal fun NumberDialog(
 internal fun CenterNote(text: String, color: Color = Fx.muted, content: @Composable () -> Unit = {}) {
     Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Text(text, color = color, style = MaterialTheme.typography.bodyLarge)
+            Text(visibleText(text), color = color, style = MaterialTheme.typography.bodyLarge)
             content()
         }
     }

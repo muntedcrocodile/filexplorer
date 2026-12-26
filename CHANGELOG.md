@@ -6,12 +6,13 @@ Changes that a user of FileXplorer would notice. The format follows
 "Document folder" below means a folder you add through Android's folder picker, for example
 from another storage app.
 
-## [Unreleased]
-
-## [0.2.0]
+## [0.2.1]
 
 First public release: a file manager and terminal for Android 15 and later on 64-bit ARM
 devices. It needs no root.
+
+**This is an alpha version.** It has been tested on few devices, and the full test on a phone has
+not finished yet. Keep backups of files that matter.
 
 ### Browsing
 
@@ -59,23 +60,48 @@ devices. It needs no root.
   add.
 - Passwords and keys are saved only if you ask, and are encrypted on the device.
 
+### Security
+
+Two weaknesses were fixed before this release. They were in earlier source code and
+development builds, never in a released version.
+
+- Changing permissions, owner or modification time on an SFTP server followed symbolic links.
+  Someone else who can write to the same folder on the server could use a link to redirect the
+  change to another file that your account may change. This included the permissions and time
+  that the app sets after copying, extracting or saving a file. The app now refuses to make
+  these changes to a link and says so. On servers that lack the OpenSSH `lsetstat` extension
+  or cannot use it, a link put there between this check and the change is still followed.
+- A file name could contain hidden characters that change the direction of text, so that an
+  app looked like a picture, for example. The app now shows these characters as codes such as
+  `\u202e` in lists, questions and messages, and in the titles of "Open with" and "Share". The
+  name itself is not changed.
+
 ### Known problems
 
-- Hard-linked files in TAR archives are not extracted to shared storage, document folders or
-  servers. The job can still say **Completed**. Open its results and look for skipped items
-  before you delete the archive.
-- If replacing a file is cancelled or interrupted, the original can be left under a hidden
-  name starting with `.fx-backup-`, or a copy under `.fx-stage-` or `.fxpart-`. Once the job
-  has ended, its failed items name them. Check them before you delete anything, because one
-  may be the only copy.
-- If storage runs out while a file is being replaced, the original can be left under a hidden
-  name. The job then fails with "Could not save the job checkpoint" and does not tell you
-  about that file. To get it back, free some space, turn on **Show hidden entries** in
-  **View**, and look in the destination folder for a name starting with `.fx-backup-`. Check
-  that it is your file, then rename it to its old name. If a file with the old name is already
-  there, compare the two before you delete either.
-- Android doesn't always report read errors from a failing SD card or USB drive. A copy
-  or archive can then say it completed while files are missing, so check the copy before you
+- If another program changes a file while FileXplorer is moving or replacing it, that change
+  can be lost without an error. Don't let anything else write to those files until the job has
+  ended. Where file times are only exact to one or two seconds, such as on many SD cards and
+  some servers, there is one more case: another program rewrites a file with the same size, in
+  the same moment in which the file was last saved. If FileXplorer is replacing or moving that
+  file just then, it may not notice, and the new contents are lost.
+- If replacing a file is cancelled or interrupted, or storage runs out, the original can be
+  left under a hidden name starting with `.fx-backup-`, or a copy under `.fx-stage-` or
+  `.fxpart-`. Once the job has ended, its failed items name these files, with one exception:
+  when a copy or move breaks off just as the new file gets its name, for example because the
+  connection to a server is lost, a spare copy can stay under a `.fx-stage-` name that no
+  message mentions. The file you copied or moved is then still in its place. Check every
+  hidden file before you delete it. One that a failed item names may be the only copy.
+- An interrupted save in the text editor can leave files starting with `.fx-backup-` and
+  `.fx-edit-`. To recover it, open the file again, or open **Recovery drafts** under
+  **Locations & access**.
+- If a job that replaces a file is interrupted twice, for example because Android closes the
+  app, and another program deletes the new file in between, the job stays paused with
+  "Recovery uncertain. Check completed work before choosing Resume.", and resuming it does not
+  help. Cancel it. Its failed items then name the hidden files and their folder. The original
+  can be under a name starting with `.fx-backup-`, or already back under its own name, so some
+  of the named files may no longer exist. Check them, then start a new job for the rest.
+- Android doesn't always report read errors from a failing SD card or USB drive. A copy or
+  archive can then say it completed while files are missing, so check the copy before you
   erase the card.
 - If a server or storage app returns an old version of a file, a move can delete a newer
   version. Copy instead of moving when something else may be changing the files.
@@ -83,57 +109,76 @@ devices. It needs no root.
   not be fully written to the drive yet. Eject a USB drive or SD card before you unplug it.
 - A file that changes while it is being archived can be stored with old and new parts mixed,
   without an error. The job fails only if the file's size changes.
-- On some SFTP servers, including rclone's, copying, moving, saving or renaming a file can
-  overwrite an existing file with the same name, even one that FileXplorer didn't show. Check
-  the destination folder in another program first, and keep a backup of important files. On
-  other servers, such as SFTPGo, renaming a file can overwrite one that another program
-  creates at the same moment.
-- Items cannot be copied out of an archive that has a password, is on a server, or is in a
-  document folder. The copy fails with "… is password protected" or "Copy … to app storage
-  before opening it", and **Retry** does not help. Use **Extract** instead. It writes into the
-  folder that holds the archive, by default into a new folder. If the archive has no password,
-  you can also copy it to the phone and open it there. Archives without a password on WebDAV
-  servers that supply strong ETags are not affected.
-- Extracting an archive is slow on an SFTP server or in a document folder. In tests it took
-  about 10 seconds per file, so 400 files took more than an hour. All files were complete.
-- In the text editor, **Find** can hang on a regular expression with a very wide character
-  range, such as `[À-힣]`, unless **Match case** is on.
-- With very large text (2x) and the phone held sideways, the question about a file that
-  already exists shows only its title and buttons. The details of the two files, the path and
-  **Do this for all conflicts in this job** cannot be scrolled into view. Turn the phone
-  upright before you answer.
+- Without all-files access, Android can hide files in shared storage from the app. Copies and
+  archives then leave them out, and the job does not say so. Grant the access before you copy
+  or archive a folder that you mean to delete.
+- On SFTP servers without usable hard links, a file that another program saves under the same
+  name at the same moment can be overwritten. Where a rename replaces files, as on SFTPGo,
+  FileXplorer first claims the name with an empty file, and another program can replace that
+  file just before the rename. OpenSSH can miss a name taken between its own check and its
+  rename. The same can happen when you rename or move a file within the phone's shared
+  storage.
+- If your account on an SFTP server may not delete files, FileXplorer's empty test files stay
+  there. Their names start with `.fx-probe-`.
+- Extracting an archive with many files to an SFTP server or a document folder can take
+  several seconds per file.
+- If the password of an SFTP connection is not saved, and a tab opens its folder and its
+  terminal at the same time, the app can ask for the password twice. The terminal then says
+  "Credentials changed. Sign in again." and "Could not connect". Tap **Reconnect**.
+- On a WebDAV server such as Apache, the app can refuse to delete a folder that it listed
+  within about a second of a change in it, for example a folder you just made or copied a file
+  into. The message starts with "Nothing was deleted. Item changed." Nothing is lost.
+  **Retry** doesn't help: close the message, tap **Refresh** and delete the folder again. A
+  copy or move of a folder can also fail if you start it that soon. Start it again.
+- If an SFTP server stops answering on an open connection, the app says "The server refused to
+  do this" after a while. Check the server and the network, then try again.
+- Turning the phone can overwrite the last line of output in the terminal. Run the command
+  again to see it.
+- In a tab with a shell, "Waiting for the shell prompt" can stay after you tap a folder that
+  you may not open. Tap **Cancel**.
 
 ### Known limits
 
 - There is no trash. Deleting is permanent. Deleting a folder on a WebDAV server or in a
   document folder can also remove files that are not listed, or that are added while the
   delete runs.
-- Without root, Android hides other apps' private files and some system folders. Without
-  all-files access it also hides other files in shared storage, and copies and archives leave
-  them out.
+- Without root, Android hides other apps' private files and some system folders.
 - Files in document folders cannot be replaced or saved in place. The app offers to keep both
   or save a new file.
 - If you choose **Replace** while moving a file from a server or a document folder, the file is
   copied and the original stays where it was. The job's results say so. Delete the original
   yourself once you have checked the copy.
 - Moving files within one server or one document folder copies them through the phone.
-  Moving folders that are in a document folder or on a WebDAV server leaves the empty source
-  folders.
-- An interrupted copy starts the unfinished file again. A paused copy can fail if the server
+  Moving a folder that is in a document folder or on a WebDAV server leaves the source
+  folders there. The job can still end as **Completed**, and its results say "Source folder
+  kept". Files that were skipped or kept are still in those folders, so delete a folder
+  yourself only after checking that it is empty.
+- An interrupted copy cannot carry on from the middle of a file. The app starts that file
+  again or reports it as failed, and keeps the original. A paused copy can fail if the server
   closes the connection in the meantime.
 - Android limits how long jobs may run in the background. A long job can pause until you open
   the app and resume it.
 - You can open in, or share with, other apps up to 512 MiB of files in an hour. Files in
   document folders do not count.
-- Copying or moving to, or saving on, SFTP servers needs the OpenSSH `posix-rename` extension. Writing
-  and deleting files over WebDAV needs strong ETags.
+- Search lists the first 5,000 matches and counts the rest. It searches only the first 8 MiB
+  of each file's contents.
+- Some SFTP servers, such as rclone's, give FileXplorer no safe way to claim a file name. It
+  does not create, copy, save or rename files there, and says that no file was changed.
+- If an SFTP server can't guarantee that a new name is free, a move to it from a server or a
+  document folder copies the file and keeps the original. The job's results say why.
+- Writing and deleting files over WebDAV needs strong ETags.
 - SMB 1 and 2, SMB guest access, WebDAV over plain HTTP, and SSH sign-in with a second factor
   are not supported.
 - Thumbnails for images, videos and PDFs up to 25 MiB on servers cannot be turned off. They
   download part or all of each file you scroll past, on mobile data too.
+- Symbolic links are not extracted to shared storage, document folders or servers. Links that
+  point outside the destination folder and special files are never extracted. The job then
+  ends as **Completed with problems**. Its results name up to 400 of the missing items and
+  count the rest. Check them before you delete the archive. A hard-linked file in a TAR
+  archive becomes a separate copy where hard links are not possible.
 - Archives cannot be changed once created. RAR and multi-part archives are not supported.
 - SSH terminals do not follow the file list, and Android may end them in the background. The
   local shell does not save its history.
 
-[Unreleased]: https://github.com/muntedcrocodile/filexplorer/compare/v0.2.0...main
-[0.2.0]: https://github.com/muntedcrocodile/filexplorer/releases/tag/v0.2.0
+[Unreleased]: https://github.com/muntedcrocodile/filexplorer/compare/v0.2.1...main
+[0.2.1]: https://github.com/muntedcrocodile/filexplorer/releases/tag/v0.2.1

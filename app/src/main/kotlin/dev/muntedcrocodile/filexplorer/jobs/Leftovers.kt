@@ -5,13 +5,15 @@ import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.ops.isExternalStorage
 import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * Names the files a cancelled job may have left behind (ADR-0025). It reads only the names
- * that workers journal before they touch storage: transfer receipts ("item<n>"), a delete's
- * WebDAV isolation name and an archive's "pending" publication. It never changes storage.
+ * Names the files that a job may have left behind when it was cancelled or could not be saved
+ * (ADR-0025). It reads only the names that workers journal before they touch storage: transfer
+ * receipts ("item<n>"), a delete's WebDAV isolation name and an archive's "pending" publication.
+ * It never changes storage.
  * It lives here because the queue must also do this after a crash or while the worker is
  * stuck, when no worker can answer.
  */
@@ -40,6 +42,23 @@ internal object Leftovers {
 
     private val ITEM = Regex("item([0-9]+)")
 
+    /**
+     * Where to look for a hidden file. A folder that can't be shown must not hide the file's name.
+     * A document's address is unreadable, and only its provider knows its path, except on Android's
+     * own storage. Never ask the provider here. [name] is the folder's saved name.
+     */
+    fun place(dir: Location?, name: String?): String = try {
+        val path = if (dir is Location.Document && dir.isExternalStorage()) dir.documentId.substringAfter(':') else ""
+        val readable = path.ifEmpty { name.orEmpty() }
+        when {
+            dir == null -> ""
+            dir is Location.Document && readable.isNotEmpty() -> " in the folder $readable"
+            else -> " in ${dir.display}"
+        }
+    } catch (_: Exception) {
+        ""
+    }
+
     fun find(spec: JSONObject, state: JSONObject, results: List<ItemResult>, lookup: Lookup): List<ItemResult> {
         val told = results.filter { it.outcome == ItemOutcome.FAILED }
         fun reported(name: String) = told.any { it.name == name || it.message?.contains(name) == true }
@@ -60,7 +79,7 @@ internal object Leftovers {
     }
 
     private class Remains(
-        val label: String, val dir: Location?, val name: String, val stage: String?, val backup: String?,
+        val label: String, val dir: Location?, dirName: String?, val name: String, val stage: String?, val backup: String?,
         /** Publication had started, so the final name and the backup may exist too. */
         val publishing: Boolean,
         /** The final name may be this job's own incomplete copy. */
@@ -78,7 +97,7 @@ internal object Leftovers {
             if (!publishing) {
                 // An aborted remote write can still become visible after a lookup misses it (ADR-0013).
                 if (stage == null || (exists(stage, lookup) == false && dir !is Location.Remote)) return null
-                return result("Check stage $stage.")
+                return result("Check stage $stage$place.")
             }
             val staged = exists(stage, lookup)
             val saved = exists(backup, lookup)
@@ -95,10 +114,12 @@ internal object Leftovers {
                 restoring && final == true -> " The original is back in place."
                 else -> ""
             }
-            return result("Check ${names.joinToString()}.$original")
+            return result("Check ${names.joinToString()}$place.$original")
         }
 
-        private fun result(message: String) = ItemResult(label, ItemOutcome.FAILED, "Cancelled before it finished. $message")
+        private val place = place(dir, dirName)
+
+        private fun result(message: String) = ItemResult(label, ItemOutcome.FAILED, "Stopped before it finished. $message")
     }
 
     private fun JSONObject.string(key: String) = (opt(key) as? String)?.takeIf { it.isNotEmpty() }
@@ -132,9 +153,10 @@ internal object Leftovers {
         if (outcome != null && !(publishing && outcome == ItemOutcome.FAILED.name)) return null
         val plan = state.getJSONArray("plan")
         val parent = plan.getJSONObject(index).getInt("parent")
-        val dir = if (parent < 0) state.getJSONObject("destination").location("location")
-            else state.optJSONObject("item$parent")?.optJSONObject("final")?.location("location")
-        return Remains(label(plan, index), dir, receipt.getString("name"), receipt.string("stageName"),
+        val folder = if (parent < 0) state.getJSONObject("destination")
+            else state.optJSONObject("item$parent")?.optJSONObject("final")
+        val dir = folder?.location("location")
+        return Remains(label(plan, index), dir, folder?.string("name"), receipt.getString("name"), receipt.string("stageName"),
             receipt.string("backup").takeIf { publishing }, publishing,
             partial = !receipt.has("replace") && receipt.createdIn(dir), restoring = phase == "restoring",
             decided = outcome != null)
@@ -147,7 +169,7 @@ internal object Leftovers {
         val publishing = pending.has("sealed")
         val dir = pending.location("directory")
         val backup = pending.string("backup")
-        return Remains(name, dir, name, stage, backup.takeIf { publishing }, publishing,
+        return Remains(name, dir, null, name, stage, backup.takeIf { publishing }, publishing,
             partial = backup == null && pending.createdIn(dir), restoring = false)
     }
 
@@ -159,6 +181,6 @@ internal object Leftovers {
         val dir = original.copy(path = original.path.trimEnd('/').substringBeforeLast('/').ifEmpty { "/" })
         if (lookup.exists(dir, hidden) == false) return null
         return ItemResult(label(plan, index), ItemOutcome.FAILED,
-            "Cancelled during deletion. Check ${original.path} and $hidden.")
+            "Stopped during deletion. Check ${original.display} and $hidden.")
     }
 }

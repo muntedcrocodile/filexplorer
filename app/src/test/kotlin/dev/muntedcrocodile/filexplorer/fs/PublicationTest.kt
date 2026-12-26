@@ -603,9 +603,16 @@ class PublicationTest {
         assertEquals(2L, items[old.location]?.inode)
     }
 
+    @Test fun sftpPublishesWithoutThePosixExtensionButKeepsMovedSources() {
+        val caps = sftpCapabilities(posixRename = false, hardlink = false)
+        assertTrue(caps.publishNoReplace && caps.recoverableReplace && caps.mayOverwrite)
+        assertFalse(caps.atomicReplace)
+        exercise(caps)
+    }
+
     @Test fun unsupportedBackendsRefuseBeforeTouchingAnything() {
         val readOnly = LocalFileSystem.localCapabilities(shared = false, writable = false)
-        for (caps in listOf(readOnly, sftpCapabilities(false, true), Capabilities())) {
+        for (caps in listOf(readOnly, Capabilities())) {
             assertFalse(caps.publishNoReplace)
             assertFalse(caps.recoverableReplace)
             val fs = Namespace(caps)

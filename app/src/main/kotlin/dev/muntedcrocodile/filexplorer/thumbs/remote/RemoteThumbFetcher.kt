@@ -131,7 +131,13 @@ class RemoteThumbFetcher<B : Any>(
             RemoteThumbKind.IMAGE -> capped.cancellable { image(it, size, px) }
             RemoteThumbKind.VIDEO -> capped.cancellable { r ->
                 val blocks = BlockReader(r, size)
-                decoders.videoFrame(blocks, px) ?: run { blocks.rethrow(); null }
+                val frame = try {
+                    decoders.videoFrame(blocks, px)
+                } catch (e: RuntimeException) {
+                    blocks.rethrow() // the read error that made the decoder give up, if there was one
+                    throw e
+                }
+                frame ?: run { blocks.rethrow(); null }
             }
             RemoteThumbKind.PDF -> capped.cancellable { r ->
                 temp.use { file ->
@@ -156,13 +162,13 @@ class RemoteThumbFetcher<B : Any>(
         if (exif is ExifThumbnail.Result.Found && bigEnough(exif.jpeg, px)) {
             decoders.decodeImage(exif.jpeg, px, exif.orientation)?.let { return it }
         }
-        if (known.size.toLong() >= size) return decoders.decodeImage(known, px)
+        if (known.size.toLong() >= size) return decoders.decodeImage(known, px) ?: throw ThumbFetchException(BROKEN)
         return temp.use { file ->
             file.outputStream().use { out ->
                 out.write(known)
                 r.copyTo(out, from = known.size.toLong())
             }
-            decoders.decodeImageFile(file, px)
+            decoders.decodeImageFile(file, px) ?: throw ThumbFetchException(BROKEN)
         }
     }
 
@@ -180,5 +186,6 @@ class RemoteThumbFetcher<B : Any>(
          * requested px (the contract asks for at least px). Typical EXIF thumbnails are 160 px.
          */
         const val EXIF_MIN_EDGE_FRACTION = 1.0
+        const val BROKEN = "The picture could not be read"
     }
 }

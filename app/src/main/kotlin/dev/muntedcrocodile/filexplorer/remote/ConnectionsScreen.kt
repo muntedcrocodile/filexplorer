@@ -66,6 +66,8 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.fs.visibleName
+import dev.muntedcrocodile.filexplorer.fs.visibleText
 import dev.muntedcrocodile.filexplorer.ui.CheckRow
 import dev.muntedcrocodile.filexplorer.ui.DialogBody
 import dev.muntedcrocodile.filexplorer.ui.Fx
@@ -246,7 +248,7 @@ fun ConnectionsScreen(onOpen: (Location.Remote) -> Unit, onClose: () -> Unit) {
         }
         Announced {
             problem?.let {
-                Text(it.text, color = Fx.danger, style = MaterialTheme.typography.bodyMedium,
+                Text(visibleText(it.text), color = Fx.danger, style = MaterialTheme.typography.bodyMedium,
                     modifier = Modifier.fillMaxWidth().background(Fx.panel2).padding(12.dp))
             }
         }
@@ -276,7 +278,7 @@ fun ConnectionsScreen(onOpen: (Location.Remote) -> Unit, onClose: () -> Unit) {
                     Spacer(Modifier.size(10.dp))
                     Column(Modifier.weight(1f)) {
                         Text(c.label, style = MaterialTheme.typography.bodyLarge)
-                        Text(c.address, style = MaterialTheme.typography.bodySmall, color = Fx.muted)
+                        Text(visibleName(c.address), style = MaterialTheme.typography.bodySmall, color = Fx.muted)
                         terminalNote(c, Remote.shellAvailability(c.id))?.let {
                             Text(it, style = MaterialTheme.typography.bodySmall, color = Fx.muted)
                         }
@@ -644,7 +646,7 @@ private fun TestResult(r: Remote.TestReport) {
     val color: Color = if (r.ok) Fx.focus else Fx.danger
     Column(Modifier.fillMaxWidth().background(Fx.panel2).padding(10.dp)) {
         Text(if (r.ok) "Connection works" else "Connection failed", color = color, style = MaterialTheme.typography.titleSmall)
-        r.lines.forEach { Text(it, style = MaterialTheme.typography.bodySmall) }
+        r.lines.forEach { Text(visibleText(it), style = MaterialTheme.typography.bodySmall) }
         if (r.acceptedHostKey != null) Text("The server key you accepted will be saved with this connection.",
             style = MaterialTheme.typography.bodySmall, color = Fx.muted)
     }

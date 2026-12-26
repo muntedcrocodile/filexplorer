@@ -61,14 +61,20 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.disabled
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.muntedcrocodile.filexplorer.fs.DocumentFileSystem
@@ -77,6 +83,8 @@ import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.fs.visibleName
+import dev.muntedcrocodile.filexplorer.fs.visibleText
+import dev.muntedcrocodile.filexplorer.ops.Operations
 import dev.muntedcrocodile.filexplorer.workspace.DirState
 import dev.muntedcrocodile.filexplorer.thumbs.Thumbnails
 import dev.muntedcrocodile.filexplorer.thumbs.rememberThumbnail
@@ -101,7 +109,7 @@ import kotlinx.coroutines.withContext
 fun kindLabel(location: Location): String = when (location) {
     is Location.Local -> "Local path"
     is Location.Document -> "Document URI"
-    is Location.Archive -> "Archive member"
+    is Location.Archive -> "Archive"
     is Location.Remote -> "Remote"
 }
 
@@ -117,14 +125,15 @@ fun ExplorerPane(tabId: String, modifier: Modifier = Modifier, compactHeader: Bo
             Integration.cancelAdmission(tabId)
         }
         Column(modifier.padding(8.dp)) {
-            Text(tab.location.display, color = Fx.muted, fontSize = 11.sp)
+            Text(visibleName(tab.location.display), color = Fx.muted, fontSize = 11.sp)
             RebindLocation(tab.location) { Workspace.rebind(tabId, tab.location, it) }
             if (tab.back.isNotEmpty()) BarButton("Back") { Workspace.back(tabId) }
-            BarButton("Locations…") { AppState.push(Overlay.Locations(tabId)) }
+            BarButton("Locations & access…") { AppState.push(Overlay.Locations(tabId)) }
         }
         return
     }
-    val settings = ws.settingsFor(tab)
+    // One instance while nothing changes: rows compare it by identity and would all be drawn again on each tap.
+    val settings = remember(tab.overrides, ws.defaults) { ws.settingsFor(tab) }
     val dir = dirs[tabId]?.takeIf { it.location == tab.location }
     val context = LocalContext.current
     val path = pathInfo(tab.location)
@@ -140,7 +149,7 @@ fun ExplorerPane(tabId: String, modifier: Modifier = Modifier, compactHeader: Bo
     val sortedFor by produceState<SortedListing?>(null, owner, contentId, sortKey) {
         if (value?.owner != owner) value = null
         if (entries != null && (entries.isNotEmpty() || dir?.loading == false)) {
-            value = SortedListing(owner, contentId, sortKey, withContext(Dispatchers.Default) { Sorting.sort(entries, settings) })
+            value = SortedListing(owner, contentId, sortKey, withContext(Dispatchers.Default) { Sorting.sort(entries, settings) }, failed = dir?.error != null)
         }
     }
     val sortedListing = sortedFor?.takeIf { it.owner == owner }
@@ -148,15 +157,15 @@ fun ExplorerPane(tabId: String, modifier: Modifier = Modifier, compactHeader: Bo
     // The list on screen may still be the previous listing's; decisions wait for the current one.
     val current = sortedListing.currentFor(dir, sortKey)
     val visible = sorted.orEmpty()
-    val raw = AppState.selected(tabId)
-    val selected = remember(visible, raw) { effectiveSelection(visible, raw) }
-    val selection = remember(selected) { selected.mapTo(mutableSetOf()) { it.location } }
-    LaunchedEffect(selection, raw, current) {
-        // An error listing proves nothing about which entries exist; keep the selection.
-        if (current && dir?.error == null && raw != selection && AppState.selected(tabId) == raw) {
-            AppState.selection[tabId] = selection
-        }
+    val selection = shownSelection(visible, AppState.selected(tabId))
+    // Rows select only what they show, so entries can drop out of the selection only when the list changes.
+    LaunchedEffect(sortedListing) {
+        val before = AppState.selected(tabId)
+        val kept = sortedListing?.keepListed(before) ?: return@LaunchedEffect
+        if (kept !== before) AppState.selection[tabId] = kept
     }
+    // Read when an action runs, not when its button was drawn: the listing may have changed since.
+    fun selectedEntries() = effectiveSelection(sortedFor?.takeIf { it.owner == owner }?.entries.orEmpty(), AppState.selected(tabId))
     fun selectAll() { AppState.selection[tabId] = visible.mapTo(mutableSetOf()) { it.location } }
 
     Column(modifier.background(Fx.bg)) {
@@ -166,13 +175,18 @@ fun ExplorerPane(tabId: String, modifier: Modifier = Modifier, compactHeader: Bo
         if (waiting != null) Banner("Waiting for the shell prompt to open ${visibleName(waiting.name.ifEmpty { waiting.display })}", "Cancel") {
             Workspace.cancelPending(tabId)
         }
-        if (tab.location is Location.Local && !Environment.isExternalStorageManager() &&
-            (tab.location.path.startsWith("/storage/") || tab.location.path.startsWith("/sdcard"))) {
+        val accessOff = tab.location is Location.Local && !Environment.isExternalStorageManager() &&
+            (tab.location.path.startsWith("/storage/") || tab.location.path.startsWith("/sdcard"))
+        if (accessOff) {
             Banner("All-files access is off: shared storage listings may be incomplete.", "Grant") { Permissions.requestAllFiles(context) }
         }
         StatusLine(dir, visible.size, settings)
-        SortHeader(tabId, settings)
-        if (dir?.loading == true || sorted == null) LinearProgressIndicator(Modifier.fillMaxWidth(), color = Fx.accent, trackColor = Fx.panel2)
+        Box {
+            SortHeader(tabId, settings)
+            // Over the header's lower edge, so that the list does not move when loading starts and ends.
+            if (dir?.loading == true || sorted == null) LinearProgressIndicator(Modifier.align(Alignment.BottomCenter).fillMaxWidth(),
+                color = Fx.accent, trackColor = Fx.panel2)
+        }
         if (sorted == null) return@Column
         val listState = remember(tabId, tab.location) { AppState.restoreScroll(tabId, tab.location) }
         val gridState = remember(tabId, tab.location) { AppState.restoreGridScroll(tabId, tab.location) }
@@ -198,8 +212,18 @@ fun ExplorerPane(tabId: String, modifier: Modifier = Modifier, compactHeader: Bo
             Workspace.consumedReveal(tabId, reveal)
         }
         val error = dir?.error
-        val emptyText = if (error == null && dir != null && !dir.loading && visible.isEmpty())
-            (if (dir.entries.isEmpty()) "Empty folder" else "Only hidden entries (hidden entries are turned off in View)") else null
+        // Judged on the current listing only: until its sort lands, the list on screen is the previous one.
+        val nothing = if (current && dir != null) nothingShown(dir, visible.size, accessOff) else null
+        val parent = path.parent ?: path.containerParent
+        fun help(way: ListingHelp) {
+            when (way) {
+                ListingHelp.RETRY -> Workspace.refresh(tabId)
+                ListingHelp.ACCESS -> AppState.push(Overlay.Locations(tabId))
+                ListingHelp.CONNECTION -> AppState.push(Overlay.Connections)
+                ListingHelp.PARENT -> parent?.let { Workspace.navigate(tabId, it) }
+                ListingHelp.GRANT -> Permissions.requestAllFiles(context)
+            }
+        }
         if (tab.overrides.effectiveViewMode == ViewMode.GRID) {
             BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
                 val density = LocalDensity.current
@@ -217,27 +241,27 @@ fun ExplorerPane(tabId: String, modifier: Modifier = Modifier, compactHeader: Bo
                 ) {
                     val full: LazyGridItemSpanScope.() -> GridItemSpan = { GridItemSpan(maxLineSpan) }
                     item(key = "..", span = full) { ParentRow(tabId, tab.location, path) }
-                    if (error != null) item(key = "error", span = full) { ListingError(tabId, tab.location, error) }
-                    else if (emptyText != null) item(key = "empty", span = full) { EmptyListing(emptyText) }
+                    if (error != null) item(key = "error", span = full) { ListingError(tabId, tab.location, error, parent != null, ::help) }
+                    else if (nothing != null) item(key = "empty", span = full) { EmptyListing(nothing, ::help) }
                 }
             }
         } else {
             val listThumbPx = with(LocalDensity.current) { ListThumbSize.roundToPx() }
             LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = listState) {
                 item(key = "..") { ParentRow(tabId, tab.location, path) }
-                if (error != null) item(key = "error") { ListingError(tabId, tab.location, error) }
-                else if (emptyText != null) item(key = "empty") { EmptyListing(emptyText) }
+                if (error != null) item(key = "error") { ListingError(tabId, tab.location, error, parent != null, ::help) }
+                else if (nothing != null) item(key = "empty") { EmptyListing(nothing, ::help) }
                 items(visible, key = { stableKey(it.location) }) { e ->
                     EntryRow(tabId, e, settings, e.location in selection, selection.isNotEmpty(), listThumbPx)
                 }
             }
         }
-        if (selection.isNotEmpty()) SelectionBar(tabId, selected, tab.location, path.containerParent, ::selectAll)
+        if (selection.isNotEmpty()) SelectionBar(tabId, selection.size, ::selectedEntries, tab.location, path.containerParent, ::selectAll)
     }
 }
 
-/** A sorted copy of one published listing ([contentId]) under one set of sort settings ([key]). */
-internal class SortedListing(val owner: Any, val contentId: Any?, val key: Any, val entries: List<Entry>)
+/** A sorted copy of one published listing ([contentId]) under one set of sort settings ([key]). [failed] when it was an error. */
+internal class SortedListing(val owner: Any, val contentId: Any?, val key: Any, val entries: List<Entry>, val failed: Boolean = false)
 
 /** True only when [this] was sorted from [dir]'s published listing with the current settings. */
 internal fun SortedListing?.currentFor(dir: DirState?, key: Any): Boolean =
@@ -264,27 +288,34 @@ internal fun revealDecision(dir: DirState?, sorted: SortedListing?, key: Any, ta
     }
 }
 
-internal fun effectiveSelection(entries: List<Entry>, selected: Set<Location>) =
-    if (selected.isEmpty()) emptyList() else entries.filter { it.location in selected }
-
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ListingError(tabId: String, location: Location, error: dev.muntedcrocodile.filexplorer.fs.FsException) {
+private fun ListingError(tabId: String, location: Location, error: dev.muntedcrocodile.filexplorer.fs.FsException, hasParent: Boolean,
+                         onHelp: (ListingHelp) -> Unit) {
     val password = dev.muntedcrocodile.filexplorer.archive.ArchiveErrors.passwordNeeded(error)
     val copy = dev.muntedcrocodile.filexplorer.archive.ArchiveErrors.stagingNeeded(error)
     Column(Modifier.padding(10.dp)) {
         Text(when {
             password != null -> if (password.wrongPassword) "Wrong password for this archive" else "This archive is encrypted"
             copy != null -> "This archive must be copied to the device before it can be browsed"
-            else -> error.userMessage
+            else -> visibleText(error.userMessage)
         }, color = if (password != null || copy != null) Fx.warn else Fx.danger, fontSize = 12.sp)
-        if (password != null) BarButton("Enter password") { AppState.dialog = DialogRequest.ArchivePassword(password.container, password.wrongPassword, tabId) }
-        if (copy != null) BarButton("Copy and open…") { Workspace.ticket(tabId)?.let { AppState.dialog = DialogRequest.ArchiveCopy(copy, tabId, location, it) } }
+        FlowRow(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            if (password != null) BarButton("Enter password") { AppState.dialog = DialogRequest.ArchivePassword(password.container, password.wrongPassword, tabId) }
+            if (copy != null) BarButton("Copy and open…") { Workspace.ticket(tabId)?.let { AppState.dialog = DialogRequest.ArchiveCopy(copy, tabId, location, it) } }
+            listingHelp(error.error, location, hasParent, needsAnswer = password != null || copy != null).forEach { way ->
+                BarButton(way.label) { onHelp(way) }
+            }
+        }
     }
 }
 
 @Composable
-private fun EmptyListing(text: String) {
-    Text(text, color = Fx.muted, fontSize = 11.sp, modifier = Modifier.padding(10.dp))
+private fun EmptyListing(nothing: NothingShown, onHelp: (ListingHelp) -> Unit) {
+    Column(Modifier.padding(10.dp)) {
+        Text(nothing.text, color = Fx.muted, fontSize = 11.sp)
+        nothing.help?.let { BarButton(it.label) { onHelp(it) } }
+    }
 }
 
 /** Pipeline thumbnail for a grid tile or list row; decorative (the tile or row carries the semantics). */
@@ -298,7 +329,9 @@ private data class PathInfo(
     val crumbs: List<Pair<Location, String>>,
     val containerParent: Location? = null,
     val status: String? = null,
-)
+) {
+    val parent: Location? get() = crumbs.getOrNull(crumbs.lastIndex - 1)?.first
+}
 
 @Composable
 private fun pathInfo(location: Location): PathInfo = key(location) {
@@ -333,8 +366,9 @@ private fun PathBar(tabId: String, location: Location, bookmarked: Boolean, canB
     var menu by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().background(Fx.panel).padding(horizontal = 6.dp, vertical = 3.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(kindLabel(location).uppercase(), color = Fx.muted, fontSize = 9.sp, letterSpacing = 0.6.sp)
-            Spacer(Modifier.weight(1f))
+            // The label gives way at large font sizes, never the buttons.
+            Text(kindLabel(location).uppercase(), color = Fx.muted, fontSize = 9.sp, letterSpacing = 0.6.sp,
+                maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
             ToolIcon(Icons.AutoMirrored.Filled.ArrowBack, "Back", enabled = canBack) { Workspace.back(tabId) }
             ToolIcon(Icons.AutoMirrored.Filled.ArrowForward, "Forward", enabled = canForward) { Workspace.forward(tabId) }
             ToolIcon(Icons.Default.Refresh, "Refresh") {
@@ -349,11 +383,11 @@ private fun PathBar(tabId: String, location: Location, bookmarked: Boolean, canB
                 tint = if (bookmarked) Fx.warn else Fx.muted) {
                 if (bookmarked) Workspace.removeBookmark(location) else AppState.dialog = DialogRequest.Bookmark(location)
             }
-            ToolIcon(Icons.Default.Add, "New file or folder") { AppState.dialog = DialogRequest.Create(location, tabId) }
+            ToolIcon(Icons.Default.Add, "New file or folder", unavailable = ARCHIVE_READ_ONLY.takeIf { location is Location.Archive }) { AppState.dialog = DialogRequest.Create(location, tabId) }
             Box {
                 ToolIcon(Icons.Default.MoreVert, "More") { menu = true }
                 DropdownMenu(menu, onDismissRequest = { menu = false }) {
-                    DropdownMenuItem(text = { Text("Go to path…") }, onClick = { menu = false; AppState.dialog = DialogRequest.GoToPath(tabId) })
+                    DropdownMenuItem(text = { Text("Go to local path…") }, onClick = { menu = false; AppState.dialog = DialogRequest.GoToPath(tabId) })
                     DropdownMenuItem(text = { Text("Locations & access…") }, onClick = { menu = false; AppState.push(Overlay.Locations(tabId)) })
                     DropdownMenuItem(text = { Text("Open in new tab") }, onClick = { menu = false; Workspace.openTab(location) })
                     DropdownMenuItem(text = { Text("Copy address") }, onClick = {
@@ -369,7 +403,7 @@ private fun PathBar(tabId: String, location: Location, bookmarked: Boolean, canB
             }
         }
         // Exact address first: every segment navigates to that ancestor.
-        FlowRow(Modifier.fillMaxWidth().semantics { contentDescription = "Location ${location.display}" }) {
+        FlowRow(Modifier.fillMaxWidth().semantics { contentDescription = "Location ${visibleName(location.display)}" }) {
             crumbs.forEachIndexed { i, (loc, label) ->
                 val current = i == crumbs.lastIndex
                 val sep = when {
@@ -378,22 +412,27 @@ private fun PathBar(tabId: String, location: Location, bookmarked: Boolean, canB
                     loc is Location.Archive && crumbs[i - 1].first !is Location.Archive -> " "
                     else -> "/"
                 }
-                if (sep.isNotEmpty()) Text(sep, color = Fx.muted, fontSize = 12.sp)
+                if (sep.isNotEmpty()) Text(sep, color = Fx.muted, fontSize = 12.sp, modifier = Modifier.clearAndSetSemantics {})
                 Text(visibleName(label), fontSize = 12.sp, fontWeight = if (current) FontWeight.Bold else FontWeight.Normal,
                     color = if (current) Fx.accent else Fx.fg,
                     modifier = Modifier.clickable(enabled = !current) { Workspace.navigate(tabId, loc) }.padding(horizontal = 1.dp, vertical = 2.dp))
             }
         }
         if (location !is Location.Local) {
-            Text(location.display, color = Fx.muted, fontSize = 9.sp, modifier = Modifier.padding(top = 1.dp))
+            Text(visibleName(location.display), color = Fx.muted, fontSize = 9.sp, modifier = Modifier.padding(top = 1.dp))
         }
     }
 }
 
 @Composable
-private fun ToolIcon(icon: ImageVector, description: String, enabled: Boolean = true, tint: Color = Fx.muted, onClick: () -> Unit) {
-    Box(Modifier.size(30.dp).clickable(enabled = enabled, onClick = onClick).semantics { contentDescription = description }, contentAlignment = Alignment.Center) {
-        Icon(icon, null, tint = if (enabled) tint else Fx.border, modifier = Modifier.size(18.dp))
+private fun ToolIcon(icon: ImageVector, description: String, enabled: Boolean = true, tint: Color = Fx.muted, unavailable: String? = null, onClick: () -> Unit) {
+    // With a reason in [unavailable] the button looks disabled, and a tap gives the reason.
+    val press = if (unavailable == null) onClick else ({ AppState.show(unavailable) })
+    Box(Modifier.size(30.dp).clickable(enabled = enabled, onClick = press).semantics {
+        contentDescription = if (unavailable == null) description else "$description, unavailable: $unavailable"
+        if (unavailable != null) disabled()
+    }, contentAlignment = Alignment.Center) {
+        Icon(icon, null, tint = if (enabled && unavailable == null) tint else Fx.border, modifier = Modifier.size(18.dp))
     }
 }
 
@@ -409,18 +448,10 @@ fun Banner(text: String, action: String?, onAction: () -> Unit) {
 @Composable
 private fun StatusLine(dir: dev.muntedcrocodile.filexplorer.workspace.DirState?, shown: Int, s: ViewSettings) {
     if (dir == null) return
-    val parts = buildList {
-        add("$shown shown")
-        if (dir.entries.size != shown) add("${dir.entries.size - shown} hidden")
-        dir.totalBlocks?.let { add("${Format.size(it * 512, s.sizeFormat)} allocated") }
-        if (!dir.complete) add("partial listing")
-        dir.note?.let { add(it) }
-        if (dir.loadedAt > 0) add("listed " + Strftime.format(dir.loadedAt, "%H:%M:%S", s.utc))
-    }
     val loading by Thumbnails.loading.collectAsState()
     val failed by Thumbnails.failed.collectAsState()
     val text = buildAnnotatedString {
-        append(parts.joinToString(" · "))
+        append(statusParts(dir, shown, s).joinToString(" · "))
         ThumbStatus.loading(loading)?.let { withStyle(SpanStyle(color = Fx.focus)) { append(" · $it") } }
         ThumbStatus.failed(failed)?.let { withStyle(SpanStyle(color = Fx.warn)) { append(" · $it") } }
     }
@@ -448,7 +479,7 @@ private fun SortHeader(tabId: String, s: ViewSettings) {
 
 @Composable
 private fun ParentRow(tabId: String, location: Location, path: PathInfo) {
-    val parent = path.crumbs.getOrNull(path.crumbs.lastIndex - 1)?.first
+    val parent = path.parent
     if (path.status != null) {
         // Same height as the parent row it stands in for, so the list does not jump.
         Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -459,10 +490,10 @@ private fun ParentRow(tabId: String, location: Location, path: PathInfo) {
     }
     if (parent != null) {
         Row(Modifier.fillMaxWidth().background(Color(0x12059669)).clickable { Workspace.navigate(tabId, parent) }
-            .semantics { contentDescription = "Parent folder ${parent.display}" }.padding(horizontal = 8.dp, vertical = 5.dp)) {
+            .semantics { contentDescription = "Parent folder ${visibleName(parent.display)}" }.padding(horizontal = 8.dp, vertical = 5.dp)) {
             Text("../", color = Fx.accent, fontSize = 12.sp, fontWeight = FontWeight.Bold)
             Spacer(Modifier.width(8.dp))
-            Text(parent.display, color = Fx.muted, fontSize = 9.sp, modifier = Modifier.weight(1f))
+            Text(visibleName(parent.display), color = Fx.muted, fontSize = 9.sp, modifier = Modifier.weight(1f))
         }
     } else {
         val (text, action) = when (location) {
@@ -478,6 +509,16 @@ private fun ParentRow(tabId: String, location: Location, path: PathInfo) {
     }
 }
 
+/** The line under a name in the list. An archive or a server chooses the owner, group and link target. */
+internal fun metaText(e: Entry, s: ViewSettings): String = buildList {
+    if (Field.MODE in s.fields && (e.mode != null || e.location is Location.Local)) add(Format.mode(e.type, e.mode))
+    if (Field.LINKS in s.fields && e.links != null) add("${e.links}")
+    if (Field.OWNER in s.fields && (e.owner != null || e.uid != null)) add(e.owner?.let(::visibleName) ?: e.uid.toString())
+    if (Field.GROUP in s.fields && (e.group != null || e.gid != null)) add(e.group?.let(::visibleName) ?: e.gid.toString())
+    if (Field.MODIFIED in s.fields) add(Strftime.format(e.modified, s.timeFormat, s.utc))
+    if (Field.TARGET in s.fields && e.linkTarget != null) add("→ " + visibleName(e.linkTarget) + if (e.targetType == null) " (broken)" else "")
+}.joinToString("  ") { it.replace(' ', '\u00A0') }
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun EntryRow(tabId: String, e: Entry, s: ViewSettings, selected: Boolean, selecting: Boolean, thumbPx: Int) {
@@ -491,6 +532,8 @@ private fun EntryRow(tabId: String, e: Entry, s: ViewSettings, selected: Boolean
         Modifier.fillMaxWidth()
             .background(if (selected) Fx.selection else Color.Transparent)
             .combinedClickable(
+                onClickLabel = tapLabel(selecting, selected),
+                onLongClickLabel = toggleLabel(selected),
                 onClick = {
                     if (selecting) AppState.toggle(tabId, e.location)
                     else if (e.isDirectory) Workspace.navigate(tabId, e.location)
@@ -498,10 +541,18 @@ private fun EntryRow(tabId: String, e: Entry, s: ViewSettings, selected: Boolean
                 },
                 onLongClick = { AppState.toggle(tabId, e.location) },
             )
+            .semantics {
+                this.selected = selected
+                customActions = listOf(
+                    CustomAccessibilityAction(toggleLabel(selected)) { AppState.toggle(tabId, e.location); true },
+                    CustomAccessibilityAction("Details and actions") { AppState.dialog = DialogRequest.Details(e, tabId); true },
+                )
+            }
             .padding(start = 2.dp, end = 4.dp, top = 1.dp, bottom = 1.dp),
         verticalAlignment = Alignment.Top,
     ) {
-        Checkbox(selected, onCheckedChange = { AppState.toggle(tabId, e.location) }, modifier = Modifier.size(28.dp),
+        // Not a stop for TalkBack: the row says whether it is selected and has the same action.
+        Checkbox(selected, onCheckedChange = { AppState.toggle(tabId, e.location) }, modifier = Modifier.size(28.dp).clearAndSetSemantics {},
             colors = CheckboxDefaults.colors(checkedColor = Fx.accent, uncheckedColor = Fx.border))
         // With list thumbnails on, the type-glyph column becomes a 36 dp thumbnail square.
         ListThumb(e, thumb = { entry, m -> EntryThumb(entry, thumbPx, m) },
@@ -514,56 +565,69 @@ private fun EntryRow(tabId: String, e: Entry, s: ViewSettings, selected: Boolean
                     Text(Format.size(e.size, s.sizeFormat), color = Fx.fg, fontSize = 11.sp, textAlign = TextAlign.End, modifier = Modifier.padding(start = 8.dp))
                 }
             }
-            val meta = buildList {
-                if (Field.MODE in s.fields && (e.mode != null || e.location is Location.Local)) add(Format.mode(e.type, e.mode))
-                if (Field.LINKS in s.fields && e.links != null) add("${e.links}")
-                if (Field.OWNER in s.fields && (e.owner != null || e.uid != null)) add(e.owner ?: e.uid.toString())
-                if (Field.GROUP in s.fields && (e.group != null || e.gid != null)) add(e.group ?: e.gid.toString())
-                if (Field.MODIFIED in s.fields) add(Strftime.format(e.modified, s.timeFormat, s.utc))
-                if (Field.TARGET in s.fields && e.linkTarget != null) add("→ " + visibleName(e.linkTarget) + if (e.targetType == null) " (broken)" else "")
-            }
-            if (meta.isNotEmpty()) Text(meta.joinToString("  ") { it.replace(' ', '\u00A0') }, color = Fx.muted, fontSize = 10.sp, lineHeight = 13.sp)
+            val meta = metaText(e, s)
+            if (meta.isNotEmpty()) Text(meta, color = Fx.muted, fontSize = 10.sp, lineHeight = 13.sp)
         }
-        Box(Modifier.size(28.dp).clickable { AppState.dialog = DialogRequest.Details(e, tabId) }
-            .semantics { contentDescription = "Details and actions for ${e.name}" }, contentAlignment = Alignment.Center) {
+        Box(Modifier.size(28.dp).clickable(role = Role.Button) { AppState.dialog = DialogRequest.Details(e, tabId) }
+            .semantics { contentDescription = "Details and actions for ${visibleName(e.name)}" }, contentAlignment = Alignment.Center) {
             Text("⋮", color = Fx.muted, fontSize = 14.sp)
         }
     }
     Box(Modifier.fillMaxWidth().padding(start = 30.dp).size(width = 1.dp, height = 0.5.dp).background(Fx.rowLine))
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun SelectionBar(tabId: String, items: List<Entry>, dir: Location, containerParent: Location?, selectAll: () -> Unit) {
+private fun SelectionBar(tabId: String, count: Int, items: () -> List<Entry>, dir: Location, containerParent: Location?, selectAll: () -> Unit) {
     val context = LocalContext.current
     var more by remember { mutableStateOf(false) }
-    Row(Modifier.fillMaxWidth().background(Fx.panel2).padding(horizontal = 6.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text("${items.size} selected", color = Fx.fg, fontSize = 11.sp, modifier = Modifier.weight(1f))
-        if (dir is Location.Archive) {
-            BarButton("Extract…") {
-                AppState.dialog = DialogRequest.Extract(Location.Archive(dir.container, ""), containerParent ?: Workspace.home,
-                    items.map { (it.location as Location.Archive).path }, tabId)
-                AppState.clearSelection(tabId)
-            }
-            BarButton("Copy") { AppState.dialog = DialogRequest.Transfer(items, false, tabId) }
-        } else {
-            BarButton("Copy") { AppState.dialog = DialogRequest.Transfer(items, false, tabId) }
-            BarButton("Move") { AppState.dialog = DialogRequest.Transfer(items, true, tabId) }
-            BarButton("Delete", Fx.danger) { AppState.dialog = DialogRequest.Delete(items, tabId) }
+    // Nothing happens when a refresh has just removed everything that was selected.
+    fun act(use: (List<Entry>) -> Unit) { items().takeIf { it.isNotEmpty() }?.let(use) }
+    fun run(action: DetailAction) = act { now ->
+        val single = now.singleOrNull()
+        when (action) {
+            DetailAction.RENAME -> single?.let { AppState.dialog = DialogRequest.Rename(it, tabId) }
+            DetailAction.SHA256 -> startFileJob("Checksum job") { Operations.checksum(now.map { it.location }, "SHA-256", tabId) }
+            DetailAction.SHA512 -> startFileJob("Checksum job") { Operations.checksum(now.map { it.location }, "SHA-512", tabId) }
+            DetailAction.CHMOD -> AppState.dialog = DialogRequest.Chmod(now, tabId)
+            DetailAction.CHOWN -> AppState.dialog = DialogRequest.Chown(now, tabId)
+            DetailAction.SYMLINK -> single?.let { AppState.dialog = DialogRequest.Link(it, false, tabId) }
+            DetailAction.HARD_LINK -> single?.let { AppState.dialog = DialogRequest.Link(it, true, tabId) }
+            DetailAction.SHARE -> Integration.share(context, now, tabId)
+            else -> Unit // Not in [moreActions].
         }
-        Box {
-            BarButton("More") { more = true }
-            DropdownMenu(more, onDismissRequest = { more = false }) {
-                fun item(label: String, action: () -> Unit) = @Composable { DropdownMenuItem(text = { Text(label) }, onClick = { more = false; action() }) }
-                if (items.size == 1) item("Rename") { AppState.dialog = DialogRequest.Rename(items[0], tabId) }()
-                item("SHA-256") { startFileJob("Checksum job") { dev.muntedcrocodile.filexplorer.ops.Operations.checksum(items.map { it.location }, "SHA-256") } }()
-                item("SHA-512") { startFileJob("Checksum job") { dev.muntedcrocodile.filexplorer.ops.Operations.checksum(items.map { it.location }, "SHA-512") } }()
-                item("Permissions (chmod)…") { AppState.dialog = DialogRequest.Chmod(items, tabId) }()
-                item("Owner (chown)…") { AppState.dialog = DialogRequest.Chown(items, tabId) }()
-                if (items.size == 1) item("Create symbolic link to this…") { AppState.dialog = DialogRequest.Link(items[0], false, tabId) }()
-                if (items.size == 1 && !items[0].isDirectory) item("Create hard link to this…") { AppState.dialog = DialogRequest.Link(items[0], true, tabId) }()
-                item("Compress…") { AppState.dialog = DialogRequest.Compress(items, dir, tabId); AppState.clearSelection(tabId) }()
-                item("Share…") { Integration.share(context, items, tabId) }()
-                item("Select all", selectAll)()
+    }
+    Row(Modifier.fillMaxWidth().background(Fx.panel2).padding(horizontal = 6.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+        // At a larger font the count keeps its line and the buttons wrap. At the normal size nothing moves.
+        val large = LocalDensity.current.fontScale > 1f
+        Text("$count selected", color = Fx.fg, fontSize = 11.sp, softWrap = !large, maxLines = if (large) 1 else Int.MAX_VALUE,
+            modifier = if (large) Modifier else Modifier.weight(1f))
+        FlowRow(if (large) Modifier.weight(1f) else Modifier, horizontalArrangement = Arrangement.End, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            if (dir is Location.Archive) {
+                BarButton("Extract…") {
+                    act { now ->
+                        AppState.dialog = DialogRequest.Extract(Location.Archive(dir.container, ""), containerParent ?: Workspace.home,
+                            now.map { (it.location as Location.Archive).path }, tabId)
+                    }
+                }
+                BarButton("Copy") { act { AppState.dialog = DialogRequest.Transfer(it, false, tabId) } }
+            } else {
+                BarButton("Copy") { act { AppState.dialog = DialogRequest.Transfer(it, false, tabId) } }
+                BarButton("Move") { act { AppState.dialog = DialogRequest.Transfer(it, true, tabId) } }
+                BarButton("Delete", Fx.danger) { act { AppState.dialog = DialogRequest.Delete(it, tabId) } }
+            }
+            Box {
+                BarButton("More") { more = true }
+                DropdownMenu(more, onDismissRequest = { more = false }) {
+                    fun item(label: String, action: () -> Unit) = @Composable { DropdownMenuItem(text = { Text(label) }, onClick = { more = false; action() }) }
+                    val offered = remember { moreActions(dir, items()) }
+                    offered.forEach { action ->
+                        if (action == DetailAction.SHARE && dir !is Location.Archive)
+                            item("Create archive…") { act { AppState.dialog = DialogRequest.Compress(it, dir, tabId) } }()
+                        item(action.label) { run(action) }()
+                    }
+                    item("Select all", selectAll)()
+                }
             }
         }
         Box(Modifier.size(28.dp).clickable { AppState.clearSelection(tabId) }.semantics { contentDescription = "Clear selection" }, contentAlignment = Alignment.Center) {

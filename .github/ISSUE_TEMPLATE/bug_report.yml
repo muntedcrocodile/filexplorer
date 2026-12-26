@@ -13,7 +13,7 @@ body:
     attributes:
       label: App version
       description: Open View → About & licences. Give the whole line, including the number in brackets.
-      placeholder: "FileXplorer 0.2.0-main.100000 (100000)"
+      placeholder: "FileXplorer 0.2.1 (201000)"
     validations:
       required: true
   - type: input

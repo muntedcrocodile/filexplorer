@@ -76,12 +76,11 @@ If that session cannot confirm the result, reconcile both names.
   neither conditional deletion nor a safe generic replacement primitive.
 - SMB uses rename without replacement, requires full writes and successful
   flush and close, and checks and deletes on the same non-following handle.
-  SFTP admits staged publication on servers with the POSIX rename extension.
-  Publication and rollback use only standard RENAME and require a server that
-  refuses occupied destinations as specified by draft-ietf-secsh-filexfer-02
-  §6.5. A generic SSH_FX_FAILURE indicates a collision only if a follow-up
-  LSTAT confirms the destination exists. Only an explicitly replacing save
-  uses the POSIX extension.
+- SFTP publishes and rolls back with `hardlink@openssh.com` where links work,
+  then removes the old name. The link fails if the name is taken. Elsewhere it
+  uses the request that the server was seen to refuse. See
+  [SFTP servers and occupied names](#sftp-servers-and-occupied-names). Only an
+  explicitly replacing save uses the POSIX rename extension.
 - WebDAV file publication uses MOVE with Overwrite F and a strong source ETag.
   File deletion and the isolated folder DELETE also require a strong ETag.
   Apache serves a weak `W/` ETag for a resource modified less than one second
@@ -94,7 +93,9 @@ If that session cannot confirm the result, reconcile both names.
   the `W/` prefix; anything else is a change and the operation stops. A strong
   ETag is still required afterwards, so weak-only servers remain unsupported.
   A caller's weak validator matches the strong form only with the same known
-  size and modification time. The publisher's own version checks (expected
+  size and modification time. Folders have no size. For a collection DELETE the
+  same modification time is enough, because the two listings and not the tag
+  show that the folder is empty. The publisher's own version checks (expected
   original and staged file) and the editor's save checks use the same rule.
   Remaining limit: server modification times are coarse (one second, or two
   on FAT), so a same-size rewrite made between the first weak look and the
@@ -103,6 +104,9 @@ If that session cannot confirm the result, reconcile both names.
   Use `writeWithReceipt` only on a fresh staging name with If-None-Match star.
   A server may truncate when PUT starts, so cancellation alone cannot protect
   an existing destination. Verify and publish the stage separately.
+  Apache answers a PUT without an ETag. An archive job then binds the stage to
+  its first look after the upload, and reads the bytes back after publication.
+  An ETag that the answer does carry must match that look.
   Require HTTP 201 for exclusive MOVE and create-only PUT. A 200 or 204 is
   ambiguous and requires reconciliation. Require reported sizes before
   replacement. A successful MOVE acknowledges
@@ -236,10 +240,15 @@ These cases remain open:
   names. The file is missed if it was also edited after planning, or if its
   size or time differs between routes.
 
-A move without Replace still removes a source on any backend. It publishes to
-a name that was free when the worker looked. SFTP relies on the server to
-refuse a name taken since then, and the app does not test whether it does.
-Just before removal the worker checks the source against the plan and compares
+A move without Replace publishes to a name that was free when the worker
+looked. If the backend also guaranteed that the name was still free, the move
+removes its source, whatever backend holds it. An SFTP server guarantees that
+only when it publishes by link. Otherwise the copy may have replaced a file
+that nobody saw, and that file could be the source under another address. So
+the move removes the source only if it is on local storage. For any other source
+the worker keeps it and its source folders, and says why. After a restart the
+guarantee is no longer known, so an interrupted publication keeps such a
+source too. Just before removal the worker checks the source against the plan and compares
 its SHA-256 with the copy. One limit is accepted here: if a server or provider
 returns an old version of the source, the worker can delete a newer one that it
 never saw.
@@ -295,6 +304,103 @@ SFTP and SMB close the exclusive creation handle, then reopen the empty stage
 without creation or truncation and compare the recorded metadata with the open
 handle before writing. Those validators cannot distinguish a substitution with
 identical metadata, especially with second-resolution SFTP timestamps.
+
+## SFTP servers and occupied names
+
+draft-ietf-secsh-filexfer-02 §6.5 says RENAME fails when the new name exists.
+Servers do not all follow it. Requests sent by hand on 25 December 2026, without
+the app's own checks, gave these results for a name that a file already had:
+
+| Server | RENAME | OPEN with CREAT and EXCL | `hardlink@openssh.com` |
+| --- | --- | --- | --- |
+| OpenSSH 9.2p1 | refused | refused | refused |
+| OpenSSH 9.2p1 where `link()` fails | refused | refused | fails for every name |
+| SFTPGo 2.6.6 | replaces the file | refused | not offered |
+| rclone 1.71.2 `serve sftp` | replaces the file | replaces the file | offered, but unsupported |
+
+Two more results matter. Without links, OpenSSH checks the name with `stat()`
+before it renames, so its RENAME replaced a dangling symlink. rclone answers from
+a directory cache: LSTAT reported a file made on the server as missing, and both
+RENAME and an exclusive OPEN then destroyed that file. So neither LSTAT nor an
+advertised extension shows that a name can be claimed.
+
+The first time a connection needs a new name in a folder, the app tries the
+requests on its own empty files, which get random `.fx-probe-` names in that
+folder. The result depends only on what the server did, never on its name or
+version:
+
+- A request counts as refused only if the server answered with a failure for a
+  taken name and then accepted a free one. The status does not decide this.
+  FAILURE can also mean a full disk, and PERMISSION_DENIED can come from an
+  account that may not overwrite.
+- If the free name fails too, or the connection is lost, that error is reported
+  as itself. It decides nothing and the next operation tries again.
+- Where hard links are offered, they are tried in the same way. A link that
+  replaces the file, or that doesn't work at all, is not used.
+- The files are removed whatever the result. Cancel closes an SFTP connection
+  only once such a check has ended, or after 3 seconds. The same applies to the
+  placeholder below. Without this, cancelling could leave a file behind. While a
+  file is being published, Cancel leaves the connection open
+  ([ADR 0025](0025-let-a-cancelled-worker-roll-back.md)).
+- If a file may remain, because the server refused its removal or the connection
+  was lost, the user is told its name. If the check failed, its error names the
+  file, and the pool passes that error on even after Cancel.
+- If the check gave an answer, a remaining file never stops the operation. An
+  account that may create and rename but not delete can still create, rename,
+  copy or save a file under a new name, and restore an original. A note names the
+  test files: in the item's result for a transfer, as a separate result for an
+  archive job, and on screen otherwise. Publication then uses RENAME, because a
+  link needs its old name removed.
+- Replacing a file still fails on such an account, both when saving over it and
+  when copying with Replace. The new file is installed, but the backup of the
+  original can't be removed, so the operation reports an error that names the
+  backup. Each attempt can leave another backup.
+- Limit: a transfer keeps that note in memory until the item has a result. If the
+  job stops during the upload, because of Cancel, an interruption or a crash,
+  nothing names the test files. They are empty.
+- Limit: the first save in a folder runs two checks, one before it creates the
+  stage and one before publication. On screen the second note replaces the first,
+  so the first check's test files are named only briefly.
+- The answers hold for one folder, because one account can join different
+  storage. They last as long as the connection. A transfer or archive job keeps
+  them for the whole job instead, because it can need a new connection for every
+  file. The first file in each folder then costs about 20 round trips.
+- Transfers and archive jobs run the checks before they name a stage, and
+  publication makes sure of them again before it moves an original.
+
+The results decide how the app names files:
+
+- Publication links a regular file to its final name, checks the result and
+  removes the stage name. Status codes do not say why a link failed. If LSTAT
+  shows the name, it is taken. Otherwise publication continues as an ordinary
+  rename.
+- Symbolic links are always published by an ordinary rename, because POSIX lets
+  `link()` follow them. So a move between servers keeps the original link.
+- An ordinary rename uses RENAME alone if the server refused it for an occupied
+  name. If only the exclusive OPEN was refused, an empty placeholder claims the
+  name and RENAME replaces that. A failed rename removes the placeholder only if
+  it is still empty and unchanged.
+- If the server did not refuse the exclusive OPEN, the app does not create or
+  publish files there, and fails before it uploads anything. If it refused
+  neither request, the app does not rename files there either. The error says
+  that no file was changed. If the app's own stage or backup already exists, for
+  example in a resumed job, the error names that file instead. Folders can still
+  be created and renamed, because every server tried refuses to replace a file or
+  a folder with contents by a folder.
+- Moving an original to its backup name uses RENAME everywhere. The name is
+  random, so nothing else has it, and one request also moves a version saved a
+  moment earlier.
+
+Two gaps remain without links. A program can replace the placeholder between the
+check and the RENAME. OpenSSH can miss a name taken between its own check and its
+rename. Both are why such a publication does not count as guaranteed.
+
+A connection lost between the link and the removal leaves one file with two
+names. SFTP reports no inode to show that. Recovery compares the published file
+with the recorded stage by time, mode and size, and with its SHA-256. If all
+match, it removes the stage name and finishes the item. That loses nothing even
+if they were two files. If anything differs, it keeps and reports both names.
+After an interrupted Replace it reports every name, as before.
 
 ## Transfer and deletion recovery
 
@@ -404,7 +510,8 @@ listing appears empty.
 
 For an explicit WebDAV folder delete the job journals the public path and
 exact random isolation name before MOVE. The last public PROPFIND must
-still match the checked modification time and ETag, including a weak ETag.
+still match the checked modification time and ETag, including a weak ETag
+or its strong form.
 Only a strong ETag can condition MOVE. Without one a concurrent writer
 can still replace the empty folder after that check and before isolation.
 If both paths appear absent on recovery, the MOVE may still be in flight.

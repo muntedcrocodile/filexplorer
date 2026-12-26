@@ -42,7 +42,11 @@ internal class FakeCodec : ThumbCodec {
 
     @Synchronized override fun extensionFor(bitmap: Bitmap) = if (infos.getValue(bitmap).alpha) "png" else "webp"
 
+    /** Runs inside [encode] before writing. */
+    @Volatile var beforeEncode: () -> Unit = {}
+
     override fun encode(bitmap: Bitmap, extension: String, out: OutputStream): Boolean {
+        beforeEncode()
         val info = synchronized(this) { infos.getValue(bitmap) }
         val head = "FAKE${info.id}\n".toByteArray()
         out.write(head)

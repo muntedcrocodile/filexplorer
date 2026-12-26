@@ -569,6 +569,7 @@ class BackendTransferTest {
                 val message = byName.getValue("folder/sub/c").message!!
                 assertTrue("$failure: $message", message.contains(stage) && message.contains(backup) &&
                     message.contains("Source no longer exists"))
+                assertTrue("$failure: $message", message.endsWith(". Look in $sub.") && ".." !in message)
             }
             root.resolve("out").toFile().deleteRecursively()
         }
@@ -804,6 +805,52 @@ class BackendTransferTest {
         assertEquals("/$hidden/", moves.last().url.encodedPath)
         assertTrue(moves.last().header("Destination")!!.endsWith("/folder/"))
         assertTrue(moves.all { it.header("Overwrite") == "F" })
+    }
+
+    /** Apache's tag for a folder is weak for a second after its last child is deleted. */
+    @Test fun aWebDavFolderTagMayOnlyChangeFromWeakToStrong() {
+        val time = "<getlastmodified>Wed, 01 Jan 2025 00:00:00 GMT</getlastmodified>"
+        val modified = 1_735_689_600_000L
+        val late = """<response><href>/folder/late</href><propstat><prop><resourcetype/></prop>
+            <status>HTTP/1.1 200 OK</status></propstat></response>"""
+        val profile = Connection("dav", Protocol.WEBDAV, "Test", "example.invalid")
+        // What is sent when the job saw the folder with one tag and time, and the server now has another.
+        fun delete(seen: String?, now: String?, seenTime: Long? = modified, nowTime: String = time, child: String = ""): List<String> {
+            val methods = mutableListOf<String>()
+            val client = OkHttpClient.Builder().addInterceptor { chain ->
+                val request = chain.request()
+                methods.add(request.method)
+                if (request.method == "DELETE") assertEquals(now, request.header("If-Match"))
+                val tag = now?.let { "<getetag>$it</getetag>" }.orEmpty()
+                val inside = child.takeIf { request.header("Depth") == "1" }.orEmpty()
+                val listing = """<multistatus xmlns="DAV:"><response><href>${request.url.encodedPath}</href><propstat><prop>
+                    <resourcetype><collection/></resourcetype>$tag$nowTime</prop>
+                    <status>HTTP/1.1 200 OK</status></propstat></response>$inside</multistatus>"""
+                val code = when (request.method) { "PROPFIND" -> 207; "MOVE" -> 201; else -> 204 }
+                Response.Builder().request(request).protocol(okhttp3.Protocol.HTTP_1_1).message("fixture")
+                    .code(code).body((if (code == 207) listing else "").toResponseBody()).build()
+            }.build()
+            WebDavSession(profile, client, WebDavSession.baseUrl(profile), HttpAuth("", "", profile.host, 443)).use { dav ->
+                val failure = runCatching {
+                    dav.deleteObserved("/folder", EntryType.DIRECTORY, seen, webDavIsolationName("folder"), seenTime)
+                }.exceptionOrNull()
+                assertTrue("$failure", failure == null || failure is FsException)
+                assertEquals("DELETE" in methods, failure == null)
+            }
+            return methods
+        }
+        val deleted = listOf("PROPFIND", "MOVE", "PROPFIND", "DELETE")
+        val refused = listOf("PROPFIND")
+        assertEquals(deleted, delete("W/\"a\"", "\"a\""))
+        assertEquals(deleted, delete("\"a\"", "\"a\""))
+        assertEquals(refused, delete("W/\"a\"", "\"b\""))
+        assertEquals(refused, delete("\"a\"", "\"b\""))
+        assertEquals(refused, delete("W/\"a\"", null))
+        assertEquals(refused, delete(null, "\"a\""))
+        assertEquals(refused, delete("W/a", "a"))
+        assertEquals(refused, delete("W/\"a\"", "\"a\"", seenTime = modified - 1_000))
+        assertEquals(refused, delete("W/\"a\"", "\"a\"", seenTime = null, nowTime = ""))
+        assertEquals(refused, delete("W/\"a\"", "\"a\"", child = late))
     }
 
     @Test fun webDavNeverReplacesTheVerifiedValidatorWithAFreshOne() {

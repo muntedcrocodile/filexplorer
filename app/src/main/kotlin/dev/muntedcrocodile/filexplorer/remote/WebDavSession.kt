@@ -73,6 +73,9 @@ class WebDavSession internal constructor(
         override fun callFailed(call: Call, ioe: IOException) { calls.remove(call) }
     }
 
+    /** When the server last began an answer on each connection. A slow download counts as a pause. */
+    private val answered = ConcurrentHashMap<okhttp3.Connection, Long>()
+
     // WebDAV methods must never turn into a GET or move to another resource.
     private val http = client.newBuilder().followRedirects(false).followSslRedirects(false)
         .retryOnConnectionFailure(false).eventListener(listener)
@@ -84,13 +87,18 @@ class WebDavSession internal constructor(
         .addNetworkInterceptor(auth)
         .addNetworkInterceptor { chain ->
             val request = chain.request()
+            // An upload sends its headers first. TCP would hold back its contents until the server confirms them.
+            chain.connection()?.socket()?.tcpNoDelay = true
             val response = chain.proceed(request)
+            chain.connection()?.let { answered[it] = clock() }
+            // OkHttp repeats a request after "Retry-After: 0". For a mutation that is unsafe, and
+            // for any request it could send a wrong password a second time.
+            if (response.code == 503) return@addNetworkInterceptor response.newBuilder().removeHeader("Retry-After").build()
             if (!request.method.isMutation()) return@addNetworkInterceptor response
             // Inspect the actual wire request here, after preemptive authentication. OkHttp
             // can restore the original request (without Authorization) before authenticate().
             val sent = request.header("Authorization")
             when {
-                response.code == 503 -> response.newBuilder().removeHeader("Retry-After").build()
                 response.code == 401 && sent != null -> {
                     val stale = sent.startsWith("Digest ", true) && response.challenges().any {
                         it.scheme.equals("Digest", true) && it.authParams["stale"].equals("true", true)
@@ -105,6 +113,9 @@ class WebDavSession internal constructor(
     companion object {
         private val XML = "application/xml; charset=utf-8".toMediaType()
         private val OCTETS = "application/octet-stream".toMediaType()
+
+        /** Some servers wait only two seconds. The steps of a job follow each other faster than this. */
+        private const val MAX_IDLE_MS = 1_000L
 
         fun baseUrl(conn: Connection): HttpUrl {
             val b = HttpUrl.Builder().scheme("https").host(conn.host.removePrefix("[").removeSuffix("]")).port(conn.port)
@@ -249,8 +260,21 @@ class WebDavSession internal constructor(
         else mapped
     }
 
+    /**
+     * Servers close idle connections, Apache after five seconds. OkHttp only notices that after ten,
+     * and a change that failed on such a connection must not be sent again. So after a pause every
+     * request gets a new connection. OkHttp's own idle limit would not do, because its clock stops
+     * while the phone sleeps.
+     */
+    private fun dropIdleConnections() {
+        answered.keys.removeAll { it.socket().isClosed }
+        val now = clock()
+        if (answered.values.any { now - it !in 0..MAX_IDLE_MS }) http.connectionPool.evictAll()
+    }
+
     private fun execute(req: Request, path: String): Response {
         if (closed) throw FsException(FsError.DISCONNECTED, "The connection was closed")
+        dropIdleConnections()
         return try { http.newCall(req).execute() } catch (e: Exception) { throw networkError(path, e) }
     }
 
@@ -530,6 +554,8 @@ class WebDavSession internal constructor(
             override fun contentType() = OCTETS
             override fun isOneShot() = true
             override fun writeTo(sink: BufferedSink) {
+                // Send the headers now. The server must not see an idle connection while the source is read.
+                sink.flush()
                 // Only OkHttp may complete the request body, after the callback returns.
                 val stream = object : FilterOutputStream(sink.outputStream()) {
                     override fun write(b: ByteArray, off: Int, len: Int) = out.write(b, off, len)
@@ -547,6 +573,7 @@ class WebDavSession internal constructor(
         val request = Request.Builder().url(url(path)).put(body)
         if (createOnly) request.header("If-None-Match", "*")
         call = http.newCall(request.build())
+        dropIdleConnections()
         try {
             return call.execute().use {
                 checkMutation(it, path)
@@ -574,7 +601,10 @@ class WebDavSession internal constructor(
         val body = object : RequestBody() {
             override fun contentType() = OCTETS
             override fun isOneShot() = true
-            override fun writeTo(sink: BufferedSink) { sink.writeAll(pipe.source) }
+            override fun writeTo(sink: BufferedSink) {
+                sink.flush() // as in put
+                sink.writeAll(pipe.source)
+            }
         }
         val req = Request.Builder().url(url(path)).put(body).build()
         val result = CompletableFuture<Unit>()
@@ -776,8 +806,12 @@ class WebDavSession internal constructor(
             throw FsException(FsError.INVALID, "Invalid isolation name for $path")
         }
         val current = requireEmptyCollection(path, path)
-        if (original.modified != current.stat.modified || !sameValidator(original.etag, original.size,
-                original.modified, current.stat.etag, current.stat.size, current.stat.modified))
+        // Apache's tag for a folder is weak for a second after its last child is deleted. Folders have no
+        // size, so sameValidator would take the strong form after that for a change. The tag only confirms
+        // the folder seen before. The listings before and after the MOVE decide whether it is empty.
+        val sameTag = original.etag == current.stat.etag ||
+            (original.modified != null && sameVersion(original, current.stat))
+        if (original.modified != current.stat.modified || !sameTag)
             throw FsException(FsError.INVALID, "Folder changed before deletion: $path")
         val hidden = RemotePaths.join(parent, isolationName)
         try {

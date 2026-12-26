@@ -25,7 +25,7 @@ SECRETS = ['FILEXPLORER_KEYSTORE_BASE64', 'FILEXPLORER_KEYSTORE_PASSWORD']
 JOBS = ['changes', 'build', 'integration', 'smoke', 'checks', 'version', 'release_build', 'sign', 'publish', 'cleanup']
 TOKENS = {'sign': '{}', 'publish': 'contents: write', 'cleanup': 'actions: write'}
 # The sign job and the values at the top of the workflow that it uses, exactly as reviewed.
-SIGN_SHA256 = 'ad61e9179f8905fc71e8317813fc4cb7b39b0fc41554fc9ef00996d9f3e40409'
+SIGN_SHA256 = '295d95b3a275b89e2cc431a1b5740df652b70730e814ae211a74499cdb6ad63b'
 # The text of the checks job, the one check that a pull request must pass.
 CHECKS_SHA256 = '2dae07a3d966f9d1b8fba7bed6601bec8640ab08a85609e204c6ccda91021f7b'
 SIGN_ACTIONS = ['actions/download-artifact', 'actions/upload-artifact']
@@ -39,6 +39,12 @@ TRIGGERS = '''on:
         description: Build, sign and draft a release of the version committed on main
         type: boolean
         default: false
+'''
+# A group name counts for the whole repository, so a group that releases share could be used by a
+# pull request, which runs its own copy of the workflow.
+CONCURRENCY = '''concurrency:
+  group: apk-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 '''
 
 
@@ -177,6 +183,8 @@ def main_problems(text):
         return
     if top['on'].strip() != TRIGGERS.strip():
         yield 'the triggers changed; a tag or another event must never start a release'
+    if without_comments(top['concurrency']) != CONCURRENCY:
+        yield 'the concurrency group changed; only runs of one pull request may share a group'
     if top['permissions'].split() != ['permissions:', 'contents:', 'read']:
         yield 'the default token must be read-only'
 
@@ -189,6 +197,8 @@ def main_problems(text):
         granted = re.search(r'(?m)^    permissions:(.*\n(?:      .*\n)*)', without_comments(body))
         if (' '.join(granted[1].split()) if granted else None) != TOKENS.get(name) or body.lower().count('permissions:') > 1:
             yield f'unexpected token permissions in job {name}'
+        if re.search(r'(?im)^    concurrency *:', body):
+            yield f'job {name} must not use a concurrency group'
         if re.search(r'(?im)^    continue-on-error *:', body):
             yield f'job {name} may not fail quietly'
 
@@ -206,6 +216,7 @@ def main_problems(text):
                'pass. Check that it still fails unless every job that had to run succeeded, then update CHECKS_SHA256')
     # Our comments may name what the rules below forbid.
     job = {name: without_comments(body) for name, body in job.items()}
+    yield from smoke_problems(job['smoke'])
     yield from sign_problems(job['sign'])
     for name in ('sign', 'publish'):
         condition = re.search(r'(?m)^    if: >-\n((?:      .*\n)+)', job[name])
@@ -229,6 +240,15 @@ def main_problems(text):
             yield f'job {name} must hand over one artifact that is kept for one day'
     if 'continue-on-error' in job['checks'] + job['release_build'] + job['sign'] + job['publish']:
         yield 'a release step may not fail quietly'
+
+
+def smoke_problems(body):
+    """A test class that the emulator did not run must fail the smoke job, so each has to be named."""
+    tests = sorted(path.stem for path in (ROOT / 'app/src/androidTest').rglob('*Test.*'))
+    expected = '      - name: Require executed smoke tests\n        run: |\n' + ''.join(
+        f'          python3 tools/ci/require_tests.py app/build/outputs/androidTest-results/connected {test}\n' for test in tests)
+    if not tests or expected not in steps(body):
+        yield f'the smoke job must require {", ".join(tests)}, in a step that always counts'
 
 
 def all_problems(files):
@@ -326,6 +346,16 @@ EDITS = {
     'checks can be skipped': ('\n    if: always()\n', '\n', 'checks job must always run'),
     'checks always pass': ('\n  version:\n', '\n          exit 0\n  version:\n', 'the checks job changed'),
     'job that fails quietly': ('\n  build:\n', '\n  build:\n    continue-on-error: true\n', 'job build may not fail quietly'),
+    'smoke test that need not run': (
+        '          python3 tools/ci/require_tests.py app/build/outputs/androidTest-results/connected MinifiedCryptoTest\n', '',
+        'the smoke job must require MinifiedCryptoTest'),
+    'smoke tests that need not run': ('      - name: Require executed smoke tests\n',
+                                      '      - name: Require executed smoke tests\n        if: failure()\n', 'the smoke job must require'),
+    'releases that wait in a group': ('  publish:\n', '  publish:\n    concurrency: publish\n', 'job publish must not use a concurrency group'),
+    'release build in a group': ('  release_build:\n', '  release_build:\n    concurrency:\n      group: a\n',
+                                 'job release_build must not use a concurrency group'),
+    'one group for every run': ("  group: apk-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}\n",
+                                '  group: apk\n', 'the concurrency group changed'),
     'action pinned by tag': (GRADLE, '      - uses: actions/checkout@v4\n' + GRADLE, 'not pinned'),
     'quoted action': (GRADLE, '      - "uses": actions/checkout@v4\n' + GRADLE, LAYOUT),
     'tag trigger': ('    branches: [main]\n', '    branches: [main]\n    tags: [v]\n', 'the triggers changed'),

@@ -4,7 +4,7 @@
 
     verify_signed_contents.py UNSIGNED_APK SIGNED_APK
 
-The build job checked the unsigned APK. This shows its reports hold for the signed one.
+The build job checked the unsigned APK. This shows that its checks hold for the signed one.
 apksigner drops directory entries, so those are ignored.
 """
 import struct

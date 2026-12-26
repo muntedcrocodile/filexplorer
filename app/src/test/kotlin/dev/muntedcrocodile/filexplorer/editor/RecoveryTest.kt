@@ -45,6 +45,21 @@ class RecoveryTest {
         assertNull(store.find(source))
     }
 
+    @Test fun recoveryMessagesShowTheName() {
+        val dir = temp.newFolder("a\nb")
+        val target = dir.resolve("note").apply { writeText("old") }
+        val location = Location.Local(target.path)
+        val base = Documents.observe(local, location)!!
+        val journal = SaveJournal(temp.newFolder())
+        val draft = journal.drafts.save(location, base, TextEncoding.UTF8, NewlineStyle.LF, "new")
+        val stage = local.stage(Location.Local(dir.path), 3, TextCodec.sha256("new".toByteArray())) { it.write("new".toByteArray()) }
+        val backup = journal.begin(location, base, stage, TextCodec.sha256("new".toByteArray()), 3, draft)
+        dir.resolve(backup).writeText("old")
+        val shown = dir.path.replace("\n", "\\n")
+        assertEquals("An interrupted save left a backup at $shown/$backup. Both files were kept. Edited copy kept at $shown/${stage.name}.",
+            journal.reconcile(local, location))
+    }
+
     @Test fun restoreKeepsJournalUntilDestinationSyncCanBeReplayed() {
         val dir = temp.newFolder()
         val target = dir.resolve("note").apply { writeText("old") }

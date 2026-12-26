@@ -132,6 +132,7 @@ object FeatureScreens {
             Remote.store.connections.collect { profiles ->
                 val current = profiles.associate { it.id to it.fingerprint }
                 if (current != previous) {
+                    AppState.forgetSearches { previous[it] != current[it] }
                     // The profile is already saved or removed, so there is nothing left to ask.
                     val ended = mutableListOf<String>()
                     for (tab in Workspace.state.value.tabs) {

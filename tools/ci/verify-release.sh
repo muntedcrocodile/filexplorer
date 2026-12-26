@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# Check the unsigned release APK that Gradle built, then put it and the reports in a new directory.
+# Check the unsigned release APK that Gradle built, then copy it to a new directory.
 #   verify-release.sh OUTPUT_DIRECTORY
 # Everything that can be checked without a signature is checked here. The sign job checks the
 # identity and version again, because a build dependency could interfere with this job.
@@ -15,15 +15,14 @@ apk=app/build/outputs/apk/release/app-release-unsigned.apk
 tools="$ANDROID_HOME/build-tools/36.0.0"
 test -f "$apk"
 mkdir -- "$output"
-"$tools/zipalign" -c -P 16 -v 4 "$apk" > "$output/apk-alignment.txt"
-python3 tools/ci/verify_elf.py "$apk" > "$output/elf-alignment.txt"
+"$tools/zipalign" -c -P 16 -v 4 "$apk"
+python3 tools/ci/verify_elf.py "$apk"
 python3 tools/ci/verify_notices.py "$apk"
 python3 tools/ci/verify_sora_numbers.py "$apk"
 python3 tools/ci/verify_bouncy_castle.py "$apk"
-"$tools/aapt2" dump badging "$apk" > "$output/apk-badging.txt"
+badging="$("$tools/aapt2" dump badging "$apk")"
 expected="package: name='dev.muntedcrocodile.filexplorer' versionCode='$FILEXPLORER_VERSION_CODE' versionName='$FILEXPLORER_VERSION_NAME' "
-IFS= read -r package < "$output/apk-badging.txt"
-if [[ "$package" != "$expected"* ]]; then
+if [[ "$badging" != "$expected"* ]]; then
   echo "::error::The APK is not version $FILEXPLORER_VERSION_NAME ($FILEXPLORER_VERSION_CODE)."
   exit 1
 fi

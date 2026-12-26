@@ -102,7 +102,14 @@ The build fails if the downloaded library is not the reviewed one. After a Bounc
    the server and emulator tests. `MinifiedCryptoTest` starts the provider in the minified app.
 
 To put a part back, delete its section from the list and correct the notices. For Streebog, delete the
-two `-dontwarn` rules as well.
+two `-dontwarn` rules as well. These tests expect the part to be missing, so they then fail. Take the
+part out of them and correct the number of classes:
+
+- `BouncyCastleTest`, a unit test: `removedClassesAreGone` for every part. For Kupyna, ZUC and Streebog
+  also `removedAlgorithmsAreRefused` and `onlyStreebogIsRegisteredWithoutItsClass`.
+- `MinifiedCryptoTest`, on the emulator: for Kupyna, ZUC and Streebog.
+- `tools/ci/test_verify_bouncy_castle.py`: for every part. Delete the part from `PARTS` in
+  `verify_bouncy_castle.py` too.
 
 ## Commands
 
@@ -206,10 +213,12 @@ artifacts expire after one day, whatever happens to the run. Because the artifac
 gone, "Re-run failed jobs" does not work for a
 release. Start a new run.
 
-`publish` jobs wait for each other in a
-[queue](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idconcurrency)
-of up to 100, and each checks the version again when its turn comes. An older
-version that arrives after a newer one is refused.
+Start one release at a time. `publish` checks the version again, so an older version that
+arrives after a newer one is refused, and so is any release while a draft is waiting. After it
+has made its draft it checks that there is no other. If two runs get there together, at least
+one of them removes its draft and fails. No release job uses a
+[concurrency group](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency),
+because a group's name counts for the whole repository, pull requests included.
 
 ### Signing key
 
@@ -348,6 +357,9 @@ What this does not prevent:
   checks pass without testing anything. Someone must read every pull request from outside, and
   every change to `.github/` or `tools/ci/`, before it is merged. Never merge automatically
   because the checks are green.
+- A run of a pull request that changes the workflow can cancel another run, also a release. That
+  costs time and nothing else: start the release again. If a draft is left, delete it first. Runs
+  from outside need approval, so while a release is running approve none that changes `.github/`.
 - Whoever can merge to `main` can change the workflow and this protection with it. The
   required reviewer of the environment then has to approve the run, which helps only if that
   is someone else and they look at what they approve. A single maintainer approves their own

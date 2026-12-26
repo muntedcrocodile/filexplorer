@@ -15,6 +15,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.withContext
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
@@ -64,6 +65,8 @@ class ThumbnailPipeline(
     private val sources = CopyOnWriteArrayList<ThumbnailSource>()
     private val loadLimiter = LifoLimiter(loadParallelism)
     private val diskLimiter = LifoLimiter(diskParallelism)
+    /** Each waiting write keeps its bitmap in memory, outside the memory cache's limit. */
+    private val pendingWrites = Semaphore(MAX_PENDING_WRITES)
 
     private val lock = Any()
     private val slots = HashMap<ThumbKey, Slot>()
@@ -251,9 +254,14 @@ class ThumbnailPipeline(
             updateCounts()
             current && !fromDisk && outcome is ThumbState.Ready && persistable(slot.key)
         }
-        if (cacheable && disk != null) withContext(NonCancellable) {
-            val bitmap = (outcome as ThumbState.Ready).bitmap
-            diskLimiter.withPermit { disk.put(slot.key, bitmap) { synchronized(lock) { epochOf(slot.key.scope) == epoch } } }
+        // Fast scrolling makes thumbnails faster than they can be written. The rest are made again when needed.
+        if (cacheable && disk != null && pendingWrites.tryAcquire()) try {
+            withContext(NonCancellable) {
+                val bitmap = (outcome as ThumbState.Ready).bitmap
+                diskLimiter.withPermit { disk.put(slot.key, bitmap) { synchronized(lock) { epochOf(slot.key.scope) == epoch } } }
+            }
+        } finally {
+            pendingWrites.release()
         }
     }
 
@@ -291,6 +299,8 @@ class ThumbnailPipeline(
         /** Local and document-provider loads at once. */
         const val LOAD_PARALLELISM = 3
         const val DISK_PARALLELISM = 2
+        /** Thumbnails being written to disk or waiting for it, at most. */
+        const val MAX_PENDING_WRITES = 32
         /** Session memory of failed and "no preview" keys. */
         const val REMEMBERED_OUTCOMES = 4096
 

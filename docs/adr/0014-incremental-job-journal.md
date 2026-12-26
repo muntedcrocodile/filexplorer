@@ -59,10 +59,12 @@ the directory already exists. A prior process may have died between creating
 the directory and syncing its parent. A failed sync is retried on the next
 write.
 
-A failed write stops the worker. The owner attempts a terminal failure
+A failed write stops the worker. The owner attempts a failure
 checkpoint. If this also fails, the owner tries to retire the old record.
 Successful retirement preserves the bytes in quarantine and makes the job
-unavailable for ordinary resume. If retirement also fails, an older active
+unavailable for ordinary resume. The worker then gets time to clean up, and the
+owner tries to save the terminal record once more, as
+[ADR 0025](0025-let-a-cancelled-worker-roll-back.md) describes. If retirement also fails, an older active
 checkpoint may remain eligible for replay. Neither outcome guarantees a
 durable FAILED checkpoint. A pending directory sync after atomic replacement
 has separate handling below.
@@ -134,7 +136,9 @@ A transfer keeps one receipt per item until the job ends. The commit that
 records a file as DONE also removes the parts of its receipt that no later
 step reads, such as the stage and backup observations. A move keeps the
 proof its source removal needs, the published entry and its hash, and
-whether a file was replaced, which decides if the source is kept.
+whether a file was replaced, which decides if the source is kept. If the
+source is kept because an SFTP server could not guarantee a free name
+([ADR 0013](0013-publish-siblings-without-overwriting.md)), the receipt says so.
 A document destination keeps the address and name of the published entry,
 which every restart looks up again. Full receipts from earlier versions stay
 valid. A receipt with only some of the removable parts is damaged.

@@ -47,10 +47,7 @@ class PublicationAdapterTest {
                 if (files.putIfAbsent(to, files.getValue(from)) != null) throw FsException(FsError.EXISTS, to)
                 files.remove(from)
             }
-            if (protocol == Protocol.SFTP) sftpRenameExclusive(to, { to in files }) { flags ->
-                assertTrue(flags.isEmpty())
-                move()
-            } else move()
+            if (protocol == Protocol.SFTP) sftpRenameExclusive(to, { to in files }, ::move) else move()
         }
 
         override fun deleteBackup(path: String, expected: Entry) {
@@ -166,6 +163,32 @@ class PublicationAdapterTest {
                     }, session.events)
                 }
             }
+        } finally {
+            pool.shutdown()
+        }
+    }
+
+    @Test fun everyCheckBeforePublicationKnowsTheStage() {
+        val pool = SessionPool({ error("must use the pinned session") }, noCredentials)
+        try {
+            val checked = mutableListOf<String>()
+            val files = FakeSession(Protocol.SFTP, "ok")
+            val session = object : ProtocolSession by files {
+                override fun checkPublish(path: String, expected: Entry, staged: String) { checked += "$path $staged" }
+            }
+            val stage = Location.Remote("sftp", "/stage")
+            val original = Entry(stage.copy(path = "/target"), "target", EntryType.FILE, size = 3, modified = 1)
+            RemoteFileSystem(pool).sessionPublisher(stage, session).replace(stage, original, "saved")
+            assertEquals(setOf("/target /stage", "/stage /stage", "/saved /stage"), checked.toSet())
+        } finally {
+            pool.shutdown()
+        }
+    }
+
+    @Test fun anUnreachableServerNeverCountsAsRefusingOccupiedNames() {
+        val pool = SessionPool({ null }, noCredentials)
+        try {
+            assertTrue(RemoteFileSystem(pool).capabilities(Location.Remote("gone", "/")).mayOverwrite)
         } finally {
             pool.shutdown()
         }

@@ -9,6 +9,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.unit.sp
+import dev.muntedcrocodile.filexplorer.fs.visibleName
 import dev.muntedcrocodile.filexplorer.workspace.Format
 import dev.muntedcrocodile.filexplorer.workspace.SizeFormat
 import kotlinx.coroutines.CompletableDeferred
@@ -51,7 +52,7 @@ fun ConsentHost() {
     val answers = remember { PromptGuard<Consent.Request>() }
     fun answer(copy: Boolean) { answers.answer(r) { r.answer.complete(copy) } }
     AlertDialog(onDismissRequest = { answer(false) },
-        title = { ReadInFront(answers, r); Text("Copy \"${r.name}\" to this device?", fontSize = 14.sp) },
+        title = { ReadInFront(answers, r); Text("Copy \"${visibleName(r.name)}\" to this device?", fontSize = 14.sp) },
         text = {
             DialogBody {
                 Text("Another app can only open a local copy. This copies " +

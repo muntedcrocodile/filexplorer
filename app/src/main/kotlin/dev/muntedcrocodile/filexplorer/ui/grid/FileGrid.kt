@@ -295,7 +295,7 @@ private fun FileTile(
             Modifier.align(Alignment.TopEnd).size(DETAILS_HIT_AREA)
                 .consumeDown()
                 .clickable(interactionSource = null, indication = null, onClick = onDetails)
-                .semantics { contentDescription = "Details and actions for ${entry.name}"; role = Role.Button },
+                .semantics { contentDescription = "Details and actions for ${visibleName(entry.name)}"; role = Role.Button },
         ) {
             Box(
                 Modifier.align(Alignment.TopEnd).padding(4.dp).size(width = 16.dp, height = 20.dp)
@@ -320,7 +320,7 @@ private fun TileCheck(on: Boolean, entry: Entry, onToggle: () -> Unit, modifier:
             .background(if (on) Fx.accent else Fx.bg.copy(alpha = 0.45f), RoundedCornerShape(4.dp))
             .border(2.dp, if (on) Fx.accent else Fx.fg.copy(alpha = 0.85f), RoundedCornerShape(4.dp))
             .toggleable(value = on, role = Role.Checkbox, onValueChange = { onToggle() })
-            .semantics { contentDescription = (if (on) "Deselect " else "Select ") + entry.name },
+            .semantics { contentDescription = (if (on) "Deselect " else "Select ") + visibleName(entry.name) },
         contentAlignment = Alignment.Center,
     ) {
         if (on) Icon(Icons.Default.Check, contentDescription = null, tint = Color.White, modifier = Modifier.size(13.dp))

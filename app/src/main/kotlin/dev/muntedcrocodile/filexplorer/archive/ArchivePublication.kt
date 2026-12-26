@@ -19,11 +19,14 @@ import dev.muntedcrocodile.filexplorer.fs.strongEntityTag
 import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
 import dev.muntedcrocodile.filexplorer.jobs.ItemResult
 import dev.muntedcrocodile.filexplorer.jobs.JobContext
+import dev.muntedcrocodile.filexplorer.jobs.Leftovers
 import dev.muntedcrocodile.filexplorer.jobs.SignOfLife
 import dev.muntedcrocodile.filexplorer.jobs.Transfer
 import dev.muntedcrocodile.filexplorer.remote.Protocol
 import dev.muntedcrocodile.filexplorer.remote.Remote
 import dev.muntedcrocodile.filexplorer.remote.RemoteFileSystem
+import dev.muntedcrocodile.filexplorer.remote.RemoteNotes
+import dev.muntedcrocodile.filexplorer.remote.SftpChecks
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
@@ -33,6 +36,10 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
+
+/** Runs [block] with one set of SFTP checks, and records what they leave behind as results of their own. */
+internal suspend fun remoteArchiveJob(ctx: JobContext, block: suspend () -> Unit) =
+    RemoteNotes.to({ ctx.result(ItemResult("Test files", ItemOutcome.FAILED, it)) }) { SftpChecks.forJob(block) }
 
 /** One in-flight sibling per job. A sealed intent and its exact name survive the move until
  * the caller checkpoints the output receipt together with its ordinal or creation result.
@@ -70,14 +77,14 @@ internal class ArchivePublication(
 
     private fun begin(parent: String, name: String, approved: Entry?, ordinal: Int, link: Boolean = false): JSONObject {
         check(pending == null)
-        val caps = fs.capabilities(dest.directory(parent))
+        val caps = fs.capabilities(dest.at(parent))
         if (!caps.publishNoReplace || (approved != null && !caps.recoverableReplace)) {
             throw FsException(FsError.UNSUPPORTED, "Safe publication unavailable. Choose Keep both or another destination.")
         }
         val intent = JSONObject().put("parent", parent).put("name", name).put("ordinal", ordinal)
             .put("link", link)
             .put("temp", ".fxpart-" + UUID.randomUUID()).put("approved", approved?.receipt())
-        val dir = dest.directory(parent)
+        val dir = dest.at(parent)
         intent.put("directory", dir.toJson())
         if (dir !is Location.Document) {
             intent.put("stageUrl", fs.child(dir, intent.getString("temp")).toJson())
@@ -108,7 +115,8 @@ internal class ArchivePublication(
         val temp = intent.getString("temp")
         val artifact = intent.optString("stageName", temp)
         val result = ItemResult(artifact, ItemOutcome.FAILED,
-            "Check stage " + artifact + " and destination " + intent.getString("name") + ". " + cause.message.orEmpty())
+            "Check stage " + artifact + " and destination " + intent.getString("name") +
+                Leftovers.place(intent.optJSONObject("directory")?.let(Location::fromJson), name = null) + ". " + cause.message.orEmpty())
         if (result !in ctx.previousResults) ctx.result(result)
     }
 
@@ -117,9 +125,16 @@ internal class ArchivePublication(
         modified: Long? = null, mode: Int? = null,
         write: suspend (OutputStream) -> Unit,
     ): Entry {
+        // Before the stage gets a name, so that a refusal is not reported as a leftover stage.
+        // Only SFTP has something to check, and the check can create test files.
+        val target = dest.at(parent)
+        if (target is Location.Remote && Remote.pool.connection(target.connectionId).protocol == Protocol.SFTP) {
+            dest.mutate(parent) { fs.checkNewFile(fs.child(it, name)) }
+            ctx.checkpoint() // A Cancel during the check must not leave the name of a stage that never existed.
+        }
         val intent = begin(parent, name, approved, ordinal)
         val temp = intent.getString("temp")
-        val dir = dest.directory(parent)
+        val dir = dest.at(parent)
         val digest = MessageDigest.getInstance("SHA-256")
         var length = 0L
         val counted: suspend (OutputStream) -> Unit = { output ->
@@ -135,15 +150,18 @@ internal class ArchivePublication(
                 val tag = dest.mutate(parent) { checked ->
                     fs.writeWithReceipt(fs.child(checked, temp)) { out -> runBlocking(job) { counted(out) } }
                 }
-                val stage = dest.existing(parent, temp) ?: conflict("Missing staged upload")
-                if (strongEntityTag(tag) == null || !sameValidator(tag, length, stage.modified, stage.etag, stage.size, stage.modified)) conflict("Cannot verify staged upload " + temp)
+                val stage = dest.look(parent, temp) ?: conflict("Missing staged upload")
+                // Apache sends no ETag here. The stage is then bound to this look, and its bytes are read back after the MOVE.
+                if (tag != null && !sameValidator(tag, length, stage.modified, stage.etag, stage.size, stage.modified)) conflict("Cannot verify staged upload " + temp)
                 own(intent, stage)
             } else {
                 val created = dest.mutate(parent) { create(intent, it, temp, "stageUrl") }
-                val stage = dest.existing(parent, temp) ?: conflict("Missing staging file")
+                val stage = dest.look(parent, temp) ?: conflict("Missing staging file")
                 if (created is Location.Document && created != stage.location) conflict("Provider changed the staging document")
                 own(intent, stage)
-                val current = dest.existing(parent, temp) ?: conflict("Missing staging file")
+                // A server's openStage compares the stage with this look twice, by name and by handle.
+                val current = if (fs is RemoteFileSystem) stage
+                    else dest.look(parent, temp) ?: conflict("Missing staging file")
                 if (current != stage) conflict("Staging file changed")
                 if (fs === LocalFileSystem) {
                     val fd = dest.mutate(parent) {
@@ -161,7 +179,7 @@ internal class ArchivePublication(
                             throw FsException(FsError.IO, "Could not store the new $name on disk. The original is unchanged.", e)
                         }
                     } finally { Os.close(fd) }
-                } else dest.mutate(parent) {
+                } else dest.mutate(parent, rewalks = fs is RemoteFileSystem) {
                     when (fs) {
                         is RemoteFileSystem -> fs.openStage(stage, dest::rewalk)
                         is DocumentFileSystem -> fs.openStage(current.location)
@@ -169,15 +187,17 @@ internal class ArchivePublication(
                     }
                 }.use { counted(it) }
             }
-            val written = dest.existing(parent, temp) ?: conflict("Staging file disappeared")
+            val written = dest.look(parent, temp) ?: conflict("Staging file disappeared")
             if (written.type != EntryType.FILE || (written.size != null && written.size != length) ||
                 (dir !is Location.Remote && !intent.getJSONObject("owner").identifies(written))) {
                 conflict("Cannot verify staging file " + temp)
             }
             intent.put("sha256", Transfer.hex(digest.digest())).put("length", length)
             dest.metadata(parent, written, modified, mode)
-            return publish(intent, approved) {
-                val checked = dest.existing(parent, temp) ?: conflict("Staging file disappeared")
+            return publish(intent, approved) { stage ->
+                // publish looks at the stage again right after this, and compares it with [stage].
+                val checked = if (dir !is Location.Local) stage
+                    else dest.existing(parent, temp) ?: conflict("Staging file disappeared")
                 if (checked.type != EntryType.FILE || checked.size != written.size ||
                     (dir !is Location.Remote && !written.receipt().identifies(checked)) ||
                     (written.etag != null && !sameValidator(written, checked))) conflict("Staging file changed")
@@ -203,7 +223,7 @@ internal class ArchivePublication(
             if (!validateStage(stage)) conflict("Link target changed while staging " + name)
             intent.put("owner", stage.receipt())
             ctx.saveState()
-            return publish(intent, approved, verify)
+            return publish(intent, approved) { verify() }
         } catch (failure: Throwable) {
             failed(intent, failure, validateStage)
         }
@@ -230,21 +250,21 @@ internal class ArchivePublication(
         return !intent.getJSONObject("sealed").identifies(target, moved = true)
     }
 
-    private fun publish(intent: JSONObject, approved: Entry?, verify: () -> Unit = {}): Entry {
+    private fun publish(intent: JSONObject, approved: Entry?, verify: (Entry) -> Unit): Entry {
         val parent = intent.getString("parent")
         val name = intent.getString("name")
         val temp = intent.getString("temp")
-        val stage = dest.existing(parent, temp) ?: conflict("Staging entry disappeared")
+        val stage = dest.look(parent, temp) ?: conflict("Staging entry disappeared")
         if (stage.location !is Location.Remote && !intent.getJSONObject("owner").identifies(stage)) {
             conflict("Staging entry changed: " + temp)
         }
         intent.put("sealed", receipt(stage))
         ctx.saveState()
-        verify()
-        val current = dest.existing(parent, temp) ?: conflict("Staging entry disappeared")
-        if (current.receipt().toString() != stage.receipt().toString()) conflict("Staging entry changed")
+        verify(stage)
+        val current = dest.look(parent, temp) ?: conflict("Staging entry disappeared")
+        if (!sameLook(current, stage)) conflict("Staging entry changed")
         var committed: Entry? = null
-        dest.mutate(parent) { dir ->
+        dest.mutate(parent, rewalks = fs is RemoteFileSystem) { dir ->
             val from = fs.child(dir, temp)
             when {
                 approved != null -> {
@@ -285,8 +305,9 @@ internal class ArchivePublication(
                         override fun delete(location: Location) {
                             // The publisher has checked its own copy. Check against the decoder's
                             // digest too, while both documents still exist.
-                            val result = dest.existing(parent, name) ?: conflict("Missing published document")
+                            val result = dest.look(parent, name) ?: conflict("Missing published document")
                             verifyFinal(intent, result)
+                            // The walk belongs directly before the deletion, after the read-back.
                             if (location != from || dest.existing(parent, temp)?.location != from) {
                                 conflict("Staging document changed")
                             }
@@ -309,7 +330,7 @@ internal class ArchivePublication(
             }
         }
         if (approved != null) return committed ?: conflict("Missing replacement receipt for " + name)
-        val result = dest.existing(parent, name) ?: conflict("Cannot confirm publication of " + name)
+        val result = dest.look(parent, name) ?: conflict("Cannot confirm publication of " + name)
         if (result.type != stage.type || (stage.size != null && stage.size != result.size) ||
             (stage.location is Location.Local && !intent.has("sha256") && !stage.receipt().matches(result, moved = true))) {
             conflict("Published entry changed: " + name)
@@ -354,8 +375,12 @@ internal class ArchivePublication(
         if (!moved && entry.location is Location.Remote && proof.has("etag") &&
             strongEntityTag(proof.getString("etag")) != null) return proof.matches(entry)
         return matchesBytes(proof) { dest.readBack(entry) } &&
-            fs.stat(entry.location).receipt().toString() == entry.receipt().toString()
+            sameLook(fs.stat(entry.location), entry)
     }
+
+    /** Two looks at an unchanged entry. Its validator may have lost the weak prefix in between (ADR-0013). */
+    private fun sameLook(a: Entry, b: Entry) = sameValidator(a, b) &&
+        a.copy(etag = null).receipt().toString() == b.copy(etag = null).receipt().toString()
 
     private fun matchesBytes(proof: JSONObject, open: () -> InputStream): Boolean {
         val length = proof.getLong("length")

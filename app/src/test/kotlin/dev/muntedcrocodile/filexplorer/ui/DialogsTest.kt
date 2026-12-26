@@ -3,6 +3,7 @@ package dev.muntedcrocodile.filexplorer.ui
 
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.SaverScope
+import androidx.compose.ui.unit.dp
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FsError
@@ -13,6 +14,7 @@ import dev.muntedcrocodile.filexplorer.jobs.ConflictQuestion
 import dev.muntedcrocodile.filexplorer.jobs.JobSnapshot
 import dev.muntedcrocodile.filexplorer.jobs.JobStatus
 import dev.muntedcrocodile.filexplorer.remote.Protocol
+import dev.muntedcrocodile.filexplorer.remote.RemoteNotes
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -74,6 +76,22 @@ class DialogsTest {
         }
         // The dialog open by now belongs to something else and must stay.
         assertEquals(0, closed)
+    }
+
+    @Test fun notesOfTheActionJoinItsResult() {
+        rename { RemoteNotes.tell("A test file may remain: x"); null }
+        assertEquals(listOf("Renamed. A test file may remain: x"), reports)
+        shown = true
+        reports.clear()
+        rename { RemoteNotes.tell("A test file may remain: x"); throw FsException(FsError.EXISTS, "Already exists.") }
+        assertEquals("Already exists. A test file may remain: x", action.error)
+        assertTrue(reports.isEmpty())
+
+        val gate = CompletableDeferred<Unit>()
+        rename { gate.await(); RemoteNotes.tell("A test file may remain: x"); throw FsException(FsError.IO, "Lost.") }
+        shown = false
+        gate.complete(Unit)
+        assertEquals(listOf("Could not rename \"a\": Lost. A test file may remain: x"), reports)
     }
 
     @Test fun namesAreCheckedAsTheyAreTyped() {
@@ -308,5 +326,12 @@ class DialogsTest {
             AppState.dialog = null
             Dispatchers.resetMain()
         }
+    }
+
+    @Test fun aLowWindowWithLargeTextMovesTheTitleIntoTheBody() {
+        assertTrue("Landscape at the largest font size", tooLowForTitle(360.dp, 2f))
+        assertTrue(tooLowForTitle(412.dp, 1.5f))
+        assertFalse("Landscape at the normal font size", tooLowForTitle(360.dp, 1f))
+        assertFalse("Portrait at the largest font size", tooLowForTitle(640.dp, 2f))
     }
 }

@@ -28,11 +28,20 @@ import java.util.concurrent.LinkedBlockingQueue
 /**
  * An in-memory SFTP v3 server behind sshj's real client engine, so tests see the requests
  * that would cross the wire. [log] lists what changes files, in the order it was received.
+ * [traffic] lists every request with the path it is about.
  */
 internal class FakeSftpServer(
-    private val extensions: Set<String> = setOf("posix-rename@openssh.com", "fsync@openssh.com"),
+    val extensions: Set<String> = setOf("posix-rename@openssh.com", "fsync@openssh.com"),
+    folders: Set<String> = setOf("/", "/dest"),
 ) {
-    class Node(var data: ByteArray = ByteArray(0), var mode: Int = 420, var time: Long = 1_600_000_000)
+    class Node(
+        var data: ByteArray = ByteArray(0), var mode: Int = 420, var time: Long = 1_600_000_000,
+        val type: FileMode.Type = FileMode.Type.REGULAR, val target: String? = null,
+    ) {
+        var accessed = 0L
+        var uid = 1000
+        var gid = 1000
+    }
 
     class Member(val name: String, val link: Boolean = false)
 
@@ -40,6 +49,11 @@ internal class FakeSftpServer(
 
     val files: MutableMap<String, Node> = ConcurrentHashMap()
     val log = CopyOnWriteArrayList<String>()
+    val traffic = CopyOnWriteArrayList<String>()
+    /** Folders that another client has replaced with a link to a folder with the same contents. */
+    val swapped: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    /** Sees each entry of [traffic] on the thread that sent it, before the server answers. */
+    @Volatile var onRequest: (String) -> Unit = {}
     @Volatile var fsyncStatus: StatusCode = StatusCode.OK
 
     /** What every folder contains when listed, [batch] names to a reply. Unrelated to [files]. */
@@ -55,7 +69,17 @@ internal class FakeSftpServer(
     @Volatile var listingReplies = 0
         private set
 
-    private val folders = setOf("/", "/dest")
+    /** Every stat of a path and every change of its attributes, in the order it was received. */
+    val requests = CopyOnWriteArrayList<String>()
+    /** Runs after each lstat has read its answer. */
+    @Volatile var afterLstat: (String) -> Unit = {}
+    /** Answers an lsetstat of these attribute flags, or null to carry it out. */
+    @Volatile var lsetstatRefusal: (Int) -> StatusCode? = { null }
+    /** Whether attributes include the permissions, and with them the file type. */
+    @Volatile var reportsType = true
+
+    private fun folder() = Node(mode = 493, type = FileMode.Type.DIRECTORY)
+    val folders: MutableMap<String, Node> = ConcurrentHashMap<String, Node>().apply { folders.forEach { put(it, folder()) } }
     private val scans = ConcurrentHashMap<String, Iterator<List<Member>>>()
     private val handles = ConcurrentHashMap<String, Handle>()
     private var opened = 0
@@ -166,13 +190,19 @@ internal class FakeSftpServer(
 
     private fun packet(type: PacketType): Buffer.PlainBuffer = Buffer.PlainBuffer().putByte(type.toByte())
 
-    private fun attributes(node: Node?): ByteArray {
-        val attributes = FileAttributes.Builder()
-            .withType(if (node == null) FileMode.Type.DIRECTORY else FileMode.Type.REGULAR)
-            .withPermissions(node?.mode ?: 493)
-            .withAtimeMtime(0L, node?.time ?: 1_600_000_000L)
-        if (node != null) attributes.withSize(node.data.size.toLong())
+    fun link(target: String) = Node(mode = 511, type = FileMode.Type.SYMLINK, target = target)
+
+    private fun attributes(node: Node): ByteArray {
+        val attributes = FileAttributes.Builder().withAtimeMtime(node.accessed, node.time).withUIDGID(node.uid, node.gid)
+        if (reportsType) attributes.withType(node.type).withPermissions(node.mode)
+        if (node.type == FileMode.Type.REGULAR) attributes.withSize(node.data.size.toLong())
         return attributes.build().toBytes()
+    }
+
+    /** What a request that follows links finds at [path]. */
+    private fun followed(path: String): Node? {
+        val node = files[path] ?: folders[path]
+        return if (node?.target != null) files[node.target] else node
     }
 
     private fun memberAttributes(type: FileMode.Type) = FileAttributes.Builder().withType(type).withPermissions(420)
@@ -183,9 +213,9 @@ internal class FakeSftpServer(
     private fun change(node: Node, request: Buffer.PlainBuffer) {
         val fields = request.readUInt32AsInt()
         if (fields and 1 != 0) node.data = node.data.copyOf(request.readUInt64().toInt())
-        if (fields and 2 != 0) { request.readUInt32(); request.readUInt32() }
+        if (fields and 2 != 0) { node.uid = request.readUInt32AsInt(); node.gid = request.readUInt32AsInt() }
         if (fields and 4 != 0) node.mode = request.readUInt32AsInt() and 0xfff
-        if (fields and 8 != 0) { request.readUInt32(); node.time = request.readUInt32() }
+        if (fields and 8 != 0) { node.accessed = request.readUInt32(); node.time = request.readUInt32() }
     }
 
     private fun answer(request: Buffer.PlainBuffer): ByteArray {
@@ -196,9 +226,16 @@ internal class FakeSftpServer(
             return version.compactData
         }
         val id = request.readUInt32()
+        val subject = Buffer.PlainBuffer(request.compactData).run {
+            val name = readString()
+            val writes = type == PacketType.OPEN && readUInt32AsInt() and 0x02 != 0
+            (if (writes) "WRITABLE-OPEN" else type.name) + " " + (handles[name]?.path ?: name)
+        }
+        traffic.add(subject)
+        onRequest(subject)
         fun status(code: StatusCode): ByteArray =
             packet(PacketType.STATUS).putUInt32(id).putUInt32(code.code.toLong()).putString(code.name).putString("").compactData
-        fun stat(node: Node?): ByteArray = packet(PacketType.ATTRS).putUInt32(id).putRawBytes(attributes(node)).compactData
+        fun stat(node: Node): ByteArray = packet(PacketType.ATTRS).putUInt32(id).putRawBytes(attributes(node)).compactData
         fun rename(from: String, to: String, overwrite: Boolean): ByteArray {
             if (!overwrite && to in files) return status(StatusCode.FAILURE)
             files[to] = files.remove(from) ?: return status(StatusCode.NO_SUCH_FILE)
@@ -242,7 +279,7 @@ internal class FakeSftpServer(
                 return reply.compactData
             }
             PacketType.READLINK -> return packet(PacketType.NAME).putUInt32(id).putUInt32(1L)
-                .putString(linkTarget).putString("").putRawBytes(attributes(null)).compactData
+                .putString(linkTarget).putString("").putRawBytes(linkAttributes).compactData
             PacketType.FSTAT -> return stat((handles[request.readString()] ?: return status(StatusCode.FAILURE)).node)
             PacketType.FSETSTAT -> {
                 change((handles[request.readString()] ?: return status(StatusCode.FAILURE)).node, request)
@@ -265,12 +302,29 @@ internal class FakeSftpServer(
                 log.add("write ${handle.path}")
                 return status(StatusCode.OK)
             }
-            PacketType.LSTAT, PacketType.STAT -> {
+            PacketType.LSTAT -> {
                 val path = request.readString()
-                return if (path in folders) stat(null) else stat(files[path] ?: return status(StatusCode.NO_SUCH_FILE))
+                requests.add("lstat $path")
+                if (path in swapped) return packet(PacketType.ATTRS).putUInt32(id).putRawBytes(linkAttributes).compactData
+                val reply = (files[path] ?: folders[path])?.let { stat(it) } ?: status(StatusCode.NO_SUCH_FILE)
+                afterLstat(path)
+                return reply
+            }
+            PacketType.STAT -> {
+                val path = request.readString()
+                requests.add("stat $path")
+                return stat(followed(path) ?: return status(StatusCode.NO_SUCH_FILE))
+            }
+            PacketType.MKDIR -> {
+                val path = request.readString()
+                if (path in files || folders.putIfAbsent(path, folder()) != null) return status(StatusCode.FAILURE)
+                log.add("mkdir $path")
+                return status(StatusCode.OK)
             }
             PacketType.SETSTAT -> {
-                change(files[request.readString()] ?: return status(StatusCode.NO_SUCH_FILE), request)
+                val path = request.readString()
+                requests.add("setstat $path")
+                change(followed(path) ?: return status(StatusCode.NO_SUCH_FILE), request)
                 return status(StatusCode.OK)
             }
             PacketType.REMOVE -> {
@@ -292,6 +346,19 @@ internal class FakeSftpServer(
                 if (name !in extensions) return status(StatusCode.OP_UNSUPPORTED)
                 if (name == "posix-rename@openssh.com")
                     return rename(request.readString(), request.readString(), overwrite = true)
+                if (name == "lsetstat@openssh.com") {
+                    val path = request.readString()
+                    requests.add("lsetstat $path")
+                    val start = request.rpos()
+                    val fields = request.readUInt32AsInt()
+                    request.rpos(start)
+                    lsetstatRefusal(fields)?.let { return status(it) }
+                    val node = files[path] ?: folders[path] ?: return status(StatusCode.NO_SUCH_FILE)
+                    // Linux cannot change the mode of a link, and OpenSSH reports that as a plain failure.
+                    if (fields and 4 != 0 && node.target != null) return status(StatusCode.FAILURE)
+                    change(node, request)
+                    return status(StatusCode.OK)
+                }
                 val handle = handles[request.readString()] ?: return status(StatusCode.NO_SUCH_FILE)
                 log.add("fsync ${handle.path}")
                 return status(fsyncStatus)

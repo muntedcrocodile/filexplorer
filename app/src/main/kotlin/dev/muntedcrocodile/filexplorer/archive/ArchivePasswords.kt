@@ -27,6 +27,8 @@ object ArchivePasswords {
     // The job queue releases job references only in JobKind.onTerminal. A queued or paused job may
     // wait longer than any fixed lifetime, so job references never expire on a timer.
     private val jobs = PasswordCache<String>(lifetimeMs = null)
+    // Passwords of the archives a job reads from, see [ArchiveAccess]. Released with the job too.
+    private val given = PasswordCache<Pair<String, Location>>(lifetimeMs = null)
     internal val owner get() = scope.get()
 
     /** Wrap each tab's listing, staging, navigation and viewer calls here. The scope
@@ -59,7 +61,24 @@ object ArchivePasswords {
         ArchiveFileSystem.invalidate(container)
     }
 
-    internal fun get(container: Location) = owner?.let { tabs.borrow(it to container) }
+    internal fun get(container: Location) = owner?.let { (it to container).let { key -> tabs.borrow(key) ?: given.borrow(key) } }
+
+    /** Gives [job] the passwords the calling tab has for [containers]. */
+    internal fun give(containers: List<Location>, job: String) = containers.forEach { container ->
+        get(container).usePassword { password -> password?.let { keep(container, it, job) } }
+    }
+
+    /** Keeps a password that [job] was given or asked for until [release]. */
+    internal fun keep(container: Location, password: CharArray, job: String) {
+        val key = "job:$job"
+        given.put(key to container, password, key)
+    }
+
+    internal fun release(job: String) {
+        tabs.release("job:$job")
+        given.release("job:$job")
+    }
+
     fun forget(container: Location) { owner?.let { tabs.remove(it to container) } }
     fun closeTab(tabId: String) = tabs.release("tab:$tabId")
 
@@ -111,7 +130,7 @@ object ArchivePasswords {
      */
     internal fun byRef(ref: String) = jobs.borrow(ref)
     fun forgetRef(ref: String) = jobs.remove(ref)
-    fun clearAll() { tabs.clear(); jobs.clear() }
+    fun clearAll() { tabs.clear(); jobs.clear(); given.clear() }
 }
 
 /** One credential per container or queued job. Tab entries have a hard five-minute

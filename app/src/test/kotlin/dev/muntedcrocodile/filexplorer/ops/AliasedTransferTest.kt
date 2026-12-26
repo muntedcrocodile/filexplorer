@@ -201,6 +201,13 @@ class AliasedTransferTest {
         return first to write(Files.createDirectories(folder.resolve(inner)).resolve("f"), "contents C, longer")
     }
 
+    /**
+     * Gives the folders in [top] an old time, as [write] does for files. Any later change to a
+     * folder then shows in whole seconds, whatever size the test host reports for a folder.
+     */
+    private fun ageFolders(top: Path) = Files.walk(top).use { it.toList() }.filter { Files.isDirectory(it) }
+        .forEach { Files.setLastModifiedTime(it, FileTime.fromMillis(1_600_000_000_000)) }
+
     private val stillToMove = "which this job has not moved yet. Both files were kept."
 
     /** The refused stage was in this source folder for a moment, so the job leaves the folder alone. */
@@ -249,6 +256,7 @@ class AliasedTransferTest {
             }
         }
         FileSystems.register(fs)
+        ageFolders(source)
         val job = transfer(fs.at(source), fs.at(link.resolve("x/sub")))
         assertEquals("contents A", Files.readString(first))
         assertEquals(ItemResult("x/f", ItemOutcome.FAILED, "The file to replace may be x/sub/x/f, $stillToMove"),
@@ -403,6 +411,34 @@ class AliasedTransferTest {
     }
 
     /**
+     * The refused stage leaves no trace in its folder: the time is still in the same second, and
+     * the folder's size is the same. The job can't see that change, so it goes on and moves the
+     * pending file to where it belongs.
+     */
+    @Test fun aPendingServerFileStillMovesWhenItsFolderShowsNoChange() {
+        val now = 1_700_000_000_000
+        for (longer in listOf("", ", longer")) {
+            val source = root.resolve("a/x")
+            val first = write(Files.createDirectories(source).resolve("f"), "contents A")
+            val pending = write(Files.createDirectories(source.resolve("sub/x")).resolve("f"), "contents C$longer")
+            val job = moveIntoItself(object : FilesFirst() {
+                private fun Entry.still() = copy(modified = modified?.coerceAtMost(now),
+                    size = if (type == EntryType.DIRECTORY) 4096 else size)
+                override fun stat(location: Location) = super.stat(location).still()
+                override fun list(dir: Location) = super.list(dir).let { l -> l.copy(entries = l.entries.map { it.still() }) }
+            })
+            assertEquals("contents A", Files.readString(first))
+            assertEquals("The file to replace may be x/sub/x/f, $stillToMove", job.last("x/f").message)
+            assertEquals("contents C$longer", Files.readString(source.resolve("sub/x/sub/x/f")))
+            assertFalse(Files.exists(pending))
+            assertEquals(ItemOutcome.DONE, job.last("x/sub/x/f").outcome)
+            val files = Files.walk(root.resolve("a")).use { it.toList() }.filter { Files.isRegularFile(it) }
+            assertEquals(setOf(first, source.resolve("sub/x/sub/x/f")), files.toSet())
+            root.resolve("a").toFile().deleteRecursively()
+        }
+    }
+
+    /**
      * Storage that keeps the form a name was written in, but finds it in either one. The names
      * are encoded on disk, because the test host may not accept them.
      */
@@ -440,6 +476,7 @@ class AliasedTransferTest {
         val source = root.resolve("a/x")
         val first = write(Files.createDirectories(source).resolve("%C"), "contents A")
         val pending = write(Files.createDirectories(source.resolve("sub/x")).resolve("%D"), "contents C, longer")
+        ageFolders(source)
         val job = moveIntoItself(EitherForm())
         assertEquals("contents A", Files.readString(first))
         assertEquals("The file to replace may be x/sub/x/${EitherForm.DECOMPOSED}, $stillToMove",

@@ -38,6 +38,8 @@ import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.fs.visibleName
+import dev.muntedcrocodile.filexplorer.fs.visibleText
 import dev.muntedcrocodile.filexplorer.ui.Fx
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -154,7 +156,7 @@ private fun ExportDraft(draft: Draft) {
         }
     }) { Text("Save draft as file…", color = Fx.focus) }
     parent?.let { directory ->
-        ChoiceDialog(directory, "Save draft as file?", "Save a new UTF-8 copy named $name in ${directory.display}? The draft and original stay unchanged.",
+        ChoiceDialog(directory, "Save draft as file?", "Save a new UTF-8 copy named $name in ${visibleName(directory.display)}? The draft and original stay unchanged.",
             listOf("Cancel", "Save"), onChoice = { choice ->
                 parent = null
                 if (choice == 1) {
@@ -165,7 +167,7 @@ private fun ExportDraft(draft: Draft) {
                                 val store = DraftStore.of(context)
                                 store.exportSibling(draft, FileSystems.of(directory), directory, name).display
                             }
-                            result = "Saved $path"
+                            result = "Saved ${visibleName(path)}"
                         } catch (e: Exception) {
                             result = "Couldn’t export draft. ${e.message}"
                         } finally { running = false }
@@ -183,13 +185,13 @@ private suspend fun openLocation(context: Context, location: Location, editLimit
         val draft = runCatching { SaveJournal.of(context).unsavedDraft(location) }.getOrNull()
         Loading.Failed(
             when (e.error) {
-                FsError.NOT_FOUND -> "${location.name} no longer exists."
-                FsError.ACCESS_DENIED -> "FileXplorer isn't allowed to read ${location.name}."
-                else -> "Couldn't open ${location.name}: ${e.userMessage}"
+                FsError.NOT_FOUND -> "${visibleName(location.name)} no longer exists."
+                FsError.ACCESS_DENIED -> "FileXplorer isn't allowed to read ${visibleName(location.name)}."
+                else -> "Couldn't open ${visibleName(location.name)}: ${e.userMessage}"
             }, draft,
         )
     } catch (e: Exception) {
-        Loading.Failed("Couldn't open ${location.name}: ${e.message ?: e.javaClass.simpleName}", SaveJournal.of(context).unsavedDraft(location))
+        Loading.Failed("Couldn't open ${visibleName(location.name)}: ${e.message ?: e.javaClass.simpleName}", SaveJournal.of(context).unsavedDraft(location))
     }
 }
 
@@ -202,8 +204,8 @@ private fun PendingSaveRow(
     var running by remember(row) { mutableStateOf(false) }
     var message by remember(row) { mutableStateOf<String?>(null) }
     Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
-        Text("Interrupted save · ${row.location.name}", style = MaterialTheme.typography.bodyLarge, color = Fx.fg)
-        Text(row.location.display, style = MaterialTheme.typography.bodySmall, color = Fx.muted, maxLines = 2)
+        Text("Interrupted save · ${visibleName(row.location.name)}", style = MaterialTheme.typography.bodyLarge, color = Fx.fg)
+        Text(visibleName(row.location.display), style = MaterialTheme.typography.bodySmall, color = Fx.muted, maxLines = 2)
         Row {
             TextButton(enabled = !running, onClick = retry) { Text("Retry", color = Fx.focus) }
             TextButton(enabled = !running, onClick = { restore = true }) { Text("Restore backup…", color = Fx.focus) }
@@ -218,8 +220,8 @@ private fun PendingSaveRow(
         ChoiceDialog(
             restoring,
             if (restoring) "Restore backup?" else "Discard interrupted save?",
-            if (restoring) "Restore ${row.backup} to ${row.location.display} only if the backup verifies and the destination is vacant? The draft and any staged copy at ${row.stage} will be kept."
-            else "Remove the recovery record and its unsaved draft for ${row.location.display}? Files on the backend, including ${row.backup} and ${row.stage}, will be left alone.",
+            if (restoring) "Restore ${row.backup} to ${visibleName(row.location.display)} only if the backup verifies and the destination is vacant? The draft and any staged copy at ${row.stage} will be kept."
+            else "Remove the recovery record and its unsaved draft for ${visibleName(row.location.display)}? Files on the backend, including ${row.backup} and ${row.stage}, will be left alone.",
             listOf("Cancel", if (restoring) "Restore" else "Discard"), destructive = if (restoring) emptySet() else setOf(1),
             onChoice = { choice ->
                 restore = null
@@ -280,8 +282,8 @@ fun DraftsScreen(@Suppress("UNUSED_PARAMETER") onOpen: (Location) -> Unit, onClo
                     val d = list[i]
                     Row(Modifier.fillMaxWidth().clickable { selected = d }.padding(horizontal = 12.dp, vertical = 8.dp)) {
                         Column(Modifier.weight(1f)) {
-                            Text(d.fileName, style = MaterialTheme.typography.bodyLarge, color = Fx.fg, maxLines = 1)
-                            Text(d.address, style = MaterialTheme.typography.bodySmall, color = Fx.muted, maxLines = 2)
+                            Text(visibleName(d.fileName), style = MaterialTheme.typography.bodyLarge, color = Fx.fg, maxLines = 1)
+                            Text(visibleName(d.address), style = MaterialTheme.typography.bodySmall, color = Fx.muted, maxLines = 2)
                             Text("Saved ${formatTime(d.savedAt)} · ${d.textLength} characters · ${d.encoding.label}",
                                 style = MaterialTheme.typography.bodySmall, color = Fx.muted)
                         }
@@ -296,7 +298,7 @@ fun DraftsScreen(@Suppress("UNUSED_PARAMETER") onOpen: (Location) -> Unit, onClo
         ChoiceDialog(
             d,
             "Discard unsaved changes?",
-            "The unsaved changes to ${d.fileName} will be deleted. The file itself is not changed.",
+            "The unsaved changes to ${visibleName(d.fileName)} will be deleted. The file itself is not changed.",
             listOf("Cancel", "Discard"), destructive = setOf(1),
             onChoice = { choice ->
                 confirmDelete = null
@@ -315,4 +317,4 @@ fun DraftsScreen(@Suppress("UNUSED_PARAMETER") onOpen: (Location) -> Unit, onClo
     }
 }
 
-internal fun toast(context: Context, text: String) = Toast.makeText(context, text, Toast.LENGTH_SHORT).show()
+internal fun toast(context: Context, text: String) = Toast.makeText(context, visibleText(text), Toast.LENGTH_SHORT).show()

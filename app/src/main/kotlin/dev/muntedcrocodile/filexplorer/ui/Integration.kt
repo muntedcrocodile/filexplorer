@@ -6,6 +6,7 @@ import android.webkit.MimeTypeMap
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.fs.visibleName
 import dev.muntedcrocodile.filexplorer.remote.Remote
 import dev.muntedcrocodile.filexplorer.remote.withRemoteCancellation
 import dev.muntedcrocodile.filexplorer.workspace.Workspace
@@ -121,7 +122,7 @@ object Integration {
                     AppState.dialog = DialogRequest.ArchivePassword(gate.needed.container, gate.needed.wrongPassword, tabId, ticket) {
                         withPassword(tabId, entries, ticket, started, action)
                     }
-                } else AppState.show(gate.needed.container.name + " needs its password")
+                } else AppState.show(visibleName(gate.needed.container.name) + " needs its password")
             }
         }
     }

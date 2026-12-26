@@ -13,6 +13,7 @@ import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.jobs.CancelStatus
 import dev.muntedcrocodile.filexplorer.jobs.JobManager
 import dev.muntedcrocodile.filexplorer.workspace.Workspace
+import dev.muntedcrocodile.filexplorer.workspace.remoteOrigin
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -26,7 +27,7 @@ enum class Page(val label: String) { EXPLORE("Explore"), TERMINAL("Terminal"), J
 sealed interface Overlay {
     /** [tabId] scopes archive passwords and staged copies for members opened from that tab. */
     data class Editor(val location: Location, val tabId: String? = null) : Overlay
-    data class Search(val root: Location, val tabId: String) : Overlay { internal val session = SearchSession() }
+    data class Search(val root: Location, val tabId: String) : Overlay { internal val session = AppState.searches.open(tabId) }
     data object Connections : Overlay
     data object Drafts : Overlay
     data class Locations(val tabId: String) : Overlay
@@ -82,7 +83,15 @@ object AppState {
     fun push(o: Overlay) { overlays.add(o) }
     fun pop() {
         if (overlays.isEmpty()) return
-        (overlays.removeAt(overlays.lastIndex) as? Overlay.Search)?.session?.close()
+        val search = overlays.removeAt(overlays.lastIndex) as? Overlay.Search ?: return
+        if (Workspace.state.value.tab(search.tabId) != null) searches.keep(search.tabId, search.session) else search.session.close()
+    }
+    internal val searches = KeptSearches()
+    /** Drops what was found on each connection that [changed]: those addresses may mean something else now. */
+    internal fun forgetSearches(changed: (connectionId: String) -> Boolean) {
+        val gone = { l: Location -> l.remoteOrigin()?.let { changed(it.connectionId) } == true }
+        searches.forgetIf(gone)
+        for (o in overlays) if (o is Overlay.Search && o.session.root?.let(gone) == true) o.session.close()
     }
     fun show(message: String) { toast = message }
 
@@ -111,6 +120,7 @@ object AppState {
         clearSelection(id)
         scroll.remove(id)
         gridScroll.forget(id)
+        searches.forget(id)
     }
 
     fun selected(tabId: String): Set<Location> = selection[tabId] ?: emptySet()
