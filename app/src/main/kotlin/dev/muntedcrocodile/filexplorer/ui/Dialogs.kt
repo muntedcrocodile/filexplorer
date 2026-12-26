@@ -823,8 +823,11 @@ private fun GoToPathDialog(req: DialogRequest.GoToPath, close: () -> Unit) {
     fun confirm() { if (target != null) { close(); Workspace.navigate(req.tabId, Location.Local(target)) } }
     AlertDialog(onDismissRequest = close, title = { Text("Go to local path", fontSize = 14.sp) },
         text = {
-            OutlinedTextField(path, { path = it }, singleLine = true, label = { Text("Absolute path") },
-                keyboardOptions = doneKey, keyboardActions = confirmOnDone(target != null, ::confirm))
+            DialogBody {
+                if (current?.remoteOrigin() != null) Text("This opens a folder on the phone, not on the server.", fontSize = 10.sp, color = Fx.muted)
+                OutlinedTextField(path, { path = it }, singleLine = true, label = { Text("Absolute path") },
+                    keyboardOptions = doneKey, keyboardActions = confirmOnDone(target != null, ::confirm))
+            }
         },
         confirmButton = { TextButton(::confirm, enabled = target != null) { Text("Go") } },
         dismissButton = { TextButton(close) { Text("Cancel") } })
