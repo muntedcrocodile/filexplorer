@@ -172,7 +172,9 @@ class OperationSafetyTest {
         Files.move(card, away)
         val next = recovered()
         val failure = assertThrows(FsException::class.java) { runBlocking { execute(next) } }
-        assertTrue(failure.cause is dev.muntedcrocodile.filexplorer.jobs.InvalidCheckpoint)
+        assertEquals("Storage unavailable. Connect it again and choose Resume. If the folder is gone for good, " +
+            "choose Cancel. It is not known whether file was deleted.",
+            (failure.cause as dev.muntedcrocodile.filexplorer.jobs.InvalidCheckpoint).prompt)
         assertEquals(job.results, next.results)
 
         // With the card back, the job can tell that the file is still there and keeps it.

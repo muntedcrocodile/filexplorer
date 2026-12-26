@@ -392,9 +392,11 @@ private fun Item.checkStorage() {
         val id = location.treeUri.substringAfter("/tree/").substringBefore('/')
         location.copy(documentId = URLDecoder.decode(id.replace("+", "%2B"), "UTF-8"))
     } else fs.parent(location)
-    if (holder == null || orMissing { fs.stat(holder) }?.isDirectory != true)
-        throw FsException(FsError.INVALID, "Cannot tell whether ${source.name} was deleted. Its storage is unavailable.",
-            InvalidCheckpoint())
+    if (holder == null || orMissing { fs.stat(holder) }?.isDirectory != true) {
+        val prompt = "Storage unavailable. Connect it again and choose Resume. If the folder is gone for good, " +
+            "choose Cancel. It is not known whether ${source.name} was deleted."
+        throw FsException(FsError.INVALID, prompt, InvalidCheckpoint(prompt))
+    }
 }
 
 private fun Item.webDavFolder(): WebDavCollections? {
