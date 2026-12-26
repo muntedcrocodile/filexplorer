@@ -13,10 +13,15 @@ data class TransferDefaults(
         .put("keepTimes", keepTimes).put("keepPermissions", keepPermissions).put("verify", verify)
 
     companion object {
-        fun fromJson(o: JSONObject): TransferDefaults {
+        /** A missing switch takes its default. For one that is not true or false, [unreadable] is called too. */
+        fun fromJson(o: JSONObject, unreadable: () -> Unit = {}): TransferDefaults {
             val d = TransferDefaults()
-            return TransferDefaults(o.optBoolean("keepTimes", d.keepTimes), o.optBoolean("keepPermissions", d.keepPermissions),
-                o.optBoolean("verify", d.verify))
+            fun switch(name: String, default: Boolean) = when (val value = o.opt(name)) {
+                null -> default
+                is Boolean -> value
+                else -> { unreadable(); default }
+            }
+            return TransferDefaults(switch("keepTimes", d.keepTimes), switch("keepPermissions", d.keepPermissions), switch("verify", d.verify))
         }
     }
 }
