@@ -39,6 +39,14 @@ from another storage app.
   upload could still appear on the server, as on some WebDAV servers.
 - If a source file changes in a pause while it is being added to an archive, the job stops and says
   so. Before, the archive could hold a mix of the old and the new file.
+- If Android closed the app while a file that could not be replaced was being put back, the
+  original stayed under a hidden `.fx-backup-` name. The job now puts it back when it goes on,
+  unless another file has taken its name. The result also names the spare `.fx-stage-` copy.
+- If a card was taken out during an interrupted delete or move, the job could report a file as
+  deleted that is still on the card. It now pauses. Put the card back, then choose **Resume**.
+- A copy or move from a server to the phone starts a file again if the server closed the
+  connection during a pause. Before, that file failed.
+- Deleting or moving a folder that holds two hard links to one file removes both.
 
 ## [0.2.1]
 
