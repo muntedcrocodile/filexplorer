@@ -23,6 +23,8 @@ from another storage app.
   leave an empty file there without naming it in the result.
 - Opening unsaved changes from the list first settles a save that was interrupted, so you can
   save to the same file again. If that save did finish, the saved file opens.
+- When unsaved changes to a file change while it is being saved, the message says to save again
+  instead of telling you to look for an interrupted save.
 
 ## [0.2.1]
 

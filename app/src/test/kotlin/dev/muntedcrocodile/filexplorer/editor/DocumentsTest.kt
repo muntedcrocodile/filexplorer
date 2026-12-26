@@ -482,6 +482,11 @@ class DocumentsTest {
         }
         assertEquals(FsError.IO, error.error)
         assertEquals("The recovery draft changed while saving. Save again.", error.userMessage)
+        val shown = saveFailure("a.txt", error)
+        assertTrue(shown, shown.contains("Save again") && shown.contains("original is unchanged"))
+        assertFalse(shown, shown.contains("interrupted save") || shown.contains(".."))
+        assertEquals("Saving a.txt failed. Disk full. Your edits remain here. Reopen to check for an interrupted save.",
+            saveFailure("a.txt", FsException(FsError.IO, "Disk full.")))
         assertEquals("old", String(fs.files.getValue(loc.path)))
         assertEquals(edited, journal.drafts.find(loc))
         journal.drafts.save(loc, base, TextEncoding.UTF8, NewlineStyle.LF, "mine", now = 4)

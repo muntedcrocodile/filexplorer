@@ -93,8 +93,10 @@ private fun errorText(e: Throwable): String {
     return visibleText("$detail. ${syncFailure.message}")
 }
 
+/** A changed draft stops the save before anything is written, so there is no interrupted save to look for. */
 internal fun saveFailure(name: String, e: Throwable): String =
-    "Saving ${visibleName(name)} failed. ${errorText(e)}. Your edits remain here. Reopen to check for an interrupted save."
+    if (e.cause is DraftStore.Changed) "Your edits to ${visibleName(name)} changed while saving. The original is unchanged. Save again to include them."
+    else "Saving ${visibleName(name)} failed. ${errorText(e).trimEnd('.')}. Your edits remain here. Reopen to check for an interrupted save."
 
 /** Draft deletion suspends too. Only the final check on Main may authorize closing. */
 internal suspend fun finishSave(
