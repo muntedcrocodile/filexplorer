@@ -32,6 +32,13 @@ from another storage app.
   keep their places when you do that.
 - Extracting an archive writes in larger pieces. This should cost less time when Android's
   shared storage is slow. Before, a small ZIP could then take minutes.
+- The local shell is now fish instead of zsh. It suggests commands as you type. Your home folder is
+  kept, with your `.zshrc`, but fish does not read that file: put settings in
+  `~/.config/fish/config.fish`.
+- Commands you type in a local terminal are now saved on the phone. Up or Ctrl-R searches them, and
+  Enter puts the chosen one on the line without running it. Start a line with a space to keep it out.
+  Until now the history was lost when the shell closed. If your own `.zshrc` saved one, run
+  `HISTFILE=~/.zsh_history atuin import zsh` with the name of your file to take it over.
 - **Pause** and **Cancel** take effect inside a file while you extract. On a server, Pause can
   still wait for up to 4 MB.
 - A cancelled job shows **Cancelling…** until it has really stopped changing files. Before, it
@@ -39,6 +46,10 @@ from another storage app.
 
 ### Added
 
+- A small Linux in the terminal, without root access. Choose **Linux** at the top of a local terminal.
+  It has the same home folder, history and shell. Install programs with `apk add`, or run
+  `sh ~/recommended-install` for git, Python and Bun.
+- The app can now see which name servers the current network uses. Linux needs them.
 - **Settings → Copy and move** sets what a copy or move starts with: keeping modification times,
   keeping permissions, and verifying copies by SHA-256.
 - What you copied or cut waits in a line above the bar, and after the first paste as a number on

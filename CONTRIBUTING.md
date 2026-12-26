@@ -52,7 +52,8 @@ the packaged shell. Then:
 ./gradlew :app:testDebugUnitTest :terminal:testDebugUnitTest
 ```
 
-The first build also builds zsh, so it takes longer and needs a network connection.
+The first build also builds zsh, fish, atuin and a small Linux system, so it takes much longer and
+needs a network connection. See [the packaged shell](docs/development.md#the-packaged-shell).
 A debug build has the same package name as a release but a different signature. Android
 will not install one over the other, and uninstalling deletes the app's settings.
 

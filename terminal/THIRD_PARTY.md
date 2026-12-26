@@ -60,6 +60,18 @@ asset directory contains `Apache-2.0.txt` and `wcwidth-LICENSE.txt`.
 
 ## Packaged shell
 
+[ADR-0029](../docs/adr/0029-package-fish-atuin-and-a-small-linux.md) lists the packaged programs and
+explains the licence decision. Each has its licence texts and sources in the APK:
+
+| Program | Licence | Changed by |
+|---|---|---|
+| fish 4.10.0 | GPL-2.0-only and others | `shell-runtime/patches/fish-*.patch` |
+| atuin 18.29.0 | MIT | `atuin-*.patch`, `ratatui-image-*.patch` |
+| PRoot 5.1.107.105 with talloc 2.6.0 | GPL-2.0-or-later, LGPL-3.0-or-later | `proot-*.patch` |
+| Linux system: musl, zlib, OpenSSL, BusyBox, apk-tools and Alpine's base files | see `filexplorer-linux/notices/SOURCES.txt` | patches of Alpine Linux |
+
+### zsh
+
 `shell-runtime/tools/build_zsh.py` builds unmodified zsh 5.9.2 for Android.
 The arm64 release includes static modules zsh/main, zsh/zle, zsh/zleparameter,
 zsh/parameter, zsh/system, zsh/complete, zsh/compctl, zsh/datetime, zsh/stat

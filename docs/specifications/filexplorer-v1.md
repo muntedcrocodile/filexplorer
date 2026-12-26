@@ -96,7 +96,7 @@ The stories and acceptance criteria describe the agreed scope. The Android app
 has been rebuilt around [ADR-0012](../adr/0012-rebuild-the-application-layer.md).
 The [app](../../app/) uses Compose, direct `FileSystem` backends and a JSON job
 journal. The [terminal](../../terminal/README.md) and [shell runtime](../../shell-runtime/)
-supply the emulator, PTY bridge and packaged zsh. See the
+supply the emulator, PTY bridge and packaged shells. See the
 [build guide](../development.md) for the toolchain and modules.
 
 Known differences from the agreement include the following.
@@ -104,13 +104,14 @@ Known differences from the agreement include the following.
 - The [explorer](../../app/src/main/kotlin/dev/muntedcrocodile/filexplorer/ui/Explorer.kt)
   places a toolbar with Back and Forward above the path. The approved Wrap design
   still requires the address first and `..` for parent navigation without a Back button.
-- [Packaged zsh](../adr/0007-package-foss-zsh-for-native-synchronization.md)
-  uses standard hooks and a private channel for local directory changes.
+- [ADR-0029](../adr/0029-package-fish-atuin-and-a-small-linux.md) proposes packaged fish instead of
+  zsh, and a small Linux as a second kind of local terminal. Both use a private channel for local
+  directory changes. Where this specification names zsh or excludes a Linux system, that record applies.
   SSH requests a remote PTY and can start a shell or attach to tmux. Choosing a
   start directory does not synchronize later navigation. The synchronized
   [ADR-0010 helper](../adr/0010-use-an-explicit-ssh-helper-with-a-real-inner-pty.md)
-  remains outstanding. Local shell history is in memory. Encrypted, opt-in
-  history and transcripts remain requirements.
+  remains outstanding. Local shell history is saved in the app's private storage, always and
+  without encryption of its own, as ADR-0029 decides. Opt-in transcripts remain a requirement.
 - The direct backends are not yet verified against the [ADR-0018](../adr/0018-bind-identity-where-available-and-recheck-the-chosen-address.md)
   identity and re-check rules. For example, the
   [SFTP backend](../../app/src/main/kotlin/dev/muntedcrocodile/filexplorer/remote/SftpSession.kt)

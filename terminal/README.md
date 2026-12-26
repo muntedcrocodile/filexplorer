@@ -1,7 +1,7 @@
 # Terminal
 
-Interactive terminal for FileXplorer: a real PTY running the packaged zsh
-(`:shell-runtime`), the vendored Termux emulator/renderer (see `THIRD_PARTY.md`), and
+Interactive terminal for FileXplorer: a real PTY running the packaged fish,
+in Android or in a small Linux (`:shell-runtime`), the vendored Termux emulator/renderer (see `THIRD_PARTY.md`), and
 Android views. Typing goes straight to the program; there is no command field.
 
 ## Layers
@@ -29,10 +29,33 @@ with an inner PTY remains outstanding.
 
 ## Local directory synchronisation
 
-[ADR-0012](../docs/adr/0012-rebuild-the-application-layer.md) retains packaged
-zsh and uses standard hooks in unmodified upstream zsh.
+Directory changes never inject keystrokes, in either shell.
 
-Directory changes never inject keystrokes. The app copies the shipped zshrc to
+### fish
+
+fish gets its folder through a private channel ([ADR-0029](../docs/adr/0029-package-fish-atuin-and-a-small-linux.md)).
+The app writes a request into a private file and sends SIGURG to the shell. fish handles the signal
+between two keys, never within one. `filexplorer.fish` reads the newest request and applies it only
+if the prompt is idle, the line is empty and no key sequence is half typed. The patch
+`fish-4.10.0-input-idle.patch` adds that test to `commandline`. Reports go over fd 4 in the format below.
+
+In Linux the shell sees other paths. `LinuxPaths` translates them in both directions, and a folder
+that Linux cannot see is refused.
+
+```bash
+python3 shell-runtime/tools/build_fish.py --host /tmp/fish
+python3 terminal/tools/fish_sync_host_test.py --fish /tmp/fish/fish --atuin /tmp/fish/atuin
+python3 shell-runtime/tools/build_linux.py --host /tmp/linux
+python3 terminal/tools/fish_sync_host_test.py --fish /tmp/fish/fish --atuin /tmp/fish/atuin --linux /tmp/linux
+python3 terminal/tools/linux_stop_host_test.py /tmp/linux
+```
+
+### zsh
+
+The app starts zsh only if fish cannot start. zsh is unmodified and uses standard hooks
+([ADR-0012](../docs/adr/0012-rebuild-the-application-layer.md)).
+
+The app copies the shipped zshrc to
 `$ZDOTDIR/.zshrc` at launch. The two pipes use NUL-framed records (`ShellProtocol`).
 
 * The shell reopens fd 3 (requests) and fd 4 (reports) with `sysopen -o cloexec`
@@ -78,12 +101,16 @@ device checks. User-space deadlines cannot recover an uninterruptible kernel cal
 
 ## Shell environment
 
-`HOME=files/home`, `ZDOTDIR=files/zsh`, `TERM=xterm-256color`, `TERMINFO=files/terminfo`
+fish: `HOME=files/home`, `XDG_DATA_DIRS=files/fish/share` with `filexplorer.fish`, which is written
+again at each start, and `files/fish/bin` first in `PATH`. Personal settings:
+`~/.config/fish/config.fish` and `~/.config/atuin/config.toml`. History: `~/.atuin/data`.
+
+zsh: `HOME=files/home`, `ZDOTDIR=files/zsh`, `TERM=xterm-256color`, `TERMINFO=files/terminfo`
 (copied from `filexplorer-shell/terminfo`), `COLORTERM=truecolor`, `SHELL`=packaged
 executable, `PATH=/system/bin:/system/xbin`, `LANG=C.UTF-8`, `TMPDIR`=cache dir, plus the
 inherited app environment (`ANDROID_*`, `BOOTCLASSPATH`, …) so toybox/`am`/`pm` work.
 argv `-zsh -i` (login, interactive). History: in memory only (`HISTSIZE=5000`, no
-`HISTFILE`); persistence is opt-in future work (`_fx_history_setup` hook). Completion:
+`HISTFILE`). Completion:
 builtin compctl defaults, no `compinit`. Personal settings: `$HOME/.zshrc`.
 
 ## Logging

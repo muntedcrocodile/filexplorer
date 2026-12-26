@@ -3,7 +3,7 @@
 # FileXplorer
 
 A file manager and terminal for Android. Browse the files on your phone, on your servers
-and inside archives, and open a real zsh shell in any local folder.
+and inside archives, and open a real shell in any local folder.
 
 It is free software, has no ads or tracking, and does not need root. It runs on Android 15
 or later, on 64-bit ARM phones and tablets. Get it with [Obtainium or as an APK](#install).
@@ -18,7 +18,7 @@ Screenshots: remove this comment's markers once the files exist.
 <p>
   <img src="fastlane/metadata/android/en-US/images/phoneScreenshots/01-list.png" width="200" alt="A folder in the list view, with permissions, owner, size and time for each item">
   <img src="fastlane/metadata/android/en-US/images/phoneScreenshots/02-grid.png" width="200" alt="A folder of photos in the grid view">
-  <img src="fastlane/metadata/android/en-US/images/phoneScreenshots/03-terminal.png" width="200" alt="The terminal running zsh, with two rows of extra keys">
+  <img src="fastlane/metadata/android/en-US/images/phoneScreenshots/03-terminal.png" width="200" alt="The terminal, with two rows of extra keys">
   <img src="fastlane/metadata/android/en-US/images/phoneScreenshots/04-job.png" width="200" alt="A copy job showing its progress">
   <img src="fastlane/metadata/android/en-US/images/phoneScreenshots/05-editor.png" width="200" alt="A source file open in the editor">
   <img src="fastlane/metadata/android/en-US/images/phoneScreenshots/06-archive.png" width="200" alt="The contents of an archive shown as a folder">
@@ -29,8 +29,10 @@ Screenshots: remove this comment's markers once the files exist.
 
 ## Features
 
-- **Terminal.** Each tab in a local folder can run zsh there, and the shell and the file
-  list follow each other when you change directory. Extra keys give you Esc, Tab, Ctrl, Alt, the
+- **Terminal.** Each tab in a local folder can run the fish shell there, and the shell and the
+  file list follow each other when you change directory. fish suggests commands as you type, and
+  Up or Ctrl-R searches the saved history. Choose **Linux** in the terminal for a small Linux
+  system in which you can install programs such as git and Python, without root access. Extra keys give you Esc, Tab, Ctrl, Alt, the
   arrows and more. SFTP connections can open an SSH terminal on the server, optionally in
   tmux.
 - **Browsing.** One list of places, bookmarks and open tabs, a split view of two folders, and a
@@ -197,8 +199,12 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
 
 **Terminal**
 
-- It offers zsh and the commands Android itself includes, with no package manager. Command
-  history is lost when the shell closes.
+- The Android terminal has fish and the commands Android itself includes. Programs can be
+  installed only in the Linux terminal.
+- Working with many files is slower in Linux than in the Android terminal. Folders that only
+  Android can show are refused there.
+- When an update of the app brings a new Linux system, the programs you installed in it are
+  removed. The app tells you which. Your home folder stays.
 - SSH terminals do not follow the file list, and Android may end them while the app is
   in the background. SMB, WebDAV, folder-picker folders and archives have no terminal.
 - Turning the phone can overwrite the last line of output in the terminal. Run the command

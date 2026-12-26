@@ -19,9 +19,37 @@
 |---|---|
 | `:app` | The application: Compose UI, filesystem backends (`fs/`), jobs (`jobs/`, `ops/`), workspace/tabs (`workspace/`), search, archives, editor, remote backends and the terminal integration. |
 | `:terminal` | Terminal emulator and renderer (vendored from Termux, Apache-2.0), the PTY JNI bridge (`src/main/cpp/pty.c`), the terminal view and extra keys. |
-| `:shell-runtime` | Packages the zsh binary built by `shell-runtime/tools/build_zsh.py`. |
+| `:shell-runtime` | Packages the programs of the local terminal, built by the scripts in `shell-runtime/tools`. |
 
 ## The packaged shell
+
+[ADR-0029](adr/0029-package-fish-atuin-and-a-small-linux.md) says what the app packages and why. Gradle
+runs three scripts before it builds `:shell-runtime`. Each builds only what is missing or out of
+date, and an interrupted build can be started again.
+
+| Script | Builds | Result in `shell-runtime/build` |
+|---|---|---|
+| `build_zsh.py` | zsh, used if fish cannot start and in the emulator build | `zsh` |
+| `build_fish.py` | fish and atuin, with the Rust that `fetch_rust.py` installs into `rust` | `fish`, `atuin` |
+| `build_linux.py` | PRoot, and the Linux system with `build_image.py` | `linux`, `image` |
+
+All sources are pinned by SHA-256 and land in `downloads`. cargo keeps the locked crates in `cargo`.
+Rust doesn't have to be installed. `--fetch` only downloads. This machine needs GCC, make, perl,
+patch, bash, git and `fakeroot`, and about 6 GB of space during the build.
+
+On a machine with seven cores, a clean build of fish and atuin took 23 minutes and one of the Linux system 8 to 10.
+Two builds of the Linux system in different folders gave the same bytes.
+
+To start again from nothing, delete `shell-runtime/build`. To build the shell programs for this
+machine and test them, see [the terminal's README](../terminal/README.md#local-directory-synchronisation).
+
+A release has to offer the source of these programs. This packs it into one file:
+
+```bash
+python3 shell-runtime/tools/collect_sources.py shell-sources.tar
+```
+
+### zsh
 
 `shell-runtime/tools/build_zsh.py` downloads (or reuses from
 `shell-runtime/build/downloads/`) the pinned upstream archives, verifies their
@@ -33,7 +61,7 @@ the NDK for `aarch64-linux-android35`, and emits:
 - `build/zsh/assets/filexplorer-shell/` — compiled terminfo for `xterm-256color`
   (an entry authored to match the bundled emulator) and licence notices.
 
-Gradle runs the script before building `:shell-runtime`. The script validates
+The script validates
 the entire bundle against its recipe and file hashes, including the selected
 terminfo entry, generated fallback and notices. Only the native library and
 assets are packaged. CI restores native outputs keyed by ABI, compiler, NDK,

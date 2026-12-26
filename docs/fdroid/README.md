@@ -119,11 +119,24 @@ JDK 21 would remove that step and the risk of losing JDK 17.
   Gradle plugin portal, and refuses repositories added elsewhere. F-Droid accepts all three.
 - The tree holds two binary files apart from images. F-Droid deletes `gradle-wrapper.jar` and uses its own Gradle.
   `header-encrypted.7z` is a test fixture that the scanner does not flag.
-- The release APK has three native libraries. Two are compiled from source:
-  `libfilexplorer_pty.so` and `libfilexplorer_zsh.so`. The third, `libandroidx.graphics.path.so`,
-  is prebuilt by Google in an Apache-2.0 AndroidX library from Google Maven, which the policy allows.
+- The release APK has seven native libraries. Six are compiled from source: `libfilexplorer_pty.so`,
+  and zsh, fish, atuin, PRoot and its loader. The seventh, `libandroidx.graphics.path.so`, is prebuilt by Google in an Apache-2.0 AndroidX library from Google Maven, which the policy allows.
 - Gradle checks every dependency against
   [`verification-metadata.xml`](../../gradle/verification-metadata.xml). This also applies on F-Droid.
+
+### fish, atuin and the Linux system
+
+[ADR-0029](../adr/0029-package-fish-atuin-and-a-small-linux.md) describes them. All are compiled from
+source, and `system.tar` in the APK holds only programs that this build compiled. Points for a reviewer:
+
+- **Rust** comes as the Rust project's own pinned archives. F-Droid recipes usually call `rustup`
+  instead. If that is required, `fetch_rust.py` can be replaced by a `rustup` call for the same version.
+- **Crates** are downloaded by cargo during the build and checked against the lock files.
+- **Time.** See [the packaged shell](../development.md#the-packaged-shell). It may need a longer time limit.
+- **`apk` in the Linux terminal** downloads programs from Alpine Linux when the user asks for it.
+  Alpine's main and community repositories hold free software only. `recommended-install` can also
+  download Bun from its GitHub releases, after a question. A reviewer may ask for an anti-feature.
+- **Not tried:** F-Droid's tools, scanner and build server with any of this.
 
 ### zsh and ncurses
 
