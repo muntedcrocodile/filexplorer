@@ -971,7 +971,7 @@ private fun JSONObject.ownedName(key: String, prefix: String): Boolean {
 
 private fun JSONObject.validateReceipt(item: Item, dir: Location?, outcome: Any?, move: Boolean) {
     keys().forEach {
-        valid(it in setOf("name", "replace", "phase", "stageName", "backup", "stage", "hash", "created", "final", "distinct", "nameUnsure"))
+        valid(it in setOf("name", "replace", "phase", "stageName", "backup", "stage", "hash", "created", "final", "distinct", "nameUnsure", "copies"))
     }
     for (key in listOf("phase", "name", "stageName", "backup", "hash")) if (has(key)) valid(opt(key) is String)
     for (key in listOf("name", "stageName", "backup")) if (has(key)) validateName(getString(key))
@@ -1003,6 +1003,7 @@ private fun JSONObject.validateReceipt(item: Item, dir: Location?, outcome: Any?
     if (has("backup")) valid(has("replace") && ownedName("backup", ".fx-backup-"))
     // Written for a while by earlier versions, and no longer used.
     if (has("distinct")) valid(opt("distinct") == true && has("replace") && has("created"))
+    if (has("copies")) valid(opt("copies") == true && type == EntryType.FILE && !has("replace") && dir !is Location.Remote)
     if (has("nameUnsure")) valid(opt("nameUnsure") == true && phase == "retained" && !has("replace"))
     if (has("stageName")) {
         valid(!folder && ownedName("stageName", ".fx-stage-"))
@@ -1513,7 +1514,7 @@ private class TransferRun(
             val moved = child(fs, dir, name)
             if (moved != null) {
                 if (!aliases(src, moved) || orMissing { item.fs.stat(src.location) } != null)
-                    invalid("Interrupted move. Check both locations.")
+                    invalid("Interrupted move. Check $name and the original.")
                 receipt.put("phase", "deleted")
                 return item.record(Outcome.DONE, "Moved")
             }
@@ -1773,6 +1774,8 @@ private class TransferRun(
             checkAlias(src.location, dir, name)
             // Persist all names before the backend can expose a partial file. A crash or
             // cancellation during a publication callback requires reconciliation.
+            // A local copy exists under its final name before recordCreation can save its receipt.
+            if (replace == null && src.type == EntryType.FILE && dir is Location.Local && caps.publishByCopy) receipt.put("copies", true)
             item.phase("publishing")
             publishing = true
             fun recordCreation(created: Entry) {
@@ -1944,7 +1947,7 @@ private class TransferRun(
      * The same commit records DONE, so a restart finds the full receipt or this one, never a mix.
      */
     private fun trimReceipt(receipt: JSONObject) {
-        for (key in listOf("stage", "stageName", "backup", "created", "distinct")) receipt.remove(key)
+        for (key in listOf("stage", "stageName", "backup", "created", "distinct", "copies")) receipt.remove(key)
         if (move) {
             val final = receipt.getJSONObject("final")
             for (key in listOf("links", "uid", "gid")) final.remove(key) // never compared

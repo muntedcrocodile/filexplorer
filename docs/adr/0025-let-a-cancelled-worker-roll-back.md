@@ -27,18 +27,25 @@ record its rollback, so it did not start one, and no result named the backup.
   server. Cancel closes such a lookup and refuses the next one, so the rollback
   never waits for that server.
 - When the worker has exited, the terminal frame drops the field. The user sees
-  “Cancelling…” until then.
+  “Cancelling…” until then, however long it takes.
 - Before it exits, the worker looks up the names in its saved state. Each item with
   a remaining stage, backup or partial file gets one FAILED result that names them.
   A failed lookup counts as “may remain”, and so does a missing name in a folder
   that is itself missing. An aborted remote write is always named, because it can
   still become visible later. The final name is listed only with a backup, or if it
   may be the job's own partial copy.
+- Where local storage can only publish by copying, the new file is there before its
+  receipt can be saved. The worker therefore saves that it is about to copy
+  (`"copies": true`) first. From then on the final name may be a partial copy. The
+  same goes for a direct move, which reserves its name with an empty file or folder.
 - The worker has 30 seconds. Then all its connections are closed, and 5 seconds later
-  the job ends without it. The queue names every possible leftover from the saved
-  state without looking at storage, and gives the slot to the next job.
-- If the process dies while cancelling, the next start does the same from the saved
-  state. It runs no job code. A job cancelled while paused is handled in the same way.
+  the next job gets its slot. The cancelled job isn't over: a worker that is stuck in
+  one storage call can still change files when the call returns. It then stops, names
+  what remains and ends the job. An extracted file or a new archive that was still being
+  written does not get its final name.
+- If the process dies while cancelling, the next start ends the job from the saved
+  state. It names every possible leftover without looking at storage, and runs no job
+  code. A job cancelled while paused is handled in the same way.
 
 A foreground timeout is not a Cancel. It still closes every connection at once,
 refuses further writes and leaves the checkpoint for Resume.
@@ -48,7 +55,9 @@ refuses further writes and leaves the checkpoint for Resume.
 When a save fails, usually because storage is full, the job must stop. It stops in the
 same way:
 
-- The worker gets the same time to put files back and look at what remains. Its frame
+- The worker gets the same time to put files back and look at what remains. After that
+  the job ends without it, and the queue names every possible leftover from the saved
+  state. A later save could fail too, so this doesn't wait for the worker. Its frame
   has status FAILED and `"cancelling": true`. If that can't be written either, the last
   good record is set aside as `<id>.bad` (ADR 0014), and results stay in memory.
 - A pause, time limit or Cancel can fail to save while the worker is about to change a
@@ -72,9 +81,15 @@ ask the provider.
 
 ## Consequences
 
-Cancel can take up to 35 seconds to finish on a connection that does not answer. A
-blocked thread can outlive its job. It can no longer write to the journal, and its
-connections are closed, but a local call already in progress can still complete.
+Cancel can take up to 35 seconds to finish on a connection that does not answer. On
+storage that never answers, the job shows “Cancelling…” until the app restarts, and only
+then names its files. Until version 0.2.1 it ended after 35 seconds. The page then said
+“Cancelled” while the worker could still be writing.
+
+A worker that is stuck after its time no longer keeps the device awake or the
+foreground service running. A job that could not be saved can still end before its
+worker. That worker can no longer write to the journal, but a local call already in
+progress can still complete.
 
 After a rollback the verified stage stays in the folder and is named. Names taken
 from saved state alone can include files that are already gone.

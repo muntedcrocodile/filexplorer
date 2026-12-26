@@ -38,6 +38,10 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
@@ -76,6 +80,8 @@ class RemoteExtractRequestsTest {
         var uploadTag: (String) -> String? = { it }
         /** How many looks at a new file still show its ETag as weak, as Apache does for about a second. */
         var weakLooks = 0
+        /** Runs before each write of an upload. */
+        var onWrite: () -> Unit = {}
 
         fun contents() = files.mapValues { it.value.data.decodeToString() }
         fun put(path: String, text: String) { files[path] = Node(text.toByteArray(), ++versions) }
@@ -107,6 +113,7 @@ class RemoteExtractRequestsTest {
             return data.inputStream()
         }
         private fun store(path: String, finished: () -> Unit = {}) = object : FilterOutputStream(ByteArrayOutputStream()) {
+            override fun write(b: ByteArray, off: Int, len: Int) { onWrite(); out.write(b, off, len) }
             override fun close() {
                 files.getOrPut(path) { Node(ByteArray(0), ++versions, weakLooks = weakLooks) }.data = (out as ByteArrayOutputStream).toByteArray()
                 finished()
@@ -429,6 +436,42 @@ class RemoteExtractRequestsTest {
             assertEquals("after $last changes", steps.take(if (last == 5) 6 else last), changed(docs))
         }
     }
+
+    /** Pause may keep an upload open for long, and a server can drop it then. So a small file is finished first. */
+    @Test fun slowUploadStopsForCancelButNotForPause() {
+        val tar = root.resolve("slow.tar").also { TarFixtures.write(it) { tar -> tar.file("file", ByteArray(3 shl 20)) } }
+        for (protocol in listOf(Protocol.SMB, Protocol.WEBDAV)) {
+            val server = server(protocol, "/a")
+            val writes = AtomicInteger()
+            val paused = CopyOnWriteArrayList<Int>()
+            val shown = CopyOnWriteArrayList<Long>()
+            server.memory.onWrite = { writes.incrementAndGet(); Thread.sleep(20) }
+            val job = object : JobContext by FakeJobContext() {
+                override suspend fun checkpoint() { paused.add(writes.get()) }
+                override fun progress(bytesDone: Long, bytesTotal: Long?, itemsDone: Int, itemsTotal: Int?, current: String?) {
+                    shown.add(bytesDone)
+                }
+            }
+            runBlocking { ExtractJob.run(spec(tar, server), job) }
+            val all = writes.get()
+            assertTrue("$protocol: $all writes", all in 40..60)
+            assertEquals("$protocol: Pause looked at inside the file", emptyList<Int>(), paused.filter { it in 1 until all })
+            assertTrue("$protocol: $shown", shown.any { it in 1 until (3L shl 20) })
+
+            val other = server(protocol, "/b")
+            writes.set(0)
+            runBlocking {
+                val work = async(Dispatchers.IO, CoroutineStart.LAZY) { ExtractJob.run(spec(tar, other), FakeJobContext()) }
+                other.memory.onWrite = { if (writes.incrementAndGet() == 5) work.cancel(); Thread.sleep(20) }
+                work.join()
+                assertTrue("$protocol", work.isCancelled)
+            }
+            assertTrue("$protocol: ${writes.get()} writes", writes.get() in 5..20)
+            assertEquals("$protocol", emptyMap<String, String>(), other.memory.contents())
+        }
+    }
+
+    private fun spec(tar: java.nio.file.Path, server: Server) = ExtractJob.spec(tar.loc(), null, server.dest, null, null)
 
     @Test fun finishedJobShowsAsManyItemsAsItsTotal() {
         fun shown(selection: List<String>?, build: (TarFixtures.Builder) -> Unit): Pair<Int, Int?> {
