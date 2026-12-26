@@ -94,10 +94,18 @@ internal fun TabsDrawer(opening: () -> Boolean, onDone: () -> Unit) {
     val scope = rememberCoroutineScope()
     var rebinding by remember { mutableStateOf<Pair<Bookmark, Connection>?>(null) }
 
+    /** The place whose list a tap on a bookmark last showed, since the drawer opened. */
+    var lastShown by remember { mutableStateOf<Location?>(null) }
+
     // The drawer's content stays composed while it is closed, and the active tab can change meanwhile.
     val shown by rememberUpdatedState(rows to ws.active)
     LaunchedEffect(state) {
-        snapshotFlow(opening).collect { if (it) state.bringIntoView(shown.first, activeRow(shown.first, shown.second)) }
+        snapshotFlow(opening).collect {
+            if (it) {
+                lastShown = null
+                state.bringIntoView(shown.first, activeRow(shown.first, shown.second))
+            }
+        }
     }
 
     fun explore() { AppState.page = Page.EXPLORE; onDone() }
@@ -110,6 +118,7 @@ internal fun TabsDrawer(opening: () -> Boolean, onDone: () -> Unit) {
     fun listRow(rows: List<TabsRow>, folder: ListedFolder) =
         rows.indexOfFirst { it is TabsRow.Folder && it.folder.location == folder.location && it.folder.listsItsTabs }
     fun showList(folder: ListedFolder, list: TabsList) {
+        lastShown = folder.location
         AppState.closedSections -= checkNotNull(folder.listedUnder)
         AppState.closedFolders -= folder.location
         val next = rowsNow(list)
@@ -125,10 +134,10 @@ internal fun TabsDrawer(opening: () -> Boolean, onDone: () -> Unit) {
         val folder = latest.now(drawn) ?: return
         val now = rowsNow(latest)
         val row = now.getOrNull(listRow(now, folder)) as? TabsRow.Folder
-        when (val tap = tapOn(folder, listShown = row != null && row.open && state.shows(row.key))) {
+        when (val tap = tapOn(folder, listShown(row, row != null && state.shows(row.key), lastShown))) {
             FolderTap.OpenTab -> newTab(folder.location)
             is FolderTap.GoTo -> { Workspace.activate(tap.tabId); explore() }
-            FolderTap.ToggleList -> AppState.closedFolders = AppState.closedFolders.toggled(folder.location)
+            FolderTap.ToggleList -> { lastShown = null; AppState.closedFolders = AppState.closedFolders.toggled(folder.location) }
             FolderTap.ShowList -> showList(folder, latest)
         }
     }

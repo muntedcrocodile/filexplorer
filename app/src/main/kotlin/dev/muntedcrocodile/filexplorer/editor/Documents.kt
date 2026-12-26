@@ -8,6 +8,7 @@ import dev.muntedcrocodile.filexplorer.fs.FileSystem
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.fs.ReservedNames
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 
@@ -191,6 +192,8 @@ object Documents {
         if (!sameVersion(fs.statIfPresent(location), expected)) {
             throw FsException(FsError.EXISTS, "File changed before save")
         }
+        // Publication refuses such a name too, but only after it has left a stage and a save record.
+        ReservedNames.check(parent, location.name)
         val staged = fs.stage(parent, size, hash, expected?.mode) { it.write(bytes) }
         val backup = try {
             journal.begin(location, approved, staged, hash, size, persisted)

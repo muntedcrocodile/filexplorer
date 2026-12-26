@@ -7,6 +7,7 @@ import dev.muntedcrocodile.filexplorer.fs.FileSystem
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.fs.ReservedNames
 import dev.muntedcrocodile.filexplorer.fs.sameValidator
 import dev.muntedcrocodile.filexplorer.fs.validateName
 import dev.muntedcrocodile.filexplorer.fs.visibleName
@@ -95,6 +96,7 @@ internal fun FileSystem.publishCopy(
         null
     }
     if (existing != null) throw FsException(FsError.EXISTS, "Already exists: $name")
+    ReservedNames.check(parent, name) // before anything is left in the folder
     val staged = stage(parent, size, hash, write = write)
     try {
         return publishNoReplace(staged.location, name)

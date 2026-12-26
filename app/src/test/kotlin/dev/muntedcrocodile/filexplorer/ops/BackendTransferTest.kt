@@ -358,6 +358,36 @@ class BackendTransferTest {
         }
     }
 
+    /** The document is replaced after its last observation, or not at all. */
+    @Test fun aDocumentReplacedJustBeforeItsDeletionIsKept() {
+        val id = root.fileName.toString()
+        val location = Location.Document("content://com.android.externalstorage.documents/tree/$id", "primary:$id")
+        val local = Location.Local("/storage/emulated/0/$id")
+        var inode = 1L
+        var deleted = false
+        val provider = object : FileSystem by JavaIoFileSystem {
+            override fun handles(l: Location) = l == local || l == location
+            override fun stat(l: Location) = Entry(l, id, EntryType.FILE, 1, 2,
+                inode = if (l == local) inode else null, device = if (l == local) 42 else null)
+            override fun deleteObserved(expected: Entry) { deleted = true }
+        }
+        FileSystems.register(provider)
+        for (replaced in listOf(true, false)) {
+            inode = 1
+            val spec = runBlocking { Operations.prepareDelete(listOf(provider.stat(location))) }
+            val fake = FakeJobContext()
+            runBlocking {
+                DeleteJob.run(spec, object : JobContext by fake {
+                    override fun saveState(vararg paths: List<String>) { if (replaced && state.has("deleting")) inode = 2 }
+                })
+            }
+            assertEquals(!replaced, deleted)
+            val result = fake.results.single()
+            assertEquals(if (replaced) ItemOutcome.FAILED else ItemOutcome.DONE, result.outcome)
+            if (replaced) assertEquals("Source changed. Original kept.", result.message)
+        }
+    }
+
     @Test fun failedSafWriteReportsItsUnprovenStage() {
         val provider = Provider()
         provider.failWriteAt = 3

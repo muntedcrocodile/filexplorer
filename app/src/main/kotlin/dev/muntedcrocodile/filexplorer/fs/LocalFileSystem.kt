@@ -7,6 +7,7 @@ import android.system.OsConstants
 import android.system.StructStat
 import dev.muntedcrocodile.filexplorer.archive.ArchivePaths
 import dev.muntedcrocodile.filexplorer.jobs.SignOfLife
+import dev.muntedcrocodile.filexplorer.ops.externalPath
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -480,6 +481,16 @@ internal object ReservedNames {
         if (synchronized(names) { names.isEmpty() }) return
         val key = key(path)
         if (synchronized(names) { key in names }) refuse()
+    }
+
+    /** For [name] in [dir], which can also be a document folder on Android's own storage. */
+    fun check(dir: Location, name: String) {
+        val path = when (dir) {
+            is Location.Local -> dir.path
+            is Location.Document -> dir.externalPath()?.path
+            else -> null
+        } ?: return
+        check(joinPath(path, name))
     }
 
     fun hold(path: String, move: () -> Unit) {

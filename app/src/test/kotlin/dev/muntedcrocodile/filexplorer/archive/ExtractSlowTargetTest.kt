@@ -7,11 +7,13 @@ import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.jobs.CancelStatus
 import dev.muntedcrocodile.filexplorer.jobs.ForegroundSession
 import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
+import dev.muntedcrocodile.filexplorer.jobs.JobContext
 import dev.muntedcrocodile.filexplorer.jobs.JobForeground
 import dev.muntedcrocodile.filexplorer.jobs.JobJournal
 import dev.muntedcrocodile.filexplorer.jobs.JobQueue
 import dev.muntedcrocodile.filexplorer.jobs.JobSnapshot
 import dev.muntedcrocodile.filexplorer.jobs.JobStatus
+import dev.muntedcrocodile.filexplorer.ops.TransferJob
 import java.io.FilterOutputStream
 import java.io.IOException
 import java.io.OutputStream
@@ -29,6 +31,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -53,6 +57,7 @@ class ExtractSlowTargetTest {
             override fun list(dir: Location) = JavaIoFileSystem.list(dir).also { looks.add("list ${dir.name}") }
             override fun openInput(location: Location, offset: Long) =
                 JavaIoFileSystem.openInput(location, offset).also { looks.add("read ${location.name}") }
+            override fun writeWithReceipt(location: Location, write: (OutputStream) -> Unit) = super<FileSystem>.writeWithReceipt(location, write)
             override fun openOutput(location: Location): OutputStream = object : FilterOutputStream(JavaIoFileSystem.openOutput(location)) {
                 override fun write(b: Int) = write(byteArrayOf(b.toByte()), 0, 1)
                 override fun write(b: ByteArray, off: Int, len: Int) {
@@ -115,6 +120,19 @@ class ExtractSlowTargetTest {
         assertEquals(content.size, writes.sum())
         assertTrue("${writes.size} writes", writes.size <= 50)
         assertTrue("${writes.max()} bytes in one write", writes.max() <= 64 * 1024)
+    }
+
+    @Test fun aCopyOutOfAnArchiveAlsoCollectsSmallPieces() {
+        val content = archive(3 shl 20)
+        val job = FakeJobContext()
+        val copy = JSONObject().put("sources", JSONArray().put(Location.Archive(zip.loc(), "file").toJson()))
+            .put("dest", out.loc().toJson()).put("move", false)
+        // Its clock stands still. A slow machine would write more often.
+        runBlocking { TransferJob.run(copy, object : JobContext by job { override fun nanoTime() = 0L }) }
+        assertEquals("${job.results}", ItemOutcome.DONE, job.results.single().outcome)
+        assertArrayEquals(content, Files.readAllBytes(out.resolve("file")))
+        assertEquals(content.size, writes.sum())
+        assertTrue("${writes.size} writes", writes.size <= 50)
     }
 
     /** Looking at a folder while a file in it is being written could slow the write down. */

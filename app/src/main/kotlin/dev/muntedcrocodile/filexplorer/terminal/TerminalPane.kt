@@ -143,10 +143,10 @@ internal fun TerminalArea(modifier: Modifier, update: (TerminalWorkspace) -> Uni
     AndroidView(factory = { TerminalWorkspace(it) }, update = { it.fit(height); update(it) }, modifier = Modifier.fillMaxSize())
 }
 
-/** Rows of keys that fit into [height] beside lines of text that are [line] high. Reading the terminal comes first. */
-internal fun keyRows(height: Int, line: Int, keysHeight: (rows: Int) -> Int): Int = when {
-    height - keysHeight(2) >= 5 * line -> 2
-    height - keysHeight(1) >= 3 * line -> 1
+/** Rows of keys that fit into [height] beside the text. Reading the terminal comes first. */
+internal fun keyRows(height: Int, textHeight: (lines: Int) -> Int, keysHeight: (rows: Int) -> Int): Int = when {
+    height - keysHeight(2) >= textHeight(5) -> 2
+    height - keysHeight(1) >= textHeight(3) -> 1
     else -> 0
 }
 
@@ -196,13 +196,19 @@ internal class TerminalWorkspace(context: Context) : LinearLayout(context) {
         addView(terminal, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
         addView(keys, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         keys.terminalView = terminal
+        terminal.onTextSize = { fit(fitted) }
     }
 
     fun bind(session: TerminalSession) {
         terminal.attach(session)
     }
 
-    fun fit(height: Int) { keys.rows = keyRows(height, terminal.lineHeight, keys::heightOf) }
+    private var fitted = 0
+
+    fun fit(height: Int) {
+        fitted = height
+        keys.rows = keyRows(height, terminal::heightOf, keys::heightOf)
+    }
 
     /**
      * The terminal always gets some height, if need be outside the visible part. Android takes the focus away
@@ -210,7 +216,7 @@ internal class TerminalWorkspace(context: Context) : LinearLayout(context) {
      */
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val height = MeasureSpec.getSize(heightMeasureSpec)
-        val least = keys.heightOf(keys.rows) + terminal.lineHeight
+        val least = keys.heightOf(keys.rows) + terminal.heightOf(1)
         super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(maxOf(height, least), MeasureSpec.EXACTLY))
         setMeasuredDimension(measuredWidth, height)
     }
