@@ -29,7 +29,8 @@ sealed interface Overlay {
     /** [tabId] scopes archive passwords and staged copies for members opened from that tab. */
     data class Editor(val location: Location, val tabId: String? = null) : Overlay
     data class Search(val root: Location, val tabId: String) : Overlay { internal val session = AppState.searches.open(tabId) }
-    data object Connections : Overlay
+    /** With [edit], the settings of that saved connection, or the list if it is gone. */
+    data class Connections(val edit: String? = null) : Overlay
     data object Drafts : Overlay
     data object About : Overlay
 }

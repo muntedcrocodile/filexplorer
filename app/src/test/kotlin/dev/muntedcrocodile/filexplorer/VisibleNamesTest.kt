@@ -113,10 +113,10 @@ class VisibleNamesTest {
         val at = Location.Local("/data/$raw")
         assertEquals("Folder $shown", folderPaneTitle(at))
         assertEquals("File $shown", overlayPaneTitle(Overlay.Editor(at)))
-        assertEquals("1. $shown, /data/$shown", tabDescription(1, at.name, at.display, unavailable = false, shell = null))
+        assertEquals("1. $shown, /data/$shown", tabDescription(1, at.name, at.display, unavailable = false, shells = emptyList()))
         assertEquals("1. $shown, /data/$shown, Shell here",
-            tabDescription(1, at.name, at.display, unavailable = false, shell = "Shell in ${at.display}"))
-        assertEquals("1. b, /b, Shell in /data/$shown", tabDescription(1, "b", "/b", unavailable = false, shell = "Shell in ${at.display}"))
+            tabDescription(1, at.name, at.display, unavailable = false, shells = listOf("Shell in ${at.display}")))
+        assertEquals("1. b, /b, Shell in /data/$shown", tabDescription(1, "b", "/b", unavailable = false, shells = listOf("Shell in ${at.display}")))
         assertEquals("The shell did not change to \"/data/$shown\".", shellStayedMessage(at.path))
         assertEquals("The shell in \"$shown\" was ended because its connection changed.", endedShellsMessage(listOf(raw)))
     }

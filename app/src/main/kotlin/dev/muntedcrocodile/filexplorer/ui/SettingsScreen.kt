@@ -177,7 +177,7 @@ internal fun SettingsScreen(pickTree: (String) -> Unit) {
                                         SettingsGroup.COPY_AND_MOVE -> CopyAndMoveGroup()
                                         SettingsGroup.CACHE -> CacheGroup(cache)
                                         SettingsGroup.REMOTE -> LocationRow("Connections (SFTP, SMB, WebDAV)…", "Manage saved servers") {
-                                            AppState.push(Overlay.Connections)
+                                            AppState.push(Overlay.Connections())
                                         }
                                         SettingsGroup.ABOUT -> BarButton("About & licences") { AppState.push(Overlay.About) }
                                         SettingsGroup.ACCESS -> AccessGroup(access, pickTree) { revoking = it }
@@ -359,9 +359,9 @@ private fun EditorGroup(scope: CoroutineScope) {
 @Composable
 private fun CopyAndMoveGroup() {
     val transfer = Workspace.state.collectAsState().value.transfer
-    CheckRow("Keep modification times where supported", transfer.keepTimes, Modifier.fillMaxWidth()) { Workspace.setTransfer(transfer.copy(keepTimes = it)) }
-    CheckRow("Keep permissions where possible", transfer.keepPermissions, Modifier.fillMaxWidth()) { Workspace.setTransfer(transfer.copy(keepPermissions = it)) }
-    CheckRow("Verify copies by SHA-256 read-back", transfer.verify, Modifier.fillMaxWidth()) { Workspace.setTransfer(transfer.copy(verify = it)) }
+    CheckRow("Keep modification times where supported", transfer.keepTimes, Modifier.fillMaxWidth()) { on -> Workspace.changeTransfer { it.copy(keepTimes = on) } }
+    CheckRow("Keep permissions where possible", transfer.keepPermissions, Modifier.fillMaxWidth()) { on -> Workspace.changeTransfer { it.copy(keepPermissions = on) } }
+    CheckRow("Verify copies by SHA-256 read-back", transfer.verify, Modifier.fillMaxWidth()) { on -> Workspace.changeTransfer { it.copy(verify = on) } }
     Text("A move always verifies what it copies.", color = Fx.muted, fontSize = 10.sp)
 }
 

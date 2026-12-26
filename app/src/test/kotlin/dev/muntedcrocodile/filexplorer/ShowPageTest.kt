@@ -34,7 +34,7 @@ class ShowPageTest {
             Overlay.Editor(Location.Local("/note.txt"), "t") to "Close the editor to see Jobs.",
             Overlay.Drafts to "Close \"Unsaved changes\" to see Jobs.",
             Overlay.Search(Location.Local("/"), "t") to "Close Search to see Jobs.",
-            Overlay.Connections to "Close Connections to see Jobs.",
+            Overlay.Connections() to "Close Connections to see Jobs.",
         )
         for ((overlay, message) in messages) {
             AppState.overlays.clear()
@@ -58,7 +58,7 @@ class ShowPageTest {
 
     @Test fun aTerminalTapChangesNothingBehindAScreenThatStaysOpen() {
         val activated = mutableListOf<String>()
-        val screens = listOf(Overlay.Connections, Overlay.Search(Location.Local("/"), "t"), Overlay.Drafts,
+        val screens = listOf(Overlay.Connections(), Overlay.Search(Location.Local("/"), "t"), Overlay.Drafts,
             Overlay.Editor(Location.Local("/note.txt"), "t"))
         for (overlay in screens) {
             AppState.overlays.clear()

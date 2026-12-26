@@ -131,7 +131,7 @@ internal fun ExplorerPane(tabId: String, content: PaneContent, modifier: Modifie
             Text(visibleName(tab.location.display), color = Fx.muted, fontSize = 11.sp)
             RebindLocation(tab.location) { Workspace.rebind(tabId, tab.location, it) }
             if (tab.back.isNotEmpty()) BarButton("Back") { Workspace.back(tabId) }
-            BarButton(ListingHelp.CONNECTION.label) { AppState.push(Overlay.Connections) }
+            BarButton(ListingHelp.CONNECTION.label) { AppState.push(Overlay.Connections()) }
         }
         return
     }
@@ -234,7 +234,7 @@ internal fun ExplorerPane(tabId: String, content: PaneContent, modifier: Modifie
                         Workspace.activate(tabId) // Settings opens a granted folder in the active tab.
                         way.settings?.let(AppState::openSettings)
                     }
-                    ListingHelp.CONNECTION -> AppState.push(Overlay.Connections)
+                    ListingHelp.CONNECTION -> AppState.push(Overlay.Connections())
                     ListingHelp.PARENT -> parent?.let { Workspace.navigate(tabId, it) }
                     ListingHelp.GRANT -> Permissions.requestAllFiles(context)
                 }

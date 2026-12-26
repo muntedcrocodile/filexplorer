@@ -193,13 +193,15 @@ private fun Announced(content: @Composable ColumnScope.() -> Unit) =
 
 /**
  * Saved remote connections: open, add, edit, delete and test. Sign-in and trust questions appear
- * through [RemotePromptHost], which must be composed at the app root.
+ * through [RemotePromptHost], which must be composed at the app root. With [edit] it starts with the
+ * settings of that connection, and leaving them closes the screen; if it is gone, the list shows.
  */
 @Composable
-fun ConnectionsScreen(onOpen: (Location.Remote) -> Unit, onClose: () -> Unit) {
+fun ConnectionsScreen(edit: String?, onOpen: (Location.Remote) -> Unit, onClose: () -> Unit) {
     val storageProblem by Remote.store.problem.collectAsState()
     val connections by Remote.store.connections.collectAsState()
-    var editing by remember { mutableStateOf<Connection?>(null) }
+    val direct = remember(edit) { edit?.let(Remote.store::get) }
+    var editing by remember(direct) { mutableStateOf(direct) }
     var deleting by remember { mutableStateOf<Connection?>(null) }
     var opening by remember { mutableStateOf<String?>(null) }
     var problem by remember { mutableStateOf<ConnectionProblem?>(null) }
@@ -226,7 +228,7 @@ fun ConnectionsScreen(onOpen: (Location.Remote) -> Unit, onClose: () -> Unit) {
     }
 
     editing?.let { c ->
-        ConnectionEditor(c, isNew = Remote.store.get(c.id) == null, onDone = { editing = null })
+        ConnectionEditor(c, isNew = Remote.store.get(c.id) == null, onDone = { if (direct != null) onClose() else editing = null })
         return
     }
     BackHandler(onBack = onClose)

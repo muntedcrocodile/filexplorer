@@ -43,11 +43,16 @@ class AppFrameTest {
     }
 
     @Test fun drawerRowsSpeakTheirStateWithoutGlyphs() {
-        assertEquals("1. docs, /data/docs", tabDescription(1, "docs", "/data/docs", unavailable = false, shell = null))
+        assertEquals("1. docs, /data/docs", tabDescription(1, "docs", "/data/docs", unavailable = false, shells = emptyList()))
         assertEquals("2. srv, me@host/srv, Unavailable, Shell exited",
-            tabDescription(2, "srv", "me@host/srv", unavailable = true, shell = "Shell exited"))
-        assertEquals("1. docs, /data/docs, Shell here", tabDescription(1, "docs", "/data/docs", unavailable = false, shell = "Shell in /data/docs"))
-        assertEquals("1. docs, /data/docs, Shell in /data", tabDescription(1, "docs", "/data/docs", unavailable = false, shell = "Shell in /data"))
+            tabDescription(2, "srv", "me@host/srv", unavailable = true, shells = listOf("Shell exited")))
+        assertEquals("1. docs, /data/docs, Shell here", tabDescription(1, "docs", "/data/docs", unavailable = false, shells = listOf("Shell in /data/docs")))
+        assertEquals("1. docs, /data/docs, Shell in /data", tabDescription(1, "docs", "/data/docs", unavailable = false, shells = listOf("Shell in /data")))
+        val ssh = shellLines(null, LiveShells(local = false, ssh = true))
+        assertEquals(listOf("SSH shell running"), ssh) // Closing the tab ends it too.
+        assertEquals("1. srv, me@host/srv, SSH shell running", tabDescription(1, "srv", "me@host/srv", unavailable = false, shells = ssh))
+        assertEquals(listOf("Shell exited", "SSH shell running"), shellLines("Shell exited", LiveShells(local = false, ssh = true)))
+        assertEquals(emptyList<String>(), shellLines(null, LiveShells(local = false, ssh = false)))
         assertNull(tabState(active = true, split = false))
         assertEquals("Shown beside the active tab", tabState(active = false, split = true))
         assertNull(tabState(active = false, split = false))

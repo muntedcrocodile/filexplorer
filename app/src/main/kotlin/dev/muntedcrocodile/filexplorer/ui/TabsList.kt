@@ -130,8 +130,18 @@ internal fun listedElsewhere(folder: ListedFolder): String? = when (folder.liste
     FolderSection.BOOKMARKS -> "Its tabs are under an earlier bookmark"
 }
 
+/** On something closed: how many tabs it hides, with the mark of the active tab if that is one of them. */
+internal fun hiddenTabs(tabs: Int, hasActive: Boolean): String = count(tabs, "tab") + if (hasActive) "  ●" else ""
+
+private fun spokenTabs(tabs: Int, hasActive: Boolean): String? =
+    if (tabs == 0) null else count(tabs, "tab") + if (hasActive) " with the active one" else ""
+
+/** Spoken label of a heading, with the tabs it hides. */
+internal fun headingDescription(row: TabsRow.Heading): String =
+    listOfNotNull(row.section.title, spokenTabs(row.hidden, row.hidesActive)).joinToString(", ")
+
 /** Spoken label of a place or bookmark, with what only its colour shows. */
 internal fun folderDescription(folder: ListedFolder, address: String, unavailable: Boolean, hasActive: Boolean): String =
     listOfNotNull(visibleName(folder.name), visibleName(address), "Unavailable".takeIf { unavailable },
-        folder.tabs.size.takeIf { it > 0 }?.let { count(it, "tab") + if (hasActive) " with the active one" else "" },
+        spokenTabs(folder.tabs.size, hasActive),
         listedElsewhere(folder)).joinToString(", ")

@@ -135,7 +135,7 @@ internal fun AppRoot(shortcuts: PageShortcuts, onExit: () -> Unit) {
                         when (overlay) {
                             is Overlay.Editor -> FeatureScreens.Editor(overlay.location, overlay.tabId) { AppState.pop() }
                             is Overlay.Search -> SearchScreen(overlay) { AppState.pop() }
-                            is Overlay.Connections -> FeatureScreens.Connections { AppState.pop() }
+                            is Overlay.Connections -> FeatureScreens.Connections(overlay.edit) { AppState.pop() }
                             is Overlay.Drafts -> FeatureScreens.Drafts { AppState.pop() }
                             is Overlay.About -> AboutScreen { AppState.pop() }
                         }

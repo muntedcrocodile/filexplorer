@@ -30,9 +30,12 @@ internal fun navDescription(label: String, needsChoice: Boolean, enabled: Boolea
 }
 
 /** Spoken label of a row in the tabs drawer, without the marker glyphs; [tabState] says what those mean. */
-internal fun tabDescription(position: Int, name: String, address: String, unavailable: Boolean, shell: String?) =
-    listOfNotNull("$position. ${visibleName(name)}", visibleName(address), "Unavailable".takeIf { unavailable },
-        if (shell == "Shell in $address") "Shell here" else shell?.let(::visibleName)).joinToString(", ")
+internal fun tabDescription(position: Int, name: String, address: String, unavailable: Boolean, shells: List<String>) =
+    listOfNotNull("$position. ${visibleName(name)}", visibleName(address), "Unavailable".takeIf { unavailable })
+        .plus(shells.map { if (it == "Shell in $address") "Shell here" else visibleName(it) }).joinToString(", ")
+
+/** What a tab's row says about its shells. [local] is the state of its local one. */
+internal fun shellLines(local: String?, live: LiveShells): List<String> = listOfNotNull(local, "SSH shell running".takeIf { live.ssh })
 
 /** The active tab is already spoken as selected. */
 internal fun tabState(active: Boolean, split: Boolean): String? = if (split && !active) "Shown beside the active tab" else null

@@ -10,12 +10,6 @@ from another storage app.
 
 ### Changed
 
-- Extracting an archive writes in larger pieces. This should cost less time when Android's
-  shared storage is slow. Before, a small ZIP could then take minutes.
-- **Pause** and **Cancel** take effect inside a file while you extract. On a server, Pause can
-  still wait for up to 4 MB.
-- A cancelled job shows **Cancelling…** until it has really stopped changing files. Before, it
-  could show **Cancelled** after 35 seconds while it was still writing.
 - The page **View** is now **Settings** and holds all settings, in groups that open and close:
   View, Editor, Copy and move, Cache, Remote, About and Storage access. Only View is open at the
   start.
@@ -36,6 +30,12 @@ from another storage app.
   Cut, Paste, Delete, More and Info. A button you can't use is grey. With two folders on screen,
   the bar belongs to the active one, and touching a folder makes it active. The two folders now
   keep their places when you do that.
+- Extracting an archive writes in larger pieces. This should cost less time when Android's
+  shared storage is slow. Before, a small ZIP could then take minutes.
+- **Pause** and **Cancel** take effect inside a file while you extract. On a server, Pause can
+  still wait for up to 4 MB.
+- A cancelled job shows **Cancelling…** until it has really stopped changing files. Before, it
+  could show **Cancelled** after 35 seconds while it was still writing.
 
 ### Added
 
