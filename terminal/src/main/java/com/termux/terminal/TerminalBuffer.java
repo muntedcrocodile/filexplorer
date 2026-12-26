@@ -196,6 +196,11 @@ public final class TerminalBuffer {
         return mLines[externalToInternalRow(row)].mLineWrap;
     }
 
+    /** FileXplorer: the row above {@code row}, which can be in the scrollback, no longer continues there. */
+    void separateFromAbove(int row) {
+        if (row > -mActiveTranscriptRows) clearLineWrap(row - 1);
+    }
+
     public void clearLineWrap(int row) {
         mLines[externalToInternalRow(row)].mLineWrap = false;
     }
@@ -293,10 +298,14 @@ public final class TerminalBuffer {
 
                 int lastNonSpaceIndex = 0;
                 boolean justToCursor = false;
+                int textEnd = 0; // FileXplorer: text right of the cursor is kept, only the blanks after it are not.
+                // Not in the alternate screen: it has no scrollback for a row that this adds, and its programs draw it again.
                 if (cursorAtThisRow || oldLine.mLineWrap) {
                     // Take the whole line, either because of cursor on it, or if line wrapping.
                     lastNonSpaceIndex = oldLine.getSpaceUsed();
                     if (cursorAtThisRow) justToCursor = true;
+                    if (!altScreen) textEnd = lastNonSpaceIndex;
+                    if (!oldLine.mLineWrap) while (textEnd > 0 && oldLine.mText[textEnd - 1] == ' ') textEnd--;
                 } else {
                     for (int i = 0; i < oldLine.getSpaceUsed(); i++)
                         // NEWLY INTRODUCED BUG! Should not index oldLine.mStyle with char indices
@@ -338,8 +347,8 @@ public final class TerminalBuffer {
                         }
                         currentOldCol += displayWidth;
                         currentOutputExternalColumn += displayWidth;
-                        if (justToCursor && newCursorPlaced) break;
                     }
+                    if (justToCursor && newCursorPlaced && i + 1 >= textEnd) break;
                 }
                 // Old row has been copied. Check if we need to insert newline if old line was not wrapping:
                 if (externalOldRow != (oldScreenRows - 1) && !oldLine.mLineWrap) {
@@ -401,6 +410,8 @@ public final class TerminalBuffer {
 
         // Update the screen location in the ring buffer:
         mScreenFirstRow = (mScreenFirstRow + 1) % mTotalRows;
+        // FileXplorer: the last fixed row no longer continues on the first one that scrolls.
+        if (topMargin > 0) separateFromAbove(topMargin);
         // Note that the history has grown if not already full:
         if (mActiveTranscriptRows < mTotalRows - mScreenRows) mActiveTranscriptRows++;
 

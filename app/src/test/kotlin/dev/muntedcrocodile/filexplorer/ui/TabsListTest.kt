@@ -12,6 +12,7 @@ import dev.muntedcrocodile.filexplorer.workspace.Bookmark
 import dev.muntedcrocodile.filexplorer.workspace.Tab
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -126,6 +127,17 @@ class TabsListTest {
         val bookmark = list(listOf(Bookmark("DL", downloads)), "a" to downloads, "b" to downloads).bookmarks.single()
         assertEquals(FolderTap.ShowList, tapOn(bookmark, listShown = false))
         assertEquals(FolderTap.ToggleList, tapOn(bookmark, listShown = true))
+    }
+
+    @Test fun aListShownByATapCountsAsShownAlsoAfterScrollingBack() {
+        fun row(closed: Set<Location> = emptySet()) = rows(list(emptyList(), "a" to downloads, "b" to downloads), "a", folders = closed)
+            .filterIsInstance<TabsRow.Folder>().single { it.folder.location == downloads }
+        assertFalse(listShown(row(), onScreen = false, lastShown = null)) // The first tap still shows it.
+        assertTrue(listShown(row(), onScreen = false, lastShown = downloads))
+        assertTrue(listShown(row(), onScreen = true, lastShown = null))
+        assertFalse(listShown(row(), onScreen = false, lastShown = music))
+        assertFalse(listShown(row(closed = setOf(downloads)), onScreen = true, lastShown = downloads))
+        assertFalse(listShown(null, onScreen = false, lastShown = downloads))
     }
 
     @Test fun aTapUsesTheTabsThatAreThereNow() {

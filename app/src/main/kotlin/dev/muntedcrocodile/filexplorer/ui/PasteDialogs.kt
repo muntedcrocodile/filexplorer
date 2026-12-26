@@ -57,6 +57,8 @@ internal fun SelectionDialog(req: DialogRequest.Selection, close: () -> Unit) {
     // A `cd` in the tab's shell can take it to another folder, where these items can't be selected.
     val here = Workspace.state.collectAsState().value.tab(req.tabId)?.location == req.folder
     LaunchedEffect(here) { if (!here) close() }
+    // Read at the tap, which can come before the dialog has closed.
+    fun ifHere(change: () -> Unit) { if (Workspace.state.value.tab(req.tabId)?.location == req.folder) change() }
     AppDialog(onDismissRequest = close,
         title = { Text("Selection ${req.items.count { it.location in selected }}", fontSize = 14.sp) },
         text = {
@@ -64,15 +66,13 @@ internal fun SelectionDialog(req: DialogRequest.Selection, close: () -> Unit) {
                 Rows {
                     item { Text("In ${visibleName(req.folder.display)}", color = Fx.muted, fontSize = 10.sp, modifier = Modifier.padding(bottom = 4.dp)) }
                     items(req.items) { e ->
-                        CheckRow(e.location in selected, {
-                            if (Workspace.state.value.tab(req.tabId)?.location == req.folder) AppState.toggle(req.tabId, e.location)
-                        }, Modifier.fillMaxWidth()) { NameAndNote(e, size(e)) }
+                        CheckRow(e.location in selected, { ifHere { AppState.toggle(req.tabId, e.location) } }, Modifier.fillMaxWidth()) { NameAndNote(e, size(e)) }
                     }
                 }
             }
         },
         confirmButton = { TextButton(close) { Text("Close") } },
-        dismissButton = { TextButton({ AppState.clearSelection(req.tabId); close() }) { Text("Deselect all") } })
+        dismissButton = { TextButton({ ifHere { AppState.clearSelection(req.tabId) }; close() }) { Text("Deselect all") } })
 }
 
 /** What Copy or Cut noted, with the options for these items only. */
