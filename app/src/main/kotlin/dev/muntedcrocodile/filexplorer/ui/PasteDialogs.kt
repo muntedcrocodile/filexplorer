@@ -55,6 +55,9 @@ private fun size(e: Entry): String? {
 @Composable
 internal fun SelectionDialog(req: DialogRequest.Selection, close: () -> Unit) {
     val selected = AppState.selected(req.tabId)
+    // A `cd` in the tab's shell can take it to another folder, where these items can't be selected.
+    val here = Workspace.state.collectAsState().value.tab(req.tabId)?.location == req.folder
+    LaunchedEffect(here) { if (!here) close() }
     AlertDialog(onDismissRequest = close,
         title = { Text("Selection ${req.items.count { it.location in selected }}", fontSize = 14.sp) },
         text = {
@@ -62,7 +65,9 @@ internal fun SelectionDialog(req: DialogRequest.Selection, close: () -> Unit) {
                 Rows {
                     item { Text("In ${visibleName(req.folder.display)}", color = Fx.muted, fontSize = 10.sp, modifier = Modifier.padding(bottom = 4.dp)) }
                     items(req.items) { e ->
-                        CheckRow(e.location in selected, { AppState.toggle(req.tabId, e.location) }, Modifier.fillMaxWidth()) { NameAndNote(e, size(e)) }
+                        CheckRow(e.location in selected, {
+                            if (Workspace.state.value.tab(req.tabId)?.location == req.folder) AppState.toggle(req.tabId, e.location)
+                        }, Modifier.fillMaxWidth()) { NameAndNote(e, size(e)) }
                     }
                 }
             }
