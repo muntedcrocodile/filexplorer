@@ -9,19 +9,12 @@ import java.util.UUID
 
 /** One program that can be the local shell. A tab uses the first of [ALL] that starts. */
 internal abstract class LocalShell(val name: String) {
-    /** Writes the startup files and returns how to start the shell. Small, fast file IO. */
+    /** Writes the startup files and returns how to start the shell. */
     @Throws(IOException::class)
     abstract fun prepare(context: Context): ShellEnvironment
 
-    /** False if [makeReady] has long work to do first. */
-    open fun ready(context: Context): Boolean = true
-
-    /** Long file IO, away from the main thread. */
-    @Throws(IOException::class)
-    open fun makeReady(context: Context) = Unit
-
-    /** Something the user should know before the prompt. */
-    open fun notice(context: Context): String? = null
+    /** The shell needs a system of files that has to be unpacked first and that the user can remove. */
+    open val system: ShellSystem? get() = null
 
     data object Fish : LocalShell("fish") {
         private const val LIBRARY = "libfilexplorer_fish.so"
@@ -59,6 +52,7 @@ enabled = false
             ShellFiles.link(exe, File(bin, "fish"))
 
             val env = ShellFiles.environment(context, home, exe)
+            env[FishIntegration.SYNC_ENV] = "1"
             env["PATH"] = bin.absolutePath + ":" + env["PATH"]
             env["XDG_DATA_DIRS"] = share.absolutePath
             env.remove(FishIntegration.ATUIN_ENV)
@@ -79,7 +73,7 @@ enabled = false
                 val hooks = File(fish, "atuin.fish")
                 ShellFiles.copyAsset(context, ATUIN_HOOKS, hooks)
                 val settings = ShellFiles.dir(File(home, ".config/atuin"))
-                ShellFiles.writeOnce(File(settings, "config.toml"), ATUIN_CONFIG.toByteArray())
+                ShellFiles.writeOnce(File(settings, "config.toml"), ATUIN_CONFIG.toByteArray(), context.cacheDir)
                 env[FishIntegration.ATUIN_ENV] = hooks.absolutePath
             } catch (e: IOException) {
                 Log.w("FXTerminal", "no history search: ${e.message}")
@@ -100,4 +94,24 @@ enabled = false
         /** In the order they are tried. Computed late, because the objects belong to this class. */
         val ALL: List<LocalShell> by lazy { listOf(Fish, Sh) }
     }
+}
+
+/** What a shell runs in, if that is not Android. Everything here reads or writes files or waits, so never on the main thread. */
+internal interface ShellSystem {
+    /** False if [enter] has long work to do first. */
+    fun ready(context: Context): Boolean
+
+    /** Makes the system ready and keeps it until [leave]. */
+    @Throws(IOException::class)
+    fun enter(context: Context)
+
+    /** After the last process of the shell. Never waits. */
+    fun leave(context: Context)
+
+    /** Before the user opens a terminal. False if the user does not want the system. */
+    @Throws(IOException::class)
+    fun prepareEarly(context: Context): Boolean
+
+    /** Something the user should know before the prompt. */
+    fun notice(context: Context): String?
 }

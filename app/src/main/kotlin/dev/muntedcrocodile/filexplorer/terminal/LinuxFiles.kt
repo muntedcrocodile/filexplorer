@@ -20,6 +20,7 @@ import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.PosixFilePermission
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * The folder of the small Linux inside the app's own data. The system is unpacked beside its final
@@ -39,27 +40,65 @@ internal class LinuxFiles(
     val root = File(base, version)
     private val removed = File(base, "removed")
 
-    /** False also while an older system is left, because the user's programs in it may not be noted yet. */
-    val ready: Boolean get() = root.isDirectory && leftovers().isEmpty()
+    /** Shells that use the system. Grows only under [LOCK], so [remove] can rely on a zero. */
+    private val users = AtomicInteger()
+
+    /**
+     * False also while an older system is left, because the user's programs in it may not be noted yet,
+     * and while a removal is not finished.
+     */
+    val ready: Boolean get() = root.isDirectory && !wasRemoved && leftovers().isEmpty()
 
     /** True after [remove], until the user opens a Linux terminal again. */
     val wasRemoved: Boolean get() = removed.exists()
 
+    /** For a shell that starts: makes the system ready and keeps it until [leave]. Waits for a removal that has begun. */
+    @Throws(IOException::class)
+    fun enter() = synchronized(LOCK) {
+        prepare()
+        users.incrementAndGet()
+        Unit
+    }
+
+    /** For a shell of which every process has ended. */
+    fun leave() {
+        users.decrementAndGet()
+    }
+
+    /** Like [prepare], but false if the user removed the system. Only opening a Linux terminal brings it back. */
+    @Throws(IOException::class)
+    fun prepareUnlessRemoved(): Boolean = synchronized(LOCK) {
+        if (wasRemoved) return false
+        prepare()
+        true
+    }
+
     /** Unpacks the system if this version is not there yet, then deletes older ones. */
     @Throws(IOException::class)
     fun prepare() = synchronized(LOCK) {
+        if (Files.isSymbolicLink(base.toPath())) throw IOException("the Linux folder is a link")
+        if (removed.exists()) {
+            discard()
+            step("clean")
+            removed.delete()
+        }
+        // From an attempt that was interrupted. Deleted first, because the next one needs the space.
+        for (half in leftovers().filter { it.name.startsWith(NEW) }) TarFiles.deleteTree(half.toPath())
         if (!root.isDirectory) {
             if (!base.isDirectory && !base.mkdirs()) throw IOException("cannot create the Linux folder")
-            val fresh = File(base, "new-${UUID.randomUUID()}").toPath()
+            val fresh = File(base, NEW + UUID.randomUUID()).toPath()
             step("unpack")
-            open().use { TarFiles.unpack(it, fresh, step) }
-            sync(fresh)
-            step("rename")
-            Files.move(fresh, root.toPath(), StandardCopyOption.ATOMIC_MOVE)
+            try {
+                open().use { TarFiles.unpack(it, fresh, step) }
+                sync(fresh)
+                step("rename")
+                Files.move(fresh, root.toPath(), StandardCopyOption.ATOMIC_MOVE)
+            } catch (e: IOException) {
+                TarFiles.deleteTree(fresh)
+                throw e
+            }
             sync(base.toPath())
         }
-        step("clean")
-        removed.delete()
         for (old in leftovers()) {
             step("packages")
             rememberPrograms(old)
@@ -68,15 +107,24 @@ internal class LinuxFiles(
         }
     }
 
-    /** Deletes every Linux system. Only while none of its shells is running. */
+    /** Deletes every Linux system. Returns false, and deletes nothing, while a shell uses it. */
     @Throws(IOException::class)
-    fun remove() = synchronized(LOCK) {
-        if (!base.isDirectory) return@synchronized
-        removed.writeText("")
+    fun remove(): Boolean = synchronized(LOCK) {
+        if (Files.isSymbolicLink(base.toPath())) throw IOException("the Linux folder is a link")
+        if (users.get() > 0) return false
+        if (base.isDirectory) {
+            removed.writeText("")
+            discard()
+        }
+        true
+    }
+
+    /** Forgets the user's programs too. An interrupted removal is finished with this before anything else happens. */
+    private fun discard() {
         // Renamed first, so that an interrupted removal never leaves half a system in place.
         if (root.isDirectory) {
             step("rename")
-            Files.move(root.toPath(), File(base, "old-${UUID.randomUUID()}").toPath(), StandardCopyOption.ATOMIC_MOVE)
+            Files.move(root.toPath(), File(base, OLD + UUID.randomUUID()).toPath(), StandardCopyOption.ATOMIC_MOVE)
         }
         programs.delete()
         for (old in leftovers()) {
@@ -96,10 +144,12 @@ internal class LinuxFiles(
         missing
     }
 
-    private fun leftovers() = base.listFiles { f -> f != root && Files.isDirectory(f.toPath(), NOFOLLOW_LINKS) }.orEmpty().toList()
+    /** Only folders with names that this class gives. */
+    private fun leftovers(): List<File> =
+        if (Files.isSymbolicLink(base.toPath())) emptyList()
+        else base.listFiles { f -> f != root && OURS.matches(f.name) && Files.isDirectory(f.toPath(), NOFOLLOW_LINKS) }.orEmpty().toList()
 
     private fun rememberPrograms(old: File) {
-        if (old.name.startsWith("new-")) return
         val known = if (programs.isFile) programs.readLines() else emptyList()
         val all = (known + (programs(old) - packages(old, IMAGE_LIST).toSet() - programs(root).toSet())).distinct()
         if (all.isNotEmpty()) ShellFiles.writeAtomically(programs, (all.joinToString("\n") + "\n").toByteArray())
@@ -127,6 +177,10 @@ internal class LinuxFiles(
 
     companion object {
         private val LOCK = Any()
+        private const val NEW = "new-"
+        private const val OLD = "old-"
+        /** Also the version of a system: Alpine's number and the start of a checksum. */
+        private val OURS = Regex("($NEW|$OLD)[0-9a-f-]{36}|[0-9]+(\\.[0-9]+)*-[0-9a-f]{12}")
         /** What the user can add to, in the system as it came with the app. */
         private const val IMAGE_LIST = "usr/share/filexplorer/world"
         /** Not a package. The script recommended-install puts it there. */

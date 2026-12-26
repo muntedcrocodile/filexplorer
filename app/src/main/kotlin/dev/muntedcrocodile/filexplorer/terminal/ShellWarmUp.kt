@@ -15,12 +15,7 @@ internal object ShellWarmUp {
         thread(name = "shell-warm-up", isDaemon = true) {
             Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
             for (shell in listOf(LocalShell.Fish, Linux.Fish)) try {
-                if (!shell.ready(app)) {
-                    // Not again behind the user's back.
-                    if (Linux.files(app).wasRemoved) continue
-                    shell.makeReady(app)
-                }
-                shell.prepare(app)
+                if (shell.system?.prepareEarly(app) != false) shell.prepare(app)
             } catch (e: IOException) {
                 // The terminal tries again and shows the reason.
                 Log.w("FXTerminal", "${shell.name} could not be prepared: ${e.message}")

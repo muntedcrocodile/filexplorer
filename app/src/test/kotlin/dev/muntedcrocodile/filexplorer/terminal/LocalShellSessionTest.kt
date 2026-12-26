@@ -5,6 +5,8 @@ import android.content.Context
 import android.content.ContextWrapper
 import java.io.File
 import java.io.IOException
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -33,6 +35,81 @@ class LocalShellSessionTest {
         } finally {
             TerminalRegistry.close(tab)
         }
+    }
+
+    /** A system that only counts who uses it. */
+    private class Counted : ShellSystem {
+        var users = 0
+        var fails = false
+        override fun ready(context: Context) = true
+        override fun enter(context: Context) { if (fails) throw IOException("no space") else users++ }
+        override fun leave(context: Context) { users-- }
+        override fun prepareEarly(context: Context) = true
+        override fun notice(context: Context) = "[Something is missing]"
+    }
+
+    /** A session in Linux. What it wants to do on the main thread waits for [turn]. */
+    private class InSystem(private val counted: Counted, private val requests: File?) : LocalShellSession(
+        ContextWrapper(null), "tab", "/",
+        listOf(object : LocalShell("fish in Linux") {
+            override val system get() = counted
+            override fun prepare(context: Context) = ShellEnvironment(File("fish"), listOf("fish"), emptyMap(), requests)
+        }), {}, ShellKind.LINUX,
+    ) {
+        private val actions = LinkedBlockingQueue<() -> Unit>()
+        var exit: ((Int) -> Unit)? = null
+
+        init {
+            TerminalSession::class.java.methods.single { it.name.startsWith("setPost") }.invoke(terminal, { r: Runnable -> r.run() })
+        }
+
+        fun turn() = actions.poll(20, TimeUnit.SECONDS)!!()
+        override fun onMain(action: () -> Unit) { actions += action }
+        override fun connect(env: ShellEnvironment, dir: String, onReport: (ShellProtocol.Message) -> Unit) =
+            object : LocalPtyTransport(env.executable.path, env.argv, env.environment, dir) {
+                override fun start(cols: Int, rows: Int, onOutput: (ByteArray, Int) -> Unit, onExit: (Int) -> Unit) {
+                    onReport(ShellProtocol.Message.Idle)
+                    exit = onExit
+                }
+            }
+    }
+
+    @Test fun theSystemIsHeldFromTheStartUntilTheShellHasEnded() {
+        val counted = Counted()
+        val session = InSystem(counted, File("requests"))
+        session.startIfNeeded()
+        assertTrue(session.isPreparing)
+        session.requestCd("/opened/meanwhile")
+        assertEquals("/opened/meanwhile", session.pendingCd.value)
+        session.turn()
+        assertTrue(session.isAlive)
+        assertEquals(1, counted.users)
+        assertTrue("[Something is missing]" in session.terminal.emulator.screen.transcriptText)
+        session.exit!!(0)
+        assertEquals(0, counted.users)
+
+        session.restart()
+        session.close()
+        session.turn()
+        assertFalse("a closed session must not start", session.isAlive)
+        assertEquals(0, counted.users)
+
+        counted.fails = true
+        val failing = InSystem(counted, null)
+        failing.startIfNeeded()
+        failing.turn()
+        assertEquals(-1, failing.exitCode.value)
+        assertEquals(0, counted.users)
+    }
+
+    @Test fun aShellWithoutRequestsHasNoFolderSync() {
+        val session = InSystem(Counted(), null)
+        session.startIfNeeded()
+        session.turn()
+        session.requestCd("/somewhere")
+        assertNull(session.pendingCd.value)
+        assertEquals("Shell directory sync is unavailable", session.lastCdError.value)
+        session.exit!!(0)
     }
 
     /** Shells of which each does what [behaviour] says when it is started. */

@@ -6,6 +6,9 @@ import java.io.File
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Paths
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -41,7 +44,14 @@ class LinuxFilesTest {
     /** Where the names of lost programs are kept. */
     private val lost by lazy { File(temp.root, "lost") }
 
+    /** Like the end of the app: nothing is cleaned up. */
     private class Stopped : RuntimeException()
+
+    private companion object {
+        const val ONE = "1.0.0-00000000000a"
+        const val TWO = "2.0.0-00000000000b"
+        const val THREE = "3.0.0-00000000000c"
+    }
 
     private fun complete(root: File) {
         assertEquals("program", File(root, "bin/sh").readText())
@@ -56,22 +66,22 @@ class LinuxFilesTest {
         while (stop < steps) {
             val base = File(temp.root, "linux$stop")
             lost.delete()
-            LinuxFiles(base, "one", lost, { system("busybox\nold-base\n").inputStream() }).prepare()
-            File(base, "one/etc/apk/world").writeText("busybox\nold-base\ngit=2.52.0-r0\n")
-            File(base, "one/usr/local/bin").mkdirs()
-            File(base, "one/usr/local/bin/bun").writeText("bun")
-            Files.createSymbolicLink(File(base, "one/home").toPath(), home.toPath())
+            LinuxFiles(base, ONE, lost, { system("busybox\nold-base\n").inputStream() }).prepare()
+            File(base, "$ONE/etc/apk/world").writeText("busybox\nold-base\ngit=2.52.0-r0\n")
+            File(base, "$ONE/usr/local/bin").mkdirs()
+            File(base, "$ONE/usr/local/bin/bun").writeText("bun")
+            Files.createSymbolicLink(File(base, "$ONE/home").toPath(), home.toPath())
             var done = 0
-            val interrupted = LinuxFiles(base, "two", lost, { system().inputStream() }) { if (done++ == stop) throw Stopped() }
+            val interrupted = LinuxFiles(base, TWO, lost, { system().inputStream() }) { if (done++ == stop) throw Stopped() }
             try { interrupted.prepare(); steps = done } catch (_: Stopped) { }
-            if (interrupted.root.isDirectory) complete(interrupted.root) else complete(File(base, "one"))
+            if (interrupted.root.isDirectory) complete(interrupted.root) else complete(File(base, ONE))
             // The app starts a shell in it without a second look, so nothing may be left to do.
             if (interrupted.ready) assertEquals(listOf("git", "+bun"), interrupted.missingPrograms())
 
-            val next = LinuxFiles(base, "two", lost, { system().inputStream() })
+            val next = LinuxFiles(base, TWO, lost, { system().inputStream() })
             next.prepare()
             complete(next.root)
-            assertEquals("stopped at $stop", setOf("two"), base.list()!!.toSet())
+            assertEquals("stopped at $stop", setOf(TWO), base.list()!!.toSet())
             assertEquals(listOf("git", "+bun"), next.missingPrograms())
             assertTrue(next.ready)
             assertEquals("mine", File(home, "mine").readText())
@@ -84,7 +94,7 @@ class LinuxFilesTest {
         val outside = temp.newFolder("outside").also { File(it, "photo").writeText("photo") }
         val base = File(temp.root, "linux")
         var stopAt = ""
-        val files = LinuxFiles(base, "one", lost, { system().inputStream() }) { if (it == stopAt) throw Stopped() }
+        val files = LinuxFiles(base, ONE, lost, { system().inputStream() }) { if (it == stopAt) throw Stopped() }
         assertEquals(0, files.size())
         files.prepare()
         val size = files.size()
@@ -109,16 +119,123 @@ class LinuxFilesTest {
         complete(files.root)
     }
 
+    @Test fun anotherAttemptNeverNeedsRoomForTwoHalfSystems() {
+        val base = File(temp.root, "linux")
+        fun halves() = base.list().orEmpty().count { it.startsWith("new-") }
+        var full = true
+        val files = LinuxFiles(base, ONE, lost, { system().inputStream() }) {
+            if (it == "unpack") assertEquals("left by the last attempt", 0, halves())
+            if (it == "rename" && full) throw IOException("No space left on device")
+        }
+        repeat(2) { try { files.prepare(); fail() } catch (_: IOException) { assertEquals(0, halves()) } }
+        var stopped = true
+        val interrupted = LinuxFiles(base, ONE, lost, { system().inputStream() }) { if (it == "rename" && stopped) throw Stopped() }
+        try { interrupted.prepare(); fail() } catch (_: Stopped) { assertEquals(1, halves()) }
+        full = false
+        stopped = false
+        files.prepare()
+        assertTrue(files.ready)
+    }
+
+    @Test fun anInterruptedRemovalIsFinishedWithoutBringingAnythingBack() {
+        for (stopAt in listOf("rename", "delete")) {
+            val base = File(temp.root, "linux-$stopAt")
+            var stop = false
+            val files = LinuxFiles(base, ONE, lost, { system().inputStream() }) { if (stop && it == stopAt) throw Stopped() }
+            files.prepare()
+            File(files.root, "etc/apk/world").writeText("busybox\ngit\n")
+            stop = true
+            try { files.remove(); fail() } catch (_: Stopped) { }
+            stop = false
+            assertFalse(stopAt, files.ready)
+            assertFalse("not behind the user's back", files.prepareUnlessRemoved())
+            files.prepare()
+            complete(files.root)
+            assertTrue(files.ready)
+            assertEquals(stopAt, setOf(ONE), base.list()!!.toSet())
+            assertEquals("the user removed git on purpose", emptyList<String>(), files.missingPrograms())
+            assertFalse("git" in File(files.root, "etc/apk/world").readText())
+        }
+    }
+
+    @Test fun aSystemInUseIsNotRemovedAndAStartWaitsForARemoval() {
+        val base = File(temp.root, "linux")
+        val removing = CountDownLatch(1)
+        val goOn = CountDownLatch(1)
+        var watch = false
+        val files = LinuxFiles(base, ONE, lost, { system().inputStream() }) {
+            if (watch && it == "delete") { removing.countDown(); goOn.await(20, TimeUnit.SECONDS) }
+        }
+        files.enter()
+        assertFalse(files.remove())
+        complete(files.root)
+        files.leave()
+
+        watch = true
+        var removed = false
+        val removal = thread { removed = files.remove() }
+        assertTrue(removing.await(20, TimeUnit.SECONDS))
+        var entered = false
+        val start = thread { files.enter(); entered = true }
+        start.join(300)
+        assertFalse("the start did not wait", entered)
+        goOn.countDown()
+        listOf(removal, start).forEach { it.join(20_000) }
+        assertTrue(removed && entered)
+        complete(files.root)
+        assertFalse(files.remove())
+    }
+
+    @Test fun onlyFoldersOfTheAppAreDeletedAndNothingBehindALink() {
+        val base = File(temp.root, "linux")
+        val files = LinuxFiles(base, ONE, lost, { system().inputStream() })
+        files.prepare()
+        val mine = File(base, "mine").apply { mkdir(); File(this, "x").writeText("x") }
+        assertTrue(files.ready)
+        files.prepare()
+        assertTrue(files.remove())
+        assertEquals("x", File(mine, "x").readText())
+
+        val target = temp.newFolder("elsewhere").also { File(it, TWO).mkdir() }
+        val link = File(temp.root, "link").also { Files.createSymbolicLink(it.toPath(), target.toPath()) }
+        val behind = LinuxFiles(link, ONE, lost, { system().inputStream() })
+        for (action in listOf(behind::prepare, { behind.remove(); Unit })) try { action(); fail() } catch (_: IOException) { }
+        assertEquals(listOf(TWO), target.list()!!.toList())
+    }
+
+    @Test fun filesAreWrittenWithoutTouchingWhatIsThere() {
+        val home = temp.newFolder("home")
+        val scratch = File(temp.root, "cache")
+        val target = File(home, "recommended-install")
+        val beside = File(home, "recommended-install.tmp").apply { writeText("mine") }
+        ShellFiles.writeOnce(target, "one".toByteArray(), scratch)
+        assertEquals("one", target.readText())
+        ShellFiles.writeOnce(target, "two".toByteArray(), scratch)
+        assertEquals("one", target.readText())
+        assertEquals("mine", beside.readText())
+        assertEquals(2, home.list()!!.size)
+        assertEquals(0, scratch.list()!!.size)
+
+        // The app's own files replace a link, also one that leads to the same text.
+        val victim = File(home, "victim").apply { writeText("same") }
+        val names = File(scratch, "resolv.conf").also { Files.createSymbolicLink(it.toPath(), victim.toPath()) }
+        ShellFiles.writeAtomically(names, "same".toByteArray())
+        assertFalse(Files.isSymbolicLink(names.toPath()))
+        ShellFiles.writeAtomically(names, "new".toByteArray())
+        assertEquals("same", victim.readText())
+        assertEquals("new", names.readText())
+    }
+
     @Test fun programsStayOnTheListUntilTheyAreBack() {
         val base = File(temp.root, "linux")
-        LinuxFiles(base, "one", lost, { system().inputStream() }).prepare()
-        File(base, "one/etc/apk/world").writeText("busybox\ngit\npython3\n\$(reboot)\n")
-        val two = LinuxFiles(base, "two", lost, { system().inputStream() }).apply { prepare() }
+        LinuxFiles(base, ONE, lost, { system().inputStream() }).prepare()
+        File(base, "$ONE/etc/apk/world").writeText("busybox\ngit\npython3\n\$(reboot)\n")
+        val two = LinuxFiles(base, TWO, lost, { system().inputStream() }).apply { prepare() }
         repeat(2) { assertEquals(listOf("git", "python3"), two.missingPrograms()) }
 
         // A second update before the user did anything, and with one program back.
         File(two.root, "etc/apk/world").writeText("busybox\npython3\njq\n")
-        val three = LinuxFiles(base, "three", lost, { system().inputStream() }).apply { prepare() }
+        val three = LinuxFiles(base, THREE, lost, { system().inputStream() }).apply { prepare() }
         assertEquals(listOf("git", "python3", "jq"), three.missingPrograms())
         assertTrue(Linux.lostPrograms(three.missingPrograms() + "+bun")!!.contains("Missing: git, python3, jq, Bun."))
 
@@ -143,7 +260,7 @@ class LinuxFilesTest {
         )
         for ((name, archive) in bad) {
             val base = File(temp.root, "bad/$name")
-            val files = LinuxFiles(base, "one", lost, { archive.inputStream() })
+            val files = LinuxFiles(base, ONE, lost, { archive.inputStream() })
             try { files.prepare(); fail(name) } catch (_: IOException) { }
             assertFalse(name, files.ready)
             assertEquals(name, 1, File(temp.root, "bad").list()!!.size)

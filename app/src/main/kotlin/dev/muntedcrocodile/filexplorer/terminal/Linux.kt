@@ -16,7 +16,7 @@ import java.util.TimeZone
  * shell and the history search are the same programs as on Android, so both share the home folder,
  * the settings and the history. Everything about the system comes from the assets in [ASSETS].
  */
-internal object Linux {
+internal object Linux : ShellSystem {
     private const val ASSETS = "filexplorer-linux"
     private const val TAG = "FXTerminal"
     private const val INSTALL_SCRIPT = "recommended-install"
@@ -56,7 +56,7 @@ internal object Linux {
         val zone = timeZone(context)
         val scratch = ShellFiles.dir(File(context.cacheDir, "proot"))
         val memory = ShellFiles.dir(File(context.cacheDir, "shm"))
-        ShellFiles.writeOnce(File(home, INSTALL_SCRIPT), context.assets.open("filexplorer-terminal/$INSTALL_SCRIPT").use { it.readBytes() })
+        ShellFiles.writeOnce(File(home, INSTALL_SCRIPT), context.assets.open("filexplorer-terminal/$INSTALL_SCRIPT").use { it.readBytes() }, context.cacheDir)
 
         val shared = listOf(home, File(context.filesDir, "fish"), File(context.filesDir, "terminfo"), libraries, File("/storage")) +
             (ANDROID_FOLDERS + listOf("/dev", "/proc", "/sys")).map(::File).filter { it.isDirectory }
@@ -88,8 +88,13 @@ internal object Linux {
         return ShellEnvironment(proot, argv, env, android.requestFile, paths, command)
     }
 
+    override fun ready(context: Context) = files(context).ready
+    override fun enter(context: Context) = files(context).enter()
+    override fun leave(context: Context) = files(context).leave()
+    override fun prepareEarly(context: Context) = files(context).prepareUnlessRemoved()
+
     /** What to say above the prompt while programs that an update removed are not back. */
-    fun notice(context: Context): String? = lostPrograms(files(context).missingPrograms())
+    override fun notice(context: Context): String? = lostPrograms(files(context).missingPrograms())
 
     internal fun lostPrograms(missing: List<String>): String? {
         if (missing.isEmpty()) return null
@@ -120,12 +125,12 @@ internal object Linux {
         ShellFiles.writeAtomically(it, ZoneFile.bytes(TimeZone.getDefault()))
     }
 
-    /** Written in place, because PRoot shows this very file inside. */
+    /** PRoot looks the file up by its name each time, so running shells see the new one. */
     @Synchronized
     private fun writeNames(file: File, properties: LinkProperties?) {
         val text = properties?.dnsServers.orEmpty().joinToString("") { "nameserver ${it.hostAddress}\n" }
         try {
-            if (!file.isFile || file.readText() != text) file.writeText(text)
+            ShellFiles.writeAtomically(file, text.toByteArray())
         } catch (e: IOException) {
             Log.w(TAG, "cannot write the name servers: ${e.message}")
         }
@@ -139,20 +144,17 @@ internal object Linux {
 
     /** fish inside Linux, with the same startup file, history and folder sync as on Android. */
     data object Fish : LocalShell("fish in Linux") {
-        override fun ready(context: Context) = files(context).ready
-        override fun makeReady(context: Context) = files(context).prepare()
-        override fun notice(context: Context) = Linux.notice(context)
+        override val system get() = Linux
         override fun prepare(context: Context): ShellEnvironment = environment(
             context, LocalShell.Fish.prepare(context), listOf(File(context.filesDir, "fish/bin/fish").path, "-l", "-i"),
         )
     }
 
-    /** Alpine's own shell. Only for when fish cannot start inside. */
+    /** Alpine's own shell, without folder sync. Only for when fish cannot start inside. */
     data object Sh : LocalShell("Alpine's sh") {
-        override fun ready(context: Context) = files(context).ready
-        override fun makeReady(context: Context) = files(context).prepare()
+        override val system get() = Linux
         override fun prepare(context: Context): ShellEnvironment =
-            environment(context, LocalShell.Fish.prepare(context), listOf("/bin/sh", "-l", "-i"))
+            environment(context, LocalShell.Sh.prepare(context), listOf("/bin/sh", "-l", "-i"))
     }
 }
 

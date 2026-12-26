@@ -396,14 +396,12 @@ private class CacheSizes(private val context: Context, private val scope: Corout
     }
 
     fun removeLinux(format: SizeFormat) = scope.launch {
-        // One can have been opened in another window since the question.
-        if (TerminalRegistry.inUse(ShellKind.LINUX)) return@launch AppState.show(LINUX_IN_USE)
         val before = linux ?: 0
         linux = null
         AppState.show(withContext(Dispatchers.IO) {
             try {
-                Linux.files(context).remove()
-                "Removed the Linux system and freed ${Format.size(before, format)}."
+                // One can have been opened in another window since the question.
+                if (Linux.files(context).remove()) "Removed the Linux system and freed ${Format.size(before, format)}." else LINUX_IN_USE
             } catch (_: IOException) {
                 "Couldn't remove all of the Linux system. Try again."
             }

@@ -63,6 +63,8 @@ internal open class LocalShellSession(
     private var initial = true
     private var restartRequested = false
     private var preparing = false
+    /** The system that the running shell uses, until its last process has ended. */
+    private var system: ShellSystem? = null
     private var closed = false
     @Volatile private var paths: LinuxPaths? = null
     private val main by lazy { Handler(Looper.getMainLooper()) }
@@ -97,13 +99,15 @@ internal open class LocalShellSession(
 
     private fun start(dir: String, choice: LocalShell = shells.first()) {
         shell = choice
-        val env = try {
-            if (!choice.ready(context)) return makeReady(dir, choice)
-            choice.notice(context)?.let(terminal::printNotice)
+        choice.system?.let { return enter(it, dir, choice) }
+        run(dir, try {
             choice.prepare(context)
         } catch (e: IOException) {
             return cannotStart(dir, choice, e)
-        }
+        })
+    }
+
+    private fun run(dir: String, env: ShellEnvironment) {
         paths = env.paths
         val t = connect(env, dir) {
             reported = true
@@ -116,6 +120,7 @@ internal open class LocalShellSession(
         tooSlow = false
         _exitCode.value = null
         directory.start()
+        if (env.requestFile == null) directory.unavailable()
         terminal.attach(t)
         onLifecycleChanged()
         if (nextShell() != null) main.postDelayed({
@@ -130,35 +135,56 @@ internal open class LocalShellSession(
     private fun cannotStart(dir: String, choice: LocalShell, e: IOException) {
         Log.e(TAG, "cannot start ${choice.name}: ${e.message}")
         if (startNext(dir)) return
+        directory.stop()
         terminal.printNotice("\n[The local shell could not start. ${shortErrorText(e)}. Use Restart to try again.]\n")
         _exitCode.value = -1
         onLifecycleChanged()
     }
 
-    /** After an installation or update of the app or a removal of the system, and only if the terminal was opened very soon. */
-    private fun makeReady(dir: String, choice: LocalShell) {
+    /** Away from the main thread, because the system may have to be unpacked, or is being removed. */
+    private fun enter(system: ShellSystem, dir: String, choice: LocalShell) {
         preparing = true
         _exitCode.value = null
-        terminal.printNotice("\n[Preparing Linux. This takes a moment, and later starts are fast.]\n")
+        // A folder that the user opens now is kept until the shell is ready.
+        directory.start()
         thread(name = "linux-prepare") {
-            val failure = try {
-                choice.makeReady(context)
-                null
+            var entered = false
+            var notice: String? = null
+            var failure: IOException? = null
+            val env = try {
+                // After an installation or update of the app or a removal of the system.
+                if (!system.ready(context)) onMain {
+                    if (!closed) terminal.printNotice("\n[Preparing Linux. This takes a moment, and later starts are fast.]\n")
+                }
+                system.enter(context)
+                entered = true
+                notice = system.notice(context)
+                choice.prepare(context)
             } catch (e: IOException) {
-                e
+                failure = e
+                null
             }
-            main.post {
+            onMain {
                 preparing = false
-                if (closed) onLifecycleChanged()
-                else if (failure != null) cannotStart(dir, choice, failure)
-                else start(dir, choice)
+                if (entered && !closed && env != null) {
+                    this.system = system
+                    notice?.let(terminal::printNotice)
+                    run(dir, env)
+                } else {
+                    if (entered) system.leave(context)
+                    if (closed) onLifecycleChanged() else cannotStart(dir, choice, failure ?: IOException("no system"))
+                }
             }
         }
     }
 
+    protected open fun onMain(action: () -> Unit) {
+        main.post(action)
+    }
+
     protected open fun connect(env: ShellEnvironment, dir: String, onReport: (ShellProtocol.Message) -> Unit) =
         LocalPtyTransport(
-            env.executable.absolutePath, env.argv(dir), env.environment, dir, withSideChannel = true,
+            env.executable.absolutePath, env.argv(dir), env.environment, dir, withSideChannel = env.requestFile != null,
             requestFile = env.requestFile,
             onReport = onReport,
             onSyncLost = directory::unavailable,
@@ -198,6 +224,8 @@ internal open class LocalShellSession(
         val failure = transport?.startupFailure
         val ioFailure = transport?.ioFailure
         transport = null
+        system?.leave(context)
+        system = null
         directory.stop()
         if (closed) {
             terminal.removeListener(terminalListener)

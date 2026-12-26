@@ -7,6 +7,7 @@ import android.system.Os
 import android.util.Log
 import java.io.File
 import java.io.IOException
+import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
 import java.nio.file.LinkOption
 
@@ -15,7 +16,7 @@ internal class ShellEnvironment(
     val executable: File,
     val argv: List<String>,
     variables: Map<String, String>,
-    /** Where the shell looks for directory requests, if not in its pipe. */
+    /** Where the shell looks for directory requests. Null if it has no folder sync. */
     val requestFile: File? = null,
     /** Set if the shell sees other paths than the app. */
     val paths: LinuxPaths? = null,
@@ -62,7 +63,6 @@ internal object ShellFiles {
         env["PATH"] = "/system/bin:/system/xbin"
         env["LANG"] = "C.UTF-8"
         env["TMPDIR"] = dir(context.cacheDir).absolutePath
-        env[FishIntegration.SYNC_ENV] = "1"
         return env
     }
 
@@ -87,16 +87,36 @@ internal object ShellFiles {
     fun copyAsset(context: Context, asset: String, target: File) =
         writeAtomically(target, context.assets.open(asset).use { it.readBytes() })
 
-    /** For files that belong to the user: never touches one that exists, not even a broken link. */
-    fun writeOnce(target: File, bytes: ByteArray) {
-        if (!Files.exists(target.toPath(), LinkOption.NOFOLLOW_LINKS)) writeAtomically(target, bytes)
+    /**
+     * For files that belong to the user: never touches one that exists, not even a broken link, and
+     * puts nothing else beside it. [scratch] is a folder of the app.
+     */
+    fun writeOnce(target: File, bytes: ByteArray, scratch: File) {
+        if (Files.exists(target.toPath(), LinkOption.NOFOLLOW_LINKS)) return
+        val fresh = File.createTempFile("new-", null, dir(scratch))
+        try {
+            fresh.writeBytes(bytes)
+            // Without an option this refuses an existing target.
+            Files.move(fresh.toPath(), target.toPath())
+        } catch (_: FileAlreadyExistsException) {
+            // It is the user's.
+        } finally {
+            fresh.delete()
+        }
     }
 
+    /** For the app's own files. A link in the place of [target] is replaced, never followed. */
     fun writeAtomically(target: File, bytes: ByteArray) {
-        if (target.isFile && target.length() == bytes.size.toLong() && target.readBytes().contentEquals(bytes)) return
-        val tmp = File(target.parentFile, target.name + ".tmp")
-        tmp.writeBytes(bytes)
-        if (!tmp.renameTo(target)) throw IOException("cannot replace $target")
+        if (target.isFile && !Files.isSymbolicLink(target.toPath()) && target.length() == bytes.size.toLong() &&
+            target.readBytes().contentEquals(bytes)) return
+        // A new name each time, because two threads can write the same file.
+        val fresh = File.createTempFile("new-", null, target.parentFile)
+        try {
+            fresh.writeBytes(bytes)
+            if (!fresh.renameTo(target)) throw IOException("cannot replace $target")
+        } finally {
+            fresh.delete()
+        }
     }
 
     private fun copyTerminfo(context: Context, dest: File) {
