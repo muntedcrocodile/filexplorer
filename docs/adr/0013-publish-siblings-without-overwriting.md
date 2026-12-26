@@ -463,9 +463,11 @@ A pause leaves the open streams idle, and a server may close them. If a copy
 fails with a connection or I/O error after its job was paused for a second or
 more, the item starts again once, under a new stage name. This requires that
 nothing was published and that the worker removed its own stage or found none.
-It never applies to a write to a server, which keeps the rule above. A
-read-back or source check that dies the same way is read again once. A failure
-without a pause, or a second failure, is the item's result.
+A copy or move to a server is never repeated and keeps the rule above. An
+archive job may write to a server again, but only after it found and deleted
+the broken stage. A read-back or source check that dies the same way is read
+again once. A failure without a pause, or a second failure, is the item's
+result.
 Creating an archive checks a source for changes only after a pause of a second
 or more while it was being read, and before a second attempt.
 
