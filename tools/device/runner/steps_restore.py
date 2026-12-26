@@ -102,7 +102,8 @@ def open_first(run):
         d.tap(ACCESS, leaves=True)
         d.until(lambda screen: screen.control(screen.find(ACCESS)).checked, "the switch to be on", 5)
     d.back()
-    d.until(lambda screen: app.tab_count(screen) and not screen.has("Grant"), "the app without the yellow bar")
+    app.page("Explore")
+    d.until(lambda screen: screen.has("Refresh") and not screen.has("Grant"), "the app without the yellow bar")
 
 
 def restore(run):

@@ -152,9 +152,9 @@ class RestoreApp(ScreensApp):
             self.node("Grant", lambda: setattr(self, "page", "Access"), x=1100, y=2550, width=200)
 
     def draw_access(self):
-        super().draw_access()
-        if self.bad("the switch for all files has no effect"):
+        if "access" in self.trusted and self.bad("the switch for all files has no effect"):
             self.trusted.discard("access")
+        super().draw_access()
 
     def draw_group(self, group):
         super().draw_group(group)
