@@ -29,6 +29,8 @@ from another storage app.
   changed elsewhere and too large to check.
 - Files with long names keep their extension when shared or opened in another app, and long names
   in scripts such as Chinese or Japanese no longer fail.
+- When two items in a folder have the same address, the row shows the details of the one that
+  rename, delete and other actions reach.
 
 ## [0.2.1]
 

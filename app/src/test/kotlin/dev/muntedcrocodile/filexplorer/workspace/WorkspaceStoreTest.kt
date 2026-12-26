@@ -1,12 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.workspace
 
+import dev.muntedcrocodile.filexplorer.archive.JavaIoFileSystem
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
+import dev.muntedcrocodile.filexplorer.fs.FileSystem
+import dev.muntedcrocodile.filexplorer.fs.FileSystems
+import dev.muntedcrocodile.filexplorer.fs.FsError
+import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Listing
 import dev.muntedcrocodile.filexplorer.fs.Location
 import java.io.File
 import java.nio.file.Files
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -406,6 +412,33 @@ class WorkspaceStoreTest {
                 assertEquals(expected, dir.note)
             } finally { scope.cancel() }
         }
+    }
+
+    @Test fun sharedAddressShowsTheEntryThatOperationsWillReach() = runBlocking {
+        val folder = Location.Remote("duplicate-details", "/a")
+        fun entry(name: String, size: Long) = Entry(folder.copy(path = "/a/$name"), name, EntryType.FILE, size = size)
+        val lossy = entry("c\uFFFD", 1)
+        val gone = entry("gone", 2)
+        val single = entry("single", 3)
+        // The server resolves the shared address to the second file.
+        val reached = lossy.copy(size = 9, modified = 5000)
+        val asked = CopyOnWriteArrayList<Location>()
+        FileSystems.register(object : FileSystem by JavaIoFileSystem {
+            override fun handles(location: Location) = location is Location.Remote && location.connectionId == folder.connectionId
+            override fun stat(location: Location): Entry {
+                asked.add(location)
+                return if (location == lossy.location) reached else throw FsException(FsError.NOT_FOUND, "gone")
+            }
+        })
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val store = WorkspaceStore(scope) { _, _ -> Listing(listOf(lossy, single, gone, reached, gone, lossy)) }
+            val id = store.openTab(folder)
+            val dir = withTimeout(5000) { store.dirs.first { it[id]?.loading == false } }.getValue(id)
+            assertEquals(listOf(reached, single, gone), dir.entries)
+            assertEquals(setOf(lossy.location, gone.location), asked.toSet())
+            assertEquals(2, asked.size)
+        } finally { scope.cancel() }
     }
 
     @Test fun numericRunsCompareWithoutOverflowOrLosingTies() {
