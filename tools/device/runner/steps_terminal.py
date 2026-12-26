@@ -187,8 +187,9 @@ def terminal(run):
             d.pause(5)
         selected_text(run)
         app.page("Explore")
-    for part in (local, remote, select):
-        run.part(part)
+    run.part(local, "D5-phone-*", "D5-cd", "Q6-phone")
+    run.part(remote, "D5-server-*", "Q6-server")
+    run.part(select, "Q6-select")
     with run.step("D5-files", "No file changed, and no process of a shell is left") as notes:
         run.world.check("the terminal")
         app.restart()

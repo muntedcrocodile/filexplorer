@@ -5,6 +5,7 @@ Uses the stand-in of fake_app.py. It proves the runner's checks, and says nothin
 """
 import base64
 import contextlib
+import fnmatch
 import hashlib
 import io
 import json
@@ -126,7 +127,11 @@ class FakeRun(Run):
             if self.unsettled:
                 super().part(lambda: None, "*")
             return
+        before = len(self.report.steps)
         super().part(act, *steps)
+        played = [step["step"] for step in self.report.steps[before:] if not step["step"].startswith("restart-")]
+        if strange := [step for step in played if not any(fnmatch.fnmatchcase(step, pattern) for pattern in steps)]:
+            self.report.add("names", "Every step can be asked for by its name", UNCLEAR, ", ".join(strange))
 
     def helper(self, script, *args, timeout=180, folder=None):
         if script == "logcat.sh":
