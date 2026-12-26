@@ -648,15 +648,85 @@ class CopyPublicationStopTest {
                             override suspend fun run(spec: JSONObject, ctx: JobContext) = throw FsException(FsError.IO, error)
                         }).await(id) { it.status.finished }
                         val where = "${case.name}, killed ${gate.held}, named: $named"
-                        assertEquals(where, error, done.error)
-                        for (file in left.filter { it.startsWith(".fx-") }) assertEquals("$where: $file in ${done.results}",
-                            if (named) 0 else 1, done.results.count { file in it.message.orEmpty() })
-                        if (!named) for (file in left) assertTrue("$where: $file is not named in ${done.results}", listOf(done).names(file))
+                        val told = done.error.orEmpty()
+                        assertEquals(where, JobStatus.FAILED, done.status)
+                        assertTrue("$where: $told", told.startsWith(error))
+                        // Never as a result, which the job's checkpoint would not match.
+                        assertTrue("$where: ${done.results}", done.results.none { it.outcome == ItemOutcome.FAILED })
+                        for (file in left) assertTrue("$where: $file is not named in $told", file in told)
+                        for (file in left.filter { it.startsWith(".fx-") })
+                            assertEquals("$where: $told", 2, told.split(file).size)
                         true
                     }
                 }
             } while (ran)
             assertTrue("${case.name} $killAt", killAt > 2)
+        }
+    }
+
+    /**
+     * The app ends at step [killAt] of a job, the resumed job fails at once, and the app ends again after
+     * that queue's journal write number [write]. The next start must be able to go on, or show the names.
+     * Returns whether there were that many steps, and that many writes.
+     */
+    private fun endedWhileFailing(case: Case, killAt: Int, write: Int): Pair<Boolean, Boolean> = runBlocking {
+        withTimeout(60_000) {
+            val place = Place()
+            val gate = Gate { count, _ -> count == killAt }
+            FileSystems.register(Storage(place.root, case.direct, gate))
+            val exited = CountDownLatch(1)
+            val kind = object : JobKind by case.kind {
+                override suspend fun run(spec: JSONObject, ctx: JobContext) = try { case.kind.run(spec, ctx) } finally { exited.countDown() }
+            }
+            val first = queue(place.journal, kind)
+            val id = first.submit(kind.kind, "Job", case.spec(place))
+            while (gate.held == null && exited.count > 0) delay(1)
+            if (gate.held == null) return@withTimeout false to false
+            val saved = place.savedJobs()
+            gate.killed = true
+            gate.open()
+            assertTrue(exited.await(30, TimeUnit.SECONDS))
+            FileSystems.register(Storage(place.root, case.direct, Gate { _, _ -> false }))
+            val left = place.unfinished()
+
+            val ended = File(place.root.toFile(), "ended")
+            val writes = AtomicInteger()
+            val owner = ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS, LinkedBlockingQueue(), ThreadPoolExecutor.DiscardPolicy())
+            owners.add(owner)
+            val failing = JobQueue({
+                object : JobJournal(saved) {
+                    override fun write(record: JobRecord) {
+                        super.write(record)
+                        if (writes.incrementAndGet() == write) saved.copyRecursively(ended)
+                    }
+                }
+            }, mapOf(kind.kind to object : JobKind by case.kind {
+                override suspend fun run(spec: JSONObject, ctx: JobContext) = throw FsException(FsError.IO, "Provider failed")
+            }), foreground, { error("No Android context") }, owner).also { it.start() }
+            failing.await(id) { it.status.finished }
+            if (!ended.exists()) return@withTimeout true to false
+
+            val job = queue(ended, case.kind).await(id) { it.status.finished || it.status == JobStatus.PAUSED }
+            val where = "${case.name}, killed ${gate.held}, ended after write $write: ${job.status}, ${job.current}, ${job.error}, ${job.results}"
+            assertTrue(where, job.status.finished)
+            if (job.status == JobStatus.FAILED) for (file in left) assertTrue(where, file in job.error.orEmpty())
+            else for (file in place.unfinished()) assertTrue("$where: $file is not named", listOf(job).names(file))
+            true to true
+        }
+    }
+
+    @Test fun aFailingResumedJobCanEndAtEveryWrite() {
+        for (case in cases.filter { it.kind === TransferJob }) {
+            var killAt = 0
+            var most = 0
+            do {
+                killAt++
+                var write = 1
+                var ran: Pair<Boolean, Boolean>
+                do ran = endedWhileFailing(case, killAt, write++) while (ran.second)
+                most = maxOf(most, write - 2)
+            } while (ran.first)
+            assertTrue("${case.name}: $killAt steps, $most writes", killAt > 2 && most >= 2)
         }
     }
 

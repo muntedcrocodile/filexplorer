@@ -317,6 +317,8 @@ internal class JobQueue(
         var cancelResult: MutableStateFlow<CancelStatus>? = null
         /** The worker checked storage itself and reported what remains. */
         var leftoversReported = false
+        /** What a resumed job that failed may have left. Saved only with its final record, as part of the error. */
+        var leftNames: String? = null
         /** Its record can't be written. Changes stay in memory until the final record is tried. */
         var unsaved = false
         /**
@@ -745,6 +747,7 @@ internal class JobQueue(
         val remote = RemoteCancellation()
         task.remote = remote
         task.leftoversReported = false
+        task.leftNames = null
         val worker = scope.async(SignOfLife.reportingTo { signOfLife(task) }, CoroutineStart.LAZY) {
             ctx.checkpoint()
             withRemoteCancellation(remote) {
@@ -756,7 +759,7 @@ internal class JobQueue(
                 // A resumed job can fail before it looks at what the earlier run left. An invalid
                 // checkpoint only pauses it.
                 else if (failure != null && ctx.recovered && failure.cause !is InvalidCheckpoint)
-                    ctx.reportLeftovers((failure as? FsException)?.userMessage ?: failure.message)
+                    ctx.nameLeftovers(failure.shown())
                 outcome.getOrThrow()
             }
             ctx.flushProgress()
@@ -787,7 +790,8 @@ internal class JobQueue(
                 } else if (cause is CancellationException) {
                     finishCancelled(task)
                 } else if (cause != null) {
-                    finish(task, JobStatus.FAILED, (cause as? FsException)?.userMessage ?: cause.message ?: cause.javaClass.simpleName)
+                    val error = cause.shown()
+                    finish(task, JobStatus.FAILED, task.leftNames?.let { "${error.trimEnd('.')}. $it" } ?: error)
                 } else {
                     val issues = task.snapshot.results.any { it.outcome == ItemOutcome.FAILED }
                     finish(task, if (issues) JobStatus.COMPLETED_WITH_ISSUES else JobStatus.COMPLETED, null)
@@ -796,6 +800,8 @@ internal class JobQueue(
         }
         worker.start()
     }
+
+    private fun Throwable.shown() = (this as? FsException)?.userMessage ?: message ?: javaClass.simpleName
 
     private inner class ContextImpl(private val task: Task) : JobContext {
         override val id = task.snapshot.id
@@ -825,16 +831,29 @@ internal class JobQueue(
             action()
         }
 
-        /** Runs last in the worker, while cleanup may still use fresh connections. [error] is shown with the job. */
-        fun reportLeftovers(error: String? = null) {
+        /** Runs last in the worker, while cleanup may still use fresh connections. */
+        fun reportLeftovers() = lookForLeftovers {
+            // Refused after an interruption, which resumes instead. The worker has stopped, so
+            // nothing needs to stop it any more.
+            val results = onOwner { task.refuseSave = false; task.snapshot.results }
+            Leftovers.find(task.record.spec, state, results, Leftovers.STORAGE).forEach(::result)
+            onOwner { task.leftoversReported = true }
+        }
+
+        /**
+         * For a job that fails with [error]. It can be resumed until its final record is saved, and a
+         * result without an outcome would make its checkpoint invalid. So this saves nothing.
+         */
+        fun nameLeftovers(error: String) = lookForLeftovers {
+            val told = onOwner { task.snapshot.results } + ItemResult("", ItemOutcome.FAILED, error)
+            val found = Leftovers.find(task.record.spec, state, told, Leftovers.STORAGE)
+            val names = found.joinToString(" ") { "${it.name}: ${it.message.orEmpty().removePrefix(Leftovers.STOPPED)}" }
+            onOwner { task.leftNames = names.ifEmpty { null } }
+        }
+
+        private inline fun lookForLeftovers(look: () -> Unit) {
             try {
-                // Refused after an interruption, which resumes instead. The worker has stopped, so
-                // nothing needs to stop it any more.
-                val results = onOwner { task.refuseSave = false; task.snapshot.results }
-                val told = if (error == null) results else results + ItemResult("", ItemOutcome.FAILED, error)
-                val found = Leftovers.find(task.record.spec, state, told, Leftovers.STORAGE)
-                found.forEach(::result)
-                onOwner { task.leftoversReported = true }
+                look()
             } catch (_: CancellationException) {
                 // Interrupted, or already finished without this worker.
             } catch (e: Exception) {
