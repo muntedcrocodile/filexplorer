@@ -502,6 +502,7 @@ internal class JobQueue(
      * worker's own report, every journalled name may remain.
      */
     private fun finishCancelled(task: Task) {
+        task.leftNames = null // results name them instead
         if (!task.leftoversReported) {
             val leftovers = Leftovers.find(task.record.spec, task.record.state, task.snapshot.results, Leftovers.UNKNOWN)
             for (item in leftovers) {
@@ -576,9 +577,11 @@ internal class JobQueue(
      */
     private fun saveFailed(task: Task, next: JobSnapshot) {
         val stopping = !next.status.finished
+        // Only the error tells these names, so it must keep them.
+        fun withNames(message: String) = if (stopping) message else listOfNotNull(message, task.leftNames).joinToString(" ")
         task.record.snapshot = next.copy(status = if (stopping) JobStatus.RUNNING else JobStatus.FAILED,
             cancelling = stopping, failing = stopping, finished = System.currentTimeMillis(),
-            question = null, current = null, error = stoppedMessage(task, unsaved = true))
+            question = null, current = null, error = withNames(stoppedMessage(task, unsaved = true)))
         if (stopping) task.worker?.let {
             stop(task, it)
             task.refuseSave = true
@@ -594,7 +597,7 @@ internal class JobQueue(
             runCatching { journal.retire(next.id) }.isFailure -> "Journal unavailable. An older checkpoint may remain on disk."
             else -> null
         }
-        if (warning != null) task.record.snapshot = task.snapshot.copy(error = warning)
+        if (warning != null) task.record.snapshot = task.snapshot.copy(error = withNames(warning))
         task.record.startOver()
     }
 

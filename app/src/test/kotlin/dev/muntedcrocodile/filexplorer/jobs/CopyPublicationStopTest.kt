@@ -664,54 +664,104 @@ class CopyPublicationStopTest {
         }
     }
 
+    /** Ends the queues that [round] made. Their threads would otherwise stay until the end of the test. */
+    private fun <T> withQueues(round: suspend () -> T): T {
+        val before = owners.size
+        try {
+            return runBlocking { withTimeout(60_000) { round() } }
+        } finally {
+            val ended = owners.drop(before)
+            ended.forEach { it.shutdown() }
+            ended.forEach { assertTrue(it.awaitTermination(30, TimeUnit.SECONDS)) }
+            owners.removeAll(ended)
+        }
+    }
+
+    /** The app ended at a step of a job. [saved] is its journal, and [left] the unfinished files. */
+    private class Interrupted(val id: String, val place: Place, val saved: File, val left: List<String>, val where: String)
+
+    /** Null when the job has fewer than [killAt] steps. */
+    private suspend fun interrupted(case: Case, killAt: Int): Interrupted? {
+        val place = Place()
+        val gate = Gate { count, _ -> count == killAt }
+        FileSystems.register(Storage(place.root, case.direct, gate))
+        val exited = CountDownLatch(1)
+        val kind = object : JobKind by case.kind {
+            override suspend fun run(spec: JSONObject, ctx: JobContext) = try { case.kind.run(spec, ctx) } finally { exited.countDown() }
+        }
+        val id = queue(place.journal, kind).submit(kind.kind, "Job", case.spec(place))
+        while (gate.held == null && exited.count > 0) delay(1)
+        if (gate.held == null) return null
+        val saved = place.savedJobs()
+        gate.killed = true
+        gate.open()
+        assertTrue(exited.await(30, TimeUnit.SECONDS))
+        FileSystems.register(Storage(place.root, case.direct, Gate { _, _ -> false }))
+        return Interrupted(id, place, saved, place.unfinished(), "${case.name}, killed ${gate.held}")
+    }
+
+    /** Resumes [job] with a worker that fails at once. [write] stands between the queue and its journal. */
+    private suspend fun failResumed(case: Case, job: Interrupted, write: (JobRecord, save: () -> Unit) -> Unit): JobSnapshot {
+        val owner = ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS, LinkedBlockingQueue(), ThreadPoolExecutor.DiscardPolicy())
+        owners.add(owner)
+        return JobQueue({
+            object : JobJournal(job.saved) {
+                override fun write(record: JobRecord) = write(record) { super.write(record) }
+            }
+        }, mapOf(case.kind.kind to object : JobKind by case.kind {
+            override suspend fun run(spec: JSONObject, ctx: JobContext) = throw FsException(FsError.IO, "Provider failed")
+        }), foreground, { error("No Android context") }, owner).also { it.start() }.await(job.id) { it.status.finished }
+    }
+
     /**
      * The app ends at step [killAt] of a job, the resumed job fails at once, and the app ends again after
      * that queue's journal write number [write]. The next start must be able to go on, or show the names.
      * Returns whether there were that many steps, and that many writes.
      */
-    private fun endedWhileFailing(case: Case, killAt: Int, write: Int): Pair<Boolean, Boolean> = runBlocking {
-        withTimeout(60_000) {
-            val place = Place()
-            val gate = Gate { count, _ -> count == killAt }
-            FileSystems.register(Storage(place.root, case.direct, gate))
-            val exited = CountDownLatch(1)
-            val kind = object : JobKind by case.kind {
-                override suspend fun run(spec: JSONObject, ctx: JobContext) = try { case.kind.run(spec, ctx) } finally { exited.countDown() }
-            }
-            val first = queue(place.journal, kind)
-            val id = first.submit(kind.kind, "Job", case.spec(place))
-            while (gate.held == null && exited.count > 0) delay(1)
-            if (gate.held == null) return@withTimeout false to false
-            val saved = place.savedJobs()
-            gate.killed = true
-            gate.open()
-            assertTrue(exited.await(30, TimeUnit.SECONDS))
-            FileSystems.register(Storage(place.root, case.direct, Gate { _, _ -> false }))
-            val left = place.unfinished()
+    private fun endedWhileFailing(case: Case, killAt: Int, write: Int): Pair<Boolean, Boolean> = withQueues {
+        val old = interrupted(case, killAt) ?: return@withQueues false to false
+        val ended = File(old.place.root.toFile(), "ended")
+        val writes = AtomicInteger()
+        failResumed(case, old) { _, save ->
+            save()
+            if (writes.incrementAndGet() == write) old.saved.copyRecursively(ended)
+        }
+        if (!ended.exists()) return@withQueues true to false
 
-            val ended = File(place.root.toFile(), "ended")
-            val writes = AtomicInteger()
-            val owner = ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS, LinkedBlockingQueue(), ThreadPoolExecutor.DiscardPolicy())
-            owners.add(owner)
-            val failing = JobQueue({
-                object : JobJournal(saved) {
-                    override fun write(record: JobRecord) {
-                        super.write(record)
-                        if (writes.incrementAndGet() == write) saved.copyRecursively(ended)
+        val job = queue(ended, case.kind).await(old.id) { it.status.finished || it.status == JobStatus.PAUSED }
+        val where = "${old.where}, ended after write $write: ${job.status}, ${job.current}, ${job.error}, ${job.results}"
+        assertTrue(where, job.status.finished)
+        if (job.status == JobStatus.FAILED) for (file in old.left) assertTrue(where, file in job.error.orEmpty())
+        else for (file in old.place.unfinished()) assertTrue("$where: $file is not named", listOf(job).names(file))
+        true to true
+    }
+
+    /** The storage for the job's record is full when it ends, for one write or for good. */
+    @Test fun namesStayInTheErrorWhenTheLastSaveFails() {
+        for (case in cases.filter { it.kind === TransferJob }) for (forGood in listOf(false, true)) {
+            var killAt = 0
+            do {
+                killAt++
+                val ran = withQueues {
+                    val old = interrupted(case, killAt) ?: return@withQueues false
+                    var failures = 0
+                    val job = failResumed(case, old) { record, save ->
+                        if (record.snapshot.status == JobStatus.FAILED && (forGood || failures == 0)) {
+                            failures++
+                            throw java.io.IOException("No space left")
+                        }
+                        save()
                     }
+                    assertTrue(old.where, failures > 0)
+                    val shown = if (forGood) listOf(job) else listOf(job, queue(old.saved, case.kind).await(old.id) { it.status.finished })
+                    for (one in shown) for (file in old.left) {
+                        assertEquals(old.where, JobStatus.FAILED, one.status)
+                        assertTrue("${old.where}, for good: $forGood: $file is not named in ${one.error}", file in one.error.orEmpty())
+                    }
+                    true
                 }
-            }, mapOf(kind.kind to object : JobKind by case.kind {
-                override suspend fun run(spec: JSONObject, ctx: JobContext) = throw FsException(FsError.IO, "Provider failed")
-            }), foreground, { error("No Android context") }, owner).also { it.start() }
-            failing.await(id) { it.status.finished }
-            if (!ended.exists()) return@withTimeout true to false
-
-            val job = queue(ended, case.kind).await(id) { it.status.finished || it.status == JobStatus.PAUSED }
-            val where = "${case.name}, killed ${gate.held}, ended after write $write: ${job.status}, ${job.current}, ${job.error}, ${job.results}"
-            assertTrue(where, job.status.finished)
-            if (job.status == JobStatus.FAILED) for (file in left) assertTrue(where, file in job.error.orEmpty())
-            else for (file in place.unfinished()) assertTrue("$where: $file is not named", listOf(job).names(file))
-            true to true
+            } while (ran)
+            assertTrue("${case.name} $killAt", killAt > 2)
         }
     }
 
