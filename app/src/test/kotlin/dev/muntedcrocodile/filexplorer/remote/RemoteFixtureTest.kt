@@ -1134,6 +1134,7 @@ class RemoteFixtureTest {
                     job.done && left.isEmpty() -> null
                     job.cut(dir) && left.none { PRIVATE in it } && tries > 1 -> {
                         repeated.incrementAndGet()
+                        Thread.sleep(1_000) // Apache needs a moment to stop the process
                         run(depth, n, tries - 1)
                     }
                     else -> "depth $depth, number $n: ${job.messages}, left: $left"
@@ -1222,6 +1223,7 @@ class RemoteFixtureTest {
                 val untouched = added.method == null && (left == listOf("x") || left == listOf("x", "x/a.txt"))
                 if (job.cut(dir) && (fault == null || (fault == "NOT DELETED" && untouched)) && tries > 1) {
                     repeated.incrementAndGet()
+                    Thread.sleep(1_000) // Apache needs a moment to stop the process
                     return run(added.again(), tries - 1)
                 }
                 return fault?.let { "$it\n  messages: ${job.messages}\n  left: $left" }
