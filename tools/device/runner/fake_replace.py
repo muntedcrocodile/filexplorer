@@ -93,7 +93,24 @@ class ReplaceApp(SmokeApp):
                 words.remove(backup.name)
             if self.bad("a cut-off Replace names another backup"):
                 words[1] = ".fx-backup-" + "0" * 36
-        self.over(job, name, f"{LOST}. Check {' and '.join(words)}. Source kept.")
+            if self.bad("a cut-off Replace cuts the new file short"):
+                stage.write_bytes(stage.read_bytes()[:1000])
+        older = next((word for word in words if word.startswith(".fx-backup-")), "gone")
+        advice = self.advice(older, stage.name) if job["phase"] == "aside" else ""
+        if job["phase"] == "installed" and self.bad("a cut-off Replace takes the name away again"):
+            goal.rename(stage)
+            words, advice = [*words, stage.name], self.advice(backup.name, stage.name)
+        self.over(job, name, f"{LOST}. Check {' and '.join(words)}. Source kept.{advice}")
+
+    def advice(self, older, newer):
+        """What to do when neither file has its own name."""
+        if self.bad("a result mixes up the older and the new file"):
+            older, newer = newer, older
+        said = [("a result does not tell which file is which", f"The original is {older}, and the new file is {newer}."),
+                ("a result does not tell that the files are hidden", "Both are hidden."),
+                ("a result does not tell how to show hidden files", "Turn on Show hidden entries in Settings."),
+                ("a result does not tell that a file can be renamed", "Then rename the one that you want to big.bin.")]
+        return "".join(f" {words}" for fault, words in said if not self.bad(fault))
 
     def stop(self):
         cut = [job for job in self.jobs if job["status"] == "Running" and job.get("phase")]
@@ -122,6 +139,8 @@ class ReplaceApp(SmokeApp):
             if self.server_of(job["plan"][0][1]) == "webdav" and self.bad("a cut-off Replace loses both files on WebDAV"):
                 backup.unlink()
                 stage.unlink()
+            elif self.bad("a cut-off Replace has no name after a restart"):
+                return self.over(job, name, f"Restore unconfirmed. Check big.bin and {backup.name}. Source kept. Check {stage.name}.")
             elif not self.bad("a cut-off Replace says that the original is back"):
                 backup.rename(goal)
             return self.over(job, name, f"Restored big.bin after interrupted publication. Source kept. Check {stage.name}"

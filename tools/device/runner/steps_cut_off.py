@@ -7,6 +7,7 @@ import random
 import re
 
 from checks import Unclear, below, leftovers
+from frame import SectionOver
 from phone import SHOWN_WORK, WORK
 from screen import ScreenError
 from steps_connections import ensure, server_folder
@@ -39,9 +40,32 @@ def still_there(there, old, new):
         raise StepFailed("a file that is neither the original nor the new one has the final name")
 
 
-def told_right(line, results, there, old, new):
-    """Whether what the job says is what the server has: a complete file under a name that it gives, and every hidden file named."""
+# What the result must say when big.bin is missing: what to look for, with {old} and {new} for the hidden names of the two files.
+ADVICE = {
+    "which hidden file is the older one": r"\b(?:original|older|old)\b[^.]*?{old}(?![\w-])|{old} \((?:the )?(?:original|old)",
+    "which hidden file is the new one": r"\bnew\b[^.]*?{new}(?![\w-])|{new} \((?:the )?new",
+    "that the files are hidden": r"\bhidden\b(?! entries)",
+    "how to show hidden files": r"\bshow hidden entries\b",
+    "that a file can be renamed": r"\brenam(?:e|ing)\b",
+}
+
+
+def missing_advice(results, there, old, new):
+    """What the result does not tell somebody who finds no big.bin, only the two hidden files."""
+    said = " ".join(" ".join(results).split())
+    names = {which: "(?:" + "|".join(re.escape(path) for path, value in there.items() if value == each) + ")" for which, each in (("old", old), ("new", new))}
+    return [what for what, words in ADVICE.items() if not re.search(words.replace("{old}", names["old"]).replace("{new}", names["new"]), said, re.IGNORECASE)]
+
+
+def told_right(line, results, there, old, new, between=False):
+    """Whether what the job says is what the server has: a complete file under its own name, and every hidden file named.
+    The name may be missing only when the connection was lost [between] moving the older file aside and publishing the new one."""
     still_there(there, old, new)
+    if "big.bin" not in there:
+        if not between:
+            raise StepFailed("neither file has its own name big.bin, although the Replace was not cut off between the two renames by a lost connection")
+        if gone := [what for what, value in (("the original", old), ("the new file", new)) if value not in there.values()]:
+            raise StepFailed(f"big.bin is missing, and {gone[0]} is not complete on the server")
     failed, named = [each for each in results if each.startswith("Failed")], {"big.bin", *HIDDEN.findall(" ".join(results))}
     if strange := sorted(path for path in there if path != "big.bin" and not HIDDEN.fullmatch(path)):
         raise StepFailed(f"nobody made these files: {', '.join(strange)}")
@@ -70,8 +94,9 @@ def settled(run, name, folder):
     raise Unclear("the files on the server do not come to rest")
 
 
-def cut_off_replace(run, name, how, far, folder, aim, notes):
-    """Replace big.bin in [folder] on the server, and cut the job off in the phase [aim]. Gives the phase that was hit, or None."""
+def cut_off_replace(run, name, how, far, folder, aim, notes, advice):
+    """Replace big.bin in [folder] on the server, and cut the job off in the phase [aim]. Gives the phase that was hit, or None.
+    [advice] gets what a result without big.bin does not say."""
     app, d, world, source = run.app, run.device, run.world, "cut/new"
     size = int(run.phone.shell(f"stat -c %s {WORK}/{source}/big.bin"))
     new, old = world.part("phone", source)["big.bin"], world.part(name, folder)["big.bin"]
@@ -125,7 +150,10 @@ def cut_off_replace(run, name, how, far, folder, aim, notes):
     left = ", ".join(f"{path} ({kinds.get(value, 'incomplete')})" for path, value in sorted(end.items()))
     said = " / ".join(" ".join(each.split()) for each in results)
     notes.append(f"{SHOWN[hit] if hit else 'not cut off in time'}: {line}; {said}; on the server: {left}")
-    told_right(line, results, end, old, new)
+    # The last request may still arrive after the cut: from "whole" the older file can move aside, but nothing takes the name away again.
+    told_right(line, results, end, old, new, between=how == "lost" and there is None and hit == ASIDE and aim in (WHOLE, ASIDE))
+    if "big.bin" not in end:
+        advice.append((SHOWN[aim], missing_advice(results, end, old, new), said))
     run.replacing = None
     # The files that the job named may stay for now.
     world.drop(name, folder)
@@ -152,9 +180,29 @@ def older_files(run, name, top, phases):
 
 
 def cut_replaces(run, name, how):
-    """M11: cut a Replace off in each of its phases, by a lost connection or by a force-stop."""
+    """M11: cut a Replace off in each of its phases, and then look at what the job told about files without their own name."""
+    advice = []
+    try:
+        cut_each_phase(run, name, how, advice)
+    except SectionOver:
+        tell_advice(run, name, how, advice)
+        raise
+    tell_advice(run, name, how, advice)
+
+
+def tell_advice(run, name, how, advice):
+    """A step of its own: the files are safe, but does the result also help to find them?"""
+    if advice:
+        with run.step(f"M11-{name}-{how}-text", "A result without big.bin tells which hidden file is which, and how to show and rename them", alone=True) as notes:
+            notes += [f"{when}: {said}" for when, _, said in advice]
+            if missing := list(dict.fromkeys(what for _, each, _ in advice for what in each)):
+                raise StepFailed(f"the result does not say: {'; '.join(missing)}")
+
+
+def cut_each_phase(run, name, how, advice):
+    """By a lost connection or by a force-stop."""
     what, world, server = "a lost connection" if how == "lost" else "a force-stop", run.world, run.servers[name]
-    with run.step(f"M11-{name}-{how}", f"A Replace on {name}, cut off by {what} in each phase: the original or the new file is complete, and named") as notes:
+    with run.step(f"M11-{name}-{how}", f"A Replace on {name}, cut off by {what} in each phase: the original or the new file is complete under its name") as notes:
         server_folder(run, name)
         if "cut/new/big.bin" not in world.expected["phone"]:
             put(run, "cut/new", {})
@@ -166,7 +214,7 @@ def cut_replaces(run, name, how):
                 tops.append(f"cut-{name}-{how}{more}")
                 older_files(run, name, tops[-1], missed)
                 far.now = None
-                hit = {cut_off_replace(run, name, how, far, f"{tops[-1]}/{phase}", phase, notes) for phase in missed}
+                hit = {cut_off_replace(run, name, how, far, f"{tops[-1]}/{phase}", phase, notes, advice) for phase in missed}
                 missed = [phase for phase in missed if phase not in hit]
         # All that the jobs named has been looked at. The next section must not find it. What another part kept after a failure stays.
         for top in tops:
@@ -190,4 +238,4 @@ def cut_off(run):
         run.watch(*names)
     for name in names:            # each is a part of its own, so that one that fails, or a run that is cut off, costs no other
         for how in ("lost", "stop"):
-            run.part(lambda name=name, how=how: cut_replaces(run, name, how), f"M11-{name}-{how}")
+            run.part(lambda name=name, how=how: cut_replaces(run, name, how), f"M11-{name}-{how}", f"M11-{name}-{how}-text")
