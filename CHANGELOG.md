@@ -27,6 +27,8 @@ from another storage app.
   instead of telling you to look for an interrupted save.
 - Large files in encodings such as ISO-2022-JP can be saved in place. They were reported as
   changed elsewhere and too large to check.
+- Files with long names keep their extension when shared or opened in another app, and long names
+  in scripts such as Chinese or Japanese no longer fail.
 
 ## [0.2.1]
 
