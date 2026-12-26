@@ -33,6 +33,7 @@ import java.io.OutputStream
 import java.security.MessageDigest
 import java.util.UUID
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
@@ -194,6 +195,8 @@ internal class ArchivePublication(
             }
             intent.put("sha256", Transfer.hex(digest.digest())).put("length", length)
             dest.metadata(parent, written, modified, mode)
+            // The last write can take long. After a Cancel the file must not still get its name.
+            currentCoroutineContext().ensureActive()
             return publish(intent, approved) { stage ->
                 // publish looks at the stage again right after this, and compares it with [stage].
                 val checked = if (dir !is Location.Local) stage

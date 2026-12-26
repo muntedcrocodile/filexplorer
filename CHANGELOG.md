@@ -14,6 +14,8 @@ from another storage app.
   small ZIP could take minutes.
 - **Pause** and **Cancel** take effect inside a file while you extract. On a server, Pause can
   still wait for up to 4 MB.
+- A cancelled job shows **Cancelling…** until it has really stopped changing files. Before, it
+  could show **Cancelled** after 35 seconds while it was still writing.
 
 ## [0.2.1]
 

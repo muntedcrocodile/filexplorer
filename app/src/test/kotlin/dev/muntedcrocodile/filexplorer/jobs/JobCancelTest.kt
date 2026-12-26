@@ -161,6 +161,11 @@ class JobCancelTest {
             .question!!.answer.complete(ConflictDecision(ConflictChoice.REPLACE))
     }
 
+    /** The worker's time is up, but it has not returned. */
+    private suspend fun JobQueue.outOfTime(id: String) = jobs.first { list ->
+        list.any { it.id == id && it.current == "Waiting for storage to answer. Other jobs can start." }
+    }.single { it.id == id }
+
     private suspend fun JobQueue.cancelled(id: String) =
         jobs.first { list -> list.any { it.id == id && it.status == JobStatus.CANCELLED } }.single { it.id == id }
 
@@ -506,8 +511,8 @@ class JobCancelTest {
         }
     }
 
-    /** Case (a): the restoring move never answers, so CANCELLED is written while it is in flight. */
-    @Test fun rollbackStillInFlightAtTheBoundNamesTheBackup() = runBlocking {
+    /** The restoring move never answers. The job isn't over then, and the next start of the app names the backup. */
+    @Test fun rollbackThatNeverAnswersNamesTheBackupAfterARestart() = runBlocking {
         withTimeout(120_000) {
             val server = Server().apply { put("a.txt", "original") }
             val gate = Gate()
@@ -519,7 +524,9 @@ class JobCancelTest {
             // The time is up as soon as the restoring move is in flight, however slow this machine is.
             val q = queue(journal, transfer(), abortMillis = 200) { while (!rollback.wasReached) delay(5) }
             val id = cancelReplacement(q, journal, source(), server.dir, gate)
-            val job = q.settled(id, dir)
+            assertTrue(q.outOfTime(id).cancelling)
+            val saved = temp.newFolder().also { dir.copyRecursively(it, overwrite = true) }
+            val job = restarted(saved, status = JobStatus.CANCELLED)
             val backup = server.names.hidden(".fx-backup-").single()
             assertEquals("original", server.text(backup))
             job.assertNames("a.txt", backup, server.names.hidden(".fx-stage-").single())
@@ -782,12 +789,12 @@ class JobCancelTest {
     private suspend fun JobQueue.replace(dest: Location): String = submit(listOf(source()), dest).also { replaceWhenAsked(it) }
 
     /** What a new start of the app shows for the only job in [dir]. It must not run anything. */
-    private suspend fun restarted(dir: File, kind: String = TransferJob.kind, full: Boolean = false): JobSnapshot {
+    private suspend fun restarted(dir: File, kind: String = TransferJob.kind, full: Boolean = false, status: JobStatus = JobStatus.FAILED): JobSnapshot {
         val before = runs.get()
-        val q = queue(Journal(dir).also { it.full = full }, transfer(kind) { _, _ -> error("A failed job must not run") })
+        val q = queue(Journal(dir).also { it.full = full }, transfer(kind) { _, _ -> error("A stopped job must not run") })
         q.loaded.first { it }
         val job = q.jobs.value.single()
-        assertEquals(JobStatus.FAILED, job.status)
+        assertEquals(status, job.status)
         assertEquals(before, runs.get())
         return job
     }
@@ -1121,7 +1128,7 @@ class JobCancelTest {
 
     // ------------------------------------------------------------------ queue
 
-    @Test fun aWorkerThatNeverReturnsNeitherStaysCancellingNorBlocksTheQueue() = runBlocking {
+    @Test fun aWorkerThatDoesNotReturnBlocksNoOtherJobAndIsNotOver() = runBlocking {
         withTimeout(120_000) {
             val stuck = Gate()
             val entered = CountDownLatch(2)
@@ -1141,13 +1148,19 @@ class JobCancelTest {
             assertTrue(entered.await(30, TimeUnit.SECONDS))
             val waiting = q.submit("test", "Next", JSONObject())
             val answers = blocked.map { q.cancel(it) }
-            for (answer in answers) assertEquals(CancelStatus.CANCELLED, answer.first { it != CancelStatus.CANCELLING })
-            assertEquals(2L, returned.count)
             assertTrue("Stuck workers block the next job", withTimeoutOrNull(20_000) { done.await() } != null)
             q.jobs.first { list -> list.any { it.id == waiting && it.status == JobStatus.COMPLETED } }
-            for (id in blocked) assertEquals(JobStatus.CANCELLED, JobRecord.decode(File(dir, "$id.json")).snapshot.status)
+            assertEquals(2L, returned.count)
+            for (id in blocked) {
+                assertTrue(q.outOfTime(id).cancelling)
+                // A restart from here on can't run it again.
+                assertEquals(JobStatus.CANCELLED, JobRecord.decode(File(dir, "$id.json")).snapshot.status)
+            }
+            for (answer in answers) assertEquals(CancelStatus.CANCELLING, answer.value)
             stuck.open()
             assertTrue(returned.await(30, TimeUnit.SECONDS))
+            for (answer in answers) assertEquals(CancelStatus.CANCELLED, answer.first { it != CancelStatus.CANCELLING })
+            for (id in blocked) assertEquals(null, q.cancelled(id).current)
         }
     }
 

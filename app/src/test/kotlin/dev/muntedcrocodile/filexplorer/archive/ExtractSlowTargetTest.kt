@@ -23,9 +23,11 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
@@ -75,7 +77,8 @@ class ExtractSlowTargetTest {
     private val spec get() = ExtractJob.spec(zip.loc(), null, out.loc(), null, null)
     private fun names() = out.toFile().list()!!.toList()
 
-    private fun queued(test: suspend (JobQueue, id: String) -> Unit) = runBlocking {
+    /** After [patience], a cancelled job loses its slot. */
+    private fun queued(patience: Long = 30_000, test: suspend (JobQueue, id: String) -> Unit) = runBlocking {
         val owner = Executors.newSingleThreadExecutor()
         val foreground = object : JobForeground {
             override fun start(session: ForegroundSession) = session.promoted()
@@ -85,7 +88,7 @@ class ExtractSlowTargetTest {
             withTimeout(60_000) {
                 val journal = Files.createTempDirectory(root, "jobs").toFile()
                 val queue = JobQueue({ JobJournal(journal) }, mapOf(ExtractJob.kind to ExtractJob), foreground,
-                    { error("No Android context") }, owner) { true }
+                    { error("No Android context") }, owner, { delay(patience) }, abortMillis = 0) { true }
                 queue.start()
                 test(queue, queue.submit(ExtractJob.kind, "Job", spec))
             }
@@ -148,6 +151,25 @@ class ExtractSlowTargetTest {
             queue.resume(id)
             assertEquals(JobStatus.COMPLETED, queue.await(id) { it.status.finished }.status)
             assertArrayEquals(content, Files.readAllBytes(out.resolve("file")))
+        }
+    }
+
+    /** A single write can hang for longer than the queue waits. */
+    @Test fun lastWriteThatReturnsLongAfterCancelPublishesNothing() {
+        val content = archive(1000)
+        val writing = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        beforeWrite = { writing.countDown(); release.await() }
+        queued(patience = 0) { queue, id ->
+            withContext(Dispatchers.IO) { writing.await() }
+            val cancel = queue.cancel(id)
+            queue.await(id) { it.current == "Waiting for storage to answer. Other jobs can start." }
+            assertEquals(CancelStatus.CANCELLING, cancel.value)
+            release.countDown()
+            assertEquals(CancelStatus.CANCELLED, cancel.first { it != CancelStatus.CANCELLING })
+            assertEquals(content.size, writes.sum()) // complete, and still no file
+            assertEquals(emptyList<String>(), names())
+            assertEquals(emptyList<Any>(), queue.await(id) { it.status.finished }.results)
         }
     }
 

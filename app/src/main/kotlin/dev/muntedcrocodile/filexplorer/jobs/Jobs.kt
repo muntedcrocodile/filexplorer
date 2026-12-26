@@ -91,13 +91,14 @@ data class JobSnapshot(
     /** How many [results] failed or were skipped, so that a screen need not count them. Not part of the journal format. */
     val failedItems: Int = results.count { it.outcome == ItemOutcome.FAILED },
     val skippedItems: Int = results.count { it.outcome == ItemOutcome.SKIPPED },
-    /** Cancelled durably, but the worker is still cleaning up. Journalled as CANCELLED (ADR-0025). */
+    /** Cancelled durably, but the worker has not ended. Journalled as CANCELLED (ADR-0025). */
     val cancelling: Boolean = false,
     /** With [cancelling]: stopped because it could not be saved, not by the user. Ends as FAILED. */
     val failing: Boolean = false,
 )
 
 private const val CANCELLED_MESSAGE = "Cancelled. Completed items were kept."
+private const val STILL_CANCELLING = "Waiting for storage to answer. Other jobs can start."
 private const val UNSAVED_MESSAGE = "Could not save the job checkpoint."
 
 internal const val UNAVAILABLE_REMOTE = "Remote location unavailable. Check the connection and create a new plan."
@@ -428,7 +429,8 @@ internal class JobQueue(
 
     /**
      * CANCELLED acknowledges a durable terminal frame. A running worker first gets a durable
-     * intent, then a bounded time to put files back and report what remains (ADR-0025).
+     * intent, then a bounded time to put files back and report what remains (ADR-0025). After
+     * that time it loses its slot, but the job stays CANCELLING until the worker has ended.
      */
     fun cancel(id: String): StateFlow<CancelStatus> {
         val result = MutableStateFlow(CancelStatus.CANCELLING)
@@ -466,9 +468,11 @@ internal class JobQueue(
             delay(abortMillis)
             command {
                 if (task.worker !== worker || !task.snapshot.cancelling) return@command
-                finishCancelled(task)
                 // The worker may never return. Other jobs must not wait for its slot.
                 task.slot = false
+                // It may also return and still change files, so a cancelled job is not over yet.
+                if (task.snapshot.failing) finishCancelled(task)
+                else task.record.snapshot = task.snapshot.copy(current = STILL_CANCELLING)
             }
         }
     }
