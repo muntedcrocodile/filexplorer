@@ -158,6 +158,9 @@ interface JobContext {
     fun saveState(vararg paths: List<String>) = saveState()
     /** Lets [millis] pass. Ends early only by throwing CancellationException. */
     suspend fun waitFor(millis: Long) = delay(millis)
+    /** The clocks that [waitFor] is used with. */
+    fun nanoTime(): Long = System.nanoTime()
+    fun currentTimeMillis(): Long = System.currentTimeMillis()
     /** True when this run resumes a job interrupted by process death. */
     val recovered: Boolean
 }

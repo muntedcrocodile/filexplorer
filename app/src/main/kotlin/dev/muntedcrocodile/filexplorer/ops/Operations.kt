@@ -1221,7 +1221,7 @@ private class TransferRun(
     private val notes: MutableList<String>,
 ) {
     /** Not before the sources were last observed for the plan. */
-    private val started = System.nanoTime()
+    private val started = job.nanoTime()
     private val move = spec.getBoolean("move")
     private val verify = move || spec.optBoolean("verify")
     private val state = job.state
@@ -1590,10 +1590,10 @@ private class TransferRun(
      * before. The clock of a server can differ from ours, so there its time says nothing.
      */
     private suspend fun waitForNewTime(seen: Entry, observed: Long = started) {
-        var left = TIME_STEP_MS - (System.nanoTime() - observed) / 1_000_000
+        var left = TIME_STEP_MS - (job.nanoTime() - observed) / 1_000_000
         val location = seen.location
         if (seen.modified != null && (location is Location.Local || location is Location.Document && location.isExternalStorage()))
-            left = minOf(left, seen.modified + TIME_STEP_MS - System.currentTimeMillis())
+            left = minOf(left, seen.modified + TIME_STEP_MS - job.currentTimeMillis())
         if (left <= 0) return
         job.checkpoint()
         job.waitFor(left)
@@ -1641,7 +1641,7 @@ private class TransferRun(
         if (stage.type == EntryType.SYMLINK) return stage.linkTarget != null && stage.linkTarget == replace.linkTarget
         if (stage.size != null && replace.size != null && stage.size != replace.size) return false
         // Edited since the plan was made, it was seen only now.
-        waitForNewTime(replace, if (replace.modified == other.source.modified) started else System.nanoTime())
+        waitForNewTime(replace, if (replace.modified == other.source.modified) started else job.nanoTime())
         return try {
             val actual = sha256 { fs.openInput(replace.location) }
             replace.recheck()
