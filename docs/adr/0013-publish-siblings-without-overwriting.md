@@ -519,6 +519,11 @@ creations. A miss still requires createDocument to return a distinct ID and
 the requested name. Conflicts invalidate the index. Publication checks for
 cancellation while copying and reading back the new document.
 
+Storage that was removed and a provider that stopped also answer “not found”.
+For a selected item, whose folder is not part of the plan, absence therefore
+counts only while that folder, or the root of its document tree, still
+resolves. Otherwise the job pauses as recovery uncertain and Resume looks again.
+
 After a copy-based move, a backend must enforce empty-only folder removal
 before the worker may delete a source folder. SAF and WebDAV cannot provide
 this guarantee. The job reports “Source folder kept” even if a complete

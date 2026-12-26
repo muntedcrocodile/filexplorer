@@ -159,6 +159,47 @@ class OperationSafetyTest {
         assertEquals(ItemOutcome.FAILED, next.results.single().outcome)
     }
 
+    /** The app dies after it records a deletion and before it deletes, then the card is taken out. */
+    private fun interruptedDeleteOnARemovedCard(card: Path, execute: suspend (JobContext) -> Unit) {
+        val away = root.resolve("taken out")
+        val first = object : JobContext by job {
+            override fun saveState(vararg paths: List<String>) {
+                if (state.has("deleting") || state.optJSONObject("item0")?.optString("phase") == "deleting")
+                    throw CancellationException()
+            }
+        }
+        assertThrows(CancellationException::class.java) { runBlocking { execute(first) } }
+        Files.move(card, away)
+        val next = recovered()
+        val failure = assertThrows(FsException::class.java) { runBlocking { execute(next) } }
+        assertTrue(failure.cause is dev.muntedcrocodile.filexplorer.jobs.InvalidCheckpoint)
+        assertEquals(job.results, next.results)
+
+        // With the card back, the job can tell that the file is still there and keeps it.
+        Files.move(away, card)
+        val last = recovered(next)
+        runBlocking { execute(last) }
+        assertEquals(ItemOutcome.FAILED, last.results.last().outcome)
+        assertEquals("source", Files.readString(file))
+    }
+
+    @Test fun anInterruptedDeleteOnARemovedCardPausesInsteadOfReportingItDeleted() {
+        val spec = runBlocking { Operations.prepareDelete(listOf(fs.stat(file.loc()))) }
+        interruptedDeleteOnARemovedCard(source) { DeleteJob.run(spec, it) }
+    }
+
+    @Test fun anInterruptedMoveFromARemovedCardPausesInsteadOfReportingItMoved() =
+        interruptedDeleteOnARemovedCard(source) { TransferJob.run(transfer(file), it) }
+
+    @Test fun anInterruptedDeleteIsConfirmedWhenItsFolderIsStillThere() {
+        val spec = runBlocking { Operations.prepareDelete(listOf(fs.stat(file.loc()))) }
+        job.state.put("deleting", "0")
+        Files.delete(file)
+        val next = recovered()
+        runBlocking { DeleteJob.run(spec, next) }
+        assertEquals(ItemOutcome.DONE, next.results.single().outcome)
+    }
+
     @Test fun moveChecksPublishedBytesEvenWhenBackendIsSharedAndVerifyIsOff() {
         FileSystems.register(object : TransferTestFs(root) {
             override fun openInput(location: Location, offset: Long): InputStream =

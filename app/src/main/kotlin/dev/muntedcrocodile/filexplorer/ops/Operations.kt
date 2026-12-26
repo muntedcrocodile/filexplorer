@@ -43,6 +43,7 @@ import dev.muntedcrocodile.filexplorer.remote.webDavIsolationName
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
+import java.net.URLDecoder
 import java.security.MessageDigest
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
@@ -376,7 +377,24 @@ private fun Item.confirmedAbsent(): Boolean {
         return try { fs.stat(source.location); false } catch (_: FsException) { true }
     }
     checkParents()
-    return orMissing { fs.stat(source.location) } == null
+    if (orMissing { fs.stat(source.location) } != null) return false
+    if (parent == null) checkStorage()
+    return true
+}
+
+/**
+ * A card that was taken out or a stopped provider also answers "not found". A selected item is
+ * known to be gone only while the folder it was in, or its document tree, is still there.
+ */
+private fun Item.checkStorage() {
+    val location = source.location
+    val holder = if (location is Location.Document) {
+        val id = location.treeUri.substringAfter("/tree/").substringBefore('/')
+        location.copy(documentId = URLDecoder.decode(id.replace("+", "%2B"), "UTF-8"))
+    } else fs.parent(location)
+    if (holder == null || orMissing { fs.stat(holder) }?.isDirectory != true)
+        throw FsException(FsError.INVALID, "Cannot tell whether ${source.name} was deleted. Its storage is unavailable.",
+            InvalidCheckpoint())
 }
 
 private fun Item.webDavFolder(): WebDavCollections? {
@@ -478,6 +496,7 @@ object DeleteJob : JobKind {
                         }
                     }
                 } catch (e: FsException) {
+                    if (e.cause is InvalidCheckpoint) throw e
                     ItemResult(item.rel, ItemOutcome.FAILED, e.userMessage)
                 }
                 ctx.state.remove("deleting")

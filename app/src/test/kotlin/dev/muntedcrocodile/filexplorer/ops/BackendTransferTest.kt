@@ -294,6 +294,31 @@ class BackendTransferTest {
         }
     }
 
+    @Test fun anInterruptedDocumentDeleteNeedsItsTreeRootToConfirmAbsence() {
+        val tree = Location.Document("content://provider/tree/card%3Aa%2Bb+c", "card:a+b+c")
+        val picked = tree.copy(documentId = "card:a+b+c/file")
+        var present = true
+        var available = true
+        FileSystems.register(object : FileSystem by JavaIoFileSystem {
+            override fun handles(location: Location) = location == tree || location == picked
+            override fun parent(location: Location): Location? = null
+            override fun stat(location: Location): Entry {
+                if (!available || (location == picked && !present)) throw FsException(FsError.NOT_FOUND, "missing")
+                return if (location == tree) Entry(tree, "c", EntryType.DIRECTORY) else Entry(picked, "file", EntryType.FILE, 1)
+            }
+        })
+        val spec = runBlocking { Operations.prepareDelete(listOf(FileSystems.of(picked).stat(picked))) }
+        present = false
+        fun resume() = FakeJobContext(recovered = true, state = JSONObject().put("deleting", "0"))
+        available = false
+        val failure = assertThrows(FsException::class.java) { runBlocking { DeleteJob.run(spec, resume()) } }
+        assertTrue(failure.cause is dev.muntedcrocodile.filexplorer.jobs.InvalidCheckpoint)
+        available = true
+        val job = resume()
+        runBlocking { DeleteJob.run(spec, job) }
+        assertEquals(ItemOutcome.DONE, job.results.single().outcome)
+    }
+
     @Test fun interruptedSafChildMovedToASiblingFolderStaysUncertain() {
         val provider = Provider()
         val child = doc("child")
