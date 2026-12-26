@@ -231,8 +231,8 @@ The files on the server decide, compared by SHA-256, and not what the app shows.
 be named in the result, and the file on the phone must be as before. A job that says "Completed" must have left the new file and nothing else.
 
 The notes tell which phase was hit, what the job said, and what the server had. The third phase can last only milliseconds. A phase that was missed is tried a
-second time, and if it is missed again the step says "not tested" and names it; the others count all the same. The files that the job named stay
-until the clean-up at the end.
+second time, and if it is missed again the step says "not tested" and names it; the others count all the same. At its end
+the step deletes its folder on the server with the app, together with the files that the jobs named.
 
 ## The other screens and the grid
 

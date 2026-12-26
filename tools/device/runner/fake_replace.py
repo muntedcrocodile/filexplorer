@@ -22,7 +22,7 @@ class ReplaceApp(SmokeApp):
                     self.lost(job)
 
     def advance(self, job):
-        if job["plan"] and "/cut-" in str(job["plan"][0][1]) and "big" in job["plan"][0][2] and (job.get("phase") or job.get("answer") == "Replace"):
+        if job["plan"] and job["plan"][0] and "/cut-" in str(job["plan"][0][1]) and "big" in job["plan"][0][2] and (job.get("phase") or job.get("answer") == "Replace"):
             if self.stalled or self.away:
                 return None
             return self.goes_back(job) if job.pop("stopped", False) else self.replace_on_server(job)

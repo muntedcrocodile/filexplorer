@@ -624,7 +624,7 @@ def cut_off_replace(run, name, how, folder, aim, notes):
     said = " / ".join(" ".join(each.split()) for each in results)
     notes.append(f"{SHOWN[hit] if hit else 'not cut off in time'}: {line}; {said}; on the server: {left}")
     told_right(line, results, end, old, new)
-    # The files that the job named may stay until the clean-up.
+    # The files that the job named may stay for now.
     world.drop(name, folder)
     world.put(name, folder, end)
     world.known |= {(name, f"{folder}/{path}") for path in leftovers(end)}
@@ -659,6 +659,12 @@ def cut_replaces(run, name, how):
             for phase in PHASES:
                 if phase not in hit:
                     hit.add(cut_off_replace(run, name, how, f"{top}/{phase}{more}", phase, notes))
+        # All that the jobs named has been looked at. The next section must not find it.
+        run.app.clear_jobs()
+        far.show_on_server_root()
+        delete_again(run, name, f"auto/{top}", lambda: run.app.finish(run.app.delete([top], far.base)), [], far.show_on_server_root)
+        world.drop(name, top)
+        world.check("the delete of what was left")
         if missed := [SHOWN[phase] for phase in PHASES if phase not in hit]:
             raise Unclear(f"not tested: cut off {'; '.join(missed)}")
 
