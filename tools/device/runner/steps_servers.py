@@ -7,7 +7,7 @@ from checks import Unclear, differences, without
 from editor import NEW_NAME, open_text, save, settled_words, words, write
 from phone import SHOWN_WORK, WORK
 from steps_connections import HELLO, connection, ensure, server_folder
-from steps_transfers import Side, answers_of, delete_again, hashes, in_turn, judge, make_tree, put, transfer, world_check_first
+from steps_transfers import Side, answers_of, delete_auto, hashes, in_turn, judge, make_tree, put, transfer, world_check_first
 from world import StepFailed, after_transfer
 
 NOTE = {"note.txt": b"A note for the test.\n"}
@@ -239,18 +239,8 @@ def between(run):
 def cleanup(run):
     """Delete what the runner made: phone-test/auto on each server, and its folder on the phone. The app is only used where
     nothing else works. That it deletes the right things is tested in the section "transfers"."""
-    app, run.world = run.app, None
+    run.world = None
     with run.step("Z", "Delete the runner's own folders, and nothing else") as notes:
         for name in clean_servers(run):
-            server = run.servers[name]
-            notes.append(f"{name}: deleted with the app")
-            ensure(run, name)
-            before = run.checker.tree(server)
-            app.clear_jobs()
-            app.tab(2)
-            app.open_connection(connection(name), server)
-            delete_again(run, name, "auto", lambda: app.finish(app.delete(["auto"], server.address), seconds=900), notes,
-                         lambda: (app.tab(2), app.open_connection(connection(name), server)))
-            if wrong := differences(without(before, "auto"), run.checker.tree(server)):
-                raise StepFailed(f"{name}: " + "; ".join(wrong))
+            delete_auto(run, name, notes)
         run.phone.remove(WORK)

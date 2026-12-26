@@ -36,6 +36,11 @@ def access(run, on):
     app.restart()
 
 
+def give_access(run):
+    access(run, True)
+    run.no_access = False
+
+
 @contextmanager
 def without_access(run):
     """The old state goes into the evidence, for the case that the runner itself is killed. It comes back in any case."""
@@ -43,11 +48,12 @@ def without_access(run):
     before = state()
     with (run.folder / "settings-before.txt").open("a") as kept:
         kept.write(f"all-files access {before}\n")
-    access(run, False)
+    run.no_access = True
     try:
+        access(run, False)
         yield
     finally:
-        access(run, True)
+        give_access(run)
         run.report.fact("All-files access of the app", f"before: {before}; at the end: {state()}")
 
 

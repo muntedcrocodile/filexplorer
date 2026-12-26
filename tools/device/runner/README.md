@@ -24,7 +24,8 @@ python3 tools/device/runner/run.py --test-app --bundle FOLDER --sections connect
 ```
 
 **Play many sections in one run.** Starting and ending a run costs more than a minute, and so does every start of the app. The runner
-starts the app again only after a failure. Between two sections it deletes its own folders on the phone and the servers.
+starts the app again at the start of each section, after a failure, and where a step tests a restart. Between two sections it deletes its own
+folders on the phone and the servers.
 
 **Use an installation of FileXplorer that holds nothing you want to keep.** With `--test-app` you confirm that. Without it a run stops
 before it touches the phone. A run changes the app's own data:
@@ -46,7 +47,8 @@ scripts with `--helpers FOLDER`, also for `--prove`.
 In `test-fixtures/protocols/.state` the first four are in `secrets/`, and the last two in `trust/`.
 
 Environment variables with a default: `FX_PACKAGE`, the ID of the app under test. A test build with an ID of its own can be tested beside
-an installed FileXplorer, which is never opened or stopped. `FX_ROUTE_MB`, the most MB in a second that go over the route (no limit). The ports `FX_PORT_SSH`, `FX_PORT_SFTP`, `FX_PORT_SMB`, `FX_PORT_WEBDAV`,
+an installed FileXplorer. Every command to the phone names the ID, so it opens and stops only the test build. `restore` finds the app by its name in
+Android's settings, so it refuses to start when two are installed. `FX_ROUTE_MB`, the most MB in a second that go over the route (no limit). The ports `FX_PORT_SSH`, `FX_PORT_SFTP`, `FX_PORT_SMB`, `FX_PORT_WEBDAV`,
 `FX_PORT_SFTPGO` and `FX_PORT_RCLONE`, and `FX_STATUS_BAR`, the height of the phone's status bar in dp (24). The names of the
 steps, such as `M8` or `C3`, are only labels, and have nothing to do with the numbers in `docs/device-testing/`.
 
@@ -58,6 +60,7 @@ steps, such as `M8` or `C3`, are only labels, and have nothing to do with the nu
 | `--steps LIST` | With `--sections`: play only the parts that have these steps, such as `M9,M8`, and what the section needs first. |
 | `--failed FOLDER` | Play again what did not pass in the run with this evidence folder, and nothing else. |
 | `--resume FOLDER` | Go on with a run that was cut off, see below. |
+| `--short` | Leave out what repeats a check on another server, see "How long a full round takes". Not for a release. |
 | `--apk FILE` | Also compare the installed app with this file. |
 | `--before FOLDER` | For `update-after`: the evidence folder of `update-before`. |
 | `--restored FILE` | For `restore`: what the backup must bring back. See below. |
@@ -74,10 +77,14 @@ The exit code is 0 for pass, 1 for fail and 2 for unclear. `results.md` is the p
 with a new `EVIDENCE_DIR` and `--resume` with the old folder. It takes over the results of the sections that were done, first
 puts back the route and the phone's settings that the old run had changed, deletes what it left, and plays the section in the middle from
 its start, then the rest. The evidence of both runs belongs together: the new results name the files of the old folder.
-"All other files are as before" then counts from the second start. A run that lost a file is not continued.
+The run before must have had the same APK (`run.json` has its SHA-256), and the steps that `--steps` asked for stay the same. "All other files
+are as before" counts from the first start: `outside-before.json` has that list, and damage from just before the cut stops the new run.
+A run that was cut off after its last section still has to clean up and compare. Until then its verdict is "unclear". A run that lost a file is not continued.
 
 `--failed FOLDER --clean` plays the failed steps again, each with the part that it belongs to. A step that prepares a whole section,
-such as `K-start`, brings the whole section back. The new results hold only what was played again, so keep both folders.
+such as `K-start`, brings the whole section back, and a section that never ran is played too. The steps before and after the sections, such as
+`end-files`, belong to every run. If the other files were not as before, they are compared with the first list again.
+The new results hold only what was played again, so keep both folders.
 
 ## What the test servers must hold
 
@@ -112,9 +119,9 @@ the section makes in `--prove`, at the 0.7 to 2 seconds that one took in the mea
 |---|---|---|
 | `tests` | 5 | Guess |
 | `connections` | 25 | Measured 29 |
-| `transfers` | 35 | Measured 37 to 60, with 150 MB files and more repeats |
+| `transfers` | 40 | Measured 37 to 60, with 150 MB files |
 | `paste` | 20 | Counted |
-| `archives` | 65 | Earlier estimate 105. The 200 MB archive is now read from one server, not three |
+| `archives` | 75 | Counted; the 200 MB archive is read from three servers |
 | `servers` | 10 | Measured 12 |
 | `dialogs` | 20 | Measured 16, with one question less |
 | `find` | 22 | Measured 25 |
@@ -128,11 +135,15 @@ the section makes in `--prove`, at the 0.7 to 2 seconds that one took in the mea
 | `terminal` | 10 | Counted |
 | `grid`, `grid-servers` | 35, 35 | Counted |
 | `look` | 5 | Counted |
-| **All of these in one run** | **about 450** | |
-| `smoke` | 40 | Measured 55, with three more rounds on WebDAV |
-| `release` | 45 | Counted, against `smoke` |
+| **All of these in one run** | **about 465** | |
+| `smoke` | 46 | Measured 55 |
+| `release` | 51 | Counted, against `smoke` |
 | `update-before`, `update-after` | 12, 20 | Counted; without the time to install |
 | `datacopy`, `restore`, `lan` | 10 each | Guess; only when they are needed |
+
+`--short` saves about 27 minutes: 5 in `transfers`, 10 in `archives`, 6 in `smoke` and 6 in `release`. The results name what it leaves out. On SMB and WebDAV these
+are copying a folder back (`M2`), the questions about files on the phone (`M4`), and deleting on the phone (a part of `M10`). `A2` reads a small archive there,
+not the one of 200 MB. No ZIP is created on SMB (`B1-smb-create`), and `smoke` plays two of the five WebDAV rounds.
 
 Sections that no phone has played yet are best played on an emulator first. Things only a real phone can show are the gestures, the
 keyboard, the screen in the dark, the memory and what the pictures look like.
@@ -148,7 +159,7 @@ In `folders`, `C7-resume` takes the all-files access away while a move is paused
 
 The jobs that are paused or force-stopped copy 30 MB to or from a server. If the network is so fast that such a job is over before it
 can be stopped, the step says "not tested". Then set `FX_ROUTE_MB=3`. This is needed when the servers run on the machine that has the phone. The archives on the phone itself keep 300 MB, because 30 MB are
-unpacked too fast there. SMB and WebDAV get only the steps in which they can differ from SFTP.
+unpacked too fast there. Pausing and force-stopping is played with SFTP only.
 
 ## An uninstall, and an update
 
@@ -169,12 +180,12 @@ The runner never does.
 
 ## Smoke test of a release build
 
-`--sections smoke --apk FILE` takes about 40 minutes, right after a fresh installation of the signed release. It needs the
+`--sections smoke --apk FILE` takes about 46 minutes, right after a fresh installation of the signed release. It needs the
 route to the test servers, and not the app's test package. It compares the installed APK with FILE (without `--apk` that step
 is "unclear"), and gives the app its access to all files. On the phone, SFTP, SMB and WebDAV it moves, copies with Replace,
 copies back and deletes small files, compared by SHA-256 at both ends. It moves a file with Replace on the phone and from SFTP,
 and notes the hashes before and after. Then come a ZIP, the editor, the terminal, the grid, and from `idle` and `dav-folders` a new
-folder and a new name after pauses, and two of the five rounds. After a failure it goes on with the next part, unless a file was lost.
+folder and a new name after pauses, and the five rounds. After a failure it goes on with the next part, unless a file was lost.
 
 ## Changes on WebDAV after a pause
 

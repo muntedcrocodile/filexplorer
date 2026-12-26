@@ -5,6 +5,7 @@
 Run it only while you have the phone to yourself. It never takes a phone that somebody else uses.
 """
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -32,7 +33,7 @@ from steps_connections import OTHER_APP, connections, prepare_app, tests  # noqa
 from steps_dav_folders import dav_folders                # noqa: E402
 from steps_dialogs import dialogs                       # noqa: E402
 from steps_find import find                              # noqa: E402
-from steps_folders import folders                        # noqa: E402
+from steps_folders import folders, give_access           # noqa: E402
 from steps_idle import idle                              # noqa: E402
 from steps_idle_dark import idle_dark                    # noqa: E402
 from steps_lan import finish_lan, lan, read_target       # noqa: E402
@@ -77,7 +78,7 @@ SECTIONS = {
     "update-before": (update_before, "fill a fresh installation of the older release with things to keep", True, True),
     "update-after": (update_after, "after the newer release was installed over it: everything is still there", True, False),
     "release": (release, "the release build itself: identity, About, terminal, transfers, archives, grid", True, True),
-    "smoke": (smoke, "a short test of the release build right after a fresh installation, in about 30 minutes", True, False),
+    "smoke": (smoke, "a short test of the release build right after a fresh installation, in about 46 minutes", True, False),
     "restore": (bring_back, "bring the app's data back from a backup, by the written steps, and compare it", False, False),
     "lan": (lan, "one connection to one server in the local network", False, True),
 }
@@ -103,6 +104,10 @@ NOT_TESTED = {
 
 
 LOST = "Files lost or changed"
+CUT_OFF = " (cut off)"
+STATE, OUTSIDE = "run.json", "outside-before.json"      # what a run that goes on needs to know of the one before
+ONLY_AFTER_FAILURE = ("DF-clean-",)
+LEFT_OUT = "M2, M4 and the part of M10 on the phone for SMB and WebDAV; the 200 MB archive on SMB and WebDAV; creating a ZIP on SMB; three of the five WebDAV rounds in smoke"
 APP_CHANGES = """A run changes the data of the FileXplorer app on the phone:
 - it clears all finished jobs, and the app's kept thumbnails and copies
 - it deletes the connections whose names start with "auto-", and adds its own
@@ -128,6 +133,7 @@ def options(arguments):
     parser.add_argument("--before", type=Path, help="for update-after: the evidence folder of update-before")
     parser.add_argument("--restored", type=Path, help="for restore: a private JSON file that tells what must be back, see README.md")
     parser.add_argument("--lan-target", type=Path, help="for lan: a private file with the address and the port")
+    parser.add_argument("--short", action="store_true", help=f"leave out what repeats a check on another server: {LEFT_OUT}")
     parser.add_argument("--clean", action="store_true", help="first delete the folders that an earlier run of this runner left")
     parser.add_argument("--keep", action="store_true", help="don't delete the runner's folders at the end")
     parser.add_argument("--required-test", action="append", help="Class/test that must run and pass; repeat for more (default: three)")
@@ -150,14 +156,23 @@ def earlier(folder):
         sys.exit(f"{folder} has no results of an earlier run")
 
 
-def not_passed(old):
-    """{section: the steps to play again}. All of the section if one of them is not in a part that can be played alone."""
+def not_passed(old, kept):
+    """{section: the steps to play again}. All of the section if one of them is not in a part that can be played alone. A section
+    that was not finished is played as it was asked for."""
     found = {}
     for step in old["steps"]:
         if step["section"] and step["result"] != PASS and step["result"] != SKIPPED:
             found.setdefault(step["section"], []).append(step)
-    return {section: {step["step"] for step in steps} if all(step["part"] and not step["step"].startswith("restart-") for step in steps) else set()
-            for section, steps in found.items()}
+    # The steps of a clean-up come only after a failure, which is in the list too.
+    again = {section: {step["step"].removesuffix(CUT_OFF) for step in steps if not step["step"].startswith(ONLY_AFTER_FAILURE)}
+             if all(step["part"] and not step["step"].startswith("restart-") for step in steps) else set(kept["only"].get(section, ()))
+             for section, steps in found.items()}
+    return again | {section: set(kept["only"].get(section, ())) for section, state in old["sections"].items() if state != "done"}
+
+
+def frame_failed(old):
+    """The steps before and after the sections that did not pass. Every run plays them."""
+    return {step["step"] for step in old["steps"] if not step["section"] and step["result"] != PASS}
 
 
 def what_to_play(parsed):
@@ -167,17 +182,29 @@ def what_to_play(parsed):
     if parsed.steps and not parsed.sections:
         sys.exit("--steps needs --sections")
     if parsed.failed:
-        found = not_passed(earlier(parsed.failed))
+        old = earlier(parsed.failed)
+        found = not_passed(old, kept_state(parsed.failed))
+        whole = frame_failed(old)
     elif parsed.resume:
         old = earlier(parsed.resume)
         if LOST in old["facts"]:
             sys.exit(f"that run lost a file. Look at it first: {old['facts'][LOST]}")
-        found = {section: set() for section, state in old["sections"].items() if state != "done"}
+        kept = kept_state(parsed.resume)
+        found = {section: set(kept["only"].get(section, ())) for section, state in old["sections"].items() if state != "done"}
+        whole = not old.get("over", True)
     else:
         return {name: set(parsed.steps.split(",")) if parsed.steps else set() for name in chosen_sections(parsed)}
-    if not found:
+    if not found and not whole:
         sys.exit("nothing is left to play")
     return found
+
+
+def kept_state(folder):
+    """What an earlier run wrote down about itself: the hash of the installed APK, the steps that were asked for, and --short."""
+    try:
+        return {"apk": None, "only": {}, "short": False} | json.loads((folder / STATE).read_text())
+    except (OSError, ValueError):
+        return {"apk": None, "only": {}, "short": False}
 
 
 def missing_helpers(folder):
@@ -248,6 +275,7 @@ def build(parsed, need, folder, secrets):
                checker=Checker(parsed.bundle, ports["SSH"]), report=Report(folder, redact), folder=folder,
                helpers=parsed.helpers, bundle=parsed.bundle, required_tests=parsed.required_test or REQUIRED, before=parsed.before)
     run.restored, run.lan = parsed.restored, lan_target
+    run.short = parsed.short or bool(parsed.resume) and kept_state(parsed.resume)["short"]
     return run
 
 
@@ -256,9 +284,22 @@ def play(run, parsed, chosen):
     report, undo = run.report, []
     before = None
     lost = False
-    if old := getattr(parsed, "resume", None):
-        report.take_over(earlier(old), old.name)
+    old, failed, asked = getattr(parsed, "resume", None), getattr(parsed, "failed", None), getattr(parsed, "only", {})
+    covers, baseline, first = list(chosen), None, None
+    if old:
+        results = earlier(old)
+        report.take_over(results, old.name)
+        covers, baseline = [*covers, *results["sections"]], old
+    elif failed and (wrong := frame_failed(earlier(failed))):
+        covers += earlier(failed)["sections"]
+        baseline = failed if "end-files" in wrong else None
+    if baseline and (baseline / OUTSIDE).is_file():
+        first = json.loads((baseline / OUTSIDE).read_text())
+        (run.folder / OUTSIDE).write_text(json.dumps(first))
     report.sections |= {name: "to do" for name in chosen}
+    if run.short:
+        report.fact("Left out with --short", LEFT_OUT)
+    write_state(run, kept_state(old)["apk"] if old else None, asked)
     run.device.quiet = any(name in QUIET for name in chosen)
     try:
         # First of all, and through agent-device: it refuses when another session of it holds the phone.
@@ -268,6 +309,8 @@ def play(run, parsed, chosen):
             else:
                 run.app.start(relaunch=True)
     except SectionOver:
+        report.over = True
+        report.write()
         return                    # not our phone, so not even a teardown
     try:
         with run.step("start-identity", "The phone, its OS and the installed app") as notes:
@@ -276,10 +319,15 @@ def play(run, parsed, chosen):
             if chosen != ["restore"]:            # whose written steps say when the app is closed
                 run.phone.force_stop()
                 run.helper("app-processes.sh", "start", "none")
+        apk = installed_apk(run)
         if old:
             with run.step("start-again", "What the run before could not put back is as it was"):
                 put_back(run, old)
-        needs_servers = any(SECTIONS[name][2] for name in chosen)
+            with run.step("start-same", "The app is the one that the run before had"):
+                if not apk or apk != kept_state(old)["apk"]:
+                    raise Unclear("another APK is installed, or the run before did not note its own. Its results don't count for this one; start a new run")
+        write_state(run, apk, asked)
+        needs_servers = any(SECTIONS[name][2] for name in covers)
         if needs_servers:
             undo.append("route")
             with run.step("start-route", "The route to the test servers is up"):
@@ -291,7 +339,12 @@ def play(run, parsed, chosen):
                 follows = chosen == ["update-after"]
                 if (left or on_phone) and not parsed.clean and not old and not follows:
                     raise Unclear("folders of an earlier run are still there; look at them, then use --clean")
-                before = run.outside()
+                now = run.outside()
+                before = first or now
+                if not first:
+                    (run.folder / OUTSIDE).write_text(json.dumps(before))
+                elif wrong := run.outside_problems(before, now):
+                    raise FilesLost("changed since the start of the run before: " + "; ".join(wrong[:40]))
                 notes.append(f"{sum(map(len, before.values()))} files and folders that must stay as they are")
             if (left or on_phone) and not follows:
                 with run.step("start-app", "The app opens"):
@@ -316,10 +369,25 @@ def play(run, parsed, chosen):
         teardown(run, undo, before, lost)
 
 
+def write_state(run, apk, asked):
+    state = {"apk": apk, "only": {name: sorted(steps) for name, steps in asked.items()}, "short": run.short}
+    (run.folder / STATE).write_text(json.dumps(state, indent=1) + "\n")
+
+
+def installed_apk(run):
+    """The SHA-256 of the installed APK, as identity.sh wrote it down."""
+    found = re.search(r"^installed base\.apk sha256: ([0-9a-f]{64})$", (run.folder / "identity-auto.txt").read_text(), re.M)
+    return found and found[1]
+
+
 def put_back(run, old):
-    """After a run that was cut off: its route and the phone's settings. Both are written down in its folder."""
+    """After a run that was cut off: its route, its captures of the log, the phone's settings and the app's access to files.
+    All are written down in its folder."""
     if (old / "remote-route").is_dir():
         run.helper("remote-route-down.sh", folder=old)
+    for capture in sorted(old.glob("logcat-*.pid")):
+        with contextlib.suppress(Unclear):       # it says so when the capture had ended by itself
+            run.helper("logcat.sh", "stop", capture.stem.removeprefix("logcat-"), folder=old)
     kept = old / "settings-before.txt"
     first = {}
     for line in kept.read_text().splitlines() if kept.is_file() else ():
@@ -330,12 +398,15 @@ def put_back(run, old):
             run.phone.shell(f"wm density {value}")
         elif name in SETTINGS:
             write_setting(run.phone, name, value)
+    if kept.is_file() and re.search(r"^all-files access .*\ballow\b", kept.read_text(), re.M):
+        give_access(run)
+        run.phone.force_stop()
 
 
 def section(run, name, only=(), clean=False):
     """[only] are the steps to play again. With [clean], first delete what the section before left."""
     act, what, _, prepared = SECTIONS[name]
-    run.section, run.only, run.found = name, only, set()
+    run.section, run.only, first = name, only, len(run.report.steps)
     run.report.mark(name, "started")
     with run.step(f"{name}-log", "The log is being captured"):
         run.helper("logcat.sh", "start", name)
@@ -348,8 +419,8 @@ def section(run, name, only=(), clean=False):
                 if left := between(run):
                     notes.append(f"stays until the end: {', '.join(left)}")
         act(run)
-        if missing := sorted(set(only) - run.found):
-            run.report.add(f"{name}-steps", "The steps to play again", UNCLEAR, f"no part of this section has {', '.join(missing)}")
+        if missing := sorted(set(only) - {step["step"] for step in run.report.steps[first:]}):
+            run.report.add(f"{name}-steps", "The steps that were asked for", UNCLEAR, f"not played: {', '.join(missing)}. Either there is no such step, or one before it failed")
     except SectionOver:
         run.report.add(name, f"The rest of the section: {what}", SKIPPED, "a step before it failed")
     finally:
@@ -384,6 +455,11 @@ def route_down(run):
 
 
 def teardown(run, undo, before, lost):
+    if run.no_access and lost:    # the app must not start again now, because it goes on with its jobs
+        run.report.fact("All-files access", "it is still off for the app. Switch it on by hand")
+    elif run.no_access:
+        with run.step("end-access", "The app may read all files again", alone=True):
+            give_access(run)
     with run.step("end-app", "The app is stopped and nothing of it runs", alone=True):
         run.phone.force_stop()
         run.helper("app-processes.sh", "end", "none")
@@ -401,6 +477,7 @@ def teardown(run, undo, before, lost):
         run.report.fact("Done to go on after a failure", "; ".join(run.app.tidied))
     if lost:
         run.report.fact(LOST, "yes, see the failed step; nothing was deleted")
+    run.report.over = True
     run.report.write()
 
 

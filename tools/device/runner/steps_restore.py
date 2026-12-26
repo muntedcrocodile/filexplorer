@@ -21,6 +21,7 @@ from world import FilesLost, StepFailed
 RESTORE = "cd ~/../.. && B=/sdcard/Download/filexplorer-backup.tar && tar -xpf $B ./files && tar -xpf $B ./shared_prefs && tar -xpf $B ./no_backup"
 ACCESS = "Allow access to manage all files"
 SETTINGS_APP = "com.android.settings"
+FAMILY = "dev.muntedcrocodile.filexplorer"
 NEEDED = ("tabs", "bookmarks", "view", "time format", "presets", "edit limit", "connections", "host keys", "draft characters", "finished jobs", "paused", "home folder", "home")
 TIME = "strftime format"
 MINUTE = 60
@@ -69,13 +70,18 @@ def scroll_through(d, rows):
 
 
 def bookmark_rows(screen):
-    """The bookmarks in the open tabs list. Their rows are between the headings "Bookmarks" and "Tabs", the tabs at them have numbers."""
-    heading = lambda name: next((node.box[1] for node in screen.nodes if node.label == name or node.label.startswith(f"{name}, ")), None)
+    """(name, the whole row) of the bookmarks in the open tabs list, between the headings "Bookmarks" and "Tabs". Every place and
+    bookmark has a button "New tab in" its name, and nothing else there has one, so no name can hide a bookmark."""
+    heading = lambda name: next((node.box[1] for node in screen.nodes if re.fullmatch(rf"{name}(, \d+ tabs?( with the active one)?)?", node.label)), None)
     first, last = heading("Bookmarks"), heading("Tabs")
     if first is None and (last is not None or heading("Places") is not None):
         return []
-    rows = [(node.box[1], match[1]) for node in screen.nodes if (match := re.fullmatch(r"(?!\d+\. |Close tab |Tabs)(.+?), (?:/|\w+://).*", node.label))]
-    return [name for y, name in sorted(rows) if (first is None or y > first) and (last is None or y < last)]
+    found = []
+    for y, name in sorted((node.middle[1], match[1]) for node in screen.nodes if (match := re.fullmatch(r"New tab in (.+)", node.label))):
+        if (first is None or y > first) and (last is None or y < last):
+            rows = [(abs(node.middle[1] - y), node.label) for node in screen.nodes if node.label.startswith(f"{name}, ")]
+            found.append((name, min(rows)[1] if rows else ""))
+    return found
 
 
 def job_rows(screen):
@@ -107,8 +113,10 @@ def open_first(run):
 
 
 def restore(run):
-    """Step 4: the one line in the terminal, then Force stop in Android's settings."""
+    """Step 4: the one line in the terminal, then Force stop in Android's settings, which list the app by its name."""
     app, d = run.app, run.device
+    if others := set(run.phone.shell(f"pm list packages {FAMILY}").split()) - {f"package:{run.phone.package}"}:
+        raise Unclear(f"another FileXplorer is installed, and Android's settings show the same name for both: {', '.join(sorted(others))}")
     app.page("Terminal")
     d.pause(5)
     app.allow_notifications()
@@ -335,7 +343,7 @@ def everything(run, wanted, paused, notes, home=True):
         app.drawer()
         d.run("scroll", "top", check=False, timeout=60)
         d.look()
-        compared("bookmarks", sorted(wanted["bookmarks"]), sorted(scroll_through(d, bookmark_rows)), wrong, notes)
+        compared("bookmarks", sorted(wanted["bookmarks"]), sorted(name for name, _ in scroll_through(d, bookmark_rows)), wrong, notes)
         d.back()
         app.closed_drawer()
 

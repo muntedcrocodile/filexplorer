@@ -42,6 +42,10 @@ class RestoreApp(ScreensApp):
             "home": {"run.sh": ["700", "file", 1_000_000_000, hashlib.sha256(b"echo\n").hexdigest()], "sub": ["700", "folder", None, None],
                      "sub/a b.txt": ["600", "file", 1_000_000_000, hashlib.sha256(b"text\n").hexdigest()], "link": ["777", "link", None, "run.sh"]}}))
 
+    def marks(self):
+        more = {"the restore adds a bookmark that is named like the tabs": "Tabs, to read", "the restore adds a bookmark that is named like a tab": "3. Trip"}
+        return super().marks() + [(f"{LOCAL}/more", name) for fault, name in more.items() if self.bookmarks and self.bad(fault)]
+
     def unpack(self):
         """What the app has when it starts after the restore."""
         self.tabs = [LOCAL] * (11 if self.bad("the restore loses a tab") else 12)

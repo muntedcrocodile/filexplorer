@@ -34,6 +34,8 @@ class Run:
         self.connected = set()
         self.made = []            # what this run made on the phone and must not stay there: a key, or a copy of the app's data
         self.unsettled = False    # a step failed, so a job may still have changed files after the look
+        self.short = False        # --short: some steps are not repeated on every server
+        self.no_access = False    # all-files access was taken from the app, and did not come back yet
         self.prepared = False     # prepare_app has looked at everything once
         self.only = ()            # with --steps: the steps to play again; only the parts that have them are played
         self.found = set()        # those of them that a part had
@@ -79,9 +81,7 @@ class Run:
 
     def wanted(self, steps):
         """Whether a part with these [steps] is played. "M*-sftp" stands for all steps that match it."""
-        asked = {each for each in self.only if any(fnmatch.fnmatchcase(each, pattern) for pattern in steps)}
-        self.found |= asked
-        return bool(asked) or not self.only
+        return not self.only or any(fnmatch.fnmatchcase(each, pattern) for each in self.only for pattern in steps)
 
     def part(self, act, *steps):
         """A part of a section that doesn't need the others. [steps] are the names of its steps.

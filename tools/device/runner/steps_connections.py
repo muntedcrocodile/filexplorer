@@ -135,6 +135,8 @@ def ensure(run, *names):
 def server_folder(run, name, with_app=False):
     """The folder phone-test/auto on the server. It is made with the app if it has to be, or if that is what is tested."""
     server = run.servers[name]
+    if with_app and run.checker.exists(server, "auto"):
+        raise Unclear("not tested: the folder is there already, so the app cannot make it")
     if not with_app and run.checker.make_auto(name, server, run.app.secrets["password"]):
         return
     if not run.checker.exists(server, "auto"):

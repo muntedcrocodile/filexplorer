@@ -299,8 +299,8 @@ def release(run):
         version, code = (re.search(rf"{name}=(\S+)", (run.folder / "identity-auto.txt").read_text()) for name in ("versionName", "versionCode"))
         if not version or not code:
             raise Unclear("the phone does not tell the version")
-        notes.append(f"version {version[1]} ({code[1]}), SHA-256 {told.get('installed base.apk sha256', 'not compared, because --apk was not given')}")
-        if "installed base.apk sha256" not in told:
+        notes.append(f"version {version[1]} ({code[1]}), SHA-256 {told.get('installed base.apk sha256', 'unreadable')}")
+        if "apk sha256" not in told:
             raise Unclear("give the APK with --apk")
         if told.get("debuggable") != "no":
             raise StepFailed("the build is debuggable")

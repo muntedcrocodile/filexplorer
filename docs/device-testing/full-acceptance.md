@@ -80,7 +80,7 @@ Rows to plan ahead for:
 | L05 | Look at every page and dialog, including disabled buttons and warnings. | Ledger dark and green colours. Every label is readable, with no black-on-dark text and no clipping. | US 7, 8; Dec: Selected interface |  |  |
 | L06 | Open three tabs. Give each its own folder, history, selection and view override. Switch between them with the drawer, then close one. | Each tab keeps its own state. The drawer opens from the far-left **Tabs** button. Closing a tab leaves the others alone. | US 9, 10 |  |  |
 | L07 | Open split view with two folders. Close the partner tab. Then hold another tab in the drawer to show it beside the active one. | Two folders are visible. The same tab is never shown twice, and the active pane is marked. | US 11; Dec: Navigation model |  |  |
-| L08 | In split view, start a copy from the pane that wasn't active. | The dialog's default destination is the other visible pane. | US 11 |  |  |
+| L08 | In split view, select a file in the pane that wasn't active and tap **Copy**. Tap the other pane, then **Paste**. | The file is copied into the folder of the pane in which you tapped **Paste**. No question about the destination comes. | US 11 |  |  |
 | L09 | Add and remove a bookmark. Change a folder through adb, then tap **Refresh**. | The bookmark works, and Refresh shows the change. | US 11 |  |  |
 | L10 | Use the system Back button on Jobs, in Settings, with a dialog open, with a selection, in a subfolder and at the start of the tab's history. | Jobs and Settings return to Explore. A dialog or selection closes first. Then Back follows the tab's history and finally closes the app. | Regression |  |  |
 

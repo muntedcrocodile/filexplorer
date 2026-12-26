@@ -14,7 +14,7 @@ from painted import numbered
 from phone import SHOWN_WORK, WORK
 from steps_archives import Bench
 from steps_connections import PASSWORD_SERVERS, close_file, connection, ensure, prepare_app, server_folder
-from steps_dav_folders import dav_folders
+from steps_dav_folders import ROUNDS, dav_folders
 from steps_grid import kept_files
 from steps_idle import idle
 from steps_release import terminal_line, there_and_back
@@ -220,4 +220,4 @@ def smoke(run):
     for part, step in ((editor, "SM-edit"), (terminal, "SM-terminal"), (thumbnails, "SM-grid")):
         run.part(lambda part=part: part(run), step)
     run.part(lambda: idle(run, ("folder", "rename")), "I-*")
-    run.part(lambda: dav_folders(run, rounds=2), "DF-*")          # five of them are in the section "dav-folders"
+    run.part(lambda: dav_folders(run, 2 if run.short else ROUNDS), "DF-*")

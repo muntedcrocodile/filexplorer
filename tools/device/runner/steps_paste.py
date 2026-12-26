@@ -117,8 +117,7 @@ def changed_before(run, cut):
             right(screen)
             d.tap("Paste 3 items")
         title = app.title(names[:2] + names[3:], app.destination, cut)
-        if not app.paste(checked=answer):
-            raise StepFailed("the second Paste did not ask")
+        app.paste(checked=answer)
         line = app.finish(app.start_of(title))
         now = {name: world.expected["phone"][f"{folder}/{name}"] for name in (names[0], names[1], names[3])}
         world.put("phone", f"{folder}-to", now)

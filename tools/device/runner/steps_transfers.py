@@ -7,7 +7,7 @@ import hashlib
 import random
 import re
 
-from checks import DIR, Unclear, below, job_problems, leftovers
+from checks import DIR, Unclear, below, differences, job_problems, leftovers, without
 from phone import SHOWN_WORK, WORK
 from steps_connections import connection, ensure, server_folder
 from world import FilesLost, StepFailed, after_transfer
@@ -149,9 +149,9 @@ SHORT = ("smb", "webdav")
 
 
 def full_round(run, name, code):
-    """The steps M1 to M7 and M10 between the phone and [name], a server or "phone". What does not depend on the server is not
-    repeated on the servers in SHORT: copying back (M6 reads there too), questions about files on the phone, and deleting there."""
-    world, server = run.world, name != "phone"
+    """The steps M1 to M7 and M10 between the phone and [name], a server or "phone". With --short the servers in SHORT don't get
+    M2, M4 and the part of M10 on the phone."""
+    world, server, short = run.world, name != "phone", run.short and name in SHORT
     near = Side(run, 1, "phone", SHOWN_WORK)
     far = Side(run, 2, name, f"{run.servers[name].address}/auto") if server else Side(run, 2, "phone", SHOWN_WORK, "")
     src, back, over, box = f"{name}/src", f"{name}/back", f"{name}/over", f"{name}/box"
@@ -176,7 +176,7 @@ def full_round(run, name, code):
         judge(line, notes)
         world.check("copy to")
 
-    if name not in SHORT:
+    if not short:
         with step(2, f"Copy a folder back from {name}") as notes:
             line = transfer(run, far, there, ["tree/"], near, back)
             world.put("phone", f"{back}/tree", hashes(tree))
@@ -184,7 +184,7 @@ def full_round(run, name, code):
             world.check("copy back")
 
     for number, source, folder, target, into in ((3, near, f"{src}/tree2", far, f"{there}/tree"),
-                                                 (4, far, f"{there}/tree2", near, f"{back}/tree"))[:1 if name in SHORT else 2]:
+                                                 (4, far, f"{there}/tree2", near, f"{back}/tree"))[:1 if short else 2]:
         way = f"to {name}" if number == 3 else f"from {name}"
         with step(number, f"Copy {way} onto existing files: Replace, Keep both, Skip, then Replace for all") as notes:
             line = transfer(run, source, folder, None, target, into, everything=5,
@@ -231,8 +231,8 @@ def full_round(run, name, code):
             raise StepFailed("the job does not say that both sources were kept")
 
     victims = [(near, box, "mv", None), (far, there, "tree2", f"transfers-{name}-delete")]
-    with step(10, f"Delete one folder on {name}" + ("" if name in SHORT else " and one on the phone")) as notes:
-        for side, folder, victim, shot in victims[name in SHORT:]:
+    with step(10, f"Delete one folder on {name}" + ("" if short else " and one on the phone")) as notes:
+        for side, folder, victim, shot in victims[short:]:
             run.app.clear_jobs()
             side.show(folder)
             shots = [lambda: run.picture(shot, "The question before a folder is deleted for good")] if shot else []
@@ -283,6 +283,21 @@ def delete_again(run, name, path, delete, notes, show):
         app.clear_jobs()
         show()
     raise StepFailed(f"{path} is still there after {MOST_TRIES} deletes")
+
+
+def delete_auto(run, name, notes):
+    """Delete the runner's folder on the server [name] with the app, and nothing else there."""
+    app, server = run.app, run.servers[name]
+    notes.append(f"{name}: deleted with the app")
+    ensure(run, name)
+    before = run.checker.tree(server)
+    app.clear_jobs()
+    app.tab(2)
+    app.open_connection(connection(name), server)
+    delete_again(run, name, "auto", lambda: app.finish(app.delete(["auto"], server.address), seconds=900), notes,
+                 lambda: (app.tab(2), app.open_connection(connection(name), server)))
+    if wrong := differences(without(before, "auto"), run.checker.tree(server)):
+        raise StepFailed(f"{name}: " + "; ".join(wrong))
 
 
 def stays_empty(run, far, folder, moved, notes):
@@ -491,8 +506,11 @@ def one_copy(run, folder, value):
 
 def transfers(run):
     names = ("sftp", "smb", "webdav")
-    with run.step("M-start", "The connections to the servers"):
+    with run.step("M-start", "The connections to the servers") as notes:
         ensure(run, *names)
+        for name in names:        # the app has to make this folder itself, so none may be left of another section
+            if run.checker.exists(run.servers[name], "auto"):
+                delete_auto(run, name, notes)
         run.watch(*names)
 
     def with_folder(name):

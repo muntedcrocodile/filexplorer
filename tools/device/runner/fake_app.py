@@ -65,7 +65,7 @@ class FakeApp(OldLook):
         self.tabs, self.active, self.page, self.top = [LOCAL], 0, "Explore", None
         self.selected, self.jobs, self.connections, self.trusted = [], [], {}, set()
         self.running, self.log, self.typed, self.text, self.count = False, [], "", {}, 0
-        self.used = set()
+        self.used, self.tidied = set(), set()
         self.came, self.accepted = {}, False          # tab: the connection it uses; whether the editor may replace its file
         self.stages, self.cuts = 0, 0
         self.asking, self.since = None, 0.0           # the question on the screen, and when it came there
@@ -77,6 +77,8 @@ class FakeApp(OldLook):
             self.used.add(name)
             return True
         return False
+
+    apk = "0"                 # stands for the SHA-256 of the installed APK
 
     # Files
 
@@ -490,7 +492,7 @@ class FakeApp(OldLook):
         if gone and not changed and len(gone) == len(noted["names"]) and self.bad("Paste says nothing when no file is left"):
             self.noted = None
             return
-        if changed and self.bad("Paste is silent about changed files"):
+        if changed and (self.bad("Paste is silent about changed files") or noted["cut"] and self.bad("Paste is silent about changed files after Cut")):
             changed = []
         if gone and self.bad("Paste is silent about a deleted file"):
             noted["names"] = [name for name in noted["names"] if name not in gone]
@@ -617,6 +619,7 @@ class FakeApp(OldLook):
             for name, address in folders.items():
                 inside = [number for number, at in left.items() if at == address]
                 self.node(f"{name}, {address}" + (f", {len(inside)} tab{'s' * (len(inside) != 1)}" if inside else ""), lambda address=address: self.go_place(address))
+                self.node(f"New tab in {name}", lambda address=address: self.open_at(address), x=1250, y=self.y, width=100)
                 for number in inside:
                     left.pop(number)
                     self.draw_tab(number)
@@ -647,6 +650,10 @@ class FakeApp(OldLook):
         if not there:
             self.tabs.append(address)
         self.switch(there[0] if there else len(self.tabs) - 1)
+
+    def open_at(self, address):
+        self.tabs.append(address)
+        self.switch(len(self.tabs) - 1)
 
     def new_tab(self):
         self.tabs.append(self.here)
@@ -1010,7 +1017,7 @@ class FakeApp(OldLook):
             return 0, ""
         if command.startswith("am instrument"):
             return 0, self.instrument()
-        for start, answer in (("wm density", "Physical density: 560"), ("getprop", "Test Phone"), ("dumpsys input_method", "mInputShown=false"),
+        for start, answer in (("wm density", "Physical density: 560"), ("getprop", "Test Phone"), ("pm list packages", "package:dev.muntedcrocodile.filexplorer"), ("dumpsys input_method", "mInputShown=false"),
                               ("ps -A", "PID NAME\n1 init"), ("input", ""), ("pidof", "")):
             if command.startswith(start):
                 return 0, answer

@@ -561,7 +561,7 @@ class App:
     def paste(self, tap=None, checked=None, seconds=180):
         """Tap Paste in the folder on the screen, with [tap] instead of an ordinary tap. The app looks at the items first, and
         asks when some are not as they were. [checked] gets the screen with this question, and answers it.
-        Without it the question is an error. Gives whether the app asked."""
+        Without it the question is an error, and with it no question is one."""
         d = self.device
         try:
             button = d.steady(self.paste_button, "Paste, ready to be used", 30)
@@ -590,7 +590,8 @@ class App:
             return not screen.matching(WAITING)
         d.until(over, "the job to start", seconds)
         self.allow_notifications()
-        return asked
+        if checked and not asked:
+            raise ScreenError("Paste did not ask, although items are not as they were")
 
     def say_no(self, screen):
         """Close the message that nothing was pasted. Gives its words."""

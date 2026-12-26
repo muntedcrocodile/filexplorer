@@ -195,19 +195,20 @@ def received(run):
 
 
 def from_a_server(run, bench, name):
-    """A2: after the archive was copied once, copying files out of it must not fetch it again. The large archive only on SFTP."""
+    """A2: after the archive was copied once, copying files out of it must not fetch it again. With --short the large archive only on SFTP."""
     arc, app, server = bench.arc, run.app, run.servers[name]
-    archive = MANY if name == "sftp" else "arch/small.zip"
+    large = name == "sftp" or not run.short
+    archive = MANY if large else "arch/small.zip"
     with run.step(f"A2-{name}", f"Copy files out of an opened ZIP on {name}, without a second download") as notes:
         size = run.checker.size(server, archive)
         arc.clear_copies()            # of an earlier run
-        into, picked = f"out/many-{name}", [f"file{number:03}.bin" for number in range(10)] if name == "sftp" else ["docs/"]
+        into, picked = f"out/many-{name}", [f"file{number:03}.bin" for number in range(10)] if large else ["docs/"]
         app.clear_jobs()
         put(run, into, {})
         bench.near.show(into)
         app.tab(2)
         app.open_connection(connection(name), server)
-        if name != "sftp":
+        if not large:
             app.enter(server.address, "arch")
         started, before = time.monotonic(), received(run)
         copied = arc.open(f"{server.address}/{archive}", seconds=1800)
@@ -217,13 +218,13 @@ def from_a_server(run, bench, name):
             raise StepFailed(f"the app asked to copy {copied or 'nothing'} first, not {archive}")
         if opened < size / 2:
             raise Unclear("the counter did not see the download, so it cannot prove anything")
-        if name == "sftp":
+        if large:
             arc.enter(f"{server.address}/{MANY}", "many", "part0")
         started, before = time.monotonic(), received(run)
         line = app.finish(bench.copy_out(picked, into))
         again = received(run) - before
         notes.append(f"copy of {len(picked)}: {time.monotonic() - started:.0f} s, {again / 1e6:.0f} MB")
-        run.world.put("phone", into, {file: bench.many[f"many/part0/{file}"] for file in picked} if name == "sftp" else part_of(bench.small, "docs"))
+        run.world.put("phone", into, {file: bench.many[f"many/part0/{file}"] for file in picked} if large else part_of(bench.small, "docs"))
         copied_out(run, line, notes, f"copy out of {archive}")
         if again > size / 4:
             raise StepFailed("the app downloaded the archive again")
@@ -529,8 +530,8 @@ def extract_and_create(run, bench, name):
         extracted(run, line, notes, len(bench.small), "extract small.zip")
         app.page("Explore")
         d.wait("small/", 20)          # without Refresh
-    if name == "smb":
-        return                        # creating reads and writes as copying does, so the others are enough
+    if name == "smb" and run.short:
+        return
     with run.step(f"B1-{name}-create", f"Create a ZIP of a folder on {name}, which then shows by itself") as notes:
         app.clear_jobs()
         app.select(["small/"])

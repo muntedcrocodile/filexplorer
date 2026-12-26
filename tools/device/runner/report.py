@@ -13,6 +13,7 @@ class Report:
         self.steps, self.facts, self.look_at, self.left_out = [], {}, [], {}
         self.section, self.part = "", False       # where the next step belongs
         self.sections = {}                        # every section of this run: "to do", "started" or "done"
+        self.over = False                         # the clean-up and the last comparison are done too
 
     def add(self, name, what, result, note="", seconds=0.0, evidence=()):
         self.steps.append({"step": name, "section": self.section, "part": self.part, "what": what, "result": result, "note": self.redact(str(note)),
@@ -54,12 +55,12 @@ class Report:
     def verdict(self):
         if self.count(FAIL):
             return FAIL
-        if any(state != "done" for state in self.sections.values()):
+        if not self.over or any(state != "done" for state in self.sections.values()):
             return UNCLEAR
         return UNCLEAR if self.count(UNCLEAR) or self.count(SKIPPED) or not self.steps else PASS
 
     def write(self):
-        data = {"verdict": self.verdict, "facts": self.facts, "steps": self.steps, "look_at": self.look_at, "not_tested": self.left_out, "sections": self.sections,
+        data = {"verdict": self.verdict, "facts": self.facts, "steps": self.steps, "look_at": self.look_at, "not_tested": self.left_out, "sections": self.sections, "over": self.over,
                 "written": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
         (self.folder / "results.json").write_text(json.dumps(data, indent=1, ensure_ascii=False) + "\n")
         lines = [f"# Phone test: {self.verdict}", "",
