@@ -123,7 +123,8 @@ class FakeApp(OldLook):
         job["times"] = (self.noted or {}).get("options", {}).get(KEEP_TIMES, True)
         if not job["times"] and self.bad("an option for one paste has no effect"):
             job["times"] = True
-        job["looks"] = {str(path): self.identity(path) for path, goal, _ in job["plan"] if goal and path.is_file()}
+        # Files in an archive don't change by themselves. Their archive does, and the stand-in for archives sees to that.
+        job["accepted"] = {str(path): self.identity(path) for path, goal, _ in job["plan"] if goal and path.is_file() and "!/" not in source}
         job["remote"] = self.server_of(source) is not None
         if target and self.server_of(target) == "rclone" and not self.bad("rclone writes"):
             job.update(status="Failed", plan=[], results=[("Failed", names[0], "This server cannot take files safely.")])
@@ -145,7 +146,7 @@ class FakeApp(OldLook):
             if self.bad("a job deletes files that Android hides now"):
                 path.unlink()
             return True
-        return self.identity(path) != job["looks"].get(str(path), self.identity(path)) and not self.bad("a job takes a document that was replaced")
+        return self.identity(path) != job["accepted"].get(str(path), self.identity(path)) and not self.bad("a job takes a document that was replaced")
 
     def tick(self):
         for job in self.jobs if self.running else ():
@@ -172,7 +173,7 @@ class FakeApp(OldLook):
                 goal.mkdir(exist_ok=True)
             job["answer"] = None
             return self.next(job, name)
-        if job.get("looks") and self.other_now(job, source):
+        if job.get("accepted") and self.other_now(job, source):
             if job.get("cut"):
                 goal.with_name(job.pop("cut")).unlink(missing_ok=True)
             silent = "a job is silent about files that Android hides now" if self.hidden_from_app(source) else "a job is silent about a replaced document"

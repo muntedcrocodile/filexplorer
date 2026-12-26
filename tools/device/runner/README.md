@@ -101,6 +101,41 @@ the sections `tests` and `datacopy` run without extra work. By hand, before the 
 
 `fixtures()` and `archives()` in `prove.py` make small copies of all this, and show the exact names.
 
+## How long a full round takes
+
+About ten hours of phone time for a release, without repeats. Split it: `--resume` and `--failed` make that cheap.
+"Measured" is one earlier run on a phone, with the older and longer steps. "Counted" was never measured: it is the number of looks and taps that
+the section makes in `--prove`, at the 0.7 to 2 seconds that one took in the measured sections, and the fixed waits. Correct the numbers after the next round.
+
+| Section | Minutes | Basis |
+|---|---|---|
+| `tests` | 5 | Guess |
+| `connections` | 25 | Measured 29 |
+| `transfers` | 35 | Measured 37 to 60, with 150 MB files and more repeats |
+| `paste` | 20 | Counted |
+| `archives` | 65 | Earlier estimate 105. The 200 MB archive is now read from one server, not three |
+| `servers` | 10 | Measured 12 |
+| `dialogs` | 20 | Measured 16, with one question less |
+| `find` | 22 | Measured 25 |
+| `thumbnails` | 30 | Counted; most of it is the scrolling through 10,000 files |
+| `idle`, `idle-dark` | 20, 4 | Counted |
+| `dav-folders` | 23 | Measured 25 |
+| `answers` | 17 | Counted |
+| `pages` | 20 | Counted |
+| `folders` | 25 | Counted |
+| `trouble` | 25 | Counted, with 9 minutes of fixed waits and 300 MB copies |
+| `terminal` | 10 | Counted |
+| `grid`, `grid-servers` | 35, 35 | Counted |
+| `look` | 5 | Counted |
+| **All of these in one run** | **about 450** | |
+| `smoke` | 40 | Measured 55, with three more rounds on WebDAV |
+| `release` | 45 | Counted, against `smoke` |
+| `update-before`, `update-after` | 12, 20 | Counted; without the time to install |
+| `datacopy`, `restore`, `lan` | 10 each | Guess; only when they are needed |
+
+Sections that no phone has played yet are best played on an emulator first. Things only a real phone can show are the gestures, the
+keyboard, the screen in the dark, the memory and what the pictures look like.
+
 ## Files that change before Paste, and interrupted copies
 
 Copy and Cut only note the items, and Paste starts the job in another tab. The section `paste` changes the noted files over adb between the two:

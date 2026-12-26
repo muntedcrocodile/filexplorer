@@ -8,6 +8,7 @@ from checks import Unclear
 from phone import SHOWN_WORK, WORK
 from screen import ScreenError
 from settings import SETTINGS, big_font, read
+from steps_paste import edit
 from steps_transfers import Side, judge, put
 from world import StepFailed
 
@@ -102,7 +103,7 @@ def different(run):
         app.select(list(NAMES))
 
         def go():
-            put(run, "big-font/changing", {"one.txt": b"another text since Copy\n"})
+            edit(run, "big-font/changing/one.txt", b"another text since Copy\n")
             app.tab_at(f"{SHOWN_WORK}/big-font/new")
 
         def question(_):
