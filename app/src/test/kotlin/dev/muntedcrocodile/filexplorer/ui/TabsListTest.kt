@@ -118,8 +118,22 @@ class TabsListTest {
     @Test fun aTapDependsOnTheTabsThere() {
         val marks = listOf(Bookmark("DL", downloads), Bookmark("Music", music))
         val list = list(marks, "a" to downloads, "b" to downloads, "c" to music)
-        assertEquals(listOf(FolderTap.OpenTab, FolderTap.ToggleList), list.places.map(::tapOn))
-        assertEquals(listOf(FolderTap.ShowList, FolderTap.GoTo("c")), list.bookmarks.map(::tapOn))
+        assertEquals(listOf(FolderTap.OpenTab, FolderTap.ToggleList), list.places.map { tapOn(it, false) })
+        assertEquals(listOf(FolderTap.ShowList, FolderTap.GoTo("c")), list.bookmarks.map { tapOn(it, false) })
+    }
+
+    @Test fun aSecondTapOnABookmarkOfAPlaceClosesTheListToo() {
+        val bookmark = list(listOf(Bookmark("DL", downloads)), "a" to downloads, "b" to downloads).bookmarks.single()
+        assertEquals(FolderTap.ShowList, tapOn(bookmark, listShown = false))
+        assertEquals(FolderTap.ToggleList, tapOn(bookmark, listShown = true))
+    }
+
+    @Test fun aTapUsesTheTabsThatAreThereNow() {
+        val marks = listOf(Bookmark("Music", music))
+        val drawn = list(marks, "a" to music).bookmarks.single()
+        assertEquals(FolderTap.OpenTab, tapOn(list(marks).now(drawn)!!, false))
+        assertEquals(FolderTap.GoTo("b"), tapOn(list(marks, "b" to music).now(drawn)!!, false))
+        assertNull(list(emptyList(), "a" to music).now(drawn))
     }
 
     @Test fun theMenuOffersOnlyWhatFits() {
