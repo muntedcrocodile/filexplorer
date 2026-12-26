@@ -342,8 +342,10 @@ fun SearchScreen(route: Overlay.Search, onClose: () -> Unit) {
     var showPlaces by remember { mutableStateOf(false) }
     val remote = root is Location.Remote || root is Location.Document
 
-    val form = SearchForm(pattern, mode, caseSensitive, type, minSize, maxSize, days, content, hidden)
+    fun form() = SearchForm(pattern, mode, caseSensitive, type, minSize, maxSize, days, content, hidden)
     fun start() {
+        // Read at the tap: what was typed since the last redraw counts too.
+        val form = form()
         if (!form.valid) return
         session.start(form.query(root, System.currentTimeMillis()), ws.defaults, form)
     }
@@ -355,7 +357,7 @@ fun SearchScreen(route: Overlay.Search, onClose: () -> Unit) {
     Column(Modifier.fillMaxSize().background(Fx.bg)) {
         OverlayHeader("Search", onClose) {
             if (session.running) BarButton("Stop", Fx.danger, onClick = session::stop)
-            else BarButton("Search", enabled = form.valid, onClick = ::start)
+            else BarButton("Search", enabled = form().valid, onClick = ::start)
         }
         // Progress names long paths and must not push the results around. What ended the search is shown whole.
         // TalkBack reads out the start and the end, not each step. The text node is always there, because
