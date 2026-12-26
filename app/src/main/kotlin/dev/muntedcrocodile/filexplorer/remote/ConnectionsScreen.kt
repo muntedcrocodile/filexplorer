@@ -416,7 +416,7 @@ private fun ConnectionEditor(initial: Connection, isNew: Boolean, onDone: () -> 
         revision++
         tests.cancel()
         test = testAfterEndpointChange(test)
-        password = ""
+        // What was typed stays: the server is the same. A saved password is not used with another certificate.
         fileProblem = null
         c = c.copy(caCertificatePem = pem)
     }
