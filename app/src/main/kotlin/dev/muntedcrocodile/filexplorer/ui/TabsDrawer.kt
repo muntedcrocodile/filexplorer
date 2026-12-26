@@ -62,6 +62,7 @@ import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.fs.visibleName
 import dev.muntedcrocodile.filexplorer.remote.Connection
 import dev.muntedcrocodile.filexplorer.remote.Remote
+import dev.muntedcrocodile.filexplorer.terminal.SshSessions
 import dev.muntedcrocodile.filexplorer.workspace.Bookmark
 import dev.muntedcrocodile.filexplorer.workspace.Workspace
 import dev.muntedcrocodile.filexplorer.workspace.remoteOrigin
@@ -142,7 +143,7 @@ internal fun TabsDrawer(opening: () -> Boolean, onDone: () -> Unit) {
                 TabsRow.NoBookmarks -> Text("No bookmarks. Use ☆ in the path bar.", color = Fx.muted, fontSize = 10.sp,
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp))
                 is TabsRow.Folder -> FolderRow(row, { tap(row.folder) }, { newTab(row.folder.location) }) { action, profile -> run(action, row.folder, profile) }
-                is TabsRow.OpenTab -> TabRow(row, ws.active, ws.split, onDone)
+                is TabsRow.OpenTab -> TabRow(row, ws.active, ws.split, opening, onDone)
                 TabsRow.TabsHeading -> {
                     HorizontalDivider(color = Fx.border)
                     HeadingText("Tabs", Modifier.fillMaxWidth().heightIn(min = 44.dp).padding(10.dp).semantics { heading() })
@@ -249,11 +250,14 @@ private fun FolderRow(row: TabsRow.Folder, onTap: () -> Unit, onAdd: () -> Unit,
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun TabRow(row: TabsRow.OpenTab, active: String?, split: String?, onDone: () -> Unit) {
+private fun TabRow(row: TabsRow.OpenTab, active: String?, split: String?, opening: () -> Boolean, onDone: () -> Unit) {
     val (t, number) = row.listed
     val isActive = t.id == active
     val isSplit = t.id == split
-    val term = FeatureScreens.terminalState(t.id)
+    // Shells can start while the drawer is closed. Reading these states looks again when it opens or a shell ends.
+    opening()
+    SshSessions.get(t.id)?.let { ssh -> ssh.connected.collectAsState().value; ssh.exitCode.collectAsState().value }
+    val shells = shellLines(FeatureScreens.terminalState(t.id), liveShells(t.id))
     val missing = unavailable(t.location)
     // Tabs of a place or bookmark hang from a line below it.
     val indent = if (row.inFolder) Modifier.padding(start = 15.dp).drawBehind {
@@ -265,7 +269,7 @@ private fun TabRow(row: TabsRow.OpenTab, active: String?, split: String?, onDone
             onLongClick = { if (!isActive) { Workspace.setSplit(t.id); AppState.page = Page.EXPLORE; onDone() } })
         .semantics {
             selected = isActive
-            contentDescription = tabDescription(number, t.location.name, t.location.display, missing, term)
+            contentDescription = tabDescription(number, t.location.name, t.location.display, missing, shells)
             tabState(isActive, isSplit)?.let { stateDescription = it }
         }
         .padding(start = 10.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -274,7 +278,7 @@ private fun TabRow(row: TabsRow.OpenTab, active: String?, split: String?, onDone
                 color = if (isActive || isSplit) Fx.accentText else Fx.muted, fontSize = 12.sp, fontWeight = if (isActive) FontWeight.Bold else FontWeight.Normal)
             if (!row.inFolder) Text(visibleName(t.location.display), color = Fx.muted, fontSize = 9.sp, maxLines = 2)
             if (missing) Text("Unavailable", color = Fx.warn, fontSize = 10.sp)
-            if (term != null) Text(visibleName(term), color = Fx.muted, fontSize = 9.sp)
+            shells.forEach { Text(visibleName(it), color = Fx.muted, fontSize = 9.sp) }
         }
         RowButton(Icons.Default.Close, "Close tab $number, ${visibleName(t.location.name)}", Fx.muted, 16.dp) { CloseTab.request(t.id) }
     }
