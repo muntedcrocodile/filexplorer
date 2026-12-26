@@ -231,11 +231,11 @@ private fun FolderRow(row: TabsRow.Folder, onTap: () -> Unit, onAdd: () -> Unit,
     val profile = origin?.let { o -> profiles.firstOrNull { it.id == o.connectionId } }
     val actions = folderActions(folder.bookmark != null, server = origin != null, outdated = missing && profile != null)
     var menu by remember { mutableStateOf(false) }
-    val tapLabel = when (tapOn(folder)) {
+    val tapLabel = when (tapOn(folder, listShown = false)) {
         FolderTap.OpenTab -> "Open in a new tab"
         is FolderTap.GoTo -> "Go to its tab"
         FolderTap.ToggleList -> if (row.open) "Close the list of its tabs" else "Open the list of its tabs"
-        FolderTap.ShowList -> "Show its tabs"
+        FolderTap.ShowList -> "Show or close the list of its tabs"
     }
     Row(Modifier.fillMaxWidth().padding(end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.weight(1f)) {

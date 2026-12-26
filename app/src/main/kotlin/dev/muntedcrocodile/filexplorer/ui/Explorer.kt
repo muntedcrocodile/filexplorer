@@ -105,6 +105,7 @@ import dev.muntedcrocodile.filexplorer.workspace.Strftime
 import dev.muntedcrocodile.filexplorer.workspace.ViewMode
 import dev.muntedcrocodile.filexplorer.workspace.ViewSettings
 import dev.muntedcrocodile.filexplorer.workspace.Workspace
+import dev.muntedcrocodile.filexplorer.workspace.remoteOrigin
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
