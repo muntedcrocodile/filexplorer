@@ -8,7 +8,7 @@ from pathlib import Path
 
 from fake_release import ReleaseApp
 
-QUESTIONS = ("new", "rename", "transfer", "chmod", "delete")
+QUESTIONS = ("new", "rename", "waiting", "pasting", "chmod", "delete")
 HOME = "/data/user/0/dev.muntedcrocodile.filexplorer/files/home"
 LARGE = 8 * 1024 * 1024
 
@@ -38,7 +38,7 @@ class ScreensApp(ReleaseApp):
     def draw(self):
         nodes = super().draw()
         asking = self.top and self.top[0] in QUESTIONS or not self.top and any(job["question"] for job in self.jobs)
-        if not self.big or not asking or self.page in ("DocumentsUI", "Settings", "Grant"):
+        if not self.big or not asking or self.page in ("DocumentsUI", "Access", "Grant"):
             self.slide = 0
             return nodes
         lines = sorted({node["rect"]["y"] for node in nodes if node["rect"]["y"] >= 100})
@@ -54,17 +54,13 @@ class ScreensApp(ReleaseApp):
 
     def out_of_reach(self, label):
         return (label == "Delete permanently" and self.bad("a button is out of reach")
-                or label == "Keep both" and self.bad("an answer is out of reach"))
+                or label == "Keep both" and self.bad("an answer is out of reach")
+                or label.startswith("Changed since") and self.bad("a note about a changed file is out of reach")
+                or label == "Cancel copy" and self.top and self.bad("a button for the waiting files is out of reach"))
 
     def draw_new(self):
         super().draw_new()
         self.node("Cancel", self.show)
-
-    def draw_transfer(self, verb):
-        super().draw_transfer(verb)
-        for label in ("Destination", "Keep permissions where possible", "Verify copies by SHA-256 read-back",
-                      "Existing items are never silently replaced: you'll be asked."):
-            self.node(label)
 
     def draw_chmod(self, message):
         super().draw_chmod(message)
@@ -86,7 +82,7 @@ class ScreensApp(ReleaseApp):
     def draw_explore(self):
         super().draw_explore()
         here = self.here
-        self.node("Search here", lambda: self.show("search"), x=550, y=100, width=90)
+        self.node("Search here", self.open_search, x=550, y=100, width=90)
         if here.endswith("/types"):
             self.node("Switch to list view" if self.grid else "Switch to grid view", self.turn, x=400, y=100, width=90)
             broken = 1 if self.bad("a broken video is not counted") else 2
@@ -98,11 +94,12 @@ class ScreensApp(ReleaseApp):
         above = self.here.rpartition("/")[0]
         self.node(above.rpartition("/")[2], lambda: self.move_to(above), x=100, y=50, width=60)
 
-    def draw_view(self):
-        super().draw_view()
-        self.node("Copies made for other apps: 0 B. Copies less than an hour old are kept.")
-        self.node("Thumbnails: 1.6 MB" if self.kept else "Thumbnails: 0 B")
-        self.node("Clear cache", lambda: setattr(self, "kept", False))
+    def draw_group(self, group):
+        super().draw_group(group)
+        if group == "Cache":
+            self.node("Copies made for other apps: 0 B. Copies less than an hour old are kept.")
+            self.node("Thumbnails: 1.6 MB" if self.kept else "Thumbnails: 0 B")
+            self.node("Clear cache", lambda: setattr(self, "kept", False))
 
     def tick(self):
         super().tick()
@@ -171,6 +168,14 @@ class ScreensApp(ReleaseApp):
         self.text.pop("replace", None)
 
     # The search
+
+    def open_search(self):
+        """The form has what was searched last in this tab. What was only typed is gone."""
+        self.text.pop("Min size", None)
+        if self.search.get("tab") != self.active:
+            for name in ("search name", "mode", "Containing text (optional)"):
+                self.text.pop(name, None)
+        self.show("search")
 
     def draw_search(self):
         state = self.search if self.search.get("tab") == self.active else {}
@@ -241,10 +246,6 @@ class ScreensApp(ReleaseApp):
             status += " · 1 place could not be searched"
         self.search = {"tab": self.active, "status": status, "results": found}
 
-    def draw_locations(self):
-        super().draw_locations()
-        self.node("App home (shell home)", lambda: (self.move_to(HOME), self.show()))
-
     # agent-device and adb
 
     def command(self, *args, stdin=None):
@@ -255,7 +256,7 @@ class ScreensApp(ReleaseApp):
             self.offset = 0
         elif name == "swipe":
             self.fling(int(args[2]) > int(args[4]))
-        elif name == "back" and self.page == "Explore" and not self.top and self.back:
+        elif name == "back" and self.page == "Explore" and not self.top and not self.selected and self.back:
             self.move_to(self.back)
             self.back = None
         return super().command(*args, stdin=stdin)

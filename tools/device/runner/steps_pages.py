@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Section "pages": the Jobs and View pages, tabs, notifications, shortcuts, licences, and the file list with large text."""
+"""Section "pages": the page Jobs, Settings, tabs, notifications, shortcuts, licences, and the file list with large text."""
 import contextlib
 import re
 
+from app import DRAWER
 from checks import Unclear, quote
 from datacopy import type_command
 from gestures import Hand
@@ -66,7 +67,7 @@ def job_results(run):
             run.checker.ssh(f"chmod 644 {quote(folder)}/b-locked.txt && rm -r {quote(folder)}", check=False)
 
 
-BAR = ("Refresh", "Search here", "New file or folder", "Back", "Forward", "Copy", "Move", "Delete", "Clear selection", "Details and actions for one.txt")
+BAR = ("Refresh", "Search here", "New file or folder", "Back", "Forward", "Selection 1", "Copy", "Cut", "Paste", "Delete", "Info", "Details and actions for one.txt")
 
 
 def list_with_large_text(run):
@@ -75,14 +76,14 @@ def list_with_large_text(run):
     def outside(screen, width, height):
         found = []
         for label in (*BAR, "More"):
-            nodes = screen.all(label)
+            nodes = screen.all(label) or [node for node in screen.nodes if node.label.startswith(f"{label}, ")]      # "Paste, 4 waiting"
             good = [node for node in nodes if node.box[0] >= 0 and node.box[0] + node.box[2] <= width and node.box[1] + node.box[3] <= height
                     and min(node.box[2:]) >= d.pixels(12)]
             if len(good) < (2 if label == "More" else 1):
                 found.append(label)
         return found
     for size in ("1.0", "1.3", "2.0"):
-        with run.step(f"D2-{size.replace('.', '-')}", f"With text at {size} times its size, every button of the file list and of the selection bar can be used") as notes:
+        with run.step(f"D2-{size.replace('.', '-')}", f"With text at {size} times its size, every button of the file list and of the bar below it can be used") as notes:
             app.tab(1)
             app.go_phone(f"{SHOWN_WORK}/pages/list")
             app.select(["one.txt"])
@@ -91,15 +92,14 @@ def list_with_large_text(run):
                 found = re.search(r"\bcur=(\d+)x(\d+)", phone.shell("dumpsys window displays", check=False))
                 if not found:
                     raise Unclear("the phone does not tell the size of its screen")
-                screen = d.until(lambda screen: screen.has("1 selected") and screen, "the selection bar")
+                screen = d.until(lambda screen: app.chosen(screen) == 1 and screen, "the selected file")
                 if missing := outside(screen, int(found[1]), int(found[2])):
                     raise StepFailed(f"not on the screen, or cut off: {', '.join(missing)}")
-                run.picture(f"pages-list-{size.replace('.', '-')}", f"The file list with one selected file and the bar for it, with text at {size} times its size")
+                run.picture(f"pages-list-{size.replace('.', '-')}", f"The file list with one selected file and the bar below it, with text at {size} times its size")
                 d.tap("More", which=-1)
                 d.wait("Create archive…")
                 d.back()
-                d.tap("Clear selection")
-                d.gone("1 selected")
+                app.clear_selection()
             notes.append(f"{len(BAR) + 2} buttons")
 
 
@@ -112,7 +112,7 @@ def one_name(run):
     app, d = run.app, run.device
     with run.step("D3", 'The menu, the dialog, the job and the notification all say "Create archive"') as notes:
         run.phone.make_folder(f"{WORK}/pages/zip")
-        run.phone.make_big(f"{WORK}/pages/zip/big.bin", 150)
+        run.phone.make_big(f"{WORK}/pages/zip/big.bin", 60)
         app.clear_jobs()
         app.tab(1)
         app.go_phone(f"{SHOWN_WORK}/pages/zip")
@@ -140,10 +140,10 @@ def one_name(run):
         run.world.check("the archive")
 
 
-# The View page
+# Settings
 
-def to_view(run, label=None):
-    run.app.page("View")
+def to_settings(run, group, label=None):
+    run.app.settings(group)
     if label:
         run.device.seek(label)
 
@@ -159,7 +159,7 @@ def view_page(run):
         return places == sorted(places)
 
     def sort(wanted):
-        to_view(run, re.compile(r"Sort by Name, .*"))
+        to_settings(run, "View", re.compile(r"Sort by Name, .*"))
         if not d.look().has(wanted):
             d.tap(SORT_DOWN if wanted == SORT_UP else SORT_UP)
             d.wait(wanted)
@@ -177,7 +177,7 @@ def view_page(run):
     with run.step("D4-sort", "The sort button turns the order round, and says which way it goes"):
         app.tab(1)
         app.go_phone(f"{SHOWN_WORK}/pages/list")
-        to_view(run, SORT_UP)
+        to_settings(run, "View", SORT_UP)
         if not shown("one.txt", "three.txt", "two.txt"):
             raise StepFailed("the files are not in the order of their names")
         try:
@@ -187,7 +187,7 @@ def view_page(run):
         finally:
             sort(SORT_UP)
     with run.step("D4-preset", "Replacing and deleting a preset asks first, and Cancel changes nothing"):
-        to_view(run)
+        to_settings(run, "View")
         save_preset()
         d.wait(PRESET)
         try:
@@ -218,7 +218,7 @@ def view_page(run):
             if d.look().has(PRESET) != (answer == "Cancel"):
                 raise StepFailed(f"after {answer} the preset is {'gone' if answer == 'Cancel' else 'still there'}")
     with run.step("D4-limit", "The edit limit refuses a number that is too large, and keeps a good one"):
-        to_view(run, "Clear cache")
+        to_settings(run, "Editor", limit := re.compile(r"Edit limit \(MiB, .*"))
         label = d.look().matching(r"Edit limit \(MiB, up to (\d+)\)")[0]
         field = d.last.field(label[0])
         old = next(word for node in d.last.nodes if node is field or node.parent == field.index for word in node.words if word.isdigit())
@@ -231,7 +231,7 @@ def view_page(run):
             d.press_at(*d.steady(button, "Apply").middle)
             d.pause(1)
             app.page("Explore")
-            to_view(run, "Clear cache")
+            to_settings(run, "Editor", limit)
             kept = d.look().field(label[0])
             if not any("7" in node.words for node in d.last.nodes if node is kept or node.parent == kept.index):
                 raise StepFailed("the new limit was not kept")
@@ -239,6 +239,7 @@ def view_page(run):
             d.fill(label[0], old)
             d.press_at(*d.steady(button, "Apply").middle)
     with run.step("D4-clear", "Clear cache says what it did") as notes:
+        to_settings(run, "Cache")
         for wanted in (r"Cleared .+|Nothing to clear yet\.", r"Nothing to clear yet\..*"):
             d.seek("Clear cache")
             d.until(lambda screen: screen.find("Clear cache").enabled, "the size of the cache", 30)
@@ -260,9 +261,7 @@ def close_tab(run):
     app, d, mark = run.app, run.device, "61735"
     with run.step("Q1-close", "Closing a tab with a running shell asks first; Cancel keeps the tab and its shell"):
         count = app.tab_count(d.look())
-        app.drawer()
-        d.tap("+ New tab")
-        d.gone("+ New tab")
+        app.new_tab()
         app.go_phone(f"{SHOWN_WORK}/pages/close-me")
         app.page("Terminal")
         d.pause(5)
@@ -275,15 +274,17 @@ def close_tab(run):
         d.hide_keyboard()
         for answer, stays in (("Cancel", True), ("Close tab", False)):
             app.drawer()
-            d.tap("Close tab close-me")
+            close = r"Close tab \d+, close-me"
+            d.seek(re.compile(close))
+            d.tap(d.last.matching(close)[0][0])
             d.wait("Close tab and end its shell?")
             d.pause(1)
             d.tap(answer, which=-1)
             d.gone("Close tab and end its shell?")
             d.pause(2)
-            if d.look().has("+ New tab"):
+            if d.look().matching(DRAWER):
                 d.back()
-                d.gone("+ New tab")
+                app.closed_drawer()
             now = app.tab_count(d.look())
             if now != count + stays or running(run, mark) != stays:
                 raise StepFailed(f"after {answer} there are {now} tabs, and the shell {'runs' if running(run, mark) else 'has ended'}")
@@ -292,12 +293,12 @@ def close_tab(run):
 def typed_format(run):
     app, d, label, typed = run.app, run.device, "strftime format", "%H auto"
     with run.step("Q1-format", "A time format that was typed and not applied is still there after a look at another page"):
-        to_view(run, label)
+        to_settings(run, "View", label)
         old = next((word for node in d.last.nodes if node is d.last.field(label) or node.parent == d.last.field(label).index for word in node.words if "%" in word), None)
         d.fill(label, typed)
         app.page("Jobs")
         d.wait("Clear finished")
-        to_view(run, label)
+        to_settings(run, "View", label)
         if not d.look().containing(typed):
             raise StepFailed("the typed format is gone")
         if old:
@@ -365,9 +366,9 @@ def decide_later(run):
 
 # Keys and licences
 
-SIGNS = {"Tabs": ("+ New tab",), "Explore": ("Refresh",), "Jobs": ("Clear finished",),
-         "View": ("Local time", "New preset name", "Clear cache", "About & licences")}      # one for each place it may be scrolled to
-PAGES = ("Tabs", "Explore", "Terminal", "Jobs", "View")
+SIGNS = {"Tabs": ("Places", "+ New tab"), "Explore": ("Refresh",), "Jobs": ("Clear finished",),
+         "Settings": ("Local time", "New preset name", "Cache", "Remote", "About", "Storage access")}      # one for each place it may be scrolled to
+PAGES = ("Tabs", "Explore", "Terminal", "Jobs", "Settings")
 
 
 def page_shown(screen):
@@ -384,7 +385,7 @@ def shortcuts(run):
         d.until(lambda screen: page_shown(screen) == name, f"{name} after Ctrl+Shift+{number + 1}", 10)
         if number == 0:
             d.back()
-            d.gone("+ New tab")
+            app.closed_drawer()
     with run.step("Q4", "Ctrl+Shift+1 to 5 open the pages, also from the terminal, and write nothing there"):
         app.tab(1)
         app.go_phone(f"{SHOWN_WORK}/pages/list")
@@ -408,7 +409,7 @@ def shortcuts(run):
 def licences(run):
     app, d, hand = run.app, run.device, Hand(run)
     with run.step("Q7", "About has the copyright and all licences, and the AGPL can be read to its end") as notes:
-        to_view(run, "About & licences")
+        to_settings(run, "About", "About & licences")
         d.tap("About & licences")
         d.wait("Open-source licences")
         if not d.last.containing("Copyright ©"):
@@ -428,8 +429,7 @@ def licences(run):
             hand.fling(True, 3)
         d.back()
         d.wait("Open-source licences")
-        d.back()
-        app.page("Explore")
+        app.to_files()
         found = re.search(r"\btargetSdk=(\d+)", run.phone.shell(f"dumpsys package {run.phone.package}", check=False))
         notes.append(f"targetSdk {found[1] if found else 'not told by the phone'}")
         if found and int(found[1]) != TARGET_SDK:
@@ -444,5 +444,7 @@ def pages(run):
         put(run, "pages/list", {f"{name}.txt": f"{name}\n".encode() for name in ("one", "two", "three")})
         put(run, "pages/close-me", {"x.txt": b"x\n"})
         run.world.check("fixtures")
-    for part in (job_results, list_with_large_text, one_name, view_page, close_tab, typed_format, decide_later, shortcuts, licences):
-        run.part(lambda part=part: part(run))
+    parts = {job_results: ["D1"], list_with_large_text: ["D2-*"], one_name: ["D3"], view_page: ["D4-*"], close_tab: ["Q1-close"], typed_format: ["Q1-format"],
+             decide_later: ["Q1-later", "Q1-notice"], shortcuts: ["Q4"], licences: ["Q7"]}
+    for part, steps in parts.items():
+        run.part(lambda part=part: part(run), *steps)

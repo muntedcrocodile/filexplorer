@@ -44,8 +44,7 @@ def dead_server(run):
         app.at(run.servers["sftp"].address, 30)
         app.connections()
         app.delete_connection(name)
-        d.back()
-        app.file_list()
+        app.to_files()
 
 
 def form(run):
@@ -91,8 +90,7 @@ def form(run):
         if d.look().containing("Connection works"):
             raise StepFailed("the page still says that the connection works")
         discard()
-        d.back()
-        app.file_list()
+        app.to_files()
 
 
 def slow_answer(run):
@@ -111,8 +109,7 @@ def slow_answer(run):
         d.until(lambda screen: app.shows(screen, server.address) and not app.on_connections(screen), "the server's folder", 60)
         app.connections()
         app.delete_connection(name)
-        d.back()
-        app.file_list()
+        app.to_files()
 
 
 # A server that stalls: the forwarder of this run stands still, and no data moves
@@ -178,7 +175,7 @@ def stalled(run):
     with run.step("P3-up", "Cancel an upload to a server that stalls: it ends soon, and the older file is there") as notes:
         put(run, "stall/start/up", old)
         put(run, "stall/from", {})
-        phone.make_big(f"{WORK}/stall/from/big.bin", 150)
+        phone.make_big(f"{WORK}/stall/from/big.bin", 60)
         run.world.expected["phone"]["stall/from/big.bin"] = phone.tree()["stall/from/big.bin"]
         run.world.check("the fixtures")
         app.clear_jobs()
@@ -278,5 +275,6 @@ def trouble(run):
         run.app.tab(2)
         server_folder(run, "sftp")
         run.watch("sftp")
-    for part in (dead_server, form, slow_answer, stalled, dark):
-        run.part(lambda part=part: part(run))
+    parts = {dead_server: ["Q2-dead"], form: ["Q2-back", "Q2-test"], slow_answer: ["Q2-key"], stalled: ["P3-*"], dark: ["D7"]}
+    for part, steps in parts.items():
+        run.part(lambda part=part: part(run), *steps)

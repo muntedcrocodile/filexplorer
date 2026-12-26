@@ -31,8 +31,12 @@ class IdleApp(RestoreApp):
         super().move_to(address)
         self.request()
 
-    def ask_transfer(self, verb):
-        super().ask_transfer(verb)
+    def note(self, verb):
+        super().note(verb)
+        self.request()
+
+    def switch(self, number):
+        super().switch(number)
         self.request()
 
     def draw_selection(self):

@@ -15,6 +15,9 @@ class FoldersApp(PagesApp):
         return ("access" not in self.trusted and not self.fresh and str(path).startswith(str(self.root / "sdcard")) and path.is_file()
                 and path.parent.name != "target" and "auto/" in str(path))
 
+    def hidden_from_app(self, path):
+        return "/folders/resume/" in str(path) and self.blind(path)
+
     def order(self, paths):
         return [path for path in super().order(paths) if not self.blind(path)]
 
@@ -56,16 +59,10 @@ class FoldersApp(PagesApp):
             if not self.bad("no way out of a deleted folder"):
                 self.node("Go to parent", lambda: self.move_to(self.here.rpartition("/")[0]))
 
-    def draw_settings(self):
-        super().draw_settings()
+    def draw_access(self):
+        super().draw_access()
         if "access" in self.trusted:
             self.nodes[-1]["act"] = lambda: self.trusted.discard("access")
-
-    def draw_locations(self):
-        super().draw_locations()
-        for node in self.nodes:
-            if node["label"] == "Manage all-files access":
-                node["act"] = lambda: setattr(self, "page", "Settings")
 
     def start_job(self, verb, names, target=None):
         job = super().start_job(verb, names, target)

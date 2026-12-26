@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""The stand-in app's Jobs and View pages, tabs with a shell, notifications, shortcuts and licences."""
+"""The stand-in app's Jobs and Settings pages, tabs with a shell, notifications, shortcuts and licences."""
 import os
 import re
 
@@ -74,38 +74,39 @@ class PagesApp(AnswersApp):
         self.node("Forward", x=100, y=100, width=90)
         if self.big and self.bad("a button is cut off with large text"):
             for node in self.nodes:
-                if node["label"] == "Clear selection":
+                if node["label"] == "Info":
                     node["rect"]["x"] = 1400
 
-    # View
+    # Settings
 
-    def draw_view(self):
+    def draw_group(self, group):
         self.text.setdefault(LIMIT, "10")
-        super().draw_view()
-        self.node("Local time")
-        self.node(SORTED[self.down], lambda: setattr(self, "down", not self.down))
-        limit = next(node for node in self.nodes if node.get("key") == LIMIT and node.get("editable"))
-        self.node("Apply", lambda: None, x=1200, y=limit["rect"]["y"], width=200)
-        high = int(re.search(r"up to (\d+)", LIMIT)[1])
-        if int(self.text.get(LIMIT) or 0) > high:
-            self.node(f"The largest edit limit is {high} MiB.")
-            next(node for node in self.nodes if node["label"] == "Apply")["enabled"] = self.bad("a limit that is too large is taken")
-        for node in self.nodes:
-            if node["label"] == "Save current":
-                node["act"] = self.save_view
-            elif node["label"] == "Clear cache":
-                node["act"] = self.clear_cache
-        for name in self.views:
-            self.node(name, width=300)
-            self.node("Delete", lambda name=name: self.show("unview", name), x=1200, y=self.y, width=200)
-        if self.said:
-            self.node(self.said)
-            self.said = None
+        super().draw_group(group)
+        at = lambda label: next(node for node in self.nodes if node["label"] == label)
+        if group == "View":
+            self.node("Local time")
+            self.node(SORTED[self.down], lambda: setattr(self, "down", not self.down))
+            at("Save current")["act"] = self.save_view
+            for name in self.views:
+                self.node(name, width=300)
+                self.node("Delete", lambda name=name: self.show("unview", name), x=1200, y=self.y, width=200)
+        elif group == "Cache":
+            at("Clear cache")["act"] = self.clear_cache
+            if self.said:
+                self.node(self.said)
+                self.said = None
+        elif group == "Editor":
+            limit = next(node for node in self.nodes if node.get("key") == LIMIT and node.get("editable"))
+            self.node("Apply", lambda: None, x=1200, y=limit["rect"]["y"], width=200)
+            high = int(re.search(r"up to (\d+)", LIMIT)[1])
+            if int(self.text.get(LIMIT) or 0) > high:
+                self.nodes[-1]["enabled"] = self.bad("a limit that is too large is taken")
+                self.node(f"The largest edit limit is {high} MiB.")
 
     def go(self, name):
-        if self.page == "View" and self.bad("the typed format is forgotten"):
+        if self.page == "Settings" and self.bad("the typed format is forgotten"):
             self.text["strftime format"] = ""
-        if self.page == "View" and self.text.get(LIMIT) == "7" and self.bad("the edit limit is forgotten"):
+        if self.page == "Settings" and self.text.get(LIMIT) == "7" and self.bad("the edit limit is forgotten"):
             self.text[LIMIT] = "10"
         super().go(name)
 
@@ -136,12 +137,10 @@ class PagesApp(AnswersApp):
 
     # Tabs, the terminal and notifications
 
-    def draw_drawer(self):
-        super().draw_drawer()
-        for number, node in enumerate([node for node in self.nodes if node["label"] == "Close tab x"]):
-            node["label"] = f"Close tab {self.tabs[number].rpartition('/')[2]}"
-            if number == self.sleeping and not self.bad("a tab closes without a question"):
-                node["act"] = lambda number=number: self.show("closing", number)
+    def ask_close(self, number):
+        if number == self.sleeping and not self.bad("a tab closes without a question"):
+            return self.show("closing", number)
+        return super().ask_close(number)
 
     def draw_closing(self, number):
         def answer(close):
@@ -179,7 +178,7 @@ class PagesApp(AnswersApp):
             self.stray += "x"
         if number == 0:
             return self.show("drawer")
-        self.page = ("Explore", "Terminal", "Jobs", "View")[number - 1 if not self.bad("a shortcut opens another page") else 3]
+        self.page = ("Explore", "Terminal", "Jobs", "Settings")[number - 1 if not self.bad("a shortcut opens another page") else 3]
         return None
 
     # Licences

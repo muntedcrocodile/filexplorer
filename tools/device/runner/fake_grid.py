@@ -6,7 +6,7 @@ import re
 
 from fake_terminal import TerminalApp
 
-WIDTH, TOP, BOTTOM = 1440, 440, 2780
+WIDTH, TOP = 1440, 440
 SCOPE = "/test-work/auto/grid"
 PICTURES = (".png", ".jpg", ".webp", ".gif", ".pdf", ".mp4", ".apk")
 ASKED = 5                # ticks until a visible thumbnail is made
@@ -43,7 +43,8 @@ class GridApp(TerminalApp):
     def items(self):
         if self.here in ("/", "/storage/emulated/0/Android/data"):
             return []
-        return self.order(self.real(self.here).iterdir())
+        folder = self.real(self.here)
+        return self.order(folder.iterdir()) if folder.is_dir() else []       # the clean-up may have deleted it
 
     @property
     def place(self):
@@ -56,7 +57,7 @@ class GridApp(TerminalApp):
 
     @property
     def bottom(self):
-        return 2640 if self.selected else BOTTOM
+        return 2530 if self.noted and not self.noted["pastes"] else 2640
 
     def slide_by(self, pixels):
         self.places[self.place] = min(max(self.places.get(self.place, 0) + pixels, 0), self.far())
@@ -156,8 +157,10 @@ class GridApp(TerminalApp):
 
     # Presets and Reset
 
-    def draw_view(self):
-        super().draw_view()
+    def draw_group(self, group):
+        super().draw_group(group)
+        if group != "View":
+            return
         here = [node for node in self.nodes if node["label"] == "auto-grid"]
         if here:
             self.node("Apply", lambda: self.grids.symmetric_difference_update({self.active}) if self.bad("a preset changes grid and list") else None,

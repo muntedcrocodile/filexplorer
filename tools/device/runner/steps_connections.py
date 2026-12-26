@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Section "tests" (the app's own test package) and section "connections"."""
 import hashlib
+import re
 import time
 
 from app import REMOVED
@@ -40,28 +41,39 @@ def tests(run):
 def prepare_app(run):
     """The app is open, has two tabs and may read all files."""
     run.app.start(relaunch=True)
+    run.app.old = run.device.look().has("View") and not run.device.last.has("Settings")      # version 0.2.x, for "update-before"
     run.app.allow_notifications()
     run.app.page("Explore")
+    if run.prepared and not run.unsettled:
+        return run.app.two_tabs()
     allow_files(run)
     run.app.two_tabs()
     run.app.cancel_left()
+    run.prepared = True
+    return None
+
+
+ACCESS_SWITCH = "Allow access to manage all files"
+
+
+def to_access(run):
+    """The group "Storage access" of Settings. Gives whether all-files access is on."""
+    d = run.device
+    run.app.settings("Storage access")
+    d.seek(re.compile("(Grant|Manage) all-files access"))
+    return d.last.has("Manage all-files access")
 
 
 def allow_files(run):
-    d, switch = run.device, "Allow access to manage all files"
-    run.app.locations()
-    d.seek("Connections (SFTP, SMB, WebDAV)…")
-    if d.look().has("Grant all-files access"):
+    d = run.device
+    if not to_access(run):
         d.tap("Grant all-files access", leaves=True)
-        d.wait(switch)
-        d.tap(switch, leaves=True)
-        d.until(lambda screen: screen.control(screen.find(switch)).checked, "the switch to be on", 5)
+        d.wait(ACCESS_SWITCH)
+        d.tap(ACCESS_SWITCH, leaves=True)
+        d.until(lambda screen: screen.control(screen.find(ACCESS_SWITCH)).checked, "the switch to be on", 5)
         d.back()
         d.wait("Manage all-files access")
-    elif not d.last.has("Manage all-files access"):
-        raise ScreenError("the page does not tell whether all-files access is on")
-    d.back()
-    run.app.file_list()
+    run.app.to_files()
 
 
 def picker(run):
@@ -117,13 +129,14 @@ def ensure(run, *names):
             open_first_time(run, name)
             run.connected.add(name)
             run.app.connections()
-    run.device.back()
-    run.app.file_list()
+    run.app.to_files()
 
 
-def server_folder(run, name):
-    """The folder phone-test/auto on the server, made with the app."""
+def server_folder(run, name, with_app=False):
+    """The folder phone-test/auto on the server. It is made with the app if it has to be, or if that is what is tested."""
     server = run.servers[name]
+    if not with_app and run.checker.make_auto(name, server, run.app.secrets["password"]):
+        return
     if not run.checker.exists(server, "auto"):
         run.app.open_connection(connection(name), server)
         run.app.new_folder("auto")
@@ -181,7 +194,7 @@ def connections(run):
         open_first_time(run, "key", locked)
         app.connections()
         app.delete_connection(connection("key"))
-        d.back()
+        app.to_files()
         d.wait(REMOVED)
 
     if "sftp" in run.connected:

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """What every section shares: the step frame, the helper scripts, and the state of the run."""
+import fnmatch
 import os
 import re
 import subprocess
@@ -33,6 +34,9 @@ class Run:
         self.connected = set()
         self.made = []            # what this run made on the phone and must not stay there: a key, or a copy of the app's data
         self.unsettled = False    # a step failed, so a job may still have changed files after the look
+        self.prepared = False     # prepare_app has looked at everything once
+        self.only = ()            # with --steps: the steps to play again; only the parts that have them are played
+        self.found = set()        # those of them that a part had
 
     @contextmanager
     def step(self, name, what, alone=False):
@@ -73,23 +77,36 @@ class Run:
         self.world.after_failure(lambda place, path: self.app.may_go(f"{base[place]}/{path}"))
         self.app.tidied += [f"left over, and not deleted: {place}: {path}" for place, path in sorted(self.world.known - known)]
 
-    def part(self, act):
-        """A part of a section that doesn't need the others. After a failure the next part goes on."""
+    def wanted(self, steps):
+        """Whether a part with these [steps] is played. "M*-sftp" stands for all steps that match it."""
+        asked = {each for each in self.only if any(fnmatch.fnmatchcase(each, pattern) for pattern in steps)}
+        self.found |= asked
+        return bool(asked) or not self.only
+
+    def part(self, act, *steps):
+        """A part of a section that doesn't need the others. [steps] are the names of its steps.
+        After a failure the app starts again, and the next part goes on."""
+        if not self.wanted(steps):
+            return
+        self.report.part = True
         try:
-            with self.step(f"restart-{len(self.report.steps)}", "The app starts again, and no file was lost"):
-                self.app.restart()
-                if self.unsettled and self.world:
-                    self.app.cancel_left()    # the app goes on with some jobs by itself after a restart
-                    self.settle()
+            if self.unsettled or not self.app.at_ease():
+                with self.step(f"restart-{len(self.report.steps)}", "The app starts again, and no file was lost"):
+                    self.app.restart()
+                    if self.unsettled and self.world:
+                        self.app.cancel_left()    # the app goes on with some jobs by itself after a restart
+                        self.settle()
                     self.unsettled = False
             act()
         except SectionOver:
             pass
+        finally:
+            self.report.part = False
 
-    def helper(self, script, *args, timeout=180):
-        """Run one of the helper scripts next to this folder. They print their own reason."""
+    def helper(self, script, *args, timeout=180, folder=None):
+        """Run one of the helper scripts next to this folder. They print their own reason. [folder] is another run's evidence folder."""
         done = subprocess.run(["bash", str(self.helpers / script), *args], capture_output=True, timeout=timeout,
-                              stdin=subprocess.DEVNULL, env=os.environ)
+                              stdin=subprocess.DEVNULL, env={**os.environ, **({"EVIDENCE_DIR": str(folder)} if folder else {})})
         words = (done.stdout + done.stderr).decode("utf-8", "replace").strip()
         if done.returncode == 1:
             raise StepFailed(f"{script}: {words[-400:]}")

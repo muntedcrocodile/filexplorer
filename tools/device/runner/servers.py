@@ -2,12 +2,15 @@
 """The test servers, read without the app: over ssh, through the OpenSSH server's read-only view of them all."""
 import base64
 import hashlib
+import os
+import re
+import shutil
 import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from checks import Unclear, parse_tree, quote, tree_command
+from checks import DIR, Unclear, parse_tree, quote, tree_command
 
 
 @dataclass(frozen=True)
@@ -34,6 +37,13 @@ def servers(ports):
         "sftpgo": Server("sftpgo", "SFTP (SSH)", sftpgo, "/phone-test", f"sftp://fixture@127.0.0.1:{sftpgo}", "key"),
         "rclone": Server("rclone", "SFTP (SSH)", rclone, "/phone-test", f"sftp://fixture@127.0.0.1:{rclone}", "key"),
     }
+
+
+def own(path):
+    """The place of a file on the SFTP server that the runner may write. Nothing outside its own folder."""
+    if not path.startswith("auto/") or ".." in path.split("/"):
+        raise Unclear(f"the runner never writes to {path}")
+    return f"/data/phone-test/{path}"
 
 
 class Checker:
@@ -76,6 +86,67 @@ class Checker:
 
     def hash(self, server, path):
         return self.ssh(f"sha256sum {quote(f'/check/{server.key}/phone-test/{path}')}", 300, again=True).split()[0]
+
+    # What the runner itself changes on the servers: only its own folder, phone-test/auto
+
+    def make_big(self, path, megabytes):
+        """A large file on the SFTP server."""
+        self.ssh(f"mkdir -p {quote(own(path).rpartition('/')[0])} && head -c {megabytes * 1024 * 1024} /dev/urandom > {quote(own(path))}", timeout=900)
+
+    def make_auto(self, name, server, password):
+        """Make phone-test/auto on [server] without the app. Gives whether it is there."""
+        if not self.exists(server, "auto"):
+            self.change(name, server, password, "mkdir /data/phone-test/auto", lambda: [f'mkdir "{server.folder}/auto"\n'], "MKCOL", "mkdir phone-test/auto")
+        return self.exists(server, "auto")
+
+    def clean(self, name, server, password):
+        """Delete phone-test/auto on [server] without the app, which would need a minute for it. Gives whether it is gone now."""
+        if self.exists(server, "auto"):
+            self.change(name, server, password, "rm -rf /data/phone-test/auto", lambda: self.removing(server), "DELETE", "deltree phone-test/auto")
+        return not self.exists(server, "auto")
+
+    def change(self, name, server, password, shell, sftp, web, smb):
+        """One change with the program that fits [server]. Whoever calls this looks at the result, so a failure only means that nothing happened."""
+        try:
+            if name == "sftp":
+                self.ssh(shell)
+            elif server.kind.startswith("SFTP"):
+                self.tool(self.sftp(server), "".join(sftp()))
+            elif server.kind.startswith("WebDAV"):
+                self.tool(["curl", "--silent", "--show-error", "--fail", "--cacert", str(self.bundle / "ca.crt"), "--config", "-", "--request", web,
+                           f"{server.address}/auto/"], f'user = "fixture:{password}"\n')
+            elif shutil.which("smbclient"):
+                self.tool(["smbclient", "//127.0.0.1/files", "--port", str(server.port), "--user", "fixture", "--command", smb], "", {"PASSWD": password})
+        except Unclear:
+            pass
+
+    def sftp(self, server):
+        line = ["sftp", "-F", "/dev/null", "-q", "-b", "-", "-P", str(server.port), "-i", str(self.bundle / "client_key")]
+        for option in ("IdentityAgent=none", "IdentitiesOnly=yes", "StrictHostKeyChecking=yes", f"UserKnownHostsFile={self.bundle / 'known_hosts'}",
+                       "GlobalKnownHostsFile=/dev/null", f"HostKeyAlias=[127.0.0.1]:{server.port}", "ConnectTimeout=20"):
+            line += ["-o", option]
+        return [*line, "fixture@127.0.0.1"]
+
+    def removing(self, server):
+        """sftp has no command for a whole folder: first every file, then the folders from the inside."""
+        tree = self.tree(server, "auto")
+        base = f"{server.folder}/auto"
+        shown = lambda path: '"' + re.sub(r'(["\\*?\[\]])', r"\\\1", f"{base}/{path}") + '"'
+        for path, value in tree.items():
+            if value != DIR:
+                yield f"rm {shown(path)}\n"
+        for path in sorted((path for path, value in tree.items() if value == DIR), key=lambda path: -path.count("/")):
+            yield f"rmdir {shown(path)}\n"
+        yield f'rmdir "{base}"\n'
+
+    def tool(self, line, words, more=None):
+        """One of the servers' own programs on this machine. A password never is in its command line."""
+        try:
+            done = subprocess.run(line, input=words.encode(), capture_output=True, timeout=300, env={**os.environ, **(more or {})})
+        except (OSError, subprocess.TimeoutExpired) as problem:
+            raise Unclear(f"{line[0]}: {type(problem).__name__}") from None
+        if done.returncode:
+            raise Unclear(f"{line[0]} ended with {done.returncode}: {done.stderr.decode('utf-8', 'replace').strip()[-300:]}")
 
     def fingerprints(self, port):
         """The SHA-256 fingerprints that known_hosts has for [port]."""
