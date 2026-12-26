@@ -55,6 +55,13 @@ internal fun navLabelAutoSize(fontScale: Float): TextAutoSize? =
     if (fontScale > 1f) TextAutoSize.StepBased(minFontSize = 6.sp, maxFontSize = 9.sp) else null
 
 /**
+ * Whether the terminal page leaves out the bottom bar and the line above the terminal, because the open keyboard
+ * leaves only [height] for the page, as on a phone on its side. Null while the height is not known.
+ */
+internal fun lowTerminal(page: Page, keyboard: Boolean, height: Dp?): Boolean =
+    page == Page.TERMINAL && keyboard && height != null && height < 240.dp
+
+/**
  * Space to leave below a message so that it does not cover the bars: the measured heights of the
  * [bottomBar] and of the [folderBar] above it. Both are 0 behind a full-screen view.
  */

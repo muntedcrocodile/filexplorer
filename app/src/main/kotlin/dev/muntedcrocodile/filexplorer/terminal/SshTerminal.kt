@@ -21,7 +21,6 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.viewinterop.AndroidView
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.fs.visibleName
 import dev.muntedcrocodile.filexplorer.fs.visibleText
@@ -138,13 +137,13 @@ internal fun sshStatus(address: String, connected: Boolean, exit: Int?): String?
 
 /** Terminal pane for an SFTP tab: a real remote PTY shell over SSH. */
 @Composable
-fun SshTerminalPane(tabId: String, location: Location.Remote, modifier: Modifier = Modifier) {
+fun SshTerminalPane(tabId: String, location: Location.Remote, modifier: Modifier = Modifier, low: Boolean = false) {
     val session = remember(tabId, location.connectionId, location.fingerprint) { SshSessions.getOrStart(tabId, location) }
     val error by session.error.collectAsState()
     val exit by session.exitCode.collectAsState()
     val connected by session.connected.collectAsState()
     Column(modifier.background(Fx.bg).imePadding()) {
-        Text("SSH ${location.label} · Start folder: ${visibleName(session.startPath.toString())} · not synchronised with the explorer",
+        if (!low) Text("SSH ${location.label} · Start folder: ${visibleName(session.startPath.toString())} · not synchronised with the explorer",
             color = Fx.muted, fontSize = 10.sp, maxLines = 1,
             modifier = Modifier.fillMaxWidth().background(Fx.panel2).padding(horizontal = 8.dp, vertical = 3.dp))
         error?.let { Text(visibleText(it), color = Fx.danger, fontSize = 11.sp, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }.padding(horizontal = 8.dp, vertical = 3.dp)) }
@@ -155,8 +154,7 @@ fun SshTerminalPane(tabId: String, location: Location.Remote, modifier: Modifier
                     modifier = Modifier.clickable(role = Role.Button) { session.restart() }.padding(4.dp))
             }
         }
-        AndroidView(factory = { ctx -> TerminalWorkspace(ctx).also { it.bind(session.terminal) } },
-            update = { it.bind(session.terminal) }, modifier = Modifier.weight(1f).fillMaxWidth())
+        TerminalArea(Modifier.weight(1f).fillMaxWidth()) { it.bind(session.terminal) }
     }
 }
 
