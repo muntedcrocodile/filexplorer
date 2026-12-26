@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.ui
 
-import dev.muntedcrocodile.filexplorer.TestEnv
+import dev.muntedcrocodile.filexplorer.archive.TestEnv
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.Location

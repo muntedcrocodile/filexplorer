@@ -18,6 +18,7 @@ import dev.muntedcrocodile.filexplorer.jobs.JobSnapshot
 import dev.muntedcrocodile.filexplorer.jobs.JobStatus
 import dev.muntedcrocodile.filexplorer.ops.ChecksumJob
 import dev.muntedcrocodile.filexplorer.ops.TransferJob
+import dev.muntedcrocodile.filexplorer.ops.Operations
 import dev.muntedcrocodile.filexplorer.ui.DialogRequest
 import dev.muntedcrocodile.filexplorer.ui.currentEntry
 import kotlinx.coroutines.CompletableDeferred

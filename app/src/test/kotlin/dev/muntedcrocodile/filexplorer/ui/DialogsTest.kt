@@ -146,6 +146,7 @@ class DialogsTest {
     }
 
     private val here = Location.Local("/here")
+    private val other = Location.Local("/other")
 
     @Test fun deleteWarnsAboutUnlistedItemsOnlyWhereTheyCanBeDeleted() {
         fun warns(at: Location, type: EntryType = EntryType.DIRECTORY, protocol: Protocol? = null) =
