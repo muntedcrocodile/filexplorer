@@ -97,6 +97,9 @@ class RemoteFixtureTest {
     }
 
     companion object {
+        /** Part of the name that a folder gets just before it is deleted. */
+        private const val PRIVATE = ".filexplorer-delete-"
+
         private lateinit var state: File
 
         @BeforeClass @JvmStatic fun locate() {
@@ -861,13 +864,18 @@ class RemoteFixtureTest {
         OkHttpClient.Builder().sslSocketFactory(ssl.socketFactory, trust).build()
     }
 
+    /** The connections that ended before the server answered a request on them, by name. */
+    private val broken = ConcurrentHashMap.newKeySet<String>()
+
     /** Runs [block] with the app's own remote file system. Each name gets its own connection and folder. */
     private fun webDavFolders(cut: (String) -> Interceptor?, block: (folder: (String) -> Location.Remote, local: Path) -> Unit) {
         val local = TestEnv.init()
         val connections = ConcurrentHashMap<String, Connection>()
         val folders = ConcurrentHashMap.newKeySet<File>()
         val p = SessionPool(connections::get, FixedCredentials(secret("password")), opener = { conn ->
-            val client = davClient.newBuilder().connectionPool(ConnectionPool()).apply { cut(conn.id)?.let(::addNetworkInterceptor) }.build()
+            val client = davClient.newBuilder().connectionPool(ConnectionPool()).addNetworkInterceptor { chain ->
+                try { chain.proceed(chain.request()) } catch (e: IOException) { broken += conn.id; throw e }
+            }.apply { cut(conn.id)?.let(::addNetworkInterceptor) }.build()
             WebDavSession(conn, client, WebDavSession.baseUrl(conn), HttpAuth(conn.username, secret("password"), conn.host, conn.port))
                 .also { it.stat("/") } // signs in, as WebDavSession.open does
         })
@@ -1087,13 +1095,15 @@ class RemoteFixtureTest {
             done = failure == null && ctx.results.all { it.outcome == ItemOutcome.DONE })
     }
 
-    private class Deleted(val messages: List<String>, val done: Boolean) {
-        /**
-         * Apache ends idle connections early when it stops a worker process, which happens after many tests at
-         * once. A job that this stopped is run again.
-         */
-        val cut = messages.any { "The connection to localhost failed" in it }
-    }
+    private class Deleted(val messages: List<String>, val done: Boolean)
+
+    /**
+     * Apache ends idle connections early when it stops a worker process, which happens after many tests at
+     * once. A job that this stopped is run again. Its messages don't always tell: a move of a folder without
+     * an answer is only "not confirmed". So the connection itself must have ended, see [broken].
+     */
+    private fun Deleted.cut(dir: Location.Remote) =
+        dir.connectionId in broken || messages.any { "The connection to localhost failed" in it }
 
     private fun File.names() = walkTopDown().drop(1).map { it.relativeTo(this).path }.toList()
 
@@ -1107,6 +1117,7 @@ class RemoteFixtureTest {
                 chain.proceed(chain.request()).also { Thread.sleep(random.nextInt(300).toLong()) }
             }
         }
+        val repeated = AtomicInteger()
         webDavFolders(slow) { folder, _ ->
             fun run(depth: Int, n: Int, tries: Int = 3): String? {
                 val dir = folder("depth$depth-$n-$tries")
@@ -1121,12 +1132,15 @@ class RemoteFixtureTest {
                 val left = files.names()
                 return when {
                     job.done && left.isEmpty() -> null
-                    job.cut && tries > 1 -> run(depth, n, tries - 1)
+                    job.cut(dir) && left.none { PRIVATE in it } && tries > 1 -> {
+                        repeated.incrementAndGet()
+                        run(depth, n, tries - 1)
+                    }
                     else -> "depth $depth, number $n: ${job.messages}, left: $left"
                 }
             }
             val failures = atOnce(cases, threads = 20) { (depth, n) -> run(depth, n) }
-            println("NESTED ${cases.size} deletes, ${failures.size} incomplete")
+            println("NESTED ${cases.size} deletes, $repeated repeated after a lost connection, ${failures.size} incomplete")
             assertEquals(failures.joinToString("\n"), 0, failures.size)
         }
     }
@@ -1179,13 +1193,12 @@ class RemoteFixtureTest {
 
         override fun toString() = "$what before request $at, $method" + (if (recreate) ", old name" else "") +
             (if (timeBack) ", time put back" else "") + (if (hold) ", tag strong" else "")
-
-        private companion object { const val PRIVATE = ".filexplorer-delete-" }
     }
 
     /** A WebDAV DELETE also takes whatever is in the folder by then. */
     @Test fun webdavFolderDeleteKeepsWhatAnotherProgramAdds() {
         val programs = ConcurrentHashMap<String, Added>()
+        val repeated = AtomicInteger()
         webDavFolders(programs::getValue) { folder, _ ->
             val numbers = AtomicInteger()
             fun run(added: Added, tries: Int = 3): String? {
@@ -1205,7 +1218,12 @@ class RemoteFixtureTest {
                     job.done && !added.recreate -> "FALSE SUCCESS"
                     else -> null
                 }
-                if (job.cut && (fault == null || fault == "NOT DELETED") && tries > 1) return run(added.again(), tries - 1)
+                // Nothing was added, and the folder is still there under its own name.
+                val untouched = added.method == null && (left == listOf("x") || left == listOf("x", "x/a.txt"))
+                if (job.cut(dir) && (fault == null || (fault == "NOT DELETED" && untouched)) && tries > 1) {
+                    repeated.incrementAndGet()
+                    return run(added.again(), tries - 1)
+                }
                 return fault?.let { "$it\n  messages: ${job.messages}\n  left: $left" }
             }
             val cases = listOf(false, true).flatMap { hold ->
@@ -1220,7 +1238,7 @@ class RemoteFixtureTest {
             }
             val faults = atOnce(cases, threads = 32) { added -> run(added)?.let { "ADDED $added: $it" } }
             val before = cases.mapNotNull { it.method }.groupingBy { it }.eachCount()
-            println("ADDED ${before.values.sum()} times, before $before: ${faults.size} with a fault")
+            println("ADDED ${before.values.sum()} times, before $before, $repeated repeated after a lost connection: ${faults.size} with a fault")
             faults.forEach(::println)
             assertTrue("$before", before.keys.containsAll(listOf("PROPFIND", "MOVE", "DELETE")))
             assertEquals(faults.joinToString("\n"), 0, faults.size)
