@@ -2,86 +2,108 @@
 package dev.muntedcrocodile.filexplorer.terminal
 
 import android.content.Context
+import android.system.ErrnoException
+import android.system.Os
 import android.util.Log
 import java.io.File
 import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.LinkOption
 
-/** Files and environment for the packaged local zsh. */
-internal class ShellEnvironment private constructor(
+/** How to start a prepared [LocalShell]. The first argument starts with "-" for a login shell. */
+internal class ShellEnvironment(
     val executable: File,
-    val home: File,
-    val environment: List<String>,
+    val argv: List<String>,
+    variables: Map<String, String>,
+    /** Where the shell looks for directory requests, if not in its pipe. */
+    val requestFile: File? = null,
 ) {
-    val argv: List<String> = listOf("-zsh", "-i") // login + interactive
+    val environment: List<String> = variables.map { (k, v) -> "$k=$v" }
+}
 
-    companion object {
-        private const val TAG = "FXTerminal"
-        private const val SHELL_LIBRARY = "libfilexplorer_zsh.so"
-        private const val TERMINFO_ASSET = "filexplorer-shell/terminfo"
-        private const val INHERIT_DENY = "PATH HOME SHELL TERM TERMINFO ZDOTDIR LANG LC_ALL TMPDIR COLORTERM PWD OLDPWD"
+/** Files and variables that every local shell needs. */
+internal object ShellFiles {
+    private const val TAG = "FXTerminal"
+    private const val TERMINFO_ASSET = "filexplorer-shell/terminfo"
+    private const val INHERIT_DENY = "PATH HOME SHELL TERM TERMINFO ZDOTDIR LANG LC_ALL TMPDIR COLORTERM PWD OLDPWD"
 
-        /**
-         * Prepares HOME, ZDOTDIR (startup file rewritten on every call), the private
-         * TERMINFO copy, and the environment. Small, fast file IO.
-         */
-        @Throws(IOException::class)
-        fun prepare(context: Context): ShellEnvironment {
-            val exe = File(context.applicationInfo.nativeLibraryDir, SHELL_LIBRARY)
-            if (!exe.isFile) throw IOException("packaged shell missing: $exe")
-            if (!exe.canExecute()) throw IOException("packaged shell not executable: $exe")
-            val files = context.filesDir
-            val home = dir(File(files, "home"))
-            val zdot = dir(File(files, "zsh"))
-            val terminfo = File(files, "terminfo")
-            writeAtomically(File(zdot, ".zshrc"), context.assets.open(ZshIntegration.ZSHRC_ASSET).use { it.readBytes() })
-            copyTerminfo(context, terminfo)
+    fun program(libraries: File, name: String): File {
+        val exe = File(libraries, name)
+        if (!exe.isFile) throw IOException("packaged program missing: $exe")
+        if (!exe.canExecute()) throw IOException("packaged program not executable: $exe")
+        return exe
+    }
 
-            val deny = INHERIT_DENY.split(' ').toSet()
-            val env = LinkedHashMap<String, String>()
-            // Inherit ANDROID_*, BOOTCLASSPATH etc. so toybox, am, pm and cmd work.
-            for ((k, v) in System.getenv()) if (k !in deny && '=' !in k) env[k] = v
-            env["HOME"] = home.absolutePath
-            env["ZDOTDIR"] = zdot.absolutePath
-            env["TERM"] = "xterm-256color"
-            env["TERMINFO"] = terminfo.absolutePath
-            env["COLORTERM"] = "truecolor"
-            env["SHELL"] = exe.absolutePath
-            env["PATH"] = "/system/bin:/system/xbin"
-            env["LANG"] = "C.UTF-8"
-            env["TMPDIR"] = dir(context.cacheDir).absolutePath
-            env[ZshIntegration.SYNC_ENV] = "1"
-            return ShellEnvironment(exe, home, env.map { (k, v) -> "$k=$v" })
+    fun home(context: Context): File = dir(File(context.filesDir, "home"))
+
+    fun environment(context: Context, home: File, shell: File): MutableMap<String, String> {
+        val terminfo = File(context.filesDir, "terminfo")
+        copyTerminfo(context, terminfo)
+        val deny = INHERIT_DENY.split(' ').toSet()
+        val env = LinkedHashMap<String, String>()
+        // Inherit ANDROID_*, BOOTCLASSPATH etc. so toybox, am, pm and cmd work.
+        for ((k, v) in System.getenv()) if (k !in deny && '=' !in k) env[k] = v
+        env["HOME"] = home.absolutePath
+        env["TERM"] = "xterm-256color"
+        env["TERMINFO"] = terminfo.absolutePath
+        env["COLORTERM"] = "truecolor"
+        env["SHELL"] = shell.absolutePath
+        env["PATH"] = "/system/bin:/system/xbin"
+        env["LANG"] = "C.UTF-8"
+        env["TMPDIR"] = dir(context.cacheDir).absolutePath
+        env[ZshIntegration.SYNC_ENV] = "1"
+        return env
+    }
+
+    fun dir(f: File): File {
+        if (!f.isDirectory && !f.mkdirs()) throw IOException("cannot create $f")
+        return f
+    }
+
+    /** Makes [link] point to [target], replacing a link to an older place. */
+    fun link(target: File, link: File) {
+        try {
+            if (Files.isSymbolicLink(link.toPath()) && Os.readlink(link.path) == target.path) return
+            val tmp = File(link.parentFile, link.name + ".tmp")
+            tmp.delete()
+            Os.symlink(target.path, tmp.path)
+            Os.rename(tmp.path, link.path)
+        } catch (e: ErrnoException) {
+            throw IOException("cannot link $link", e)
         }
+    }
 
-        private fun dir(f: File): File {
-            if (!f.isDirectory && !f.mkdirs()) throw IOException("cannot create $f")
-            return f
-        }
+    fun copyAsset(context: Context, asset: String, target: File) =
+        writeAtomically(target, context.assets.open(asset).use { it.readBytes() })
 
-        private fun writeAtomically(target: File, bytes: ByteArray) {
-            if (target.isFile && target.length() == bytes.size.toLong() && target.readBytes().contentEquals(bytes)) return
-            val tmp = File(target.parentFile, target.name + ".tmp")
-            tmp.writeBytes(bytes)
-            if (!tmp.renameTo(target)) throw IOException("cannot replace $target")
-        }
+    /** For files that belong to the user: never touches one that exists, not even a broken link. */
+    fun writeOnce(target: File, bytes: ByteArray) {
+        if (!Files.exists(target.toPath(), LinkOption.NOFOLLOW_LINKS)) writeAtomically(target, bytes)
+    }
 
-        private fun copyTerminfo(context: Context, dest: File) {
-            fun copy(assetPath: String, out: File) {
-                val children = context.assets.list(assetPath).orEmpty()
-                if (children.isEmpty()) {
-                    val bytes = context.assets.open(assetPath).use { it.readBytes() }
-                    out.parentFile?.let { dir(it) }
-                    writeAtomically(out, bytes)
-                } else {
-                    for (c in children) copy("$assetPath/$c", File(out, c))
-                }
+    fun writeAtomically(target: File, bytes: ByteArray) {
+        if (target.isFile && target.length() == bytes.size.toLong() && target.readBytes().contentEquals(bytes)) return
+        val tmp = File(target.parentFile, target.name + ".tmp")
+        tmp.writeBytes(bytes)
+        if (!tmp.renameTo(target)) throw IOException("cannot replace $target")
+    }
+
+    private fun copyTerminfo(context: Context, dest: File) {
+        fun copy(assetPath: String, out: File) {
+            val children = context.assets.list(assetPath).orEmpty()
+            if (children.isEmpty()) {
+                val bytes = context.assets.open(assetPath).use { it.readBytes() }
+                out.parentFile?.let { dir(it) }
+                writeAtomically(out, bytes)
+            } else {
+                for (c in children) copy("$assetPath/$c", File(out, c))
             }
-            try {
-                copy(TERMINFO_ASSET, dest)
-            } catch (e: IOException) {
-                // The shell's static ncurses has a compiled-in xterm-256color fallback.
-                Log.w(TAG, "terminfo copy failed: ${e.message}")
-            }
+        }
+        try {
+            copy(TERMINFO_ASSET, dest)
+        } catch (e: IOException) {
+            // zsh has a compiled-in xterm-256color entry, and fish does not need one.
+            Log.w(TAG, "terminfo copy failed: ${e.message}")
         }
     }
 }

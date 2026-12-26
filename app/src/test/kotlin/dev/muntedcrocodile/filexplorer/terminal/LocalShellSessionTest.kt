@@ -3,6 +3,8 @@ package dev.muntedcrocodile.filexplorer.terminal
 
 import android.content.Context
 import android.content.ContextWrapper
+import java.io.File
+import java.io.IOException
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -30,6 +32,63 @@ class LocalShellSessionTest {
             assertNull(mount().exitCode.value)
         } finally {
             TerminalRegistry.close(tab)
+        }
+    }
+
+    /** Shells of which each does what [behaviour] says when it is started. */
+    private class Session(vararg behaviour: Pair<String, (report: (ShellProtocol.Message) -> Unit) -> Int?>) : LocalShellSession(
+        ContextWrapper(null), "tab", "/",
+        behaviour.map { (name, _) ->
+            object : LocalShell(name) {
+                override fun prepare(context: Context) =
+                    if (name == "missing") throw IOException("no such program") else ShellEnvironment(File(name), listOf(name), emptyMap())
+            }
+        }, {},
+    ) {
+        private val behaviour = behaviour.toMap()
+        val started = mutableListOf<String>()
+
+        init {
+            // A plain JVM has no main thread to post to.
+            TerminalSession::class.java.methods.single { it.name.startsWith("setPost") }.invoke(terminal, { r: Runnable -> r.run() })
+        }
+
+        override fun connect(env: ShellEnvironment, dir: String, onReport: (ShellProtocol.Message) -> Unit) =
+            object : LocalPtyTransport(env.executable.path, env.argv, env.environment, dir) {
+                override fun start(cols: Int, rows: Int, onOutput: (ByteArray, Int) -> Unit, onExit: (Int) -> Unit) {
+                    started += env.argv.first()
+                    behaviour.getValue(env.argv.first())(onReport)?.let(onExit)
+                }
+            }
+
+        val screen: String get() = terminal.emulator.screen.transcriptText
+    }
+
+    private val works = { report: (ShellProtocol.Message) -> Unit -> report(ShellProtocol.Message.Idle); null }
+
+    @Test fun aShellThatCrashesAtStartIsReplacedByTheNextOneWithANotice() {
+        val session = Session("fish" to { 159 }, "zsh" to works)
+        session.startIfNeeded()
+        assertEquals(listOf("fish", "zsh"), session.started)
+        assertNull(session.exitCode.value)
+        assertTrue(session.screen, "[fish could not start. This is zsh instead.]" in session.screen)
+    }
+
+    @Test fun aMissingShellIsReplacedAndTheLastFailureIsShown() {
+        val session = Session("missing" to { null }, "zsh" to { 126 })
+        session.startIfNeeded()
+        assertEquals(listOf("zsh"), session.started)
+        assertEquals(126, session.exitCode.value)
+        assertTrue(session.screen, "[missing could not start. This is zsh instead.]" in session.screen)
+        assertTrue(session.screen, "[Shell exited with status 126]" in session.screen)
+    }
+
+    @Test fun aShellThatReachedItsPromptOrLeftOnPurposeIsNotReplaced() {
+        for (exit in listOf<(((ShellProtocol.Message) -> Unit) -> Int?)>({ works(it); 1 }, { 0 })) {
+            val session = Session("fish" to exit, "zsh" to works)
+            session.startIfNeeded()
+            assertEquals(listOf("fish"), session.started)
+            assertNotNull(session.exitCode.value)
         }
     }
 
