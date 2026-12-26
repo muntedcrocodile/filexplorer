@@ -58,7 +58,7 @@ manager. This record allows them, within the limits below.
   terminal, pipes and files. We therefore treat the APK as a collection of separate works.
 - Each release offers the complete source of these programs next to the APK: the original archives,
   the Rust crates, our patches and the build scripts, in one file that
-  `shell-runtime/tools/collect_sources.py` makes. A link to other sites is not enough, because an
+  `shell-runtime/tools/collect_sources.py` makes. The release workflow attaches it. A link to other sites is not enough, because an
   archive can disappear there.
 - **Licences** in the app lists the programs, their versions, their licences and what we changed.
 

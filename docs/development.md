@@ -45,10 +45,12 @@ Two builds of the Linux system in different folders gave the same bytes.
 To start again from nothing, delete `shell-runtime/build`. To build the shell programs for this
 machine and test them, see [the terminal's README](../terminal/README.md#local-directory-synchronisation).
 
-A release has to offer the source of these programs. This packs it into one file:
+A release has to offer the source of these programs. The release workflow packs it from the released
+commit into `filexplorer-terminal-sources.tar`, about 180 MB, and attaches it to the draft. To make the
+same file by hand:
 
 ```bash
-python3 shell-runtime/tools/collect_sources.py shell-sources.tar
+python3 shell-runtime/tools/collect_sources.py filexplorer-terminal-sources.tar
 ```
 
 ### Programs in CI
@@ -210,10 +212,10 @@ three checks it runs five jobs:
 | Job | What it does | Access |
 |---|---|---|
 | `version` | Checks that the committed version may be released. | read |
-| `release_build` | Builds the unsigned APK with Gradle, without any cache. Checks its version, ABI, shell and notice assets, ZIP alignment and 16 KiB ELF segments. | read |
+| `release_build` | Packs the source of the terminal's programs from the commit. Builds the unsigned APK with Gradle, without any cache. Checks its version, ABI, shell and notice assets, ZIP alignment and 16 KiB ELF segments. | read |
 | `sign` | Checks the APK's SHA-256, package and version, signs it, checks the certificate. | the signing key, no token permissions |
-| `publish` | Checks the signature again, and that signing changed no file. Creates a draft release. | write to the repository |
-| `cleanup` | Deletes the two APK artifacts of the run. | delete artifacts |
+| `publish` | Checks the signature again, that signing changed no file, and the checksum of the source archive. Creates a draft release. | write to the repository |
+| `cleanup` | Deletes the two artifacts of the run. | delete artifacts |
 
 The APK passes between jobs as an Actions artifact, and its SHA-256 as a job
 output, which other jobs cannot change. A failed upload or download fails the
