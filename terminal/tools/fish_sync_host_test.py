@@ -18,12 +18,8 @@ is idle or not. The app is much more careful, so a pass here does not depend on 
 
 The Android binary cannot run here: this proves the shell's side, not Android execution.
 """
-import argparse, collections, fcntl, os, re, shutil, signal, struct, subprocess, sys, tempfile, termios, threading, time
+import argparse, collections, fcntl, os, re, select, shutil, signal, struct, subprocess, sys, tempfile, termios, threading, time
 from pathlib import Path
-
-sys.dont_write_bytecode = True
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from zsh_sync_host_test import Shell, prompt_ready  # noqa: E402
 
 CONFIG = Path(__file__).resolve().parents[1] / 'src/main/assets/filexplorer-terminal/filexplorer.fish'
 VI = 'fish_vi_key_bindings\n'
@@ -40,7 +36,7 @@ def linux_command(fish, root, home, start):
     return [*command, '-w', str(start), fish, '-l', '-i']
 
 
-class Fish(Shell):
+class Fish:
     def __init__(self, fish, root, sync=True, personal='', atuin=None, hooks=None, home=None):
         self.root, self.start = root, root / 'start dir'
         self.home = home or root / 'home'
@@ -95,6 +91,12 @@ os.execve(command[0], command[0 if command[0].endswith('proot') else 1:], os.env
         for thread in self.readers:
             thread.start()
 
+    def readable(self, fd):
+        while not self.stop.is_set():
+            if select.select([fd], [], [], 0.1)[0]:
+                return True
+        return False
+
     def _read_pty(self):
         answered = 0
         while self.readable(self.master):
@@ -144,6 +146,9 @@ os.execve(command[0], command[0 if command[0].endswith('proot') else 1:], os.env
                 except ProcessLookupError:
                     return
 
+    def type(self, text):
+        os.write(self.master, text.encode() if isinstance(text, str) else text)
+
     def cd(self, rid, path):
         self.waiting = str(rid)
         new = self.root / 'request.new'
@@ -180,6 +185,51 @@ os.execve(command[0], command[0 if command[0].endswith('proot') else 1:], os.env
         mark = self.mark()
         self.type(text + '\r')
         return self.wait_output(pattern, mark, timeout)
+
+    def mark(self):
+        with self.lock:
+            return len(self.output)
+
+    def wait_output(self, pattern, since=0, timeout=5):
+        deadline = time.monotonic() + timeout
+        rx = re.compile(pattern)
+        while time.monotonic() < deadline:
+            with self.lock:
+                m = rx.search(self.output, since)
+            if m:
+                return m
+            time.sleep(0.02)
+        raise AssertionError(f'output {pattern!r} not seen; tail: {self.tail()!r}')
+
+    def tail(self, n=400):
+        with self.lock:
+            return self.output[-n:]
+
+    def close_requests(self):
+        if self.req_w is not None:
+            os.close(self.req_w)
+            self.req_w = None
+
+    def close(self):
+        self.stop.set()
+        self.close_requests()
+        for thread in self.readers:
+            thread.join(1)
+        os.close(self.master)
+        os.close(self.evt_r)
+        self.child.send_signal(signal.SIGHUP)
+        try:
+            status = self.child.wait(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            self.child.kill()
+            status = self.child.wait(timeout=2)
+        assert not any(t.is_alive() for t in self.readers), 'reader failed to stop'
+        return status
+
+
+def prompt_ready(sh):
+    sh.event({'idle'})
+    time.sleep(0.2)
 
 
 CASES = []

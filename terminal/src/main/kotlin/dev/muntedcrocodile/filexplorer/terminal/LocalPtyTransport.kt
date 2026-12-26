@@ -137,9 +137,8 @@ open class LocalPtyTransport(
                             // First, because the shell may read it at once if it was already being woken.
                             waker.requested(next.requestId)
                             val sent = try {
-                                if (requestFile != null) publish(requestFile, data)
-                                else requests != null && Os.write(requests.fileDescriptor, data, 0, data.size) == data.size
-                            } catch (_: ErrnoException) { false } catch (_: IOException) { false }
+                                requestFile != null && publish(requestFile, data)
+                            } catch (_: IOException) { false }
                             if (!sent) {
                                 waker.dropped(next.requestId)
                                 onRequestFailed(next.requestId)

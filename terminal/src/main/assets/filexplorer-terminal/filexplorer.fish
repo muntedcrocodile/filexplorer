@@ -47,7 +47,7 @@ end
 # ---------------------------------------------------------------- directory sync
 # The app puts its newest request into a private file, by renaming, so it is always whole. fish
 # reports through a pipe on fd 4. Both hold NUL-terminated fields with an empty field ending each
-# record. (fish builtins can write to fd 4 but refuse to read from fd 3, the request pipe of zsh.)
+# record. (fish builtins can write to fd 4 but refuse to read from fd 3.)
 # After a request the app sends SIGURG, which every other program ignores, and repeats it while
 # the request waits. A request is applied only at an idle primary prompt with an empty command
 # line, so nothing is ever typed into the terminal and running programs keep receiving all input.

@@ -67,25 +67,25 @@ class LocalShellSessionTest {
     private val works = { report: (ShellProtocol.Message) -> Unit -> report(ShellProtocol.Message.Idle); null }
 
     @Test fun aShellThatCrashesAtStartIsReplacedByTheNextOneWithANotice() {
-        val session = Session("fish" to { 159 }, "zsh" to works)
+        val session = Session("fish" to { 159 }, "sh" to works)
         session.startIfNeeded()
-        assertEquals(listOf("fish", "zsh"), session.started)
+        assertEquals(listOf("fish", "sh"), session.started)
         assertNull(session.exitCode.value)
-        assertTrue(session.screen, "[fish could not start. This is zsh instead.]" in session.screen)
+        assertTrue(session.screen, "[fish could not start. This is sh instead.]" in session.screen)
     }
 
     @Test fun aMissingShellIsReplacedAndTheLastFailureIsShown() {
-        val session = Session("missing" to { null }, "zsh" to { 126 })
+        val session = Session("missing" to { null }, "sh" to { 126 })
         session.startIfNeeded()
-        assertEquals(listOf("zsh"), session.started)
+        assertEquals(listOf("sh"), session.started)
         assertEquals(126, session.exitCode.value)
-        assertTrue(session.screen, "[missing could not start. This is zsh instead.]" in session.screen)
+        assertTrue(session.screen, "[missing could not start. This is sh instead.]" in session.screen)
         assertTrue(session.screen, "[Shell exited with status 126]" in session.screen)
     }
 
     @Test fun aShellThatReachedItsPromptOrLeftOnPurposeIsNotReplaced() {
         for (exit in listOf<(((ShellProtocol.Message) -> Unit) -> Int?)>({ works(it); 1 }, { 0 })) {
-            val session = Session("fish" to exit, "zsh" to works)
+            val session = Session("fish" to exit, "sh" to works)
             session.startIfNeeded()
             assertEquals(listOf("fish"), session.started)
             assertNotNull(session.exitCode.value)

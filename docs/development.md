@@ -29,9 +29,11 @@ date, and an interrupted build can be started again.
 
 | Script | Builds | Result in `shell-runtime/build` |
 |---|---|---|
-| `build_zsh.py` | zsh, used if fish cannot start and in the emulator build | `zsh` |
+| `build_terminfo.py` | The description of our terminal (terminfo) | `terminfo` |
 | `build_fish.py` | fish and atuin, with the Rust that `fetch_rust.py` installs into `rust` | `fish`, `atuin` |
 | `build_linux.py` | PRoot, and the Linux system with `build_image.py` | `linux`, `image` |
+
+The emulator build has only the first and fish.
 
 All sources are pinned by SHA-256 and land in `downloads`. cargo keeps the locked crates in `cargo`.
 Rust doesn't have to be installed. `--fetch` only downloads. This machine needs GCC, make, perl,
@@ -49,25 +51,15 @@ A release has to offer the source of these programs. This packs it into one file
 python3 shell-runtime/tools/collect_sources.py shell-sources.tar
 ```
 
-### zsh
+### Programs in CI
 
-`shell-runtime/tools/build_zsh.py` downloads (or reuses from
-`shell-runtime/build/downloads/`) the pinned upstream archives, verifies their
-SHA-256, builds ncurses 6.6 (terminfo library only) and an unmodified zsh 5.9.2 with
-the NDK for `aarch64-linux-android35`, and emits:
+The setup action in `tools/ci/setup` runs the same scripts and keeps the results in a cache. The key
+is made of the checksums of the scripts, patches, own C files and the terminal description, with the
+NDK and compiler version. There is no fallback to another key, so changed inputs always mean a new
+build. A release never uses the cache. ncurses comes from this repository's `build-sources-v1`
+release, or from its own site if it is not there. Everything else comes from where its script says.
 
-- `build/zsh/jniLibs/arm64-v8a/libfilexplorer_zsh.so` — the zsh executable. Android
-  installs it into the app's read-only `nativeLibraryDir`, from which it is executed.
-- `build/zsh/assets/filexplorer-shell/` — compiled terminfo for `xterm-256color`
-  (an entry authored to match the bundled emulator) and licence notices.
-
-The script validates
-the entire bundle against its recipe and file hashes, including the selected
-terminfo entry, generated fallback and notices. Only the native library and
-assets are packaged. CI restores native outputs keyed by ABI, compiler, NDK,
-recipe and terminfo inputs. A cache miss uses the archives in this
-repository's `build-sources-v1` release, or the upstream sites if they are not
-there, with the same SHA-256 pins in both cases.
+The first run after a change of these files takes about an hour longer, and so does every release.
 
 ## The modified Sora Editor
 
@@ -165,7 +157,7 @@ any other new branch. Branches in forks can have any name.
 
 Three checks run in parallel on standard GitHub-hosted Ubuntu runners.
 One runs the host unit and packaging checks. A second runs the Docker protocol
-fixtures and pinned host zsh PTY harness, with the opt-in JVM suites enabled
+fixtures and tests fish and the Linux system on the runner, with the opt-in JVM suites enabled
 and skips treated as failures. A third runs instrumentation on a fresh API 35
 x86_64 emulator. `-PfilexplorerSmoke=true` selects only the app's debug-key
 `smoke` variant, which inherits release shrinking and uses x86_64 PTY and

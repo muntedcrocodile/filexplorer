@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Build fish 4.10.0 and atuin 18.29.0 for Android arm64, from pinned sources and locked crates.
+"""Build fish 4.10.0 and atuin 18.29.0 for Android, from pinned sources and locked crates.
 
 Outputs (ignored by Git, consumed by the :shell-runtime Gradle module):
   build/fish/jniLibs/arm64-v8a/libfilexplorer_fish.so      fish, with its functions built in
@@ -10,7 +10,7 @@ Outputs (ignored by Git, consumed by the :shell-runtime Gradle module):
 
 Both are separate programs that the app starts. The patches in shell-runtime/patches say what they change.
 
-  build_fish.py                 build what is missing or out of date
+  build_fish.py [fish|atuin]    build what is missing or out of date, for arm64 or for FX_SHELL_ABI=x86_64
   build_fish.py --fetch         download the sources and Rust only; cargo still loads the locked crates later
   build_fish.py --host FOLDER [fish|atuin]
                                 build the same sources for this machine, for terminal/tools/fish_sync_host_test.py
@@ -20,12 +20,12 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import build_zsh as base  # noqa: E402
+import common as base  # noqa: E402
 import fetch_rust  # noqa: E402
 
 PATCHES = base.ROOT / 'shell-runtime/patches'
-ABI = 'arm64-v8a'
-RUST, HOST, ANDROID = fetch_rust.VERSION, fetch_rust.HOST, fetch_rust.ANDROID
+ABI = base.ABI
+RUST, HOST, ANDROID = fetch_rust.VERSION, fetch_rust.HOST, base.TARGET
 PREFIX = '/nonexistent/filexplorer'  # compiled into fish as the place of an installation; never exists
 
 FISH, ATUIN, RATATUI = 'fish-4.10.0.tar.xz', 'atuin-18.29.0.tar.gz', 'ratatui-image-12.0.0.crate'
@@ -150,22 +150,9 @@ def recipe(name):
     return hashlib.sha256(json.dumps([ABI, RUST, *(base.sha(p) for p in files)]).encode()).hexdigest()
 
 
-def inventory(folder):
-    files = {p.relative_to(folder).as_posix(): base.sha(p) for p in sorted(folder.rglob('*')) if p.is_file()}
-    files.pop('complete.json', None)
-    return files
-
-
-def current(folder, stamp):
-    try:
-        return json.loads((folder / 'complete.json').read_text()) == dict(recipe=stamp, files=inventory(folder))
-    except (OSError, ValueError):
-        return False
-
-
 def build(name):
     out, work, stamp = base.BUILD / name, base.BUILD / f'{name}-work', recipe(name)
-    if current(out, stamp):
+    if base.current(out, stamp):
         print(f'Packaged {name} is up to date')
         return
     source, program, env = compile_program(name, work, ANDROID)
@@ -186,10 +173,7 @@ def build(name):
     (assets / f'notices/{name}-sources.txt').write_text('\n'.join(lines) + '\n')
     if name == 'atuin':
         (assets / 'atuin.fish').write_text((source / 'crates/atuin/src/shell/atuin.fish').read_text() + BINDINGS)
-    (stage / 'complete.json').write_text(json.dumps(dict(recipe=stamp, files=inventory(stage)), indent=2) + '\n')
-    if out.exists():
-        shutil.rmtree(out)
-    stage.rename(out)
+    base.finish(stage, out, stamp)
     shutil.rmtree(work)
     print(f'Built packaged {name}', base.sha(out / library.relative_to(stage)))
 
@@ -213,12 +197,12 @@ def main(args):
                 base.fetch(name, archives)
     elif len(args) >= 2 and args[0] == '--host' and set(args[2:]) <= set(PROGRAMS):
         build_host(Path(args[1]).resolve(), args[2:] or PROGRAMS)
-    elif args:
+    elif not set(args) <= set(PROGRAMS):
         raise SystemExit(__doc__)
     elif not base.NDK.is_dir():
         raise SystemExit(f'Android NDK {base.NDK_VERSION} not found at {base.NDK}')
     else:
-        for name in PROGRAMS:
+        for name in args or PROGRAMS:
             build(name)
 
 

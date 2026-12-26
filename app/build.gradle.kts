@@ -94,7 +94,7 @@ android {
         )
         // The packaged shell is executed from the installer-extracted nativeLibraryDir.
         jniLibs.useLegacyPackaging = true
-        jniLibs.keepDebugSymbols += listOf("zsh", "fish", "atuin", "proot", "proot_loader").map { "**/libfilexplorer_$it.so" }
+        jniLibs.keepDebugSymbols += listOf("fish", "atuin", "proot", "proot_loader").map { "**/libfilexplorer_$it.so" }
     }
     testOptions { unitTests.isReturnDefaultValues = true }
 }
@@ -135,8 +135,8 @@ val verifyRuntimeLicences by tasks.registering {
     val roots = listOf(
         file("src/main/assets"),
         project(":terminal").file("src/main/assets"),
-    ) + listOf("zsh", "fish", "atuin", "linux").map { project(":shell-runtime").layout.buildDirectory.dir("$it/assets").get().asFile }
-    dependsOn(":shell-runtime:buildPackagedShell", ":shell-runtime:buildPackagedFish", ":shell-runtime:buildPackagedLinux")
+    ) + listOf("terminfo", "fish", "atuin", "linux").map { project(":shell-runtime").layout.buildDirectory.dir("$it/assets").get().asFile }
+    dependsOn(":shell-runtime:buildTerminfo", ":shell-runtime:buildPackagedFish", ":shell-runtime:buildPackagedLinux")
     inputs.property("runtime", apkRuntimeModules)
     inputs.files(roots)
     doLast {
@@ -160,8 +160,8 @@ val verifyRuntimeLicences by tasks.registering {
                 "Missing: $missing. Stale: $stale."
         }
         for (path in paths) {
-            // The emulator build has only zsh.
-            if (emulatorSmoke && listOf("fish", "atuin", "linux").any { path.startsWith("filexplorer-$it/") }) continue
+            // The emulator build has fish only.
+            if (emulatorSmoke && listOf("atuin", "linux").any { path.startsWith("filexplorer-$it/") }) continue
             val asset = roots.map { it.resolve(path) }.singleOrNull { it.isFile }
             check(asset != null && asset.readText().isNotBlank()) { "Missing, duplicate or empty licence asset: $path" }
         }

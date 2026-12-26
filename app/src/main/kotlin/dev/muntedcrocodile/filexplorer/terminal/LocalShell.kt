@@ -66,6 +66,9 @@ enabled = false
             if (!cleaned) {
                 // Left behind when Android ended the app. Its shells ended with it.
                 requests.listFiles()?.forEach { it.delete() }
+                // The app's own startup file for zsh, which earlier versions had. The user's is in the home folder.
+                File(context.filesDir, "zsh/.zshrc").delete()
+                File(context.filesDir, "zsh").delete()
                 cleaned = true
             }
             val requestFile = File(requests, UUID.randomUUID().toString())
@@ -85,22 +88,16 @@ enabled = false
         }
     }
 
-    /** Only for when fish cannot start. */
-    data object Zsh : LocalShell("zsh") {
-        private const val LIBRARY = "libfilexplorer_zsh.so"
-
+    /** Android's own shell, without folder sync. Only for when fish cannot start. */
+    data object Sh : LocalShell("Android's sh") {
         override fun prepare(context: Context): ShellEnvironment {
-            val exe = ShellFiles.program(File(context.applicationInfo.nativeLibraryDir), LIBRARY)
-            val zdot = ShellFiles.dir(File(context.filesDir, "zsh"))
-            ShellFiles.copyAsset(context, ZshIntegration.ZSHRC_ASSET, File(zdot, ".zshrc"))
-            val env = ShellFiles.environment(context, ShellFiles.home(context), exe)
-            env["ZDOTDIR"] = zdot.absolutePath
-            return ShellEnvironment(exe, listOf("-zsh", "-i"), env)
+            val exe = File("/system/bin/sh")
+            return ShellEnvironment(exe, listOf("-sh", "-i"), ShellFiles.environment(context, ShellFiles.home(context), exe))
         }
     }
 
     companion object {
         /** In the order they are tried. Computed late, because the objects belong to this class. */
-        val ALL: List<LocalShell> by lazy { listOf(Fish, Zsh) }
+        val ALL: List<LocalShell> by lazy { listOf(Fish, Sh) }
     }
 }

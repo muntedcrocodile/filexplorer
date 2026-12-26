@@ -4,13 +4,13 @@ package dev.muntedcrocodile.filexplorer.terminal
 import java.io.ByteArrayOutputStream
 
 /**
- * Framing of the shell-integration side channel (pipes on the shell's fds 3 and 4, see
- * [ZshIntegration] and [FishIntegration]). This channel never carries terminal input or output.
+ * Framing of the shell-integration side channel (a file for requests and a pipe on
+ * the shell's fd 4 for reports, see [FishIntegration]). This channel never carries terminal input or output.
  *
  * A record is a list of non-empty fields, each terminated by NUL, and the record is
  * terminated by an empty field (one extra NUL): `kind\0arg1\0arg2\0\0`. NUL is the only
  * byte that cannot appear in a path, so paths travel verbatim (any bytes, including tabs
- * and newlines); both shells write and read records with builtins.
+ * and newlines); fish writes and reads records with builtins.
  *
  * App -> shell:  `cd <id> <absolute path>`
  * Shell -> app:  `ready <protocol version> [<pid>]`  integration active (sent once at startup).

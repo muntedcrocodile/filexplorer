@@ -52,14 +52,14 @@ the packaged shell. Then:
 ./gradlew :app:testDebugUnitTest :terminal:testDebugUnitTest
 ```
 
-The first build also builds zsh, fish, atuin and a small Linux system, so it takes much longer and
+The first build also builds fish, atuin and a small Linux system, so it takes much longer and
 needs a network connection. See [the packaged shell](docs/development.md#the-packaged-shell).
 A debug build has the same package name as a release but a different signature. Android
 will not install one over the other, and uninstalling deletes the app's settings.
 
 Some tests are skipped unless their tools are present:
 
-- The shell tests need zsh on the build machine.
+- The shell tests need our fish, built for this machine. See [the terminal's README](terminal/README.md#local-directory-synchronisation).
 - The SFTP, SMB and WebDAV tests need the Docker servers in
   [test-fixtures/protocols](test-fixtures/protocols/README.md), and an environment
   variable. Once the servers are up, run this from the top of the repository:

@@ -50,30 +50,24 @@ jobs:
     # Skip only on a definite answer: if the changes job fails, run.
     if: ${{ !cancelled() && !(needs.changes.result == 'success' && needs.changes.outputs.docs_only == 'true') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - uses: ./tools/ci/setup
         with:
-          abi: arm64-v8a
+          programs: arm64-v8a
       - name: Test release checks and shell bundle validation
         run: |
           python3 -m unittest discover -s tools/ci -p 'test_*.py'
           python3 -m unittest discover -s shell-runtime/tools -p 'test_*.py'
       - name: Prepare host PTY and JNI tests
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y zsh
           command -v cc
           test -f "$JAVA_HOME/include/jni.h"
       - name: Unit tests
-        env:
-          FX_HOST_ZSH: /usr/bin/zsh
-        run: |
-          ./gradlew --no-daemon --dependency-verification strict -Porg.gradle.dependency.verification.console=verbose --no-build-cache --stacktrace :app:testDebugUnitTest :terminal:testDebugUnitTest
-          python3 tools/ci/require_tests.py terminal/build/test-results/testDebugUnitTest ZshIntegrationAssetTest
+        run: ./gradlew --no-daemon --dependency-verification strict -Porg.gradle.dependency.verification.console=verbose --no-build-cache --stacktrace :app:testDebugUnitTest :terminal:testDebugUnitTest
       - name: Build debug APK (pull requests and manual runs)
         if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
         run: ./gradlew --no-daemon --dependency-verification strict -Porg.gradle.dependency.verification.console=verbose --stacktrace :app:assembleDebug
@@ -117,20 +111,18 @@ jobs:
     # Skip only on a definite answer: if the changes job fails, run.
     if: ${{ !cancelled() && !(needs.changes.result == 'success' && needs.changes.outputs.docs_only == 'true') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 100
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - uses: ./tools/ci/setup
         with:
-          abi: arm64-v8a
-      - name: Build pinned host shell and exercise directory sync on a real PTY
+          programs: host
+      - name: Test the Linux system of the terminal on this machine
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y libncurses-dev
-          python3 tools/ci/build_host_zsh.py "$RUNNER_TEMP/zsh"
-          timeout 180 python3 terminal/tools/zsh_sync_host_test.py --zsh "$RUNNER_TEMP/zsh"
+          timeout 300 python3 terminal/tools/linux_stop_host_test.py shell-runtime/build/host/linux
+          timeout 600 python3 terminal/tools/restore_programs_host_test.py --linux shell-runtime/build/host/linux
       - name: Start and check disposable protocol fixtures
         working-directory: test-fixtures/protocols
         run: |
@@ -139,14 +131,16 @@ jobs:
           ./fixture.sh up
           ./fixture.sh smoke
       - name: Run remote and shell integration tests without skips
+        # These tests need no program for Android, so the last line leaves their long build out.
         env:
           FILEXPLORER_REMOTE_FIXTURES: ${{ github.workspace }}/test-fixtures/protocols/.state
-          FX_HOST_ZSH: ${{ runner.temp }}/zsh
+          FX_HOST_FISH: ${{ github.workspace }}/shell-runtime/build/host/fish
         run: |
           ./gradlew --no-daemon --dependency-verification strict -Porg.gradle.dependency.verification.console=verbose --no-build-cache :app:testDebugUnitTest --tests '*.RemoteFixtureTest' \
-            :terminal:testDebugUnitTest --tests '*.ZshIntegrationAssetTest'
+            :terminal:testDebugUnitTest --tests '*.FishIntegrationAssetTest' \
+            -x :shell-runtime:buildTerminfo -x :shell-runtime:buildPackagedFish -x :shell-runtime:buildPackagedLinux
           python3 tools/ci/require_tests.py app/build/test-results/testDebugUnitTest RemoteFixtureTest
-          python3 tools/ci/require_tests.py terminal/build/test-results/testDebugUnitTest ZshIntegrationAssetTest
+          python3 tools/ci/require_tests.py terminal/build/test-results/testDebugUnitTest FishIntegrationAssetTest
       - name: Print failed test details
         # Artifact storage may be unavailable; keep failure messages in the log.
         if: failure()
@@ -164,7 +158,7 @@ jobs:
     # Skip only on a definite answer: if the changes job fails, run.
     if: ${{ !cancelled() && !(needs.changes.result == 'success' && needs.changes.outputs.docs_only == 'true') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 50
+    timeout-minutes: 90
     steps:
       - name: Free runner disk for the emulator
         # The NDK/CMake/Gradle build leaves too little room for the AVD userdata image.
@@ -179,7 +173,7 @@ jobs:
           persist-credentials: false
       - uses: ./tools/ci/setup
         with:
-          abi: x86_64
+          programs: x86_64
       - name: Build R8-minified emulator APK and instrumentation
         run: |
           ./gradlew --no-daemon --dependency-verification strict -Porg.gradle.dependency.verification.console=verbose -PfilexplorerSmoke=true :app:assembleSmoke :app:assembleSmokeAndroidTest
@@ -313,7 +307,7 @@ jobs:
     # Runs Gradle and every build dependency, so it gets no secret and no environment.
     needs: version
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 120
     outputs:
       apk_sha256: ${{ steps.verify.outputs.apk_sha256 }}
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
@@ -323,7 +317,7 @@ jobs:
           persist-credentials: false
       - uses: ./tools/ci/setup
         with:
-          abi: arm64-v8a
+          programs: arm64-v8a
           # Code from an earlier run could wait in a cache and end up in the signed APK.
           cache: 'false'
       - name: Build unsigned release APK

@@ -16,8 +16,8 @@ manager. This record allows them, within the limits below.
 
 ### fish and atuin
 
-- fish 4.10.0 is the local shell. atuin 18.29.0 is its history search, on Up and Ctrl-R. zsh stays
-  in the app for now and starts only if fish cannot start. It is removed in a later change.
+- fish 4.10.0 is the local shell. atuin 18.29.0 is its history search, on Up and Ctrl-R. They
+  replace zsh. If fish cannot start, the app starts Android's own `sh`, without folder sync.
 - fish is changed. An app request for another folder must wait until the user's line is empty and
   no key sequence is half typed, and fish has no hook for that. The two patches say what they
   change: one lets fish start on Android, the other adds the test for an idle prompt. ADR-0012
@@ -74,7 +74,8 @@ manager. This record allows them, within the limits below.
   installs them again after it has asked. A name leaves the list when the program is back, when Alpine
   no longer has it, or with `restore-programs --forget`.
 - Programs in Linux use musl's memory allocator, also on systems that harden Android's.
-- The emulator build has zsh only. Removing zsh needs fish for x86_64 first.
+- A user's `~/.zshrc` stays where it is and has no effect any more.
+- The emulator build has fish only, without atuin and Linux.
 
 ## Not yet shown
 

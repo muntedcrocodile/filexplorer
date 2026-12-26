@@ -20,7 +20,7 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import build_image  # noqa: E402
-import build_zsh as base  # noqa: E402
+import common as base  # noqa: E402
 
 NATIVE = base.ROOT / 'shell-runtime/native'
 PATCH = base.ROOT / 'shell-runtime/patches/proot-5.1.107.105-job-control.patch'
@@ -171,21 +171,9 @@ def recipe():
     return hashlib.sha256(json.dumps([base.sha(p) for p in files]).encode()).hexdigest()
 
 
-def inventory(folder):
-    return {str(p.relative_to(folder)): base.sha(p) for p in sorted(folder.rglob('*'))
-            if p.is_file() and p.name != 'complete.json'}
-
-
-def current(folder, stamp):
-    try:
-        return json.loads((folder / 'complete.json').read_text()) == dict(recipe=stamp, files=inventory(folder))
-    except (OSError, ValueError):
-        return False
-
-
 def build():
     out, work, stamp = base.BUILD / 'linux', base.BUILD / 'linux-work', recipe()
-    if current(out, stamp):
+    if base.current(out, stamp):
         print('Packaged Linux is up to date')
         return
     image = build_image.build()
@@ -201,10 +189,7 @@ def build():
     packages = make_system(image, assets / 'system.tar')
     (assets / 'version').write_text(f'{ALPINE}-{base.sha(assets / "system.tar")[:12]}')
     notices(assets / 'notices', work, packages)
-    (stage / 'complete.json').write_text(json.dumps(dict(recipe=stamp, files=inventory(stage)), indent=2) + '\n')
-    if out.exists():
-        shutil.rmtree(out)
-    stage.rename(out)
+    base.finish(stage, out, stamp)
     shutil.rmtree(work)
     print('Built packaged Linux', (out / 'assets/filexplorer-linux/version').read_text())
 

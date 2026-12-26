@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 """Pinned host tic and ORIGINAL data. Host tools are never packaged/executed on Android."""
-import hashlib,json,os,re,shutil,struct,subprocess,tarfile,sys
+import hashlib,json,os,shutil,struct,subprocess,tarfile,sys
 sys.dont_write_bytecode=True
 from pathlib import Path
 R=Path(__file__).resolve().parents[2]
@@ -62,19 +62,7 @@ def verify_lock(compiled, manifest):
     expected = dict(term=NAME, entry='x/' + NAME, source_sha256=sha(verify_source()),
                     compiled_sha256=digest, manifest_sha256=sha(manifest),
                     compiled_bytes=compiled.stat().st_size, format='terminfo32-le-v1',
-                    generation=SOURCE_SHA + '-' + digest + '-ti32v1', expected_fallback_count=1)
+                    generation=SOURCE_SHA + '-' + digest + '-ti32v1')
     if any(lock.get(key) != value for key, value in expected.items()):
         raise ValueError('Authored terminfo does not match selection.json')
     return lock
-
-
-def verify_fallback(path):
-    text = path.read_text()
-    # Match the complete alias list to the sole approved entry. No external
-    # research snapshot or historical list of disallowed names is needed.
-    entry = next(line for line in SOURCE.read_text().splitlines() if line.startswith(NAME + '|'))
-    aliases = re.findall(r'static char (\w+_alias_data)\[\] = "([^"]*)";', text)
-    if (aliases != [('xterm_256color_alias_data', entry.rstrip(','))]
-            or text.count('/* fallback entries for: ' + NAME + ' */') != 1
-            or text.count('static const TERMTYPE2 fallbacks[1]') != 1):
-        raise ValueError('Unexpected ncurses fallback')

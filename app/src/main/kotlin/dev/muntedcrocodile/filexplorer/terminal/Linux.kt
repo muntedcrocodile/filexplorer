@@ -134,7 +134,7 @@ internal object Linux {
     private val KEPT = setOf(
         "HOME", "TERM", "TERMINFO", "COLORTERM", "LANG", "SHELL", "ANDROID_ROOT", "ANDROID_DATA",
         "ANDROID_ART_ROOT", "ANDROID_I18N_ROOT", "ANDROID_TZDATA_ROOT",
-        ZshIntegration.SYNC_ENV, FishIntegration.REQUESTS_ENV, FishIntegration.ATUIN_ENV,
+        FishIntegration.SYNC_ENV, FishIntegration.REQUESTS_ENV, FishIntegration.ATUIN_ENV,
     )
 
     /** fish inside Linux, with the same startup file, history and folder sync as on Android. */

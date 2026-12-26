@@ -15,7 +15,7 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import build_fish, build_image, build_linux  # noqa: E401,E402
-import build_zsh as base  # noqa: E402
+import common as base  # noqa: E402
 
 
 def crates(work):

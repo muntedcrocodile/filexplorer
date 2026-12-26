@@ -37,7 +37,7 @@ Builds:
     prebuild:
       - sdkmanager "platforms;android-37.0" "build-tools;36.0.0" "cmake;3.22.1"
       # Downloads the source archives and Rust from upstream and checks their SHA-256.
-      - python3 ../shell-runtime/tools/build_zsh.py --fetch
+      - python3 ../shell-runtime/tools/build_terminfo.py --fetch
       - python3 ../shell-runtime/tools/build_fish.py --fetch
       - python3 ../shell-runtime/tools/build_linux.py --fetch
     # Upstream source code, and the Rust compiler from the Rust project. Nothing of it is packaged as it is.

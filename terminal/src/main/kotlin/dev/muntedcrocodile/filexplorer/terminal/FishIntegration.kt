@@ -13,6 +13,9 @@ object FishIntegration {
     /** Asset path of the startup file inside the APK. */
     const val CONFIG_ASSET = "filexplorer-terminal/filexplorer.fish"
 
+    /** Set to "1" in the shell's environment when fd 4 carries its reports. */
+    const val SYNC_ENV = "FILEXPLORER_SYNC"
+
     /** Path of the file with the newest request, see [LocalPtyTransport]. */
     const val REQUESTS_ENV = "FILEXPLORER_REQUESTS"
 

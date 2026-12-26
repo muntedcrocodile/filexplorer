@@ -23,7 +23,7 @@ class FishIntegrationAssetTest {
     }
 
     @Test fun usesTheNamesThatTheAppSets() {
-        assertTrue(ZshIntegration.SYNC_ENV in text)
+        assertTrue(FishIntegration.SYNC_ENV in text)
         assertTrue(FishIntegration.REQUESTS_ENV in text)
         assertTrue(FishIntegration.ATUIN_ENV in text)
     }
@@ -33,7 +33,7 @@ class FishIntegrationAssetTest {
         assumeTrue("FX_HOST_FISH is not set", folder != null)
         val dir = Files.createTempDirectory("fx-fish").toFile()
         try {
-            runProbe(dir, 600, "python3", "tools/fish_sync_host_test.py", "--fish", "$folder/fish", "--atuin", "$folder/atuin")
+            runProbe(dir, 600, "python3", "tools/fish_sync_host_test.py", "--fish", "$folder/fish", *if (File("$folder/atuin").isFile) arrayOf("--atuin", "$folder/atuin") else emptyArray())
         } finally {
             check(dir.deleteRecursively())
         }

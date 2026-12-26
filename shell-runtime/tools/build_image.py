@@ -19,7 +19,7 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import authored_terminfo as authored  # noqa: E402
-import build_zsh as base  # noqa: E402
+import common as base  # noqa: E402
 
 ALPINE = '3.25.1'
 BRANCH = 'v' + ALPINE.rpartition('.')[0]

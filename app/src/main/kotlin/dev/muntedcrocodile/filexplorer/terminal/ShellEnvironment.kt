@@ -62,7 +62,7 @@ internal object ShellFiles {
         env["PATH"] = "/system/bin:/system/xbin"
         env["LANG"] = "C.UTF-8"
         env["TMPDIR"] = dir(context.cacheDir).absolutePath
-        env[ZshIntegration.SYNC_ENV] = "1"
+        env[FishIntegration.SYNC_ENV] = "1"
         return env
     }
 
@@ -113,7 +113,7 @@ internal object ShellFiles {
         try {
             copy(TERMINFO_ASSET, dest)
         } catch (e: IOException) {
-            // zsh has a compiled-in xterm-256color entry, and fish does not need one.
+            // fish does not need it, only programs such as less.
             Log.w(TAG, "terminfo copy failed: ${e.message}")
         }
     }

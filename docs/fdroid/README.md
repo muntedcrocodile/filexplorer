@@ -17,7 +17,7 @@ F-Droid's undecided position on AI-assisted code.
 |---|---|
 | F-Droid's source scanner (`fdroidserver` 2.4.2) | 0 fatal problems, on a commit from before the first release. Repeat it on the release tag |
 | Same scan with the ncurses archive already downloaded | 1 fatal problem; the recipe ignores that file |
-| zsh and ncurses upstream downloads | both match the SHA-256 values in the source |
+| Upstream downloads of the build scripts | all match the SHA-256 values in the source |
 | F-Droid's version parser on the committed version | **not run**; expected to read it |
 | Draft recipe | valid YAML only. **Not built**, and not checked with `fdroid lint` |
 | Unsigned release build | **not built** with F-Droid's tools |
@@ -119,8 +119,8 @@ JDK 21 would remove that step and the risk of losing JDK 17.
   Gradle plugin portal, and refuses repositories added elsewhere. F-Droid accepts all three.
 - The tree holds two binary files apart from images. F-Droid deletes `gradle-wrapper.jar` and uses its own Gradle.
   `header-encrypted.7z` is a test fixture that the scanner does not flag.
-- The release APK has seven native libraries. Six are compiled from source: `libfilexplorer_pty.so`,
-  and zsh, fish, atuin, PRoot and its loader. The seventh, `libandroidx.graphics.path.so`, is prebuilt by Google in an Apache-2.0 AndroidX library from Google Maven, which the policy allows.
+- The release APK has six native libraries. Five are compiled from source: `libfilexplorer_pty.so`,
+  fish, atuin, PRoot and its loader. The sixth, `libandroidx.graphics.path.so`, is prebuilt by Google in an Apache-2.0 AndroidX library from Google Maven, which the policy allows.
 - Gradle checks every dependency against
   [`verification-metadata.xml`](../../gradle/verification-metadata.xml). This also applies on F-Droid.
 
@@ -138,32 +138,24 @@ source, and `system.tar` in the APK holds only programs that this build compiled
   download Bun from its GitHub releases, after a question. A reviewer may ask for an anti-feature.
 - **Not tried:** F-Droid's tools, scanner and build server with any of this.
 
-### zsh and ncurses
+### Source archives
 
-[`build_zsh.py`](../../shell-runtime/tools/build_zsh.py) builds unmodified zsh 5.9.2 and
-ncurses 6.6 with the NDK. Gradle runs it before packaging. The terminal's own C code is built
-with CMake and needs nothing extra.
-
-**Where the sources come from.** `build_zsh.py --fetch` downloads both archives from their upstream
-sites (zsh.org and invisible-island.net) and checks the SHA-256. F-Droid needs no file from this
-project's releases.
+Every build script downloads its archives from their own sites and checks the SHA-256. F-Droid needs
+no file from this project's releases. The terminal's own C code is built with CMake and needs nothing extra.
 
 **Network access.** F-Droid's build is not offline: Gradle fetches its dependencies during it,
 and existing recipes download archives and check them with `sha256sum`. Two rules still matter.
 [`prebuild`](https://f-droid.org/docs/Build_Metadata_Reference/#build_prebuild) must not
 compile anything, and the source scan runs after it.
 
-**What the recipe does.** It runs `build_zsh.py --fetch` in `prebuild`, so the archives are
-scanned and kept in F-Droid's source archive. The scanner rejects any `.gz` file, so
-`ncurses-6.6.tar.gz` needs a `scanignore` entry. It is source code, which is the reason to give
-the reviewer. Compiling then happens in the Gradle step.
+**What the recipe does.** It runs the scripts with `--fetch` in `prebuild`, so the archives are
+scanned and kept in F-Droid's source archive. The scanner rejects any `.gz` file, so the download
+folder needs a `scanignore` entry. It holds source code and the Rust compiler. Compiling then happens
+in the Gradle step.
 
-**If a reviewer objects**, use Git sources instead. `fdroiddata` already has an `ncurses`
-source library. zsh would need a new one, plus autoconf, because its repository has no
-generated `configure` script.
-
-**Host tools.** The script needs Python 3.12 or later, GCC, make, binutils and awk. The recipe
-installs the ones a minimal Debian 13 lacks. This list is **not built**, so expect corrections.
+**Host tools.** The scripts need Python 3.12 or later, GCC, make, binutils, awk, perl, patch, git
+and fakeroot. The recipe installs the ones a minimal Debian 13 lacks. This list is **not built**, so
+expect corrections.
 
 ### Release build without our key
 
@@ -207,7 +199,7 @@ No one has yet compared two builds of the same commit. The known causes of diffe
 | Cause | State | Left to do | Size |
 |---|---|---|---|
 | Version | Literal in the source | Nothing | |
-| Build path in zsh | ncurses is configured with a fixed prefix, and the build stops if its own path is in the binary | Expected fixed. Compare | S |
+| Build paths in fish, atuin, PRoot and the Linux system | Paths are mapped, and the build stops if its own path is in a program. Two builds of fish and of the Linux system in different folders were identical | Compare on F-Droid's server | S |
 | Build path, build ID and debug data in the terminal library | Paths are mapped, the build ID is off, and `:app` names the NDK that strips it. The release checks look for leftovers | Expected fixed. Compare | S |
 | Dependency list in the signing block | Turned off. The release checks reject it | Expected fixed | |
 | JDK version | CI uses 17; F-Droid defaults to a newer one | Same major version on both sides. The recipe installs 17 | S |

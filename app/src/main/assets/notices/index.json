@@ -154,7 +154,6 @@
     "summary": "Apache 2.0",
     "files": [
       "terminal-notices/PROVENANCE.md",
-      "filexplorer-shell/notices/SOURCES.txt",
       "terminal-notices/Apache-2.0.txt"
     ],
     "modules": []
@@ -269,15 +268,6 @@
     "modules": [
       "net.engio:mbassador"
     ]
-  },
-  {
-    "name": "ncurses 6.6",
-    "summary": "ncurses licence",
-    "files": [
-      "filexplorer-shell/notices/ncurses-COPYING.txt",
-      "filexplorer-shell/notices/SOURCES.txt"
-    ],
-    "modules": []
   },
   {
     "name": "OkHttp",
@@ -407,15 +397,5 @@
     "modules": [
       "net.lingala.zip4j:zip4j"
     ]
-  },
-  {
-    "name": "zsh 5.9.2",
-    "summary": "zsh licence and source notices",
-    "files": [
-      "filexplorer-shell/notices/zsh-LICENCE.txt",
-      "filexplorer-shell/notices/SOURCES.txt",
-      "notices/zsh-source-notices.txt"
-    ],
-    "modules": []
   }
 ]

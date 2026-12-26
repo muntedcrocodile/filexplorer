@@ -1,0 +1,85 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+import hashlib
+import io
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import authored_terminfo as authored
+import build_fish
+import build_linux
+import build_terminfo
+import common
+
+
+class FinishedFolderTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.out = self.root / 'out'
+        stage = self.root / 'stage'
+        for member in ('jniLibs/arm64-v8a/program.so', 'assets/x/text'):
+            (stage / member).parent.mkdir(parents=True)
+            (stage / member).write_text(member)
+        self.out.mkdir()
+        (self.out / 'old').touch()
+        common.finish(stage, self.out, 'v1')
+
+    def test_only_the_same_recipe_and_files_are_current(self):
+        self.assertTrue(common.current(self.out, 'v1'))
+        self.assertFalse(common.current(self.out, 'v2'))
+        (self.out / 'assets/extra').touch()
+        self.assertFalse(common.current(self.out, 'v1'))
+
+    def test_each_file_must_exist_and_match(self):
+        for path in [p for p in self.out.rglob('*') if p.is_file()]:
+            with self.subTest(name=path.name):
+                data = path.read_bytes()
+                path.unlink()
+                self.assertFalse(common.current(self.out, 'v1'))
+                path.write_bytes(data + b'corruption')
+                self.assertFalse(common.current(self.out, 'v1'))
+                path.write_bytes(data)
+        self.assertTrue(common.current(self.out, 'v1'))
+
+    def test_a_link_to_the_same_bytes_is_refused(self):
+        original, target = self.out / 'assets/x/text', self.root / 'copy'
+        original.rename(target)
+        original.symlink_to(target)
+        self.assertFalse(common.current(self.out, 'v1'))
+
+
+class SourcesTest(unittest.TestCase):
+    def test_mirrors_must_match_pin(self):
+        urls = ('https://example.invalid/old', 'https://example.invalid/pub')
+        archives = {'archive': (urls, hashlib.sha256(b'approved').hexdigest())}
+        with tempfile.TemporaryDirectory() as temp, patch.object(common, 'CACHE', Path(temp)), \
+                patch('urllib.request.urlopen', side_effect=[io.BytesIO(b'wrong'), io.BytesIO(b'approved'),
+                                                            OSError(), io.BytesIO(b'wrong')]):
+            self.assertEqual(b'approved', common.fetch('archive', archives).read_bytes())
+            (Path(temp) / 'archive').unlink()
+            with self.assertRaises(SystemExit):
+                common.fetch('archive', archives)
+            self.assertFalse((Path(temp) / 'archive').exists())
+
+    def test_the_terminal_description_is_the_reviewed_one(self):
+        self.assertEqual(authored.SOURCE_SHA, common.sha(authored.verify_source()))
+        with patch.object(authored, 'SOURCE_SHA', 'other'), self.assertRaises(ValueError):
+            authored.verify_source()
+
+    def test_a_recipe_changes_with_its_scripts(self):
+        ndk = tempfile.TemporaryDirectory()
+        self.addCleanup(ndk.cleanup)
+        (Path(ndk.name) / 'source.properties').write_text('one')
+        recipes = (build_terminfo.recipe, lambda: build_fish.recipe('fish'), lambda: build_fish.recipe('atuin'), build_linux.recipe)
+        with patch.object(common, 'NDK', Path(ndk.name)):
+            before = [recipe() for recipe in recipes]
+            self.assertEqual(before, [recipe() for recipe in recipes])
+            with patch.object(common, '__file__', build_fish.__file__):
+                self.assertTrue(all(a != b for a, b in zip(before, [recipe() for recipe in recipes])))
+
+
+if __name__ == '__main__':
+    unittest.main()
