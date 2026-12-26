@@ -163,7 +163,7 @@ private fun showWaiting() { AppState.dialog = DialogRequest.Waiting }
 @Composable
 private fun WaitingLine(noted: Noted?, problem: String?) {
     val density = LocalDensity.current
-    val low = tooLowForTitle(with(density) { LocalWindowInfo.current.containerSize.height.toDp() }, density.fontScale)
+    val low = lowForText(with(density) { LocalWindowInfo.current.containerSize.height.toDp() }, density.fontScale)
     val height = rowHeight()
     Row(if (noted == null) Modifier else Modifier.fillMaxWidth().background(Fx.selection), verticalAlignment = Alignment.CenterVertically) {
         val open = if (noted == null) Modifier

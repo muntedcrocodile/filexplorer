@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.ui
 
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -51,7 +50,7 @@ fun ConsentHost() {
     val r = pending ?: return
     val answers = remember { PromptGuard<Consent.Request>() }
     fun answer(copy: Boolean) { answers.answer(r) { r.answer.complete(copy) } }
-    AlertDialog(onDismissRequest = { answer(false) },
+    AppDialog(onDismissRequest = { answer(false) },
         title = { ReadInFront(answers, r); Text("Copy \"${visibleName(r.name)}\" to this device?", fontSize = 14.sp) },
         text = {
             DialogBody {

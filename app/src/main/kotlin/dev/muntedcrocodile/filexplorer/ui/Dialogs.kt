@@ -17,15 +17,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.AlertDialogDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -49,8 +45,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalAccessibilityManager
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -61,7 +55,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogProperties
@@ -252,21 +245,14 @@ internal fun nameProblem(name: String): String? = try {
 
 /**
  * A title holding a file name. It does not scroll, so a long one must not take the room of the buttons.
- * With [inBody] it belongs at the top of the [DialogBody] instead, and the dialog has no title of its own.
  */
 @Stable
-internal class DialogTitle(val text: String, val inBody: Boolean = false) {
+internal class DialogTitle(val text: String) {
     var cut by mutableStateOf(false)
 }
 
 @Composable
-private fun rememberTitle(text: String, inBody: Boolean = false): DialogTitle = remember(text, inBody) { DialogTitle(text, inBody) }
-
-/**
- * Whether a title and two rows of buttons would leave the text between them too little room to read
- * or scroll it, as in landscape at a large font size.
- */
-internal fun tooLowForTitle(windowHeight: Dp, fontScale: Float): Boolean = windowHeight < 300.dp * fontScale
+private fun rememberTitle(text: String): DialogTitle = remember(text) { DialogTitle(text) }
 
 @Composable
 private fun TitleText(title: DialogTitle) {
@@ -275,15 +261,12 @@ private fun TitleText(title: DialogTitle) {
 
 /**
  * Dialog content that scrolls: the buttons keep their place, so long or enlarged text would be cut off.
- * It starts with the whole [title] when that did not fit above, or was left out there.
+ * It starts with the whole [title] when that did not fit above.
  */
 @Composable
 internal fun DialogBody(title: DialogTitle? = null, content: @Composable ColumnScope.() -> Unit) {
-    Column(Modifier.verticalScroll(rememberScrollState())) {
-        if (title != null) {
-            if (title.inBody) Text(title.text, color = AlertDialogDefaults.titleContentColor, fontSize = 14.sp)
-            else if (title.cut) Text(title.text, fontSize = 11.sp)
-        }
+    Column(Modifier.dialogScroll()) {
+        if (title?.cut == true) Text(title.text, fontSize = 11.sp)
         content()
     }
 }
@@ -350,7 +333,7 @@ fun DialogHost() {
         is DialogRequest.Extract -> FeatureDialogs.ExtractDialog(req, close)
         is DialogRequest.ArchiveCopy -> FeatureDialogs.ArchiveCopyDialog(req, close)
         is DialogRequest.ArchivePassword -> FeatureDialogs.ArchivePasswordDialog(req, close)
-        is DialogRequest.Message -> AlertDialog(onDismissRequest = close, confirmButton = { TextButton(close) { Text("OK") } },
+        is DialogRequest.Message -> AppDialog(onDismissRequest = close, confirmButton = { TextButton(close) { Text("OK") } },
             title = { Text(req.title) }, text = { DialogBody { Text(req.text, fontSize = 12.sp) } })
     }
 }
@@ -457,7 +440,7 @@ private fun FolderInfoDialog(req: DialogRequest.FolderInfo, close: () -> Unit) {
     val ws by Workspace.state.collectAsState()
     val settings = ws.tab(req.tabId)?.let(ws::settingsFor) ?: ws.defaults
     val title = rememberTitle(visibleName(req.name))
-    AlertDialog(onDismissRequest = close, confirmButton = { TextButton(close) { Text("Close") } },
+    AppDialog(onDismissRequest = close, confirmButton = { TextButton(close) { Text("Close") } },
         title = { TitleText(title) },
         text = {
             DialogBody(title) {
@@ -516,10 +499,10 @@ private fun DetailsDialog(req: DialogRequest.Details, close: () -> Unit) {
         }
     }
     val title = rememberTitle(visibleName(e.name))
-    AlertDialog(onDismissRequest = close, confirmButton = { TextButton(close) { Text("Close") } },
+    AppDialog(onDismissRequest = close, confirmButton = { TextButton(close) { Text("Close") } },
         title = { TitleText(title) },
         text = {
-            Column(Modifier.heightIn(max = 520.dp).verticalScroll(rememberScrollState())) {
+            Column(if (LocalScrollingDialog.current != null) Modifier else Modifier.heightIn(max = 520.dp).dialogScroll()) {
                 DialogStatus(stale?.let(::warning))
                 DetailRows(detailRows(e, s))
                 Text("Actions", color = Fx.muted, fontSize = 10.sp, modifier = Modifier.padding(top = 8.dp, bottom = 2.dp))
@@ -551,7 +534,7 @@ private fun CreateDialog(req: DialogRequest.Create, close: () -> Unit) {
         }
     }
     val title = rememberTitle("New in ${visibleName(req.dir.name)}")
-    AlertDialog(onDismissRequest = close,
+    AppDialog(onDismissRequest = close,
         title = { TitleText(title) },
         text = {
             DialogBody(title) {
@@ -584,7 +567,7 @@ private fun RenameDialog(req: DialogRequest.Rename, close: () -> Unit) {
             null
         }
     }
-    AlertDialog(onDismissRequest = close, title = { Text("Rename", fontSize = 14.sp) },
+    AppDialog(onDismissRequest = close, title = { Text("Rename", fontSize = 14.sp) },
         text = {
             DialogBody {
                 OutlinedTextField(name, { name = it; action.edited() }, singleLine = true, readOnly = action.running, label = { Text("New name") },
@@ -636,7 +619,7 @@ private fun DeleteDialog(req: DialogRequest.Delete, close: () -> Unit) {
     }
     val mayExceedList = deleteMayExceedList(req.items) { Remote.store.get(it)?.protocol }
     val title = rememberTitle("Permanently delete ${visibleName(Operations.describe(req.items.map { it.location }))}?")
-    AlertDialog(onDismissRequest = close,
+    AppDialog(onDismissRequest = close,
         title = { plan?.let { ReadInFront(answers, it) }; TitleText(title) },
         text = {
             DialogBody(title) {
@@ -646,7 +629,7 @@ private fun DeleteDialog(req: DialogRequest.Delete, close: () -> Unit) {
                 DialogStatus(error?.let(::problem)
                     ?: notice(plan?.let { "Checked ${it.getJSONArray("plan").length()} item(s)" } ?: "Checking items…"))
                 if (error != null) RetryButton { attempt++ }
-                LazyColumn(Modifier.heightIn(max = 240.dp)) {
+                LazyColumn(Modifier.dialogList(240.dp)) {
                     items(paths) { Text("• " + visibleName(it), fontSize = 11.sp, color = Fx.muted) }
                 }
             }
@@ -694,7 +677,7 @@ private fun ChmodDialog(req: DialogRequest.Chmod, close: () -> Unit) {
     }
     val bits = listOf("Owner" to listOf(0x100, 0x80, 0x40), "Group" to listOf(0x20, 0x10, 0x8), "Others" to listOf(0x4, 0x2, 0x1))
     val title = rememberTitle("Permissions: ${visibleName(Operations.describe(req.items.map { it.location }))}")
-    AlertDialog(onDismissRequest = close, title = { TitleText(title) },
+    AppDialog(onDismissRequest = close, title = { TitleText(title) },
         text = {
             DialogBody(title) {
                 DialogStatus(if (caps?.chmod == false) warning("This location does not support changing permissions. ${caps?.note ?: ""}") else null)
@@ -743,7 +726,7 @@ private fun ChownDialog(req: DialogRequest.Chown, close: () -> Unit) {
         value = fileIo { runCatching { FileSystems.of(first.location).capabilities(first.location) } }
             .getOrElse { Capabilities(note = failureText(it)) }
     }
-    AlertDialog(onDismissRequest = close, title = { Text("Owner and group", fontSize = 14.sp) },
+    AppDialog(onDismissRequest = close, title = { Text("Owner and group", fontSize = 14.sp) },
         text = {
             DialogBody {
                 DialogStatus(when (caps?.chown) {
@@ -776,7 +759,7 @@ private fun LinkDialog(req: DialogRequest.Link, close: () -> Unit) {
     val lookup = rememberParent(req.target.location)
     val dir = lookup?.location
     if (dir == null) {
-        AlertDialog(onDismissRequest = close,
+        AppDialog(onDismissRequest = close,
             text = {
                 Text(if (lookup == null) "Resolving parent folder…" else "Parent folder unavailable",
                     modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
@@ -790,7 +773,7 @@ private fun LinkDialog(req: DialogRequest.Link, close: () -> Unit) {
         value = fileIo { runCatching { FileSystems.of(dir).capabilities(dir) }.getOrNull() }
     }
     val supported = caps?.let { if (req.hard) it.hardlink else it.symlink } != false
-    AlertDialog(onDismissRequest = close, title = { Text(if (req.hard) "Create hard link" else "Create symbolic link", fontSize = 14.sp) },
+    AppDialog(onDismissRequest = close, title = { Text(if (req.hard) "Create hard link" else "Create symbolic link", fontSize = 14.sp) },
         text = {
             DialogBody {
                 DialogStatus(if (supported) null else warning("This location cannot store ${if (req.hard) "hard" else "symbolic"} links. ${caps?.note ?: ""}"))
@@ -821,7 +804,7 @@ private fun GoToPathDialog(req: DialogRequest.GoToPath, close: () -> Unit) {
     var path by rememberInput(req) { (current as? Location.Local)?.path ?: "/" }
     val target = normalizeLocalPath(path)
     fun confirm() { if (target != null) { close(); Workspace.navigate(req.tabId, Location.Local(target)) } }
-    AlertDialog(onDismissRequest = close, title = { Text("Go to local path", fontSize = 14.sp) },
+    AppDialog(onDismissRequest = close, title = { Text("Go to local path", fontSize = 14.sp) },
         text = {
             DialogBody {
                 if (current?.remoteOrigin() != null) Text("This opens a folder on the phone, not on the server.", fontSize = 10.sp, color = Fx.muted)
@@ -837,7 +820,7 @@ private fun GoToPathDialog(req: DialogRequest.GoToPath, close: () -> Unit) {
 private fun BookmarkDialog(req: DialogRequest.Bookmark, close: () -> Unit) {
     var name by rememberInput(req) { req.location.name }
     fun confirm() { close(); Workspace.addBookmark(name, req.location) }
-    AlertDialog(onDismissRequest = close, title = { Text("Bookmark", fontSize = 14.sp) },
+    AppDialog(onDismissRequest = close, title = { Text("Bookmark", fontSize = 14.sp) },
         text = {
             DialogBody {
                 Text(visibleName(req.location.display), fontSize = 10.sp, color = Fx.muted)
@@ -893,11 +876,9 @@ fun ConflictHost() {
             AppState.show("The job is waiting. Tap Jobs to answer.")
         }
     }
-    val windowHeight = LocalWindowInfo.current.containerSize.height
-    val title = rememberTitle("\"${visibleName(q.incomingName)}\" already exists",
-        inBody = with(LocalDensity.current) { tooLowForTitle(windowHeight.toDp(), fontScale) })
-    AlertDialog(onDismissRequest = later, properties = DialogProperties(dismissOnClickOutside = false),
-        title = if (title.inBody) null else { { TitleText(title) } },
+    val title = rememberTitle("\"${visibleName(q.incomingName)}\" already exists")
+    AppDialog(onDismissRequest = later, properties = DialogProperties(dismissOnClickOutside = false),
+        title = { TitleText(title) },
         text = {
             ReadInFront(answers, q)
             // A new body for each question, or the next one would keep the scroll position.

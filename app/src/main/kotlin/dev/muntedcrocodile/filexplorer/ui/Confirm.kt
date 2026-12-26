@@ -2,7 +2,6 @@
 package dev.muntedcrocodile.filexplorer.ui
 
 import android.net.Uri
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -43,7 +42,7 @@ internal fun ConfirmDialog(question: Confirmation, onClose: () -> Unit, onConfir
     val asked = remember(question) { Any() }
     val answers = remember { PromptGuard<Any>() }
     val cancel: () -> Unit = { answers.answer(asked, onClose) }
-    AlertDialog(onDismissRequest = cancel, title = { ReadInFront(answers, asked); Text(question.title, fontSize = 14.sp) },
+    AppDialog(onDismissRequest = cancel, title = { ReadInFront(answers, asked); Text(question.title, fontSize = 14.sp) },
         text = question.text?.let { { DialogBody { Text(it, fontSize = 12.sp) } } },
         confirmButton = { TextButton({ answers.answer(asked) { onClose(); onConfirm() } }) { Text(question.action, color = Fx.dangerText) } },
         dismissButton = { TextButton(cancel) { Text("Cancel") } })

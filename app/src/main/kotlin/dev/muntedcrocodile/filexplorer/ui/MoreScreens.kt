@@ -21,7 +21,6 @@ import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -295,10 +294,10 @@ internal fun unsearchedPlaces(count: Int): String = if (count == 1) "1 place cou
 
 @Composable
 private fun UnsearchedPlaces(session: SearchSession, onClose: () -> Unit) {
-    AlertDialog(onDismissRequest = onClose,
+    AppDialog(onDismissRequest = onClose,
         title = { Text(unsearchedPlaces(session.problemCount), fontSize = 14.sp) },
         text = {
-            LazyColumn {
+            LazyColumn(Modifier.dialogList()) {
                 items(session.problems) { p ->
                     Column(Modifier.fillMaxWidth().semantics(mergeDescendants = true) {}.padding(vertical = 4.dp)) {
                         Text(visibleName(p.location.display), color = Fx.muted, fontSize = 10.sp)
