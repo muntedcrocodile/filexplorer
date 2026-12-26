@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.ui
 
+import androidx.compose.runtime.snapshots.Snapshot
 import dev.muntedcrocodile.filexplorer.archive.TestEnv
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
@@ -13,6 +14,7 @@ import java.io.IOException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.After
@@ -31,6 +33,7 @@ class PasteStarterTest {
 
     @After fun stop() {
         NotedItems.drop()
+        AppState.dialog = null
         root.toFile().deleteRecursively()
     }
 
@@ -40,7 +43,7 @@ class PasteStarterTest {
         if (changed) listOf(item) else emptyList(), emptyList(), emptyList(), listOf(item), emptyMap())
 
     private fun CoroutineScope.starter(check: suspend (Noted) -> PasteCheck = { found(it) }, failure: Exception? = null) =
-        PasteStarter(this, check, { _, to -> failure?.let { throw it }; started += to; Pasted("job", emptyList()) }, { shown += it }, { said += it })
+        PasteStarter(this, check, { _, to -> failure?.let { throw it }; started += to; Pasted("job", emptyList()) }, { request, stillTrue -> if (stillTrue()) shown += request }, { said += it })
 
     /** Returns when everything that was started has ended. */
     private fun test(block: suspend CoroutineScope.() -> Unit) = runBlocking { withTimeout(20_000) { coroutineScope(block) } }
@@ -94,5 +97,33 @@ class PasteStarterTest {
         }
         assertEquals(emptyList<Location>(), started)
         assertEquals(emptyList<DialogRequest>(), shown)
+    }
+
+    @Test fun aQuestionThatWaitedForAnotherDialogIsDroppedWithTheItems() {
+        for (cancelled in listOf(true, false)) test {
+            AppState.dialog = DialogRequest.Message("Rename", "half typed")
+            val found = found(note(), changed = true)
+            val starter = PasteStarter(this, { found }, { _, _ -> error("Not confirmed") }, say = { said += it })
+            starter.tap(found.noted, dest)
+            repeat(20) { kotlinx.coroutines.yield() }
+            assertEquals(DialogRequest.Message("Rename", "half typed"), AppState.dialog)
+            if (cancelled) NotedItems.drop()
+            AppState.dialog = null
+            Snapshot.sendApplyNotifications()
+            val pasting = launch { while (starter.busy != null) kotlinx.coroutines.delay(20) }
+            pasting.join()
+            assertEquals(if (cancelled) null else DialogRequest.PasteQuestion(found, dest), AppState.dialog)
+            AppState.dialog = null
+        }
+    }
+
+    @Test fun confirmingItemsThatNoLongerWaitSaysSo() {
+        test {
+            val found = found(note(), changed = true)
+            NotedItems.drop()
+            PasteStarter(this, show = { request, stillTrue -> if (stillTrue()) shown += request }, say = { said += it }).confirm(found, dest)
+        }
+        assertEquals(listOf<DialogRequest>(DialogRequest.Message("Nothing was pasted", "These items are no longer waiting to be pasted.")), shown)
+        assertEquals(emptyList<String>(), said)
     }
 }

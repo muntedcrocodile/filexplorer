@@ -37,10 +37,13 @@ internal fun noteItems(cut: Boolean, items: List<Entry>, folder: Location, tabId
     }
 }
 
-/** Never takes the place of a dialog in which something may have been typed. */
-private suspend fun showWhenFree(request: DialogRequest) {
-    snapshotFlow { AppState.dialog }.first { it == null }
-    AppState.dialog = request
+/**
+ * Never takes the place of a dialog in which something may have been typed. [stillTrue] is asked when
+ * the place is free, which can be much later.
+ */
+internal suspend fun showWhenFree(request: DialogRequest, stillTrue: () -> Boolean = { true }) {
+    while (AppState.dialog != null) snapshotFlow { AppState.dialog }.first { it == null }
+    if (stillTrue()) AppState.dialog = request
 }
 
 /** From a tap on Paste to the job. It outlives the screen. Main thread. */
@@ -48,7 +51,7 @@ internal class PasteStarter(
     private val scope: CoroutineScope = actionScope,
     private val check: suspend (Noted) -> PasteCheck = { fileIo { NotedItems.check(it) } },
     private val start: suspend (PasteCheck, Location) -> Pasted = NotedItems::paste,
-    private val show: suspend (DialogRequest) -> Unit = ::showWhenFree,
+    private val show: suspend (DialogRequest, stillTrue: () -> Boolean) -> Unit = ::showWhenFree,
     private val say: (String) -> Unit = AppState::show,
 ) {
     /** The note that is being pasted. Paste is grey for it. */
@@ -62,13 +65,13 @@ internal class PasteStarter(
             val found = checked(note) ?: return@launch
             when {
                 !found.asks -> paste(found, dest)
-                isWaiting(note) -> show(DialogRequest.PasteQuestion(found, dest))
+                else -> show(DialogRequest.PasteQuestion(found, dest)) { isWaiting(note) }
             }
         }
     }
 
     /** The answer to the question, which [PromptGuard] lets through once. */
-    fun confirm(check: PasteCheck, dest: Location) = launch(check.noted) { paste(check, dest) }
+    fun confirm(check: PasteCheck, dest: Location) = launch(check.noted, answered = true) { paste(check, dest) }
 
     private suspend fun paste(check: PasteCheck, dest: Location) = say(pastedText(start(check, dest), check.noted.cut))
 
@@ -91,7 +94,7 @@ internal class PasteStarter(
         }
     }
 
-    private fun launch(note: Noted, work: suspend () -> Unit) {
+    private fun launch(note: Noted, answered: Boolean = false, work: suspend () -> Unit) {
         val mine = Any()
         run = mine
         busy = note.id
@@ -101,8 +104,8 @@ internal class PasteStarter(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                // Whoever cancelled the waiting items knows that nothing was pasted.
-                if (isWaiting(note)) show(DialogRequest.Message("Nothing was pasted", failureText(e)))
+                // Whoever cancelled the waiting items knows that nothing was pasted, unless they then said Paste.
+                if (answered || isWaiting(note)) show(DialogRequest.Message("Nothing was pasted", failureText(e))) { true }
             }
             // The second half of a double tap must not paste copied items twice.
             delay(PromptGuard.READ_MILLIS)
