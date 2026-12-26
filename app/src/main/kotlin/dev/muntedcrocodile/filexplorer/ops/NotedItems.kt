@@ -95,7 +95,7 @@ fun pasteProblem(
     if (noted == null) return "Nothing is waiting to be pasted. Use Copy or Cut first."
     if (dest is Location.Archive) return "The inside of an archive can't be changed."
     if (dest is Location.Remote && !matches(dest)) return UNAVAILABLE
-    if (capabilities?.write == false) return "This folder is read-only."
+    if (capabilities?.write == false) return capabilities.unreachable ?: "This folder is read-only."
     val available = noted.items.filter { item -> item.location.remoteOrigin()?.let(matches) != false }
     if (available.isEmpty()) return "The connection of the noted items was changed or deleted."
     available.firstOrNull { (it.type == EntryType.DIRECTORY || noted.cut) && dest.isIn(it.location) }

@@ -87,6 +87,7 @@ class WebDavSession internal constructor(
         .addNetworkInterceptor(auth)
         .addNetworkInterceptor { chain ->
             val request = chain.request()
+            request.tag(Sent::class.java)?.value = true
             // An upload sends its headers first. TCP would hold back its contents until the server confirms them.
             chain.connection()?.socket()?.tcpNoDelay = true
             val response = chain.proceed(request)
@@ -172,6 +173,7 @@ class WebDavSession internal constructor(
                 val auth = HttpAuth(conn.username, pw, base.host, base.port,
                     onAuthenticated = { login.authenticated(conn) }, onSending = { login.sendingPassword(conn) })
                 val http = OkHttpClient.Builder()
+                    .socketFactory(LocalNetworkSockets)
                     .sslSocketFactory(ssl.socketFactory, tm)
                     .connectTimeout(15, TimeUnit.SECONDS)
                     .readTimeout(60, TimeUnit.SECONDS)
@@ -540,9 +542,13 @@ class WebDavSession internal constructor(
     override fun writeWithReceipt(path: String, write: (OutputStream) -> Unit): String? =
         put(path, createOnly = true, write)
 
-    private fun uploadFailure(path: String, e: Throwable): FsException {
+    /** Whether a request got a connection, so that some of it may have reached the server. */
+    private class Sent { @Volatile var value = false }
+
+    private fun uploadFailure(path: String, e: Throwable, sent: Sent): FsException {
         val error = networkError(path, e)
         if (error.error != FsError.DISCONNECTED) return error
+        if (!sent.value) LocalNetwork.blocked(conn, error)?.let { return it }
         return FsException(FsError.IO, "Upload not confirmed. Check $path on the server before retrying.", error)
     }
 
@@ -570,7 +576,8 @@ class WebDavSession internal constructor(
                 }
             }
         }
-        val request = Request.Builder().url(url(path)).put(body)
+        val sent = Sent()
+        val request = Request.Builder().url(url(path)).put(body).tag(Sent::class.java, sent)
         if (createOnly) request.header("If-None-Match", "*")
         call = http.newCall(request.build())
         dropIdleConnections()
@@ -580,7 +587,7 @@ class WebDavSession internal constructor(
                 it.header("ETag")
             }
         } catch (e: Exception) {
-            throw writerFailure ?: uploadFailure(path, e)
+            throw writerFailure ?: uploadFailure(path, e, sent)
         }
     }
 
@@ -606,7 +613,8 @@ class WebDavSession internal constructor(
                 sink.writeAll(pipe.source)
             }
         }
-        val req = Request.Builder().url(url(path)).put(body).build()
+        val sent = Sent()
+        val req = Request.Builder().url(url(path)).put(body).tag(Sent::class.java, sent).build()
         val result = CompletableFuture<Unit>()
         // A streamed PUT may be the first authenticated call. Keep the borrower's
         // cancellation fence around any resulting credential commit on this worker.
@@ -619,7 +627,7 @@ class WebDavSession internal constructor(
                     result.complete(Unit)
                 }
             } catch (e: Throwable) {
-                result.completeExceptionally(uploadFailure(path, e))
+                result.completeExceptionally(uploadFailure(path, e, sent))
             } finally {
                 pipes.remove(pipe)
                 pipe.cancel() // unblock a writer if the server stopped reading early
@@ -632,7 +640,7 @@ class WebDavSession internal constructor(
             var closed = false
             private fun failure(e: Throwable): Throwable {
                 if (result.isDone) return runCatching { result.get(); e }.getOrElse { (it as? ExecutionException)?.cause ?: it }
-                return uploadFailure(path, e)
+                return uploadFailure(path, e, sent)
             }
             override fun write(b: Int) { write(byteArrayOf(b.toByte()), 0, 1) }
             override fun write(b: ByteArray, off: Int, len: Int) {

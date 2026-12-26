@@ -1,0 +1,242 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package dev.muntedcrocodile.filexplorer.remote
+
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
+import dev.muntedcrocodile.filexplorer.fs.FsError
+import dev.muntedcrocodile.filexplorer.fs.FsException
+import dev.muntedcrocodile.filexplorer.jobs.InvalidCheckpoint
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import java.io.IOException
+import java.net.ConnectException
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.NetworkInterface
+import java.net.Socket
+import java.net.SocketAddress
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicInteger
+import javax.net.SocketFactory
+
+/** Android keeps this connection from a server on the local network. If not [certain], the server may also be off. */
+internal class LocalNetworkBlocked(cause: IOException?, val certain: Boolean = true) : ConnectException("Local network access is not allowed") {
+    init { if (cause != null) initCause(cause) }
+}
+
+/** Pauses a job until the user allows access. There is nothing to confirm, so the queue adds nothing to its saved state. */
+internal class LocalNetworkPause(prompt: String) : InvalidCheckpoint(prompt)
+
+/** Every connection to a server starts here, so the check sees the address that is really used. */
+internal open class LocalNetworkSocket : Socket() {
+    override fun connect(endpoint: SocketAddress?, timeout: Int) {
+        val address = (endpoint as? InetSocketAddress)?.address
+        if (address == null || !LocalNetwork.missing()) return super.connect(endpoint, timeout)
+        if (LocalNetwork.reach(address) == LocalNetwork.Reach.LOCAL) throw LocalNetworkBlocked(null)
+        try {
+            super.connect(endpoint, timeout)
+        } catch (e: IOException) {
+            throw LocalNetwork.failure(address, e)
+        }
+    }
+}
+
+/** For OkHttp, which connects the sockets itself. */
+internal object LocalNetworkSockets : SocketFactory() {
+    override fun createSocket(): Socket = LocalNetworkSocket()
+    override fun createSocket(host: String, port: Int): Socket = unsupported()
+    override fun createSocket(host: InetAddress, port: Int): Socket = unsupported()
+    override fun createSocket(host: String, port: Int, local: InetAddress, localPort: Int): Socket = unsupported()
+    override fun createSocket(host: InetAddress, port: Int, local: InetAddress, localPort: Int): Socket = unsupported()
+    private fun unsupported(): Nothing = throw UnsupportedOperationException("Only unconnected sockets")
+}
+
+/**
+ * Since Android 17 an app that targets it needs the user's permission to connect to the local
+ * network. Only a connection the user is waiting for may ask ([asking]). Everything else, such as
+ * jobs, restored tabs and thumbnails, fails with a message, and a job pauses.
+ */
+internal object LocalNetwork {
+    const val PERMISSION = "android.permission.ACCESS_LOCAL_NETWORK"
+    private const val ANDROID_17 = 37
+
+    /**
+     * [LOCAL] needs the permission. [PERHAPS] may be local, or may be reached through a VPN, which
+     * Android's documentation excludes. Try it and explain a failure.
+     */
+    enum class Reach { LOCAL, PERHAPS, ELSEWHERE }
+
+    /** What the user has to answer. [answer] is true once access is allowed. */
+    class Question(val server: String) { val answer = CompletableFuture<Boolean>() }
+
+    /** Whether Android restricts this app now. The permission can be revoked at any time. */
+    @Volatile var missing: () -> Boolean = { false }
+    @Volatile var connected: (InetAddress) -> Boolean = { directlyConnected(it) }
+    /** Whether a VPN may be on. It can carry even the addresses of the phone's own Wi-Fi network. */
+    @Volatile var tunnelled: () -> Boolean = { interfaces().any { it.isPointToPoint } }
+
+    /** How many [LocalNetworkPromptHost]s can show a question. */
+    val hosts = AtomicInteger()
+    private val _question = MutableStateFlow<Question?>(null)
+    val question: StateFlow<Question?> = _question
+    private val asks = ThreadLocal<Boolean>()
+
+    fun start(context: Context) {
+        val app = context.applicationContext
+        missing = {
+            needed(Build.VERSION.SDK_INT, app.applicationInfo.targetSdkVersion) {
+                app.checkSelfPermission(PERMISSION) == PackageManager.PERMISSION_GRANTED
+            }
+        }
+    }
+
+    fun needed(device: Int, target: Int, granted: () -> Boolean): Boolean =
+        device >= ANDROID_17 && target >= ANDROID_17 && !granted()
+
+    /** [maybe] is what happened, when the missing permission is only one possible reason for it. */
+    fun refusedText(host: String, maybe: String? = null) = reason(host, maybe) + " " +
+        "To allow it, open the server from Connections, or open Android's settings for FileXplorer, " +
+        "choose Permissions and allow Nearby devices."
+
+    fun pausedText(host: String, maybe: String? = null) = "Paused. " + reason(host, maybe) + " " +
+        "Open the server from Connections to allow it, then choose Resume."
+
+    private fun reason(host: String, maybe: String?) =
+        if (maybe == null) "FileXplorer could not reach $host. It is not allowed to connect to devices on your local network."
+        else "$maybe FileXplorer may also need your permission: it is not allowed to connect to devices on your local network."
+
+    fun reach(address: InetAddress): Reach {
+        if (address.isLoopbackAddress || address.isAnyLocalAddress) return Reach.ELSEWHERE
+        if (address.isLinkLocalAddress || address.isMulticastAddress) return Reach.LOCAL
+        if (connected(address)) return if (tunnelled()) Reach.PERHAPS else Reach.LOCAL
+        val bytes = address.address
+        val first = bytes[0].toInt() and 0xff
+        val listed = if (address is Inet4Address) {
+            address.isSiteLocalAddress || (first == 100 && (bytes[1].toInt() and 0xc0) == 64) // 100.64.0.0/10
+        } else {
+            (first and 0xfe) == 0xfc // fc00::/7. Android lists only directly connected IPv6 networks, so this is a guess.
+        }
+        return if (listed) Reach.PERHAPS else Reach.ELSEWHERE
+    }
+
+    /** On the same network as a Wi-Fi or Ethernet interface. A VPN is a point-to-point interface. */
+    private fun directlyConnected(address: InetAddress): Boolean = interfaces()
+        .filter { !it.isPointToPoint && it.supportsMulticast() }
+        .flatMap { it.interfaceAddresses }
+        .any { samePrefix(address, it.address, it.networkPrefixLength.toInt()) }
+
+    private fun interfaces(): List<NetworkInterface> = runCatching {
+        NetworkInterface.getNetworkInterfaces().asSequence().filter { it.isUp && !it.isLoopback }.toList()
+    }.getOrDefault(emptyList())
+
+    fun samePrefix(a: InetAddress, b: InetAddress, bits: Int): Boolean {
+        val x = a.address
+        val y = b.address
+        if (x.size != y.size || bits !in 1..x.size * 8) return false
+        return (0 until bits).all { i ->
+            val differs = x[i / 8].toInt() xor y[i / 8].toInt()
+            ((differs shr (7 - i % 8)) and 1) == 0
+        }
+    }
+
+    /** [e], or the block as its likely reason. Android documents a timeout, EPERM and ECONNABORTED. */
+    fun failure(address: InetAddress, e: IOException): IOException {
+        val typical = e is SocketTimeoutException || causes(e).any {
+            val text = it.message.orEmpty()
+            "EPERM" in text || "ECONNABORTED" in text
+        }
+        if (!typical || !missing()) return e
+        return when (reach(address)) {
+            Reach.LOCAL -> LocalNetworkBlocked(e)
+            Reach.PERHAPS -> LocalNetworkBlocked(e, certain = false)
+            Reach.ELSEWHERE -> e
+        }
+    }
+
+    private fun causes(e: Throwable): Sequence<Throwable> = generateSequence(e) { it.cause }.take(16)
+
+    /** The message for [e] when the block caused it, or null. Its cause makes a job pause. */
+    fun blocked(conn: Connection, e: FsException): FsException? {
+        if (e.cause is LocalNetworkPause) return e // explained already
+        // A certificate error, for example, came from an address that could be reached.
+        if (e.error != FsError.DISCONNECTED) return null
+        // Android needs the permission to find a .local name as well.
+        val unresolved = conn.host.trimEnd('.').endsWith(".local", ignoreCase = true) && missing()
+        // OkHttp attaches the failures of further addresses as suppressed.
+        val found = causes(e).flatMap { t -> sequenceOf(t) + t.suppressedExceptions.asSequence().flatMap { causes(it) } }
+            .filter { it is LocalNetworkBlocked || (unresolved && it is UnknownHostException) }.toList()
+        if (found.isEmpty()) return null
+        // One address may be blocked for certain while another failed for its own reason.
+        val maybe = if (found.all { it !is LocalNetworkBlocked || it.certain }) null else e.userMessage
+        val pause = LocalNetworkPause(pausedText(conn.host, maybe))
+        pause.initCause(e)
+        return FsException(FsError.DISCONNECTED, refusedText(conn.host, maybe), pause)
+    }
+
+    enum class Reply { ALLOWED, REFUSED, SILENT, INTERRUPTED }
+
+    /**
+     * What Android's answer means. An empty [result] is a request that was interrupted. Whether a
+     * reason should be shown ([before] and [after] the request) tells a refusal from no question at all:
+     * a refusal changes it from false to true, and the last one back to false.
+     */
+    fun reply(result: Map<String, Boolean>, before: Boolean, after: Boolean): Reply = when {
+        result[PERMISSION] == true -> Reply.ALLOWED
+        result.isEmpty() -> Reply.INTERRUPTED
+        before || after -> Reply.REFUSED
+        else -> Reply.SILENT
+    }
+
+    /** Runs [block] for a user who tapped something and is waiting: only here may Android's question appear. */
+    fun <T> asking(block: () -> T): T {
+        val before = asks.get()
+        asks.set(true)
+        try { return block() } finally { asks.set(before) }
+    }
+
+    /** Runs [connect]. If the block stops it, asks where that is allowed and tries once more. */
+    fun <T> connecting(conn: Connection, connect: () -> T): T = try {
+        connect()
+    } catch (e: FsException) {
+        val blocked = blocked(conn, e) ?: throw e
+        if (asks.get() != true || !ask(conn.host)) throw blocked
+        connect()
+    }
+
+    /** Blocks until the user answers. One question at a time. A second connection gets the message. */
+    private fun ask(host: String): Boolean {
+        val question = Question(host)
+        if (hosts.get() == 0 || !_question.compareAndSet(null, question)) return false
+        val cancellation = RemoteCancellation.current
+        val hook = cancellation?.onCancel { question.answer.complete(false) }
+        val allowed = try {
+            question.answer.get(10, TimeUnit.MINUTES)
+        } catch (_: TimeoutException) {
+            false
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        } finally {
+            hook?.close()
+            _question.value = null
+        }
+        cancellation?.check()
+        return allowed
+    }
+}
+
+/** One sign-in across the question: a password typed before it is not asked for again after it. */
+internal class OneAttempt(private val login: RemoteCredentials) : RemoteCredentials by login {
+    private var typed: String? = null
+
+    override fun forAttempt(): RemoteCredentials = this
+
+    override fun password(c: Connection, retry: Boolean): String =
+        typed?.takeUnless { retry } ?: login.password(c, retry).also { typed = it }
+}

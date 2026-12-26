@@ -314,7 +314,7 @@ object Ssh {
         }
 
         val first = Verifier(conn)
-        val client = try { open(conn, first) } catch (e: FsException) {
+        val client = try { LocalNetwork.connecting(conn) { open(conn, first) } } catch (e: FsException) {
             val seen = first.unknown ?: throw e
             val trusted = try {
                 RemoteCancellation.current?.check()
@@ -323,7 +323,7 @@ object Ssh {
                 throw networkError(conn, failure)
             }
             if (!trusted) throw FsException(FsError.AUTH, "You did not trust the server's identity, so the connection was not made.", e)
-            open(conn.copy(hostKey = seen))
+            LocalNetwork.connecting(conn) { open(conn.copy(hostKey = seen)) }
         }
         try {
             when (conn.sftpAuth) {

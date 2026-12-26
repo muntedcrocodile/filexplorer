@@ -31,6 +31,7 @@ object Remote {
         if (::store.isInitialized) return
         init(ConnectionStore(File(context.filesDir, "remote"), context.noBackupFilesDir, KeystoreCipher()))
         FileSystems.register(fileSystem)
+        LocalNetwork.start(context)
     }
 
     /** Wires the feature with an explicit store/credentials (host tests). Does not register with [FileSystems]. */
@@ -87,6 +88,8 @@ object Remote {
         val conn = pool.connection(connectionId)
         val root = Location.Remote(conn.id, "/", conn.address, conn.fingerprint)
         if (conn.protocol == Protocol.SMB) SmbSession.smbPath(conn.startPath)
+        // The user is waiting here, so connect now if Android has to ask first. The listing never asks.
+        if (LocalNetwork.missing()) LocalNetwork.asking { pool.use(root) {} }
         val path = when {
             conn.startPath.isNotBlank() -> RemotePaths.normalize(conn.startPath)
             conn.protocol == Protocol.SFTP -> pool.use(root) { (it as SftpSession).home() }
@@ -149,7 +152,7 @@ object Remote {
         val lines = ArrayList<String>()
         var shellOk: Boolean? = null
         return try {
-            pool.openSession(conn, creds).use { s ->
+            LocalNetwork.asking { pool.openSession(conn, creds) }.use { s ->
                 RemoteCancellation.current?.onCancel(s::abort).use {
                     lines += "Signed in to ${conn.address}"
                     val start = when {
