@@ -55,6 +55,9 @@ internal object Leftovers {
         }
     }
 
+    /** How every message for an item starts. */
+    const val STOPPED = "Stopped before it finished. "
+
     private val ITEM = Regex("item([0-9]+)")
 
     /**
@@ -155,7 +158,7 @@ internal object Leftovers {
 
         private val place = place(dir, dirName)
 
-        private fun result(message: String) = ItemResult(label, ItemOutcome.FAILED, "Stopped before it finished. $message")
+        private fun result(message: String) = ItemResult(label, ItemOutcome.FAILED, STOPPED + message)
     }
 
     private fun JSONObject.string(key: String) = (opt(key) as? String)?.takeIf { it.isNotEmpty() }
