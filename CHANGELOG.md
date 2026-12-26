@@ -21,6 +21,8 @@ from another storage app.
 
 - On storage where a new file has to be copied to its final name, a job that was stopped could
   leave an empty file there without naming it in the result.
+- Opening unsaved changes from the list first settles a save that was interrupted, so you can
+  save to the same file again. If that save did finish, the saved file opens.
 
 ## [0.2.1]
 

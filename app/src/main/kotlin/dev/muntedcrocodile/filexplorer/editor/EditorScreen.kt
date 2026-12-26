@@ -119,14 +119,21 @@ internal suspend fun openOrRecover(
     journal: SaveJournal, location: Location, selected: Draft?, fs: () -> FileSystem,
     notify: (String?) -> Unit, openFile: suspend () -> Loading,
 ): Loading {
-    notify(withContext(Dispatchers.IO) {
-        if (selected != null || !journal.pending(location)) null else try {
-            journal.reconcile(fs(), location)
-        } catch (e: Exception) {
-            "Could not resolve an interrupted save. ${e.message}"
+    fun kept() = selected != null && journal.drafts.find(selected.location, selected.id) != null
+    val (notice, saved) = withContext(Dispatchers.IO) {
+        if (!journal.pending(location)) null to false else {
+            val before = kept()
+            val result = try {
+                journal.reconcile(fs(), location)
+            } catch (e: Exception) {
+                "Could not resolve an interrupted save. ${e.message}"
+            }
+            result to (before && !kept())
         }
-    })
-    if (selected == null) return openFile()
+    }
+    notify(notice)
+    // A save that did finish retires its own draft. The file already holds that text.
+    if (selected == null || saved) return openFile()
     return withContext(Dispatchers.IO) {
         journal.drafts.recover(selected.key)?.let { Loading.Ready(it) }
             ?: Loading.Failed("The unsaved changes are missing, damaged or too large to edit safely.", null)

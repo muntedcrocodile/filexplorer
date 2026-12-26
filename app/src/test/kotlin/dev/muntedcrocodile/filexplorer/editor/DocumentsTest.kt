@@ -11,6 +11,7 @@ import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Listing
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.fs.PublicationVerifier
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -44,11 +45,17 @@ private class MemoryFs(var atomic: Boolean = false) : FileSystem {
     var expectUnused = false
     var receipt: String? = null
     var etag: String? = null
+    /** The app dies at this step, and nothing it does later reaches the backend. */
+    var dieAt: Int? = null
+    private var steps = 0
+
+    fun step() { if (dieAt?.let { steps++ >= it } == true) throw InterruptedException("simulated process death") }
 
     private fun key(l: Location) = (l as Location.Remote).path
     override fun handles(location: Location) = location is Location.Remote
     override fun list(dir: Location) = Listing(emptyList())
     override fun stat(location: Location): Entry {
+        step()
         val b = files[key(location)] ?: throw FsException(FsError.NOT_FOUND, "missing")
         return Entry(location, location.name, EntryType.FILE, size = b.size.toLong(), modified = times[key(location)], etag = etag)
     }
@@ -61,7 +68,7 @@ private class MemoryFs(var atomic: Boolean = false) : FileSystem {
         return ByteArrayInputStream(b, offset.toInt().coerceAtMost(b.size), (b.size - offset).toInt().coerceAtLeast(0))
     }
     override fun openOutput(location: Location): OutputStream = object : ByteArrayOutputStream() {
-        override fun close() { files[key(location)] = toByteArray(); times[key(location)] = 2000L + writes++; afterWrite() }
+        override fun close() { step(); files[key(location)] = toByteArray(); times[key(location)] = 2000L + writes++; afterWrite() }
     }
     override fun writeWithReceipt(location: Location, write: (OutputStream) -> Unit): String? {
         assertEquals(expectUnused, key(location) !in files)
@@ -70,10 +77,12 @@ private class MemoryFs(var atomic: Boolean = false) : FileSystem {
     }
     override fun createDirectory(dir: Location, name: String) = throw UnsupportedOperationException()
     override fun createFile(dir: Location, name: String) = child(dir, name).also {
+        step()
         if (files.putIfAbsent(it.path, byteArrayOf()) != null) throw FsException(FsError.EXISTS, name)
     }
-    override fun delete(location: Location) { beforeCleanup(); files.remove(key(location)) }
+    override fun delete(location: Location) { step(); beforeCleanup(); files.remove(key(location)) }
     override fun rename(location: Location, newName: String): Location {
+        step()
         val to = child(parent(location), newName)
         if (to.path in files) throw FsException(FsError.EXISTS, newName)
         if (failPublish && location.name.startsWith(".fx-edit-")) throw FsException(FsError.IO, "injected")
@@ -590,6 +599,48 @@ class DocumentsTest {
         assertEquals("v1", stage().etag)
         fs.etag = "v2"
         assertThrows(java.io.IOException::class.java) { stage() }
+    }
+
+    /** Kills the app at each backend call and each sync of the save record, then opens the draft from the list. */
+    @Test fun openingTheDraftAfterASaveDiedAtAnyStepNeverLosesText() = runBlocking {
+        for (replacing in listOf(true, false)) {
+            var dieAt = 0
+            var finishedByOpening = 0
+            var saved = false
+            while (!saved) {
+                val fs = if (replacing) fsWith("old".toByteArray()) else MemoryFs()
+                val base = if (replacing) (Documents.open(fs, loc, limit) as Opened.Text).baseline else null
+                val directory = tmp.newFolder()
+                val writer = SaveJournal(directory, sync = { fs.step(); syncRecoveryDirectory(it) })
+                val draft = writer.drafts.save(loc, base, TextEncoding.UTF8, NewlineStyle.LF, "mine")
+                fs.dieAt = dieAt
+                saved = runCatching { Documents.save(fs, loc, "mine".toByteArray(), base, writer, draft) }.isSuccess
+                fs.dieAt = null
+                val at = "replacing=$replacing, step ${dieAt++}"
+
+                val journal = SaveJournal(directory)
+                val file = fs.files[loc.path]?.let(::String)
+                val listed = journal.drafts.list().singleOrNull()
+                if (listed == null) {
+                    assertEquals(at, "mine", file)
+                    continue
+                }
+                val opened = openOrRecover(journal, loc, listed, { fs }, {}) { Loading.Failed("the file", null) }
+                if (file == "mine") {
+                    // The save did finish. Its draft and record go, and the file opens.
+                    assertEquals(at, Loading.Failed("the file", null), opened)
+                    assertFalse(at, journal.pending(loc))
+                    assertNull(at, journal.drafts.find(loc))
+                    finishedByOpening++
+                } else {
+                    assertEquals(at, "mine", ((opened as Loading.Ready).opened as Opened.Text).text)
+                    assertEquals(at, draft, journal.drafts.find(loc))
+                    if (replacing) assertTrue(at, fs.files.values.any { String(it) == "old" })
+                }
+            }
+            assertTrue("$finishedByOpening", finishedByOpening > 0)
+            assertTrue("$dieAt", dieAt > 10)
+        }
     }
 
     @Test fun restartRefusesAnUnrelatedBackupEvenWithTheSameSize() {

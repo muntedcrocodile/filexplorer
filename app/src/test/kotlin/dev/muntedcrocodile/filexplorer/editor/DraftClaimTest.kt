@@ -5,7 +5,10 @@ import dev.muntedcrocodile.filexplorer.archive.JavaIoFileSystem
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FileSystem
+import dev.muntedcrocodile.filexplorer.fs.FsError
+import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
+import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Rule
@@ -186,6 +189,55 @@ class DraftClaimTest {
         legacy(dir, other, "legacy")
         DraftClaim(store, other).run { adopt(store.find(other)); write("edited") }
         assertEquals(listOf("B", "edited"), texts(dir))
+    }
+
+    /** The app died after publishing [text] and before recording it. */
+    private fun interruptedSave(journal: SaveJournal, location: Location, text: String): Draft {
+        val own = DraftClaim(journal.drafts, location).write(text)
+        val hash = TextCodec.sha256(text.toByteArray())
+        val size = text.length.toLong()
+        val stage = local.stage(local.parent(location)!!, size, hash) { it.write(text.toByteArray()) }
+        journal.begin(location, null, stage, hash, size, own)
+        local.rename(stage.location, location.name)
+        return own
+    }
+
+    private fun open(journal: SaveJournal, location: Location, draft: Draft, notices: MutableList<String?>,
+        fs: () -> FileSystem = { local }) = runBlocking {
+        openOrRecover(journal, location, draft, fs, { notices += it }) { Loading.Failed("the file", null) }
+    }
+
+    @Test fun selectedDraftOpensOnlyAfterAnInterruptedSaveIsReconciled() {
+        val location = Location.Local(temp.newFolder().resolve("note").path)
+        val journal = SaveJournal(temp.newFolder())
+        interruptedSave(journal, location, "saved")
+        val other = DraftClaim(journal.drafts, location).write("other")
+        val notices = mutableListOf<String?>()
+        val opened = (open(journal, location, other, notices) as Loading.Ready).opened as Opened.Text
+        assertEquals("other", opened.text)
+        assertFalse(journal.pending(location))
+        assertTrue("$notices", notices.single().orEmpty().contains("completed"))
+    }
+
+    @Test fun draftThatTurnsOutToBeSavedOpensTheFileInstead() {
+        val location = Location.Local(temp.newFolder().resolve("note").path)
+        val journal = SaveJournal(temp.newFolder())
+        val own = interruptedSave(journal, location, "saved")
+        val notices = mutableListOf<String?>()
+        assertEquals(Loading.Failed("the file", null), open(journal, location, own, notices))
+        assertFalse(journal.pending(location))
+        assertTrue("$notices", notices.single().orEmpty().contains("completed"))
+    }
+
+    @Test fun selectedDraftStillOpensWhenTheInterruptedSaveCannotBeResolved() {
+        val location = Location.Local(temp.newFolder().resolve("note").path)
+        val journal = SaveJournal(temp.newFolder())
+        val own = interruptedSave(journal, location, "saved")
+        val notices = mutableListOf<String?>()
+        val opened = open(journal, location, own, notices) { throw FsException(FsError.DISCONNECTED, "offline") }
+        assertEquals("saved", ((opened as Loading.Ready).opened as Opened.Text).text)
+        assertTrue(journal.pending(location))
+        assertTrue("$notices", notices.single().orEmpty().contains("offline"))
     }
 
     @Test fun failureToSetAsideLeavesTheDraftAndRefusesTheWrite() {
