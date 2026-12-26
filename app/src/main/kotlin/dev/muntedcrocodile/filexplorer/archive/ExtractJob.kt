@@ -9,6 +9,7 @@ import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.jobs.ConflictChoice
+import dev.muntedcrocodile.filexplorer.jobs.ConflictDecision
 import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
 import dev.muntedcrocodile.filexplorer.jobs.ItemResult
 import dev.muntedcrocodile.filexplorer.jobs.JobContext
@@ -104,9 +105,12 @@ object ExtractJob : JobKind {
     /** Leaves one member out. Only the user's own choice is [ItemOutcome.SKIPPED]. */
     private class Skip(val reason: String, val outcome: ItemOutcome = ItemOutcome.FAILED) : Exception(reason)
 
+    /** A pause broke this member's stream, and its partial file is gone. */
+    private class Interrupted(cause: Exception) : Exception(cause)
+
     override suspend fun run(spec: JSONObject, ctx: JobContext) {
         val passwordRef = spec.optString("passwordRef").takeIf { it.isNotEmpty() }
-        remoteArchiveJob(ctx) { ArchivePasswords.withJob(ctx.id) { Run(spec, ctx, passwordRef).execute() } }
+        remoteArchiveJob(ctx) { ArchivePasswords.withJob(ctx.id) { Run(spec, PauseWatch(ctx), passwordRef).execute() } }
     }
 
     override fun onTerminal(spec: JSONObject) {
@@ -115,7 +119,7 @@ object ExtractJob : JobKind {
 
     override fun onEnded(id: String) = ArchiveAccess.release(id)
 
-    private class Run(val spec: JSONObject, val ctx: JobContext, val passwordRef: String?) {
+    private class Run(val spec: JSONObject, val ctx: PauseWatch, val passwordRef: String?) {
         val archive = Location.fromJson(spec.getJSONObject("archive"))
         val container = containerOf(archive)
         val selection: List<String>? = spec.optJSONArray("members")?.let { a -> (0 until a.length()).map { a.getString(it) } }
@@ -210,7 +214,7 @@ object ExtractJob : JobKind {
             }
             while (true) {
                 try {
-                    secret.usePassword { extract(it) }
+                    secret.usePassword { extractAcrossPauses(it) }
                     return
                 } catch (failure: FsException) {
                     val request = ArchiveErrors.passwordNeeded(failure)
@@ -224,8 +228,8 @@ object ExtractJob : JobKind {
 
         private fun checkContainer() = leased.check()
 
-        private val indexing = ArchiveBudget.Work()
-        private val decoding = ArchiveBudget.Work()
+        private var indexing = ArchiveBudget.Work()
+        private var decoding = ArchiveBudget.Work()
 
         private fun budget(work: ArchiveBudget.Work): ArchiveBudget {
             // TAR scans also read headers, padding and end markers. Charge selected reads for
@@ -247,6 +251,23 @@ object ExtractJob : JobKind {
         private fun requiresDecryption(m: RawMember): Boolean {
             if (!m.encrypted || m.hardLink || ArchivePaths.safeOrNull(m.rawName) == null) return false
             return m.type == EntryType.FILE || (m.type == EntryType.SYMLINK && destination is Location.Local)
+        }
+
+        /**
+         * TAR and 7z can only be read forwards, so a member broken by a pause needs the archive opened
+         * again. Members that are done are passed over. Each further attempt needs another pause, so
+         * each may have the full decoder time.
+         */
+        private suspend fun extractAcrossPauses(password: CharArray?) {
+            while (true) {
+                try {
+                    return extract(password)
+                } catch (_: Interrupted) {
+                    indexing = ArchiveBudget.Work()
+                    decoding = ArchiveBudget.Work()
+                }
+                ctx.checkpoint()
+            }
         }
 
         private suspend fun extract(password: CharArray?) {
@@ -274,14 +295,19 @@ object ExtractJob : JobKind {
                     if (password == null && requiresDecryption(m) && planned(m)) throw ArchiveErrors.needPassword(container, false)
                     val before = bytes
                     val count = entries
+                    fun uncount() {
+                        entries = count
+                        bytes = before
+                        progress(null)
+                    }
+                    pausesBefore = ctx.pauses
                     try {
                         handle(m, open)
+                    } catch (interrupted: Interrupted) {
+                        uncount()
+                        throw interrupted
                     } catch (failure: FsException) {
-                        if (publication.pending == null && ArchiveErrors.passwordNeeded(failure) != null) {
-                            entries = count
-                            bytes = before
-                            progress(null)
-                        }
+                        if (publication.pending == null && ArchiveErrors.passwordNeeded(failure) != null) uncount()
                         throw failure
                     }
                     // Directories have separate identity pins. Skips and unselected members
@@ -484,12 +510,19 @@ object ExtractJob : JobKind {
             } catch (e: FsException) {
                 if (publication.pending != null || e.error == FsError.EXISTS) throw e
                 if (e.error == FsError.AUTH || e.error == FsError.INVALID || e.error == FsError.CANCELLED) throw e
+                if (brokenByPause(e)) throw Interrupted(e)
                 report(rel, ItemOutcome.FAILED, e.userMessage)
             } catch (e: java.io.IOException) {
                 if (publication.pending != null) throw e
+                if (brokenByPause(e)) throw Interrupted(e)
                 report(rel, ItemOutcome.FAILED, e.message ?: e.javaClass.simpleName)
             }
         }
+
+        /** [PauseWatch.pauses] when the current member started. */
+        private var pausesBefore = 0
+
+        private fun brokenByPause(e: Exception) = ctx.explains(e, pausesBefore) && !publication.stageMayAppear
 
         private fun parent(rel: String): String {
             val dir = ArchivePaths.parentOf(rel)?.let { childPath(root, it) } ?: root
@@ -502,11 +535,16 @@ object ExtractJob : JobKind {
             type = m.type, size = m.size, modified = m.modified, mode = m.mode,
         )
 
+        /** The last clash answered, so that a member extracted again after a pause doesn't ask twice. */
+        private var answered: Triple<Int, Entry, ConflictDecision>? = null
+
         /** Resolves a name clash. Returns the name to write and the entry to replace, or throws Skip. */
         private suspend fun placement(parent: String, name: String, m: RawMember): Pair<String, Entry?> {
             // parent() has just walked to this folder.
             val existing = dest.look(parent, name) ?: return name to null
-            val decision = ctx.resolveConflict(existing, name, incoming(m, name))
+            // The answer was for this file. Another one that took its place needs its own.
+            val decision = answered?.takeIf { it.first == m.ordinal && it.second.copy(accessed = null) == existing.copy(accessed = null) }?.third
+                ?: ctx.resolveConflict(existing, name, incoming(m, name)).also { answered = Triple(m.ordinal, existing, it) }
             checkContainer()
             val dir = dest.directory(parent)
             return when (decision.choice) {

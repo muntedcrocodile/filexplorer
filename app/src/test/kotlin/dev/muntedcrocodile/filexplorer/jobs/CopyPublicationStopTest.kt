@@ -14,6 +14,7 @@ import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.fs.PublicationVerifier
 import dev.muntedcrocodile.filexplorer.fs.Reservation
 import dev.muntedcrocodile.filexplorer.fs.RollbackMetadata
+import dev.muntedcrocodile.filexplorer.fs.installExclusive
 import dev.muntedcrocodile.filexplorer.fs.movePublic
 import dev.muntedcrocodile.filexplorer.fs.publisher
 import dev.muntedcrocodile.filexplorer.ops.NotedItems
@@ -26,6 +27,7 @@ import java.io.OutputStream
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
+import java.nio.file.attribute.FileTime
 import java.util.Random
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
@@ -90,13 +92,15 @@ class CopyPublicationStopTest {
     }
 
     /** Uses the app's own code for storage without exclusive rename and links. Stops before and after each change. */
-    private open class Storage(root: Path, private val direct: Boolean, private val gate: Gate) : TransferTestFs(root) {
+    private open class Storage(
+        root: Path, private val direct: Boolean, private val gate: Gate, private val exclusive: Boolean = false,
+    ) : TransferTestFs(root) {
         private fun path(location: Location) = (location as Location.Local).path
         private fun <T> change(what: String, name: String, action: () -> T): T {
             gate.step("before $what $name")
             return action().also { gate.step("after $what $name") }
         }
-        override fun capabilities(location: Location) = super.capabilities(location).copy(publishByCopy = true, nativeMove = direct)
+        override fun capabilities(location: Location) = super.capabilities(location).copy(publishByCopy = !exclusive, nativeMove = direct)
         override fun createFile(dir: Location, name: String) = change("create", name) { super.createFile(dir, name) }
         override fun delete(location: Location) = change("delete", location.name) { super.delete(location) }
         override fun openOutput(location: Location): OutputStream = object : FilterOutputStream(super.openOutput(location)) {
@@ -110,7 +114,12 @@ class CopyPublicationStopTest {
         }
         private val ops = object : LocalMoveOps {
             override fun stat(name: String) = this@Storage.stat(Location.Local(name))
-            override fun noReplace(from: String, to: String) = 38 // ENOSYS
+            override fun noReplace(from: String, to: String): Int {
+                if (!exclusive) return 38 // ENOSYS
+                if (Files.exists(Path.of(to))) return 17 // EEXIST
+                rename(from, to)
+                return 0
+            }
             override fun link(from: String, to: String) = 1 // EPERM
             override fun fail(path: String, code: Int): Nothing = throw FsException(FsError.IO, "$path: $code")
             override fun reserve(name: String, directory: Boolean): Reservation {
@@ -120,6 +129,9 @@ class CopyPublicationStopTest {
             override fun writeExclusive(name: String, restore: RollbackMetadata?, write: (Reservation, OutputStream) -> Unit) {
                 val created = reserve(name, false)
                 openOutput(Location.Local(name)).use { write(created, it) }
+                if (restore != null) change("set time", File(name).name) {
+                    Files.setLastModifiedTime(Path.of(name), FileTime.fromMillis(restore.modified))
+                }
             }
             override fun open(name: String, expected: Entry?) = openInput(Location.Local(name), 0)
             override fun rename(from: String, to: String) = change("rename to", File(to).name) {
@@ -138,6 +150,10 @@ class CopyPublicationStopTest {
             verifyOriginal: PublicationVerifier?, verifyPublished: PublicationVerifier?,
             beforeRollback: (() -> Unit)?, onCommitted: ((Entry) -> Unit)?,
         ) = publisher(staged).replace(staged, expected, backupName, expectedStage, verifyOriginal, verifyPublished, beforeRollback, onCommitted)
+        override fun restoreBackupExclusive(backup: Entry, name: String) {
+            val dir = File(path(backup.location)).parentFile
+            ops.installExclusive(backup, File(dir, name).path, rollback = capabilities(backup.location))
+        }
         override fun move(location: Location, newParent: Location, newName: String): Location? {
             if (!direct) return null
             val target = child(newParent, newName)
@@ -286,6 +302,93 @@ class CopyPublicationStopTest {
     @Test fun aPasteAfterCopyNamesWhatItLeaves() = stopEverywhere("paste after copy")
     @Test fun aPasteAfterCutKeepsTheOriginalUntilTheNewFileIsComplete() = stopEverywhere("paste after cut")
     @Test fun aDirectPasteAfterCutNamesItsPlaceholder() = stopEverywhere("direct paste after cut")
+
+    /** Storage on which a Replace must put the original back: the source looks edited while the original is away. */
+    private fun rollbackStorage(place: Place, gate: Gate, exclusive: Boolean) = object : Storage(place.root, false, gate, exclusive) {
+        override fun stat(location: Location) = super.stat(location).let { entry ->
+            val away = location == place.source.loc() && place.out.toFile().list()!!.any { it.startsWith(".fx-backup-") }
+            if (away) entry.copy(modified = entry.modified!! + 5000) else entry
+        }
+    }
+
+    /**
+     * Ends the app at step [first] of a Replace that rolls back, and again at step [second] of the
+     * recovery. The app then starts once more. Returns how often the app was ended: a run can have fewer steps.
+     */
+    private fun killedReplace(exclusive: Boolean, first: Int, second: Int, seen: MutableSet<String>): Int = runBlocking {
+        withTimeout(60_000) {
+            var kills = 0
+            val place = Place()
+            val target = Files.write(place.out.resolve("a.txt"), other)
+            var journal = place.journal
+            var id: String? = null
+            var where = "exclusive $exclusive"
+            fun safe() {
+                assertArrayEquals("$where: the source changed", content, Files.readAllBytes(place.source))
+                val names = place.out.toFile().list()!!.filter { it == "a.txt" || it.startsWith(".fx-backup-") }
+                assertTrue("$where: the original is gone, left: $names",
+                    names.any { Files.readAllBytes(place.out.resolve(it)).contentEquals(other) })
+            }
+            for (stop in listOf(first, second, null)) {
+                val gate = Gate { count, _ -> count == stop }
+                FileSystems.register(rollbackStorage(place, gate, exclusive))
+                val exited = CountDownLatch(1)
+                val kind = object : JobKind by TransferJob {
+                    override suspend fun run(spec: JSONObject, ctx: JobContext) =
+                        try { TransferJob.run(spec, ctx) } finally { exited.countDown() }
+                }
+                val queue = queue(journal, kind)
+                val answers = launch {
+                    queue.jobs.collect { all -> all.forEach { it.question?.answer?.complete(ConflictDecision(ConflictChoice.REPLACE)) } }
+                }
+                val job = id ?: queue.submit(kind.kind, "Job", transfer(place, move = false)).also { id = it }
+                while (stop != null && gate.held == null && exited.count > 0) delay(1)
+                val held = gate.held
+                if (held != null) {
+                    kills++
+                    where += ", killed $held"
+                    seen.add(held)
+                    safe()
+                    val saved = File(place.journal.path + "-$where".hashCode()).also { journal.copyRecursively(it) }
+                    gate.killed = true
+                    gate.open()
+                    assertTrue(exited.await(30, TimeUnit.SECONDS))
+                    journal = saved
+                } else {
+                    val done = queue.await(job) { it.status.finished }
+                    safe()
+                    assertEquals("$where: ${done.results}", ItemOutcome.FAILED, done.results.single().outcome)
+                    val hidden = place.out.toFile().list()!!.filter { it.startsWith(".fx") }
+                    for (file in hidden) assertTrue("$where: $file is not named in ${done.results}", listOf(done).names(file))
+                    // Without an exclusive rename an unfinished copy can hold the name. Then only the user can decide.
+                    if (exclusive) {
+                        assertArrayEquals("$where: ${done.results}", other, Files.readAllBytes(target))
+                        assertEquals(where, emptyList<String>(), hidden.filter { it.startsWith(".fx-backup-") })
+                    }
+                }
+                answers.cancel()
+                if (held == null) break
+            }
+            kills
+        }
+    }
+
+    private fun killReplaceEverywhere(exclusive: Boolean) {
+        val seen = HashSet<String>()
+        var first = 0
+        do {
+            first++
+            var second = 1
+            var kills: Int
+            do kills = killedReplace(exclusive, first, second++, seen) while (kills == 2)
+        } while (kills > 0)
+        val restore = if (exclusive) "rename to a.txt" else "create a.txt"
+        for (step in listOf("before rename to .fx-backup-", "after rename to .fx-backup-", "before $restore", "after $restore"))
+            assertTrue("$first $seen", seen.any { step in it })
+    }
+
+    @Test fun aReplaceKilledTwiceWhileItRollsBackPutsTheOriginalBack() = killReplaceEverywhere(exclusive = true)
+    @Test fun aReplaceKilledTwiceNeverLosesTheOriginalWhereFilesAreCopied() = killReplaceEverywhere(exclusive = false)
 
     /** Stops a direct move at [step] and ends the app, as Android can after a Cancel. Returns the job after the restart. */
     private fun killedMove(place: Place, sources: List<Path>, step: String, refused: Path? = null) = runBlocking {

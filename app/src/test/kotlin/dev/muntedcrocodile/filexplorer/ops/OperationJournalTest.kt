@@ -587,7 +587,8 @@ class OperationJournalTest {
         assertTrue(next.results.single().message!!.contains("file"))
     }
 
-    @Test fun rollbackIntentSurvivesDeathBeforeThePublisherReturns() {
+    /** The app dies after the rollback intent is saved. Nothing tells whether the original was put back. */
+    private fun deathDuringRollback(onRestore: (TransferTestFs, Entry, String) -> Unit): Pair<FakeJobContext, String> {
         val target = Files.writeString(dest.resolve("file"), "old")
         val spec = move(file)
         FileSystems.register(object : TransferTestFs(root) {
@@ -600,14 +601,131 @@ class OperationJournalTest {
                 requireNotNull(beforeRollback).invoke()
                 throw CancellationException()
             }
-            override fun restoreBackupExclusive(backup: Entry, name: String) = error("Second rollback")
+            override fun restoreBackupExclusive(backup: Entry, name: String) = onRestore(fs, backup, name)
+            override fun stat(location: Location): Entry {
+                if (unreachable) throw FsException(FsError.IO, "No answer")
+                return super.stat(location)
+            }
         })
         val recovered = interrupt(TransferJob.kind, spec) { TransferJob.run(spec, it) }
-        val backup = recovered.state.getJSONObject("item0").getString("backup")
+        val receipt = recovered.state.getJSONObject("item0")
+        assertEquals("restoring", receipt.getString("phase"))
+        val backup = receipt.getString("backup")
+        beforeResume(backup)
         runBlocking { TransferJob.run(spec, recovered) }
-        assertTrue(recovered.results.single().message!!.contains(backup))
+        assertEquals(ItemOutcome.FAILED, recovered.results.single().outcome)
+        assertEquals("verified", Files.readString(file))
+        return recovered to backup
+    }
+    private var beforeResume: (String) -> Unit = {}
+    private var unreachable = false
+
+    @Test fun aRestoreThatArrivedAfterAllDoesNotNameTheBackup() {
+        val (job, backup) = deathDuringRollback { fs, entry, name ->
+            fs.restoreBackupExclusive(entry, name)
+            throw FsException(FsError.NOT_FOUND, "Not found: ${entry.name}")
+        }
+        assertEquals("old", Files.readString(dest.resolve("file")))
+        val message = job.results.single().message!!
+        assertTrue(message, message.startsWith("The original should be back under its own name. Check file. Source kept."))
+        assertFalse(message, message.contains(backup))
+    }
+
+    @Test fun aRestoreThatHasCopiedButNotDeletedNamesBothFiles() {
+        val (job, backup) = deathDuringRollback { _, entry, name ->
+            Files.copy(dest.resolve(entry.name), dest.resolve(name))
+            throw FsException(FsError.EXISTS, "Already exists: $name")
+        }
+        val message = job.results.single().message!!
+        assertTrue(message, message.contains("Check file and $backup"))
+    }
+
+    @Test fun aRestoreWhoseNamesCannotBeLookedUpNamesBothFiles() {
+        val (job, backup) = deathDuringRollback { fs, entry, name ->
+            fs.restoreBackupExclusive(entry, name)
+            unreachable = true
+            throw FsException(FsError.IO, "Timed out")
+        }
+        val message = job.results.single().message!!
+        assertTrue(message, message.contains("Check file and $backup"))
+    }
+
+    /** The second link is removed after a restart, unless it was edited in the meantime or the job never saw it. */
+    private fun hardLinksAcrossARestart(edit: Boolean = false, dies: Boolean = false): List<ItemOutcome> {
+        val other = Files.createLink(source.resolve("other"), file)
+        Thread.sleep(20)
+        var dying = dies
+        FileSystems.register(object : LinkTimesFs(root) {
+            override fun delete(location: Location) {
+                super.delete(location)
+                if (dying) {
+                    dying = false
+                    throw CancellationException()
+                }
+            }
+        })
+        val spec = runBlocking { Operations.prepareDelete(listOf(FileSystems.of(source.loc()).stat(source.loc()))) }
+        Thread.sleep(20)
+        val next = interrupt(DeleteJob.kind, spec) { DeleteJob.run(spec, it) }
+        val left = listOf(file, other).single { Files.exists(it) }
+        if (edit) {
+            val time = Files.getLastModifiedTime(left)
+            Thread.sleep(20)
+            Files.writeString(left, "modified")
+            Files.setLastModifiedTime(left, time)
+        }
+        runBlocking { DeleteJob.run(spec, next) }
+        assertEquals(edit || dies, Files.exists(left))
+        if (edit) assertEquals("modified", Files.readString(left))
+        return next.results.map { it.outcome }
+    }
+
+    private val refused = listOf(ItemOutcome.DONE, ItemOutcome.FAILED, ItemOutcome.SKIPPED)
+    @Test fun aRestartBetweenTwoHardLinksRemovesBoth() = assertEquals(List(3) { ItemOutcome.DONE }, hardLinksAcrossARestart())
+    @Test fun aHardLinkEditedAfterARestartIsKept() = assertEquals(refused, hardLinksAcrossARestart(edit = true))
+    @Test fun aHardLinkIsKeptWhenTheAppDiedBeforeItLooked() = assertEquals(refused, hardLinksAcrossARestart(dies = true))
+
+    @Test fun resumePutsBackAnOriginalWhoseRollbackWasInterrupted() {
+        var restores = 0
+        val (job, backup) = deathDuringRollback { fs, entry, name -> restores++; fs.restoreBackupExclusive(entry, name) }
+        assertEquals(1, restores)
+        assertEquals("old", Files.readString(dest.resolve("file")))
+        assertFalse(Files.exists(dest.resolve(backup)))
+        assertTrue(job.results.single().message!!.contains("Restored file"))
+    }
+
+    @Test fun aRetriedRollbackThatFailsNamesTheBackup() {
+        val (job, backup) = deathDuringRollback { _, _, _ -> throw FsException(FsError.IO, "Timed out") }
+        assertTrue(job.results.single().message!!.contains(backup))
         assertEquals("old", Files.readString(dest.resolve(backup)))
-        assertTrue(Files.exists(file))
+        assertFalse(Files.exists(dest.resolve("file")))
+    }
+
+    @Test fun aRollbackIsNotRetriedOverATakenName() {
+        beforeResume = { Files.writeString(dest.resolve("file"), "newer") }
+        val (job, backup) = deathDuringRollback { _, _, _ -> error("Restored over a taken name") }
+        assertEquals("newer", Files.readString(dest.resolve("file")))
+        assertEquals("old", Files.readString(dest.resolve(backup)))
+        assertTrue(job.results.single().message!!.contains(backup))
+    }
+
+    @Test fun aRollbackIsNotRetriedWithAnotherBackup() {
+        beforeResume = {
+            Files.move(dest.resolve(it), root.resolve("original"))
+            Files.writeString(dest.resolve(it), "not the original")
+        }
+        val (job, backup) = deathDuringRollback { _, _, _ -> error("Restored another file") }
+        assertFalse(Files.exists(dest.resolve("file")))
+        assertEquals("not the original", Files.readString(dest.resolve(backup)))
+        assertTrue(job.results.single().message!!.contains(backup))
+    }
+
+    @Test fun aRollbackThatHadFinishedIsNotRepeated() {
+        beforeResume = { Files.move(dest.resolve(it), dest.resolve("file")) }
+        val (job, _) = deathDuringRollback { _, _, _ -> error("Second rollback") }
+        assertEquals("old", Files.readString(dest.resolve("file")))
+        val stage = Files.list(dest).use { it.toList() }.map { it.fileName.toString() }.single { it.startsWith(".fx-stage-") }
+        assertEquals("Restored file after interrupted publication. Source kept. Check $stage.", job.results.single().message)
     }
 
     @Test fun renameReceiptRejectsASameSizeSubstituteBeforeMetadata() {
@@ -650,6 +768,62 @@ class OperationJournalTest {
         assertTrue(Files.exists(file))
         assertTrue(next.results.single().message!!.contains("Restored"))
     }
+
+    /** The restore intent is durable, but the job paused before it sent the restore. */
+    private fun restorePausedBeforeItStarted(completeElsewhere: Boolean) {
+        val target = Files.writeString(dest.resolve("file"), "old")
+        val spec = move(file)
+        FileSystems.register(object : TransferTestFs(root) {
+            override fun replaceRecoverably(
+                staged: Location, expected: Entry, backupName: String, expectedStage: Entry?,
+                verifyOriginal: PublicationVerifier?, verifyPublished: PublicationVerifier?,
+                beforeRollback: (() -> Unit)?, onCommitted: ((Entry) -> Unit)?,
+            ): Location {
+                Files.move(target, dest.resolve(backupName))
+                throw CancellationException()
+            }
+        })
+        val interrupted = interrupt(TransferJob.kind, spec) { TransferJob.run(spec, it) }
+        val record = journal.load().single()
+        fun phase() = journal.load().single().state.getJSONObject("item0").getString("phase")
+        var unavailable = true
+        var restores = 0
+        FileSystems.register(object : TransferTestFs(root) {
+            override fun stat(location: Location): Entry {
+                if (unavailable && location == dest.loc() && phase() == "restoring")
+                    throw FsException(FsError.IO, "Folder unavailable")
+                return super.stat(location)
+            }
+            override fun restoreBackupExclusive(backup: Entry, name: String) {
+                restores++
+                assertEquals("restoring", phase())
+                super.restoreBackupExclusive(backup, name)
+            }
+        })
+        fun durable(worker: FakeJobContext) = object : JobContext by worker {
+            override fun saveState(vararg paths: List<String>) {
+                record.stage(state, paths)
+                journal.write(record)
+            }
+        }
+        val failure = assertThrows(FsException::class.java) {
+            runBlocking { TransferJob.run(spec, durable(interrupted)) }
+        }
+        assertTrue(failure.cause is dev.muntedcrocodile.filexplorer.jobs.InvalidCheckpoint)
+        assertEquals(0, restores)
+        assertEquals("restoring", phase())
+        unavailable = false
+        val state = journal.load().single().state
+        if (completeElsewhere) Files.move(dest.resolve(state.getJSONObject("item0").getString("backup")), target)
+        val next = FakeJobContext(recovered = true, state = state) { _, _ -> error("Repeated conflict") }
+        runBlocking { TransferJob.run(spec, durable(next)) }
+        assertEquals(if (completeElsewhere) 0 else 1, restores)
+        assertEquals("old", Files.readString(target))
+        assertTrue(Files.exists(file))
+    }
+
+    @Test fun restorePausedBeforeItStartedIsRetriedOnResume() = restorePausedBeforeItStarted(false)
+    @Test fun resumeWithTheOriginalAlreadyBackRestoresNothing() = restorePausedBeforeItStarted(true)
 
     @Test fun replacedBackupIsKeptAndBothNamesAreReported() {
         val target = Files.writeString(dest.resolve("file"), "old")

@@ -162,8 +162,33 @@ internal class StagingCache(
     companion object {
         const val GRACE_MS = 60 * 60 * 1000L
 
-        private fun safeName(name: String): String =
-            name.take(200).map { if (it == '/' || it.isISOControl()) '_' else it }.joinToString("")
-                .let { if (it.isEmpty() || it == "." || it == "..") "file" else it }
+        private const val MAX_NAME_BYTES = 255
+        private const val MAX_EXTENSION_BYTES = 64
+
+        /** File systems limit a name's UTF-8 bytes. Shorten the part before the extension, because
+         * receiving apps read the file type from it. A very long "extension" is just part of the name. */
+        private fun safeName(name: String): String {
+            val safe = name.map { if (it == '/' || it.isISOControl()) '_' else it }.joinToString("")
+            if (safe.isEmpty() || safe == "." || safe == "..") return "file"
+            if (safe.toByteArray().size <= MAX_NAME_BYTES) return safe
+            val dot = safe.lastIndexOf('.')
+            val extension = if (dot > 0) safe.substring(dot) else ""
+            val size = extension.toByteArray().size
+            return if (size > MAX_EXTENSION_BYTES) safe.takeBytes(MAX_NAME_BYTES)
+                else safe.removeSuffix(extension).takeBytes(MAX_NAME_BYTES - size) + extension
+        }
+
+        /** The longest start of this text within [limit] UTF-8 bytes. Never splits a code point. */
+        private fun String.takeBytes(limit: Int): String {
+            var bytes = 0
+            var end = 0
+            while (end < length) {
+                val code = codePointAt(end)
+                bytes += when { code < 0x80 -> 1; code < 0x800 -> 2; code < 0x10000 -> 3; else -> 4 }
+                if (bytes > limit) break
+                end += Character.charCount(code)
+            }
+            return substring(0, end)
+        }
     }
 }

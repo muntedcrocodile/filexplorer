@@ -200,9 +200,18 @@ class DraftStore(
     }
 
     /** Metadata and payload are read from one open generation, even across concurrent renames. */
-    fun recover(key: String): Opened.Text? = read(key) { draft, input ->
-        val text = verifiedText(draft, input) ?: return@read null
-        Opened.Text(draft.location, text, draft.encoding, TextCodec.newlines(text),
+    fun recover(key: String): Opened.Text? = read(key, ::opened)
+
+    /** The draft named [id], whether it is current or set aside. Never another draft of the same file. */
+    internal fun recover(location: Location, id: String): Opened.Text? = keyFor(location).let { key ->
+        listOf(key, asideKey(key, id)).firstNotNullOfOrNull { k ->
+            read(k) { draft, input -> if (draft.id == id) opened(draft, input) else null }
+        }
+    }
+
+    private fun opened(draft: Draft, input: DataInputStream): Opened.Text? {
+        val text = verifiedText(draft, input) ?: return null
+        return Opened.Text(draft.location, text, draft.encoding, TextCodec.newlines(text),
             draft.baseline ?: Baseline(-1, null, ""), recovered = true, draftNewline = draft.newline)
     }
 
