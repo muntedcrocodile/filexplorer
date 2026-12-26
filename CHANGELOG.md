@@ -34,6 +34,11 @@ from another storage app.
 - A thumbnail damaged by a power loss is made again instead of showing blank rows. Stored
   thumbnails from 0.2.1 are made again once.
 - An APK no longer shows the icon of another APK with the same modification time.
+- If a server drops the connection while an archive job is paused, the job goes on after you resume
+  it: it extracts that file again, or starts the new archive again. It doesn't do this where the broken
+  upload could still appear on the server, as on some WebDAV servers.
+- If a source file changes in a pause while it is being added to an archive, the job stops and says
+  so. Before, the archive could hold a mix of the old and the new file.
 
 ## [0.2.1]
 

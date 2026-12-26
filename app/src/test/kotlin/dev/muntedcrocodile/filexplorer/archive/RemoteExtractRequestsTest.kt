@@ -82,6 +82,8 @@ class RemoteExtractRequestsTest {
         var weakLooks = 0
         /** Runs before each write of an upload. */
         var onWrite: () -> Unit = {}
+        /** Whether the part of an upload that arrived before it broke stays on the server. */
+        var keepsBroken = true
 
         fun contents() = files.mapValues { it.value.data.decodeToString() }
         fun put(path: String, text: String) { files[path] = Node(text.toByteArray(), ++versions) }
@@ -113,8 +115,15 @@ class RemoteExtractRequestsTest {
             return data.inputStream()
         }
         private fun store(path: String, finished: () -> Unit = {}) = object : FilterOutputStream(ByteArrayOutputStream()) {
-            override fun write(b: ByteArray, off: Int, len: Int) { onWrite(); out.write(b, off, len) }
+            private var broken = false
+            override fun write(b: ByteArray, off: Int, len: Int) {
+                broken = true
+                onWrite()
+                broken = false
+                out.write(b, off, len)
+            }
             override fun close() {
+                if (broken && !keepsBroken) return
                 files.getOrPut(path) { Node(ByteArray(0), ++versions, weakLooks = weakLooks) }.data = (out as ByteArrayOutputStream).toByteArray()
                 finished()
             }
@@ -472,6 +481,56 @@ class RemoteExtractRequestsTest {
     }
 
     private fun spec(tar: java.nio.file.Path, server: Server) = ExtractJob.spec(tar.loc(), null, server.dest, null, null)
+
+    /** Extracts one large file. Its first upload breaks after a pause. */
+    private fun extractAcrossAPause(server: Server): FakeJobContext {
+        val tar = root.resolve("large.tar").also { path -> TarFixtures.write(path) { it.file("file", ByteArray(6 shl 20)) } }
+        var writing = false
+        var paused = false
+        var broken = false
+        server.memory.onWrite = {
+            writing = true
+            if (paused && !broken) {
+                broken = true
+                throw FsException(FsError.IO, "Upload broken")
+            }
+        }
+        val fake = FakeJobContext()
+        val job = object : JobContext by fake {
+            override suspend fun checkpoint() {
+                if (!writing || paused) return
+                kotlinx.coroutines.delay(1100)
+                paused = true
+            }
+        }
+        runBlocking { ExtractJob.run(spec(tar, server), job) }
+        assertTrue(broken)
+        return fake
+    }
+
+    private fun stages(server: Server) =
+        server.requests.map { it.substringAfter(' ') }.filter { "/.fxpart-" in it }.distinct().size
+
+    @Test fun uploadBrokenByAPauseIsMadeAgainOnceItsPartIsDeleted() {
+        for (protocol in listOf(Protocol.SMB, Protocol.WEBDAV)) {
+            val server = server(protocol, "/a")
+            val job = extractAcrossAPause(server)
+            assertEquals("$protocol", setOf("/a/file"), server.memory.contents().keys)
+            assertEquals("$protocol", ItemOutcome.DONE, job.results.single().outcome)
+            assertEquals("$protocol", 6L shl 20, job.state.getLong("bytes"))
+            assertEquals("$protocol", 2, stages(server))
+        }
+    }
+
+    /** The server could still finish the first upload, and then two partial files would be left. */
+    @Test fun uploadThatCouldStillAppearIsNotMadeAgain() {
+        val server = server(Protocol.WEBDAV, "/a")
+        server.memory.keepsBroken = false
+        val job = extractAcrossAPause(server)
+        assertEquals(emptySet<String>(), server.memory.contents().keys)
+        assertEquals("file" to ItemOutcome.FAILED, job.results.first().let { it.name to it.outcome })
+        assertEquals(1, stages(server))
+    }
 
     @Test fun finishedJobShowsAsManyItemsAsItsTotal() {
         fun shown(selection: List<String>?, build: (TarFixtures.Builder) -> Unit): Pair<Int, Int?> {
