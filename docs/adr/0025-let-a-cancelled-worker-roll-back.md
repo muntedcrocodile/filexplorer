@@ -31,13 +31,14 @@ record its rollback, so it did not start one, and no result named the backup.
 - Before it exits, the worker looks up the names in its saved state. Each item with
   a remaining stage, backup or partial file gets one FAILED result that names them.
   A failed lookup counts as “may remain”, and so does a missing name in a folder
-  that is itself missing. An aborted remote write is always named, because it can
+  that is itself missing or has been replaced by another one. An aborted remote write is always named, because it can
   still become visible later. The final name is listed only with a backup, or if it
   may be the job's own partial copy.
 - Where local storage can only publish by copying, the new file is there before its
   receipt can be saved. The worker therefore saves that it is about to copy
   (`"copies": true`) first. From then on the final name may be a partial copy. The
-  same goes for a direct move, which reserves its name with an empty file or folder.
+  same goes for a direct move, which reserves its name with an empty file or folder,
+  and for a new folder that was not saved yet.
 - The worker has 30 seconds. Then all its connections are closed, and 5 seconds later
   the next job gets its slot. The cancelled job isn't over: a worker that is stuck in
   one storage call can still change files when the call returns. It then stops, names
@@ -87,7 +88,8 @@ then names its files. Until version 0.2.1 it ended after 35 seconds. The page th
 “Cancelled” while the worker could still be writing.
 
 A worker that is stuck after its time no longer keeps the device awake or the
-foreground service running. A job that could not be saved can still end before its
+foreground service running. The job doesn't count as running in the notification, and
+thumbnails from its server load again. A job that could not be saved can still end before its
 worker. That worker can no longer write to the journal, but a local call already in
 progress can still complete.
 

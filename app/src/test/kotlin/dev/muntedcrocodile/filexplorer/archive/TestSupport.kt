@@ -137,6 +137,9 @@ class FakeJobContext(
     val results = ArrayList<ItemResult>()
     val conflicts = ArrayList<String>()
     override val appContext: Context get() = throw UnsupportedOperationException()
+    /** What the job wanted to wait. Its files stay as they are, so the test need not. */
+    val waits = ArrayList<Long>()
+    override suspend fun waitFor(millis: Long) { waits.add(millis) }
     override suspend fun checkpoint() {}
     override fun progress(bytesDone: Long, bytesTotal: Long?, itemsDone: Int, itemsTotal: Int?, current: String?) {}
     override fun result(item: ItemResult) { results.add(item) }

@@ -19,14 +19,18 @@ import org.json.JSONObject
  */
 internal object Leftovers {
     /** True or false when [name] in [dir] was looked up, null when nobody could tell. */
-    fun interface Lookup { fun exists(dir: Location, name: String): Boolean? }
+    fun interface Lookup {
+        fun exists(dir: Location, name: String): Boolean?
+        /** False when another folder now has the address of [saved], the job's own snapshot of its folder. */
+        fun sameFolder(saved: JSONObject): Boolean = true
+    }
 
     /** For the owner thread, which must never wait for storage or a server. */
     val UNKNOWN = Lookup { _, _ -> null }
 
     /** For the unwinding worker only. A failed lookup never counts as absence. */
-    val STORAGE = Lookup { dir, name ->
-        try {
+    val STORAGE: Lookup = object : Lookup {
+        override fun exists(dir: Location, name: String): Boolean? = try {
             val fs = FileSystems.of(dir)
             try {
                 fs.stat(fs.child(dir, name))
@@ -37,6 +41,17 @@ internal object Leftovers {
             }
         } catch (_: Exception) {
             null
+        }
+
+        override fun sameFolder(saved: JSONObject): Boolean {
+            if (!saved.has("device") || !saved.has("inode")) return true
+            return try {
+                val location = Location.fromJson(saved.getJSONObject("location"))
+                val now = FileSystems.of(location).stat(location)
+                now.device == saved.getLong("device") && now.inode == saved.getLong("inode")
+            } catch (_: Exception) {
+                false
+            }
         }
     }
 
@@ -67,8 +82,9 @@ internal object Leftovers {
         fun add(read: () -> Remains?) {
             val remains = try { read() } catch (_: Exception) { null } ?: return
             val named = remains.check(lookup) ?: return
-            // A direct move has only its final name, which another item's result can have too.
-            val known = if (remains.moving) named in told else remains.ownNames().all { reported(it) }
+            // A direct move or a new folder has only its final name, which another item's result can have too.
+            // A result with all names was written before anyone looked whether the original is back.
+            val known = if (remains.ownNames().isEmpty() || remains.restored(lookup)) named in told else remains.ownNames().all { reported(it) }
             if (!known) found.add(named)
         }
         val indexes = state.keys().asSequence().mapNotNull { ITEM.matchEntire(it)?.groupValues?.get(1)?.toIntOrNull() }
@@ -90,17 +106,30 @@ internal object Leftovers {
         val moving: Boolean = false,
         /** Already has a FAILED result. Add only a name that is certainly still there. */
         val decided: Boolean = false,
+        /** The final name may be a new, empty folder. */
+        val creating: Boolean = false,
+        /** The job's snapshot of [dir]. */
+        val folder: JSONObject? = null,
     ) {
         /** Random job-owned names. The final name alone could match any message. */
         fun ownNames() = listOfNotNull(stage, backup)
 
         private fun exists(name: String?, lookup: Lookup): Boolean? =
-            if (name == null) false else (if (dir == null) null else lookup.exists(dir, name)) ?: if (decided) false else null
+            if (name == null) false else (if (dir == null) null else lookUp(dir, name, lookup)) ?: if (decided) false else null
+
+        /** In another folder under the old address, a missing name proves nothing. */
+        private fun lookUp(dir: Location, name: String, lookup: Lookup): Boolean? =
+            lookup.exists(dir, name).takeUnless { it == false && folder != null && !lookup.sameFolder(folder) }
+
+        /** The original is certainly back under its own name. */
+        fun restored(lookup: Lookup) = restoring && exists(backup, lookup) == false && exists(name, lookup) == true
 
         fun check(lookup: Lookup): ItemResult? {
             // An empty item can be the placeholder, or an empty original that was already moved.
             if (moving) return if (exists(name, lookup) == false) null else result("Check $name$place. " +
                 "If it is empty, check that the original is still in its old place before you delete it.")
+            if (creating) return if (exists(name, lookup) == false) null else result("Check $name$place. " +
+                "If this folder is empty, the job may have made it.")
             if (!publishing) {
                 // An aborted remote write can still become visible after a lookup misses it (ADR-0013).
                 if (stage == null || (exists(stage, lookup) == false && dir !is Location.Remote)) return null
@@ -157,7 +186,8 @@ internal object Leftovers {
         val publishing = phase == "publishing" || phase == "restoring"
         // Without an exclusive rename, a direct move first reserves its name with an empty file or folder.
         val moving = phase == "moving"
-        if (!publishing && !moving && phase !in setOf("writing", "copied", "verified")) return null
+        val creating = phase == "creating"
+        if (!publishing && !moving && !creating && phase !in setOf("writing", "copied", "verified")) return null
         // A decided item reported or removed its stage, except once publication had started.
         val outcome = state.optJSONObject("outcomes")?.string(index.toString())
         if (outcome != null && !(publishing && outcome == ItemOutcome.FAILED.name)) return null
@@ -169,7 +199,7 @@ internal object Leftovers {
         return Remains(label(plan, index), dir, folder?.string("name"), receipt.getString("name"), receipt.string("stageName"),
             receipt.string("backup").takeIf { publishing }, publishing,
             partial = !receipt.has("replace") && receipt.createdIn(dir), restoring = phase == "restoring",
-            moving = moving, decided = outcome != null)
+            moving = moving, decided = outcome != null, creating = creating, folder = folder)
     }
 
     private fun archive(state: JSONObject): Remains? {

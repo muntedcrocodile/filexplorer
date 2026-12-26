@@ -30,7 +30,7 @@ internal data class JobNotices(val progress: JobNotice?, val waiting: JobNotice?
 
 /** [unseen] names the jobs whose stop the user has not had a chance to see, from [JobWatch]. */
 internal fun jobNotices(jobs: List<JobSnapshot>, unseen: Set<String> = emptySet()): JobNotices {
-    val running = jobs.filter { it.status == JobStatus.RUNNING }
+    val running = jobs.filter { it.running }
     val active = running + jobs.filter { it.status == JobStatus.QUEUED }
     val progress = active.firstOrNull()?.let { first ->
         val status = if (first.status == JobStatus.RUNNING) "Running" else "Queued"

@@ -95,7 +95,12 @@ data class JobSnapshot(
     val cancelling: Boolean = false,
     /** With [cancelling]: stopped because it could not be saved, not by the user. Ends as FAILED. */
     val failing: Boolean = false,
-)
+    /** With [cancelling]: the worker took too long, so other jobs have its slot. Not part of the journal format. */
+    val outOfTime: Boolean = false,
+) {
+    /** At work for the user, unlike a worker that is stuck after Cancel. */
+    val running get() = status == JobStatus.RUNNING && !outOfTime
+}
 
 private const val CANCELLED_MESSAGE = "Cancelled. Completed items were kept."
 private const val STILL_CANCELLING = "Waiting for storage to answer. Other jobs can start."
@@ -151,6 +156,11 @@ interface JobContext {
     fun saveState()
     /** Each path names literal keys (decimal indices inside arrays). No paths selects all state. */
     fun saveState(vararg paths: List<String>) = saveState()
+    /** Lets [millis] pass. Ends early only by throwing CancellationException. */
+    suspend fun waitFor(millis: Long) = delay(millis)
+    /** The clocks that [waitFor] is used with. */
+    fun nanoTime(): Long = System.nanoTime()
+    fun currentTimeMillis(): Long = System.currentTimeMillis()
     /** True when this run resumes a job interrupted by process death. */
     val recovered: Boolean
 }
@@ -476,7 +486,7 @@ internal class JobQueue(
                 task.slot = false
                 // It may also return and still change files, so a cancelled job is not over yet.
                 if (task.snapshot.failing) finishCancelled(task)
-                else task.record.snapshot = task.snapshot.copy(current = STILL_CANCELLING)
+                else task.record.snapshot = task.snapshot.copy(current = STILL_CANCELLING, outOfTime = true)
             }
         }
     }
@@ -600,8 +610,8 @@ internal class JobQueue(
     }
 
     private fun finish(task: Task, status: JobStatus, message: String?) {
-        commit(task, task.snapshot.copy(status = status, cancelling = false, failing = false, finished = System.currentTimeMillis(),
-            current = null, question = null, error = message))
+        commit(task, task.snapshot.copy(status = status, cancelling = false, failing = false, outOfTime = false,
+            finished = System.currentTimeMillis(), current = null, question = null, error = message))
     }
 
     /** Runs after every change to a slot, a status or the session. */
