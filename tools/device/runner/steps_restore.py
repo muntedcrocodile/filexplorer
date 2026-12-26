@@ -10,7 +10,7 @@ import re
 from contextlib import contextmanager
 
 from app import FINISHED, STATUS
-from checks import DIR, OTHER, Unclear, losses, quote, without
+from checks import DIR, OTHER, Unclear, in_sh, losses, quote, without
 from datacopy import type_command
 from phone import FIXTURES, WORK
 from screen import ScreenError
@@ -18,7 +18,7 @@ from steps_release import to_drafts
 from world import FilesLost, StepFailed
 
 # The step as it is written for the user. It names the backup, so it can only be typed in the app, never sent over adb.
-RESTORE = "cd ~/../.. && B=/sdcard/Download/filexplorer-backup.tar && tar -xpf $B ./files && tar -xpf $B ./shared_prefs && tar -xpf $B ./no_backup"
+RESTORE = "cd ~/../.. && export B=/sdcard/Download/filexplorer-backup.tar && tar -xpf $B ./files && tar -xpf $B ./shared_prefs && tar -xpf $B ./no_backup"
 ACCESS = "Allow access to manage all files"
 APP_PAGE = "am start -a android.settings.APPLICATION_DETAILS_SETTINGS -f 0x10008000"      # as a new task, without what was open before
 NEEDED = ("tabs", "bookmarks", "view", "time format", "presets", "edit limit", "connections", "host keys", "draft characters", "finished jobs", "paused", "home folder", "home")
@@ -168,7 +168,7 @@ def terminal_text(run, command, name):
         run.phone.remove(old)
     run.phone.make_folder(WORK)
     with own_terminal(run):
-        type_command(run, f"{command} > {place}; echo $? > {done}", done, 60)
+        type_command(run, in_sh(f"{command} > {place}; echo $? > {done}"), done, 60)
         text = run.phone.shell(f"cat {place}")
         run.remove_made()
     return text

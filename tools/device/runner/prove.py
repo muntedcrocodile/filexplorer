@@ -554,10 +554,32 @@ def quietly(*args, **more):
 REPEATED = {"M2-smb": "transfers", "M4-webdav": "transfers", "B1-smb-create": "archives", "DF-delete-5": "smoke", "M4-smb-release": "release"}
 
 
+def fish_problems(lines):
+    """The app's shell can be fish, which refuses much of what sh takes. Every line that the runner types must be right in both, and sh -c
+    must get the same text from both."""
+    wrong = []
+    for line in sorted(lines):
+        for shell, more in (("fish", ("--no-config", "--no-execute")), ("sh", ("-n",))):
+            done = subprocess.run([shell, *more, "-c", line], capture_output=True, text=True, check=False)
+            if done.returncode or done.stderr:
+                wrong.append(f"{shell} refuses {line!r}: {done.stderr.strip()[:200]}")
+        if line.startswith("sh -c "):
+            shown = [subprocess.run([*shell, "-c", "printf %s " + line.removeprefix("sh -c ")], capture_output=True, check=False).stdout for shell in (("fish", "--no-config"), ("sh",))]
+            if shown[0] != shown[1]:
+                wrong.append(f"fish and sh read this differently: {line!r}")
+    return wrong
+
+
+def refused_by_fish():
+    """The check of the lines finds what fish does not take."""
+    bad = ["(ls) > /tmp/x", "MARK=x", "cd / && B=x && ls $B", "echo $?", "for i in 1 2; do echo $i; done", "if true; then ls; fi", "sh -c 'echo \\\\'"]
+    return [f"not found: {line}" for line in bad if not fish_problems([line])] + [f"wrong: {each}" for each in fish_problems(["export B=x && ls $B", "sh -c '(ls) > x; echo $?'"])]
+
+
 def good_run(sections, answer="text", short=False):
     """Nothing is wrong: every step must pass, the runner's folders must be gone, and no secret written."""
     clean = sections not in (["restore"], ["lan"]) and any(runner.SECTIONS[name][2] for name in sections)      # the others clean nothing up
-    report, _, left, written, said = quietly(",".join(sections), clean=clean, answer=answer, short=short)
+    report, app, left, written, said = quietly(",".join(sections), clean=clean, answer=answer, short=short)
     problems = [f"{step['step']}: {step['result']}: {step['note']}" for step in report.steps if step["result"] != PASS]
     played = {step["step"] for step in report.steps}
     problems += [f"{step} is {'played with' if short else 'missing without'} --short" for step, section in REPEATED.items() if section in sections and (step in played) == short]
@@ -566,6 +588,8 @@ def good_run(sections, answer="text", short=False):
     if sections == ["datacopy"] and not report.facts["Data copy"].startswith(SAFE):
         problems.append("the results do not say that the data copy is complete")
     problems += [f"{secret} was written" for secret in ("pw-secret", "phrase-secret", "key-secret", LAN) if secret in written + said]
+    if shutil.which("fish"):
+        problems += fish_problems(app.lines)
     if sections == ["lan"] and answer == "text":
         again, steps = good_run(sections, "key")
         problems += [f"when the server shows its key: {each}" for each in again]
@@ -774,7 +798,7 @@ def prove(helpers=None, sections=None, names=None, jobs=4):
 
     def tell(what, problems):
         results.append(bool(problems))
-        word = "SKIPPED (no ImageMagick)" if problems is None else "FAIL" if problems else "PASS"
+        word = f"SKIPPED ({'no fish' if 'fish' in what else 'no ImageMagick'})" if problems is None else "FAIL" if problems else "PASS"
         print(f"{word}: {what}" + "".join(f"\n      {each}" for each in problems or []), flush=True)
     if whole and not names:
         with contextlib.redirect_stdout(io.StringIO()):
@@ -782,6 +806,7 @@ def prove(helpers=None, sections=None, names=None, jobs=4):
         tell("the restore section finds a bookmark whose heading has gone by", bookmark_problems())
         tell("the phone rules refuse what they must", guards)
         tell("the route stands still when a Replace comes to the phase that was asked for, and only then", stall_problems())
+        tell("the lines typed in the terminal are looked at with fish", refused_by_fish() if shutil.which("fish") else None)
         tell("pictures: only real changes count, and the list names them all", pictures_wrong)
     faults = names or chosen_faults(sections)
     # Most of the time goes into waiting for small commands, so a few runs at once cost little.

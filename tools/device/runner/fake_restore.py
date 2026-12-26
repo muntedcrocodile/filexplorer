@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 
+from checks import in_sh
 from fake_app import LOCAL
 from fake_screens import ScreensApp
 from steps_lan import NAME
@@ -81,7 +82,7 @@ class RestoreApp(ScreensApp):
 
         if self.bad(OLD_LIST):
             work = "/sdcard/FileXplorerFixtures/test-work/auto"
-            self.typed = f"mkdir -p {work}; {home_command(FOLDER)} > {work}/home.txt; echo 0 > {work}/home-done.txt"
+            self.typed = in_sh(f"mkdir -p {work}; {home_command(FOLDER)} > {work}/home.txt; echo 0 > {work}/home-done.txt")
             super().run_typed()
 
     def write_records(self, paused):

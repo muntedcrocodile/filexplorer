@@ -591,7 +591,7 @@ The size must not be 0. The list must include `./files/workspace.json` and your 
 Open **Terminal** in the new app and allow notifications if asked. Enter this as one line:
 
 ```bash
-cd ~/../.. && B=/sdcard/Download/filexplorer-backup.tar && tar -xpf $B ./files && tar -xpf $B ./shared_prefs && tar -xpf $B ./no_backup
+cd ~/../.. && export B=/sdcard/Download/filexplorer-backup.tar && tar -xpf $B ./files && tar -xpf $B ./shared_prefs && tar -xpf $B ./no_backup
 ```
 
 If all went well, it prints nothing. The app stays open and still shows its old, empty state. If the

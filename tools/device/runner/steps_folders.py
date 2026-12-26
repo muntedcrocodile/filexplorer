@@ -3,7 +3,7 @@
 import re
 from contextlib import contextmanager
 
-from checks import Unclear, leftovers, quote
+from checks import Unclear, in_sh, leftovers, quote
 from datacopy import type_command
 from editor import settled_words, words
 from phone import SHOWN_WORK, WORK
@@ -182,7 +182,7 @@ def hidden_files(run):
         app.go_phone(shown)
         app.page("Terminal")
         d.pause(5)
-        type_command(run, f"cd ~ && {{ find auto-copy auto-home -type f -exec sha256sum {{}} \\; > {listing} 2>/dev/null; rm -rf auto-copy auto-home; }}; cd ~; echo done > {done}", done, 60)
+        type_command(run, "cd ~ && " + in_sh(f"find auto-copy auto-home -type f -exec sha256sum {{}} \\; > {listing} 2>/dev/null; rm -rf auto-copy auto-home") + f"; echo done > {done}", done, 60)
         app.page("Explore")
         at_home = {path: value for value, _, path in (line.partition("  ") for line in phone.shell(f"cat {quote(listing)}", check=False).splitlines())}
         now = phone.tree(f"{WORK}/hidden")

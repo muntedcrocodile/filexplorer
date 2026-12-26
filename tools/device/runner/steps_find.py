@@ -4,7 +4,7 @@ import re
 
 from editor import open_text, save
 from phone import SHOWN_WORK, WORK
-from checks import Unclear, quote
+from checks import Unclear, in_sh, quote
 from steps_release import terminal_line
 from steps_transfers import hashes, put
 from world import StepFailed
@@ -265,7 +265,7 @@ def unreadable(run):
     with run.step("C6-locked", "The search goes on after a folder that cannot be read, finds the rest, and lists that folder") as notes:
         app.tab(1)
         app.go_phone(SHOWN_WORK)
-        shell(run, f"mkdir -p ~/{HOME}/open ~/{HOME}/locked; for f in open/here last locked/inside; do echo x > ~/{HOME}/$f.txt; done; chmod 000 ~/{HOME}/locked")
+        shell(run, in_sh(f"mkdir -p ~/{HOME}/open ~/{HOME}/locked; for f in open/here last locked/inside; do echo x > ~/{HOME}/$f.txt; done; chmod 000 ~/{HOME}/locked"))
         app.place("App home (shell home)")
         home = f"/data/user/0/{run.phone.package}/files/home"
         app.at(home)

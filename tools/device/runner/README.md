@@ -54,7 +54,7 @@ steps, such as `M8` or `C3`, are only labels, and have nothing to do with the nu
 | Option | Use |
 |---|---|
 | `--list` | Show the sections. |
-| `--prove` | Show that the checks work. Needs no phone. With `--sections`, only the checks of those sections. |
+| `--prove` | Show that the checks work. Needs no phone. With `--sections`, only the checks of those sections. With `fish` installed, it also checks that every line typed in the app's terminal is right in fish and in sh. |
 | `--test-app` | Needed for every run on a phone, see above. `--list` and `--prove` don't need it. |
 | `--steps LIST` | With `--sections`: play only the parts that have these steps, such as `M9,M8`, and what the section needs first. |
 | `--failed FOLDER` | Play again what did not pass in the run with this evidence folder, and nothing else. |
