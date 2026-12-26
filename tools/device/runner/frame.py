@@ -21,6 +21,9 @@ class SectionOver(Exception):
     """A step failed, and the rest of the section builds on it."""
 
 
+NOT_STALLED = "nothing was stalled"       # the script's words when the moment did not come
+
+
 class Run:
     def __init__(self, *, phone, device, app, checker, servers, ports, report, folder, helpers, bundle, required_tests, before=None):
         self.phone, self.device, self.app, self.checker = phone, device, app, checker
@@ -113,6 +116,27 @@ class Run:
         if done.returncode:
             raise Unclear(f"{script}: {words[-400:]}")
         return words
+
+    def stall_at(self, command, act):
+        """Do [act], and stall the route as soon as [command], from Checker.moment, sees what it waits for on the server.
+        Gives whether that came. The word goes straight to the script, because a phase can last only milliseconds."""
+        watcher = self.checker.start(command)
+        stall = None
+        try:
+            if watcher.stdout.readline().strip() != b"ready":
+                raise Unclear("cannot watch the folder on the server")
+            stall = subprocess.Popen(["bash", str(self.helpers / "remote-route-stall.sh"), "start", "--when-told"],
+                                     stdin=watcher.stdout, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            act()
+            words = stall.communicate(timeout=180)[0].decode("utf-8", "replace").strip()
+            if stall.returncode and NOT_STALLED not in words:
+                raise Unclear(f"remote-route-stall.sh: {words[-400:]}")
+            return stall.returncode == 0
+        finally:
+            for each in (stall, watcher):        # the watcher can't end by itself while the route stands still
+                if each and each.poll() is None:
+                    each.kill()
+                    each.wait()
 
     def remove_made(self):
         """Remove [made] from the phone, and nothing that was there before."""

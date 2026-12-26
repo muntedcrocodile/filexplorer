@@ -110,7 +110,7 @@ the sections `tests` and `datacopy` run without extra work. By hand, before the 
 
 ## How long a full round takes
 
-About eight hours of phone time for a release, without repeats. Split it: `--resume` and `--failed` make that cheap.
+About eight and a half hours of phone time for a release, without repeats. Split it: `--resume` and `--failed` make that cheap.
 "Measured now" is a run of the present steps on a phone. Those three sections took about 0.7 seconds for each look and tap, and 0.7 of the time that was
 counted for them before. "Measured" is an earlier run, with the older and longer steps. "Counted" was never measured: it is the number of looks and taps that
 the section makes in `--prove`, corrected by that 0.7, and the fixed waits. Correct the numbers after the next round.
@@ -119,7 +119,7 @@ the section makes in `--prove`, corrected by that 0.7, and the fixed waits. Corr
 |---|---|---|
 | `tests` | 5 | Guess |
 | `connections` | 25 | Measured 29 |
-| `transfers` | 40 | Measured 37 to 60, with 150 MB files |
+| `transfers` | 70 | Measured 37 to 60, with 150 MB files, without `M11`; that is counted as 30 |
 | `paste` | 15 | Measured now: 13, without `K4-replaced` |
 | `archives` | 55 | Counted; the 200 MB archive is read from three servers |
 | `servers` | 10 | Measured 12 |
@@ -135,7 +135,7 @@ the section makes in `--prove`, corrected by that 0.7, and the fixed waits. Corr
 | `terminal` | 7 | Counted |
 | `grid`, `grid-servers` | 25, 25 | Counted |
 | `look` | 4 | Counted |
-| **All of these in one run** | **about 370** | |
+| **All of these in one run** | **about 400** | |
 | `smoke` | 46 | Measured 55 |
 | `release` | 51 | Counted, against `smoke` |
 | `update-before`, `update-after` | 9, 15 | Counted; without the time to install |
@@ -218,10 +218,27 @@ accept only these: the file is whole at its new place, and a moved one is gone f
 problems", the source is whole, and the job names the exact `.fx-stage-…` file in the target folder. Then the step does the
 same again, which must work, and deletes the named part. `M8` and `M9-paused` say "not tested" when the pause did not come inside the big file.
 
+## A Replace on a server that is cut off
+
+`M11` replaces a file of 20 MB on SFTP, SMB and WebDAV, and cuts the job off in each of its four phases, once by a lost connection (`M11-sftp-lost`)
+and once by a force-stop (`M11-sftp-stop`): while the new file is written, after that and before the older one moves, while the older one is moved
+aside, and with the new one in place and the older one still there. A command on the SFTP server, which sees the files of all servers, waits for the
+phase, and `remote-route-stall.sh start --when-told` then stops all traffic at once. After that the route is taken down until the job has
+ended, or the app is stopped and opened again.
+
+The files on the server decide, compared by SHA-256, and not what the app shows. The original or the new file must be complete, under
+`big.bin` or a name that the job's result gives. `big.bin` must never be incomplete. Every `.fx-stage-…` and `.fx-backup-…` file that is left must
+be named in the result, and the file on the phone must be as before. A job that says "Completed" must have left the new file and nothing else.
+
+The notes tell which phase was hit, what the job said, and what the server had. The third phase can last only milliseconds. A phase that was missed is tried a
+second time, and if it is missed again the step says "not tested" and names it; the others count all the same. The files that the job named stay
+until the clean-up at the end.
+
 ## The other screens and the grid
 
 Without `--sections`, all sections run that need no installation. `--list` shows them. Some need a word:
 
+- `transfers` takes the route to the servers down for a moment, and brings it back (see above).
 - `trouble` lets the route to the servers stand still for a moment, with `remote-route-stall.sh`, and always lets it go on.
   It also switches the screen off for two minutes.
 - `terminal` judges by what commands write, because the text of a terminal is drawn. What it looks like is for a person.

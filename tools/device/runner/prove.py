@@ -33,7 +33,7 @@ from fake_archives import lock
 from fake_restore import looks_kept
 from fake_dav_folders import rounds_problem
 from fake_look import OTHERS
-from fake_smoke import SmokeApp
+from fake_replace import ReplaceApp
 from faults import FAULTS
 from frame import Run
 from painted import crop
@@ -80,6 +80,8 @@ class FakeChecker(Checker):
         self.app, self.root, self.quick = app, app.root, quick
 
     def ssh(self, command, timeout=120, check=True, stdin=None, again=False):
+        if self.app.stalled or self.app.away:
+            raise Unclear("ssh ended with 255: it uses the same route as the app")
         command = command.replace("/check/", f"{self.root}/check/").replace("/data/phone-test", f"{self.root}/check/ssh/phone-test")
         if self.quick and (tree := quick_tree(command)):
             return tree
@@ -133,7 +135,24 @@ class FakeRun(Run):
         if strange := [step for step in played if not any(fnmatch.fnmatchcase(step, pattern) for pattern in steps)]:
             self.report.add("names", "Every step can be asked for by its name", UNCLEAR, ", ".join(strange))
 
+    def stall_at(self, command, act):
+        """The real command looks once after each move of the stand-in."""
+        app = self.phone.app
+        command = command.replace("/check/", f"{app.root}/check/").replace("; done; echo over", "; break; done; echo over")
+        act()
+        for _ in range(100):
+            done = subprocess.run(["sh", "-c", command], capture_output=True, check=False).stdout.split()
+            if done not in ([b"ready", b"seen"], [b"ready", b"over"]):
+                raise Unclear(f"cannot watch the folder on the server: {done}")
+            if done[1] == b"seen":
+                app.stalled = True
+                return True
+            app.tick()
+        return False
+
     def helper(self, script, *args, timeout=180, folder=None):
+        if script in ("remote-route-down.sh", "remote-route-up.sh") and not folder:
+            self.phone.app.route(script == "remote-route-up.sh")
         if folder:
             self.phone.app.tidied.add((script, *args))      # what an earlier run had left
             if problem := self.phone.app.cannot_undo.get((script, *args)):
@@ -253,7 +272,7 @@ def play(sections, fault=None, clean=False, answer="text", short=False):
             old.mkdir(parents=True)
             (old / "old.txt").write_text("old")
         failed_before = clean and not set(sections.split(",")) & {*runner.ALONE, *runner.RELEASE}
-        app, before = SmokeApp(root, everything, {fingerprint}), None
+        app, before = ReplaceApp(root, everything, {fingerprint}), None
         app.lan, app.lan_answer = Target(LAN, 22), answer
         if failed_before:
             leave_behind(app, root)
@@ -305,7 +324,7 @@ def again_problems():
         root, keys = Path(temporary) / "world", Path(temporary) / "bundle"
         everything = servers(runner.PORTS)
         fixtures(root, everything)
-        app = SmokeApp(root, everything, {bundle(keys, runner.PORTS)})
+        app = ReplaceApp(root, everything, {bundle(keys, runner.PORTS)})
         app.lan, app.lan_answer = Target(LAN, 22), "text"
 
         def run(name, sections, fault=None, cut=None, clean=False, apk_now="0", **parsed):
@@ -432,7 +451,7 @@ def update_again_problems():
         root, keys = Path(temporary) / "world", Path(temporary) / "bundle"
         everything = servers(runner.PORTS)
         fixtures(root, everything)
-        app = SmokeApp(root, everything, {bundle(keys, runner.PORTS)})
+        app = ReplaceApp(root, everything, {bundle(keys, runner.PORTS)})
         app.old = True
 
         def run(name, sections, before=None, cut=None, **parsed):
@@ -646,6 +665,56 @@ def guard_problems():
     return found
 
 
+def stall_problems():
+    """The real command and the real script: a process stands still when the phase comes, and only then."""
+    wrong = []
+    with tempfile.TemporaryDirectory() as temporary:
+        place, state = Path(temporary) / "check/ssh/phone-test/auto/cut", Path(temporary) / "remote-route"
+        place.mkdir(parents=True)
+        state.mkdir()
+        os.environ.update(EVIDENCE_DIR=temporary, ANDROID_SERIAL="FAKE", FX_PACKAGE=PACKAGE)
+        checker = Checker(temporary, 1)
+        checker.start = lambda command: subprocess.Popen(["sh", "-c", command.replace("/check/", f"{temporary}/check/").replace("+ 90)", "+ 2)")],
+                                                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, bufsize=0)
+        run = SimpleNamespace(checker=checker, helpers=HELPERS)
+        stage, backup, goal = place / ".fx-stage-1", place / ".fx-backup-1", place / "big.bin"
+
+        def begin():
+            for each in place.iterdir():
+                each.unlink()
+            goal.write_bytes(b"old")
+            stage.write_bytes(b"half")
+
+        def whole():
+            stage.write_bytes(b"all of it")
+
+        def aside():
+            whole()
+            goal.rename(backup)
+
+        def installed():
+            aside()
+            stage.rename(goal)
+        with subprocess.Popen(["sleep", "60"]) as process:
+            try:
+                subprocess.run(["bash", "-c", '. "$1/lib.sh"; . "$1/route.sh"; record_process "$2" "$route_pid"', "-", str(HELPERS), str(process.pid)], check=True)
+                state_of = lambda: Path(f"/proc/{process.pid}/stat").read_text().rpartition(")")[2].split()[0]
+                for phase, act, right in (("whole", whole, True), ("aside", aside, True), ("installed", installed, True),
+                                          ("whole", lambda: None, False), ("aside", whole, False), ("installed", aside, False)):
+                    begin()
+                    try:
+                        came = Run.stall_at(run, checker.moment(SimpleNamespace(key="ssh"), "auto/cut", phase, 9), act)
+                    except Unclear as problem:
+                        came = problem
+                    if came is not right or (state_of() == "T") is not right:
+                        wrong.append(f"{phase} after {act.__name__}: {came}, and the process is in the state {state_of()}")
+                    process.send_signal(signal.SIGCONT)
+            finally:
+                process.send_signal(signal.SIGCONT)
+                process.kill()
+    return wrong
+
+
 def picture_problems():
     """A changed clock counts as the same picture, and any other change as a changed one. The list has all that a person must see."""
     def draw(path, clock, text, private=False):
@@ -712,6 +781,7 @@ def prove(helpers=None, sections=None, names=None, jobs=4):
             guards, pictures_wrong = guard_problems(), picture_problems() if shutil.which("convert") else None
         tell("the restore section finds a bookmark whose heading has gone by", bookmark_problems())
         tell("the phone rules refuse what they must", guards)
+        tell("the route stands still when a Replace comes to the phase that was asked for, and only then", stall_problems())
         tell("pictures: only real changes count, and the list names them all", pictures_wrong)
     faults = names or chosen_faults(sections)
     # Most of the time goes into waiting for small commands, so a few runs at once cost little.

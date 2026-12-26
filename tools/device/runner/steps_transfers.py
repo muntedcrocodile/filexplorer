@@ -506,6 +506,163 @@ def one_copy(run, folder, value):
         raise StepFailed("a part of the file is on the phone under its final name")
 
 
+# A Replace on a server that is cut off. The runner looks at the server itself, and does not believe the app.
+
+CUT = 20                          # MB of the new file: long enough to be cut off while it is written, and while it is read back
+WRITING, WHOLE, ASIDE, INSTALLED = PHASES = ("writing", "whole", "aside", "installed")
+SHOWN = {WRITING: "while the new file is written", WHOLE: "after it is written, and before the older file moves",
+         ASIDE: "while the older file is moved aside", INSTALLED: "with the new file in place, and the older one still aside"}
+HIDDEN = re.compile(r"\.fx-(?:stage|backup)-[0-9A-Za-z-]+")
+RESTORED = re.compile(r"Restored big\.bin|The original should be back")
+
+
+def phase_of(there, old, new):
+    """How far the Replace had come when it was cut off, judged by the files that the server has. None: it was over."""
+    aside = any(path.startswith(".fx-backup-") for path in there)
+    if there.get("big.bin") == new:
+        return INSTALLED if aside else None
+    if aside:
+        return ASIDE
+    return WHOLE if new in there.values() else WRITING
+
+
+def still_there(there, old, new):
+    """At every moment one of the two files is complete, and nothing else has the final name."""
+    if old not in there.values() and new not in there.values():
+        raise FilesLost("neither the original nor the new file is complete on the server")
+    if there.get("big.bin") not in (None, old, new):
+        raise StepFailed("a file that is neither the original nor the new one has the final name")
+
+
+def told_right(line, results, there, old, new):
+    """Whether what the job says is what the server has: a complete file under a name that it gives, and every hidden file named."""
+    still_there(there, old, new)
+    failed, named = [each for each in results if each.startswith("Failed")], {"big.bin", *HIDDEN.findall(" ".join(results))}
+    if strange := sorted(path for path in there if path != "big.bin" and not HIDDEN.fullmatch(path)):
+        raise StepFailed(f"nobody made these files: {', '.join(strange)}")
+    if unnamed := sorted(there.keys() - named):
+        raise StepFailed(f"left on the server, and not named by the job: {', '.join(unnamed)}")
+    if line.startswith("Completed ·"):
+        judge(line, [])
+        if there != {"big.bin": new} or failed or len(results) != 1:
+            raise StepFailed(f"the job says Completed, but the server has {', '.join(sorted(there))}"
+                             f"{'' if there.get('big.bin') == new else ', and not the new file under its name'}")
+    elif not line.startswith(("Completed with problems", "Failed")) or len(failed) != 1 or "big.bin" not in failed[0]:
+        raise StepFailed(f"the job does not say that big.bin failed: {line}")
+    elif RESTORED.search(failed[0]) and there.get("big.bin") != old:
+        raise StepFailed("the job says that the original is back, but it is not")
+
+
+def settled(run, name, folder):
+    """What the server has in this folder, once two looks agree: it may still have been busy with the last request."""
+    before = None
+    for _ in range(8):
+        now = below(run.server_tree(name), folder)
+        if now == before:
+            return now
+        before = now
+        run.device.pause(2)
+    raise Unclear("the files on the server do not come to rest")
+
+
+def cut_off_replace(run, name, how, folder, aim, notes):
+    """Replace big.bin in [folder] on the server, and cut the job off in the phase [aim]. Gives the phase that was hit, or None."""
+    app, d, world, source = run.app, run.device, run.world, "cut/new"
+    size = int(run.phone.shell(f"stat -c %s {WORK}/{source}/big.bin"))
+    new, old = world.part("phone", source)["big.bin"], world.part(name, folder)["big.bin"]
+    far, near = Side(run, 2, name, f"{run.servers[name].address}/auto"), Side(run, 1, "phone", SHOWN_WORK)
+    app.clear_jobs()
+    far.show(folder)
+    near.show(source)
+    app.select(["big.bin"])
+    title = app.transfer(["big.bin"], far.address(folder))
+    d.until(lambda screen: screen.matching(r'"(.+)" already exists'), "the question about the older file", 60)
+    start = lambda: app.answer_conflict(d.last, lambda path: ("Replace", False))
+    still = down = False
+    try:
+        if aim == WRITING:
+            start()
+            app.page("Jobs")
+            try:
+                moving(run, title)
+            except Unclear:
+                pass                  # it was over already
+            else:
+                run.helper("remote-route-stall.sh", "start")
+                still = True
+        else:
+            still = run.stall_at(run.checker.moment(run.servers[name], f"auto/{folder}", aim, size), start)
+        # Now no byte moves. The runner's own look at the server has to wait too.
+        if still and how == "stop":
+            run.phone.force_stop()
+            run.helper("remote-route-stall.sh", "end")
+            still = False
+            there = settled(run, name, folder)
+            still_there(there, old, new)
+            line = goes_on(run, title, [])
+        elif still:
+            down = True
+            run.helper("remote-route-down.sh")      # ends the connections, and what was on its way is lost
+            still = False
+            line = app.finish(title, seconds=180)
+            run.helper("remote-route-up.sh")
+            down = False
+            there = settled(run, name, folder)
+        else:
+            there, line = {"big.bin": new}, app.finish(title, seconds=300)
+    finally:
+        if still and not down:
+            run.helper("remote-route-stall.sh", "end")
+        elif down:
+            run.helper("remote-route-down.sh")      # safe to repeat, also when only a part of the route is up
+            run.helper("remote-route-up.sh")
+    results = app.results()
+    end = settled(run, name, folder)
+    hit = phase_of(there, old, new)
+    kinds = {old: "the original", new: "the new file"}
+    left = ", ".join(f"{path} ({kinds.get(value, 'incomplete')})" for path, value in sorted(end.items()))
+    said = " / ".join(" ".join(each.split()) for each in results)
+    notes.append(f"{SHOWN[hit] if hit else 'not cut off in time'}: {line}; {said}; on the server: {left}")
+    told_right(line, results, end, old, new)
+    # The files that the job named may stay until the clean-up.
+    world.drop(name, folder)
+    world.put(name, folder, end)
+    world.known |= {(name, f"{folder}/{path}") for path in leftovers(end)}
+    world.check("a Replace that was cut off")
+    return hit
+
+
+def cut_replaces(run, name, how):
+    """M11: cut a Replace off in each of its phases, by a lost connection or by a force-stop."""
+    what = "a lost connection" if how == "lost" else "a force-stop"
+    with run.step(f"M11-{name}-{how}", f"A Replace on {name}, cut off by {what} in each phase: the original or the new file is complete, and named") as notes:
+        top, world, random_bytes = f"cut-{name}-{how}", run.world, random.Random(f"{name} {how}")
+        folders = [f"{phase}{more}" for more in ("", "-2") for phase in PHASES]
+        if "cut/new/big.bin" not in world.expected["phone"]:
+            put(run, "cut/new", {})
+            run.phone.make_big(f"{WORK}/cut/new/big.bin", CUT)
+            world.expected["phone"].update(only_new(world.expected["phone"], run.phone.tree(), "cut/new/big.bin"))
+        old = {path: data for folder in folders for path, data in ((folder, None), (f"{folder}/big.bin", random_bytes.randbytes(200_000)))}
+        put(run, f"cut/old/{top}", old)
+        world.check("fixtures")
+        far, near = Side(run, 2, name, f"{run.servers[name].address}/auto"), Side(run, 1, "phone", SHOWN_WORK)
+        run.app.clear_jobs()
+        far.show_on_server_root()
+        near.show("cut/old")
+        run.app.select([f"{top}/"])
+        line = run.app.finish(run.app.transfer([top], far.base))
+        world.put(name, top, hashes(old))
+        world.check("the older files on the server")
+        judge(line, [])
+        hit = set()
+        for more in ("", "-2"):
+            for phase in PHASES:
+                if phase not in hit:
+                    hit.add(cut_off_replace(run, name, how, f"{top}/{phase}{more}", phase, notes))
+        if missed := [SHOWN[phase] for phase in PHASES if phase not in hit]:
+            raise Unclear(f"not tested: cut off {'; '.join(missed)}")
+
+
 def transfers(run):
     names = ("sftp", "smb", "webdav")
     with run.step("M-start", "The connections to the servers") as notes:
@@ -525,3 +682,6 @@ def transfers(run):
     run.part(lambda: pause_and_resume(run), "M8")
     for paused in (False, True):
         run.part(lambda paused=paused: stop_a_move(run, paused), "M9-paused" if paused else "M9")
+    for name in names:
+        for how in ("lost", "stop"):
+            run.part(lambda name=name, how=how: cut_replaces(run, name, how), f"M11-{name}-{how}")
