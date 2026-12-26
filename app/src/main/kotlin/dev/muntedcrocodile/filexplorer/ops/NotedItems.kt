@@ -254,7 +254,14 @@ object NotedItems {
     }
 
     /** Reads every item of [note] again. Changes nothing, and the items stay noted. */
-    suspend fun check(note: Noted): PasteCheck = using(note) { compare(note) }
+    suspend fun check(note: Noted): PasteCheck = using(note) {
+        // An archive replaced during the check would give its items two versions.
+        try { compare(note) } catch (_: ArchiveReplaced) {
+            try { compare(note) } catch (e: ArchiveReplaced) { throw e.failure ?: FsException(FsError.INVALID, "${e.archive.name} changed. Choose Paste again.") }
+        }
+    }
+
+    private class ArchiveReplaced(val archive: Location, val failure: FsException? = null) : Exception()
 
     private suspend fun compare(note: Noted): PasteCheck {
         val unchanged = ArrayList<Entry>()
@@ -263,6 +270,9 @@ object NotedItems {
         val unreadable = ArrayList<PasteCheck.Unreadable>()
         val accepted = ArrayList<Entry>()
         val archives = HashMap<Location, String>()
+        fun oneVersion(versions: Map<Location, String>) {
+            for ((at, version) in versions) if (archives.getOrPut(at) { version } != version) throw ArchiveReplaced(at)
+        }
         // A server that doesn't answer is asked once, not once for each item.
         val silent = HashMap<String, String>()
         for (item in note.items) {
@@ -275,19 +285,28 @@ object NotedItems {
             }
             try {
                 val versions = ArchiveAccess.versions(note.id, item.location)
+                oneVersion(versions)
                 val now = ArchivePasswords.withJob(note.id) { FileSystems.of(item.location).stat(item.location) }
-                // A folder's own size and time change with its contents. That matters only before a move.
-                val same = item.matches(now, childrenChanged = !note.cut) && versions.all { (at, version) -> note.archives[at] == version }
+                // Bound once. A second look could find another file.
                 val bound = now.bindExternalIdentity()
+                // A folder's own size and time change with its contents. That matters only before a move.
+                val same = item.matchesBound(if (item.inode == null) now else bound, childrenChanged = !note.cut) && versions.all { (at, version) -> note.archives[at] == version }
                 (if (same) unchanged else changed).add(bound)
                 accepted.add(bound)
-                archives.putAll(versions)
             } catch (e: FsException) {
                 if (e.error == FsError.CANCELLED) throw e
                 if (isGone(note, item, e)) gone.add(item) else {
                     unreadable.add(PasteCheck.Unreadable(item, e.userMessage))
                     if (origin != null && e.error == FsError.DISCONNECTED) silent[origin.connectionId] = e.userMessage
                 }
+            }
+        }
+        // The items were read after their archive's version was. Each archive is asked once more, not for each item.
+        for (item in note.items.distinctBy { (it.location as? Location.Archive)?.container }) {
+            val container = (item.location as? Location.Archive)?.container ?: continue
+            if (container !in archives) continue
+            try { oneVersion(ArchiveAccess.versions(note.id, item.location)) } catch (e: FsException) {
+                throw if (e.error == FsError.CANCELLED) e else ArchiveReplaced(container, e)
             }
         }
         return PasteCheck(note, unchanged, changed, gone, unreadable, accepted, archives)

@@ -300,7 +300,7 @@ class PasteTest {
     }
 
     /** Android's own storage: documents without an identity, and the same files as local paths with one. */
-    private fun androidStorage(): (Path) -> Location {
+    private fun androidStorage(looked: (Path) -> Unit = {}): (Path) -> Location {
         val top = "/storage/emulated/0"
         val tree = "content://com.android.externalstorage.documents/tree/primary%3A"
         val documents = Documents()
@@ -318,8 +318,10 @@ class PasteTest {
         })
         FileSystems.register(object : FileSystem by JavaIoFileSystem {
             override fun handles(location: Location) = location is Location.Local && location.path.startsWith("$top/")
-            override fun stat(location: Location) =
-                JavaIoFileSystem.stat(root.resolve((location as Location.Local).path.removePrefix("$top/")).loc()).copy(location = location)
+            override fun stat(location: Location): Entry {
+                val path = root.resolve((location as Location.Local).path.removePrefix("$top/"))
+                return JavaIoFileSystem.stat(path.loc()).copy(location = location).also { looked(path) }
+            }
         })
         return ::at
     }
@@ -364,37 +366,35 @@ class PasteTest {
         assertEquals(old, Files.readString(out.resolve("a.txt")))
     }
 
+    @Test fun aDocumentReplacedDuringTheCheckIsNotAccepted() = test {
+        for (cut in listOf(false, true)) for (look in 1..3) {
+            for (dir in listOf(home, out)) dir.toFile().listFiles()!!.forEach { it.deleteRecursively() }
+            val a = write(home.resolve("a.txt"), old)
+            var looks = Int.MIN_VALUE
+            val at = androidStorage { path ->
+                if (path == a && ++looks == look) {
+                    val other = write(root.resolve("other"), new)
+                    Files.setLastModifiedTime(other, Files.getLastModifiedTime(a))
+                    Files.move(other, a, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                }
+            }
+            noteAt(cut, at(home), listOf(at(a)))
+            looks = 0
+            val check = NotedItems.check(NotedItems.noted.value!!)
+            val where = "cut: $cut, look $look, changed: ${check.changed.map { it.name }}"
+            if (look > looks) write(a, old) // fewer looks than that
+            if (!check.asks && Files.readString(a) == new) {
+                val failure = runCatching { ended(paste(check, out.loc())) }
+                assertTrue("$where: $failure", failure.isFailure || failure.getOrThrow().status == JobStatus.FAILED)
+                assertEquals(where, new, Files.readString(a))
+                assertEquals(where, emptyList<String>(), names(out))
+            }
+            NotedItems.drop()
+        }
+    }
+
     // --- folders ---
 
-    @Test fun onlyACutFolderIsAskedAboutWhenItsContentsChange() = everyKind { kind, at ->
-        for (cut in listOf(false, true)) {
-            val folder = Files.createDirectory(home.resolve("folder-$cut"))
-            write(folder.resolve("one"), "1")
-            Files.setLastModifiedTime(folder, FileTime.fromMillis(1_500_000_000_000))
-            noteAt(cut, at(home), listOf(at(folder)))
-            write(folder.resolve("two"), "2")
-            val check = NotedItems.check(NotedItems.noted.value!!)
-            assertEquals("$kind, $cut", cut, check.asks)
-            assertEquals("$kind, $cut", if (cut) 1 else 0, check.changed.size)
-        }
-    }
-
-    @Test fun newContentsAfterPasteStopOnlyAMove() = everyKind { kind, at ->
-        for (cut in listOf(false, true)) {
-            val folder = Files.createDirectory(home.resolve("folder-$cut"))
-            write(folder.resolve("one"), "1")
-            Files.setLastModifiedTime(folder, FileTime.fromMillis(1_500_000_000_000))
-            noteAt(cut, at(home), listOf(at(folder)))
-            beforePlan = { write(folder.resolve("two"), "2") }
-            val job = ended(pasteAll())
-            assertEquals("$kind: ${job.error} ${job.results}", if (cut) JobStatus.FAILED else JobStatus.COMPLETED, job.status)
-            assertEquals("$kind, $cut", !cut, Files.exists(out.resolve("folder-$cut/two")))
-            assertEquals("$kind, $cut", listOf("one", "two"), names(folder))
-            beforePlan = {}
-        }
-    }
-
-    private fun everyKind(block: suspend (Kind, (Path) -> Location) -> Unit) {
     /** The folder is replaced while the job waits in the queue. */
     @Test fun aReplacedDestinationFolderIsNotUsed() {
         for (kind in listOf(Kind.PHONE, Kind.SMB)) for (cut in listOf(false, true)) for (known in listOf(true, false)) test {
@@ -426,6 +426,35 @@ class PasteTest {
         }
     }
 
+    @Test fun onlyACutFolderIsAskedAboutWhenItsContentsChange() = everyKind { kind, at ->
+        for (cut in listOf(false, true)) {
+            val folder = Files.createDirectory(home.resolve("folder-$cut"))
+            write(folder.resolve("one"), "1")
+            Files.setLastModifiedTime(folder, FileTime.fromMillis(1_500_000_000_000))
+            noteAt(cut, at(home), listOf(at(folder)))
+            write(folder.resolve("two"), "2")
+            val check = NotedItems.check(NotedItems.noted.value!!)
+            assertEquals("$kind, $cut", cut, check.asks)
+            assertEquals("$kind, $cut", if (cut) 1 else 0, check.changed.size)
+        }
+    }
+
+    @Test fun newContentsAfterPasteStopOnlyAMove() = everyKind { kind, at ->
+        for (cut in listOf(false, true)) {
+            val folder = Files.createDirectory(home.resolve("folder-$cut"))
+            write(folder.resolve("one"), "1")
+            Files.setLastModifiedTime(folder, FileTime.fromMillis(1_500_000_000_000))
+            noteAt(cut, at(home), listOf(at(folder)))
+            beforePlan = { write(folder.resolve("two"), "2") }
+            val job = ended(pasteAll())
+            assertEquals("$kind: ${job.error} ${job.results}", if (cut) JobStatus.FAILED else JobStatus.COMPLETED, job.status)
+            assertEquals("$kind, $cut", !cut, Files.exists(out.resolve("folder-$cut/two")))
+            assertEquals("$kind, $cut", listOf("one", "two"), names(folder))
+            beforePlan = {}
+        }
+    }
+
+    private fun everyKind(block: suspend (Kind, (Path) -> Location) -> Unit) {
         for (kind in Kind.entries) test {
             for (dir in listOf(home, out)) dir.toFile().listFiles()!!.forEach { it.deleteRecursively() }
             block(kind, storage(kind))
@@ -575,6 +604,38 @@ class PasteTest {
         assertFalse(Files.exists(a))
     }
 
+    /** The provider of the first destination never answers, and the user drops the items. */
+    @Test fun aSilentDestinationDoesNotHoldUpTheNextCut() = test {
+        val silent = Files.createDirectory(root.resolve("silent"))
+        val asked = CompletableDeferred<Unit>()
+        val answer = java.util.concurrent.CountDownLatch(1)
+        FileSystems.register(object : TransferTestFs(root) {
+            override fun stat(location: Location): Entry {
+                if (location == silent.loc()) {
+                    asked.complete(Unit)
+                    answer.await(30, TimeUnit.SECONDS)
+                }
+                return super.stat(location)
+            }
+        })
+        val a = write(home.resolve("a.txt"), old)
+        val b = write(home.resolve("b.txt"), old)
+        note(true, a)
+        val first = async(kotlinx.coroutines.Dispatchers.Default) { runCatching { pasteAll(silent.loc()) } }
+        try {
+            asked.await()
+            NotedItems.drop()
+            note(true, b)
+            assertEquals(JobStatus.COMPLETED, ended(pasteAll()).status)
+            assertEquals(listOf("b.txt"), names(out))
+        } finally {
+            answer.countDown()
+        }
+        assertEquals("These items are no longer waiting to be pasted.", first.await().exceptionOrNull()?.message)
+        assertEquals(old, Files.readString(a))
+        assertEquals(emptyList<String>(), names(silent))
+    }
+
     @Test fun twoPastesAfterCopyAreTwoJobs() = test {
         val other = Files.createDirectory(root.resolve("other-pane"))
         note(false, write(home.resolve("a.txt"), old))
@@ -637,38 +698,6 @@ class PasteTest {
         val other = Files.createDirectory(root.resolve("elsewhere"))
         assertEquals(JobStatus.COMPLETED, ended(pasteAll(other.loc())).status)
         assertEquals(old, Files.readString(other.resolve("a.txt")))
-    }
-
-    /** The provider of the first destination never answers, and the user drops the items. */
-    @Test fun aSilentDestinationDoesNotHoldUpTheNextCut() = test {
-        val silent = Files.createDirectory(root.resolve("silent"))
-        val asked = CompletableDeferred<Unit>()
-        val answer = java.util.concurrent.CountDownLatch(1)
-        FileSystems.register(object : TransferTestFs(root) {
-            override fun stat(location: Location): Entry {
-                if (location == silent.loc()) {
-                    asked.complete(Unit)
-                    answer.await(30, TimeUnit.SECONDS)
-                }
-                return super.stat(location)
-            }
-        })
-        val a = write(home.resolve("a.txt"), old)
-        val b = write(home.resolve("b.txt"), old)
-        note(true, a)
-        val first = async(kotlinx.coroutines.Dispatchers.Default) { runCatching { pasteAll(silent.loc()) } }
-        try {
-            asked.await()
-            NotedItems.drop()
-            note(true, b)
-            assertEquals(JobStatus.COMPLETED, ended(pasteAll()).status)
-            assertEquals(listOf("b.txt"), names(out))
-        } finally {
-            answer.countDown()
-        }
-        assertEquals("These items are no longer waiting to be pasted.", first.await().exceptionOrNull()?.message)
-        assertEquals(old, Files.readString(a))
-        assertEquals(emptyList<String>(), names(silent))
     }
 
     @Test fun somethingNewerIsNeverReplacedByAFailedCut() = test {
@@ -1061,6 +1090,52 @@ class PasteTest {
         val job = ended(pasteAll())
         assertEquals("in.zip changed after this job was started. Open the archive again and start a new job.", job.error)
         assertEquals(emptyList<String>(), names(out))
+    }
+
+    /** The archive is replaced between the looks at its two items. Both must be shown as changed. */
+    @Test fun allItemsOfAnArchiveAreCheckedAgainstOneVersion() = test {
+        fun twoMembers(file: Path, text: String) {
+            java.util.zip.ZipOutputStream(Files.newOutputStream(file)).use { zip ->
+                for (name in listOf("a.txt", "b.txt")) {
+                    zip.putNextEntry(java.util.zip.ZipEntry(name).apply { time = 1_700_000_000_000 })
+                    zip.write(text.toByteArray())
+                }
+            }
+        }
+        val file = home.resolve("in.zip")
+        var looks = 0
+        var replaceAt: (Int) -> Boolean = { false }
+        FileSystems.register(object : TransferTestFs(root) {
+            override fun stat(location: Location): Entry {
+                if (location == file.loc() && replaceAt(++looks)) {
+                    Files.delete(file)
+                    twoMembers(file, "version $looks of the file")
+                }
+                return super.stat(location)
+            }
+        })
+        var step = 0
+        do {
+            step++
+            replaceAt = { false }
+            twoMembers(file, old)
+            val note = noteMember(file.loc())
+            looks = 0
+            replaceAt = { it == step }
+            val found = NotedItems.check(note)
+            assertTrue("step $step: ${found.unchanged.map { it.name }} are called unchanged, ${found.changed.map { it.name }} changed",
+                found.changed.size in setOf(0, 2) && found.unreadable.isEmpty())
+        } while (looks >= step)
+        assertTrue("$step", step > 3)
+        // It never stays the same for long enough.
+        twoMembers(file, old)
+        val note = noteMember(file.loc())
+        replaceAt = { true }
+        val refused = runCatching { NotedItems.check(note) }
+        replaceAt = { false }
+        val message = refused.exceptionOrNull()?.message
+        if (refused.isSuccess) assertTrue(refused.getOrThrow().asks) else assertEquals("in.zip changed. Choose Paste again.", message)
+        assertEquals(note, NotedItems.noted.value)
     }
 
     @Test fun aDeletedArchiveAndALostCopyAreNotTheSame() = test {

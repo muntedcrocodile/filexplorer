@@ -288,8 +288,11 @@ private fun JSONObject.entry(): Entry {
         device = number("device"), inode = number("inode"), changed = number("changed"), etag = opt("etag") as? String)
 }
 
-internal fun Entry.matches(observed: Entry, childrenChanged: Boolean = false): Boolean {
-    val now = if (location is Location.Document && inode != null) observed.bindExternalIdentity() else observed
+internal fun Entry.matches(observed: Entry, childrenChanged: Boolean = false): Boolean =
+    matchesBound(if (location is Location.Document && inode != null) observed.bindExternalIdentity() else observed, childrenChanged)
+
+/** As [matches], for an entry that already has the identity it is compared by. */
+internal fun Entry.matchesBound(now: Entry, childrenChanged: Boolean = false): Boolean {
     if (type != now.type || location != now.location || name != now.name ||
         device != now.device || inode != now.inode) return false
     if (childrenChanged && type == EntryType.DIRECTORY) return true
@@ -702,11 +705,11 @@ object TransferJob : JobKind {
             ctx.checkpoint()
             val items = plan.items()
             val directory = Operations.checkDestination(items.filter { it.parent == null }.map { it.source }, dest, spec.newNames(), ctx::checkpoint, targetFs)
+            if (spec.acceptedFolder(dest)?.matches(directory, childrenChanged = true) == false)
+                invalid("The destination folder was replaced after this job was started. Start a new job.")
             if (items.any { aliases(it.source, directory) }) invalid("Cannot transfer a folder into itself")
             // Outcomes and done lists from the oldest journals lack identity. Carry them as exclusions only.
             if (oldOutcomes.length() != 0) state.put("legacyOutcomes", oldOutcomes)
-            if (spec.acceptedFolder(dest)?.matches(directory, childrenChanged = true) == false)
-                invalid("The destination folder was replaced after this job was started. Start a new job.")
             state.put("plan", plan).put("destination", directory.snapshot())
             state.put("outcomes", JSONObject())
             ctx.saveState()
@@ -734,11 +737,11 @@ private fun JSONObject.accepted(sources: List<Location>): List<Entry>? {
     }
 }
 
-/** Whether a copy into the folder its items are in makes new names, instead of being refused. */
-private fun JSONObject.newNames() = has(ACCEPTED) && !getBoolean("move")
-
 private fun JSONObject.acceptedFolder(dest: Location): Entry? = if (!has(ACCEPTED_FOLDER)) null
     else decode { getJSONObject(ACCEPTED_FOLDER).checkedEntry().also { valid(it.location == dest) } }
+
+/** Whether a copy into the folder its items are in makes new names, instead of being refused. */
+private fun JSONObject.newNames() = has(ACCEPTED) && !getBoolean("move")
 
 private enum class Outcome(val result: ItemOutcome) {
     DONE(ItemOutcome.DONE), SKIPPED(ItemOutcome.SKIPPED), FAILED(ItemOutcome.FAILED), CHANGED(ItemOutcome.FAILED)
