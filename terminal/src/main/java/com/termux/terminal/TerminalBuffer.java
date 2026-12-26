@@ -433,7 +433,10 @@ public final class TerminalBuffer {
         for (int y = 0; y < h; y++) {
             int y2 = copyingUp ? y : (h - (y + 1));
             TerminalRow sourceRow = allocateFullLineIfNecessary(externalToInternalRow(sy + y2));
-            allocateFullLineIfNecessary(externalToInternalRow(dy + y2)).copyInterval(sourceRow, sx, sx + w, dx);
+            TerminalRow destinationRow = allocateFullLineIfNecessary(externalToInternalRow(dy + y2));
+            destinationRow.copyInterval(sourceRow, sx, sx + w, dx);
+            // FileXplorer: a whole row takes its mark along, except the last one, whose next row is not copied.
+            if (w == mColumns && sy != dy) destinationRow.mLineWrap = sourceRow.mLineWrap && y2 < h - 1;
         }
     }
 

@@ -111,6 +111,8 @@ from another storage app.
 - With the phone on its side and the keyboard open, the terminal keeps a few lines. The bottom bar, the
   folder line and, if needed, a row of keys are left out until the keyboard closes. What you type
   always goes to the terminal. Before, it could press the app's buttons.
+- After the phone is turned, old lines in the terminal are no longer joined with lines they don't
+  belong to.
 - A second tap on a bookmark of a place closes the list of its tabs.
 - A copy setting that was damaged in storage is reported instead of silently turned off.
 - The labels of the bottom bar no longer touch each other with large text.
