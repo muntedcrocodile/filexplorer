@@ -77,7 +77,7 @@ Finding a server by name uses your phone's normal DNS service.
 
 On Android 17 and later, the app needs your permission to connect to devices on your own
 network. Android calls this "nearby devices". It asks only when you open or test a connection
-that needs it. The app does not search your network for devices.
+that needs it in **Connections**. The app does not search your network for devices.
 
 How each connection is protected:
 

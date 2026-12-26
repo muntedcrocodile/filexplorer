@@ -37,9 +37,10 @@ from another storage app.
 - A cancelled job shows **Cancelling…** until it has really stopped changing files. Before, it
   could show **Cancelled** after 35 seconds while it was still writing.
 - On Android 17 and later, FileXplorer asks for your permission before it connects to a server
-  on your own network. Android asks when you open or test such a connection. If you don't allow it,
-  the app says so, and jobs that need the server pause. Terminal commands need the same
-  permission to reach your own network.
+  on your own network. Android asks when you open or test such a connection in **Connections**.
+  Opening a bookmark or a tab only says that the permission is missing. Without it, copy, move and
+  delete jobs usually pause, and other jobs may report failed items. Terminal commands need the
+  same permission to reach your own network.
 
 ### Added
 

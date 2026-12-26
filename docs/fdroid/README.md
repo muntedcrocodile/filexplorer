@@ -74,7 +74,7 @@ service. F-Droid lists permissions to users, and reviewers may ask about them:
   [manifest](../../app/src/main/AndroidManifest.xml).
 - `FOREGROUND_SERVICE_DATA_SYNC`: file jobs.
 - `ACCESS_LOCAL_NETWORK`: servers on the user's own network, on Android 17 and later. The app
-  asks when the user opens or tests such a connection.
+  asks when the user opens or tests such a connection in Connections.
 - `WAKE_LOCK`: keeps the processor awake while a file job is working.
 
 ### Anti-features
