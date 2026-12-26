@@ -60,5 +60,39 @@ class TerminalReflowTest {
         assertEquals(lines.takeLast(20), emulator.screen.transcriptText.trim().lines().takeLast(20))
     }
 
+    private val half = "x".repeat(20)
+
+    /** The first half is above the cursor or the scroll region, and the second half moves away from it. */
+    @Test fun theRowAboveMovedRowsIsNotJoined() {
+        assertEquals("$half\nnext", widened("$long\r\nnext\u001b[2H\u001b[M$away"))
+        assertEquals("$half\nnew\n${"x".repeat(10)}\nnext", widened("$long\r\nnext\u001b[2H\u001b[Lnew$away"))
+        assertEquals("$half\nnew\n${"x".repeat(10)}", widened("$long\u001b[2;4r\u001b[2H\u001bMnew\u001b[r$away"))
+        assertEquals("$half\nnew\n${"x".repeat(10)}", widened("$long\u001b[2;4r\u001b[T\u001b[2Hnew\u001b[r$away"))
+        assertEquals("$half\nnext", widened("$long\r\nnext\u001b[2;4r\u001b[S\u001b[r$away").removePrefix("${"x".repeat(10)}\n"))
+    }
+
+    @Test fun theLastRowInTheScrollbackIsNotJoinedWithAnInsertedOne() {
+        val filled = "$long\r\n" + (3..8).joinToString("\r\n") { "$it" } + "\r\nlast" // The first half has just left the screen.
+        assertEquals("$half\nnew", widened("$filled\u001b[H\u001b[Lnew$away").lines().take(2).joinToString("\n"))
+    }
+
+    @Test fun erasingCharactersUpToTheEndSeparatesTheRow() =
+        assertEquals("one\nxxxxxxxxxx", widened("$long\u001b[Hone\u001b[30X$away"))
+
+    @Test fun textRightOfTheCursorIsKept() {
+        assertEquals("printed line\nnext", widened("printed line\r\nnext\u001b[H"))
+        assertEquals("progress 10%", widened("progress 10%\r"))
+        assertEquals(long, widened("$long\u001b[1;5H"))
+    }
+
+    @Test fun theCursorKeepsItsPlaceInTheText() {
+        val emulator = TerminalEmulator(MockTerminalOutput(), 20, 8, 200, object : TerminalSessionClient {})
+        val bytes = "one two three 4.\u001b[1;13H".toByteArray() // On the last e of "three".
+        emulator.append(bytes, bytes.size)
+        emulator.resize(10, 8)
+        assertEquals(listOf(1, 2), listOf(emulator.cursorRow, emulator.cursorCol))
+        assertEquals("one two three 4.", emulator.screen.transcriptText.trim())
+    }
+
     @Test fun aWrappedLineIsStillJoined() = assertEquals("$long\nnext", widened("$long\r\nnext"))
 }

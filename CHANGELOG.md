@@ -115,7 +115,7 @@ from another storage app.
   folder line and, if needed, a row of keys are left out until the keyboard closes. What you type
   always goes to the terminal. Before, it could press the app's buttons.
 - After the phone is turned, old lines in the terminal are no longer joined with lines they don't
-  belong to.
+  belong to. The line with the cursor keeps the text to the right of the cursor.
 - With the phone on its side and large text, dialogs scroll as a whole, so that you can read every
   question and reach its buttons. Before, the text between title and buttons could be out of reach.
 - A second tap on a bookmark of a place closes the list of its tabs.
