@@ -43,8 +43,19 @@ val buildPackagedFish by tasks.registering(Exec::class) {
     outputs.dirs(listOf("fish", "atuin").map { layout.buildDirectory.dir(it) })
     outputs.upToDateWhen { false }
 }
-val programs = if (emulatorSmoke) emptyList() else listOf("fish", "atuin").map { layout.buildDirectory.dir(it).get() }
-tasks.named("preBuild").configure { dependsOn(buildPackagedShell, buildPackagedFish) }
+val buildPackagedLinux by tasks.registering(Exec::class) {
+    description = "Builds PRoot and the small Linux system for arm64"
+    mustRunAfter(buildPackagedShell, buildPackagedFish)
+    workingDir(rootProject.projectDir)
+    commandLine("python3", "shell-runtime/tools/build_linux.py")
+    environment("ANDROID_HOME", sdk.get().asFile.absolutePath)
+    environment("FX_SHELL_BUILD", layout.buildDirectory.get().asFile.absolutePath)
+    enabled = !emulatorSmoke
+    outputs.dir(layout.buildDirectory.dir("linux"))
+    outputs.upToDateWhen { false }
+}
+val programs = if (emulatorSmoke) emptyList() else listOf("fish", "atuin", "linux").map { layout.buildDirectory.dir(it).get() }
+tasks.named("preBuild").configure { dependsOn(buildPackagedShell, buildPackagedFish, buildPackagedLinux) }
 androidComponents.onVariants { variant ->
     variant.sources.jniLibs?.addStaticSourceDirectory(shellOutput.get().dir("jniLibs").asFile.absolutePath)
     variant.sources.assets?.addStaticSourceDirectory(shellOutput.get().dir("assets").asFile.absolutePath)

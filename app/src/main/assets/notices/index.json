@@ -8,6 +8,16 @@
     "modules": []
   },
   {
+    "name": "Alpine Linux 3.25.1",
+    "summary": "GPL 2.0, MIT, Apache 2.0, MPL 2.0 and zlib • each package under its own licence",
+    "files": [
+      "filexplorer-linux/notices/SOURCES.txt",
+      "filexplorer-linux/notices/system-licences.txt",
+      "notices/PublicSuffixList-MPL-2.0.txt"
+    ],
+    "modules": []
+  },
+  {
     "name": "AndroidX",
     "summary": "Apache 2.0",
     "files": [
@@ -289,6 +299,16 @@
     "modules": [
       "com.squareup.okio:okio-jvm"
     ]
+  },
+  {
+    "name": "PRoot 5.1.107.105, changed, with talloc 2.6.0",
+    "summary": "GPL 2.0 or later • LGPL 3.0 or later",
+    "files": [
+      "filexplorer-linux/notices/proot-COPYING.txt",
+      "filexplorer-linux/notices/talloc-LICENSE.txt",
+      "filexplorer-linux/notices/SOURCES.txt"
+    ],
+    "modules": []
   },
   {
     "name": "RE2/J",
