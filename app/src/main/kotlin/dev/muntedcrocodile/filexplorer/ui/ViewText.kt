@@ -7,7 +7,7 @@ import dev.muntedcrocodile.filexplorer.workspace.SizeFormat
 import dev.muntedcrocodile.filexplorer.workspace.SortKey
 import dev.muntedcrocodile.filexplorer.workspace.ViewSettings
 
-// What the View page decides and says, apart from the drawing in Screens.kt.
+// What the Settings page decides and says, apart from the drawing in SettingsScreen.kt.
 
 /** A tap on a sort key: the present one turns round, another starts with A first, or the largest or latest first. */
 internal fun ViewSettings.sortedBy(key: SortKey): ViewSettings =

@@ -60,6 +60,7 @@ data class WorkspaceState(
     val bookmarks: List<Bookmark> = emptyList(),
     val defaults: ViewSettings = ViewSettings(),
     val presets: Map<String, ViewSettings> = emptyMap(),
+    val transfer: TransferDefaults = TransferDefaults(),
 ) {
     val activeTab get() = tabs.firstOrNull { it.id == active } ?: tabs.firstOrNull()
     fun tab(id: String?) = tabs.firstOrNull { it.id == id }
@@ -244,11 +245,13 @@ open class WorkspaceStore internal constructor(
         val active = field("active", String::class.java)
         val split = field("split", String::class.java)
         val defaults = field("defaults", JSONObject::class.java)?.let { d -> each { ViewSettings.fromJson(d) } } ?: ViewSettings()
+        // Files saved up to 0.2.1 have none.
+        val transfer = field("transfer", JSONObject::class.java)?.let(TransferDefaults::fromJson) ?: TransferDefaults()
         return WorkspaceState(
             tabs = tabs, active = active.takeIf { id -> tabs.any { it.id == id } } ?: tabs.firstOrNull()?.id,
             split = split.takeIf { id -> tabs.any { it.id == id } },
             bookmarks = bookmarks, defaults = defaults,
-            presets = presets,
+            presets = presets, transfer = transfer,
         )
     }
 
@@ -489,6 +492,16 @@ open class WorkspaceStore internal constructor(
         else s.copy(split = id)
     }
 
+    /** Shows a tab at [location] beside the active one: one that is there, else a new one. */
+    fun showBeside(location: Location) = mutate { s ->
+        val there = s.tabs.filter { it.location == location && it.id != s.active }
+        when {
+            there.any { it.id == s.split } -> s
+            there.isNotEmpty() -> s.copy(split = there.first().id)
+            else -> Tab(location = location).let { s.copy(tabs = s.tabs + it, split = it.id) }
+        }
+    }
+
     fun openSplit() {
         val s = state.value
         val other = s.tabs.firstOrNull { it.id != s.active }?.id ?: openTab(s.activeTab?.location ?: home, activate = false)
@@ -507,8 +520,12 @@ open class WorkspaceStore internal constructor(
     fun rebindBookmark(bookmark: Bookmark, next: Location) = mutate { s ->
         s.copy(bookmarks = s.bookmarks.map { if (it == bookmark) it.copy(location = next) else it })
     }
+    /** Only [bookmark]: another one can have the same location. */
+    fun removeBookmark(bookmark: Bookmark) = mutate { s -> s.copy(bookmarks = s.bookmarks - bookmark) }
     fun removeBookmark(location: Location) = mutate { s -> s.copy(bookmarks = s.bookmarks.filter { it.location != location }) }
 
+    /** [change] gets the values of this moment, not those last drawn, so quick changes do not undo each other. */
+    fun changeTransfer(change: (TransferDefaults) -> TransferDefaults) = mutate { it.copy(transfer = change(it.transfer)) }
     fun setDefaults(settings: ViewSettings) = mutate { it.copy(defaults = settings) }
     fun setOverrides(tabId: String, overrides: ViewOverrides) = updateTab(tabId) { it.copy(overrides = overrides) }
     fun resetOverrides(tabId: String) = updateTab(tabId) { it.copy(overrides = ViewOverrides()) }

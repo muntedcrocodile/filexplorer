@@ -57,7 +57,7 @@ fun ConsentHost() {
             DialogBody {
                 Text("Another app can only open a local copy. This copies " +
                     (r.bytes?.let { Format.size(it, SizeFormat.DECIMAL) } ?: "a file of unknown size") +
-                    " into FileXplorer's cache (clearable in View).", fontSize = 12.sp)
+                    " into FileXplorer's cache (clearable in Settings, under Cache).", fontSize = 12.sp)
             }
         },
         confirmButton = { TextButton({ answer(true) }) { Text("Copy and open") } },

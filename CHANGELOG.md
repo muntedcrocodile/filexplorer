@@ -10,12 +10,31 @@ from another storage app.
 
 ### Changed
 
+- The page **View** is now **Settings** and holds all settings, in groups that open and close:
+  View, Editor, Copy and move, Cache, Remote, About and Storage access. Only View is open at the
+  start.
+- **Tabs** now opens one list with your places, bookmarks and tabs. A tab is listed under the place
+  or bookmark it is at. Tap one to open a tab there or go to its tab. If it has several tabs, a tap
+  opens or closes their list. The plus button adds a tab.
+- Hold a place or bookmark for a menu: show it beside the active tab, see its details, open the
+  connection settings, or remove the bookmark.
+- **Split view** moved from the tabs list to the three-dots menu of a folder.
+- The screen **Locations & access** is gone. Places and bookmarks are in the tabs list, all-files
+  access and document folders in **Settings → Storage access**, connections in **Settings →
+  Remote**, and recovery drafts in **Settings → Editor**.
+- Adding a document folder, or opening one or a server from Settings, shows it in Explore.
 - Extracting an archive writes in larger pieces. This should cost less time when Android's
   shared storage is slow. Before, a small ZIP could then take minutes.
 - **Pause** and **Cancel** take effect inside a file while you extract. On a server, Pause can
   still wait for up to 4 MB.
 - A cancelled job shows **Cancelling…** until it has really stopped changing files. Before, it
   could show **Cancelled** after 35 seconds while it was still writing.
+
+### Added
+
+- **Settings → Copy and move** sets what a copy or move starts with: keeping modification times,
+  keeping permissions, and verifying copies by SHA-256. You can still change them for each copy
+  or move.
 
 ### Fixed
 

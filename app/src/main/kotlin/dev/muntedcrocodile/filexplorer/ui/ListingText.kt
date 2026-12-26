@@ -12,8 +12,8 @@ import dev.muntedcrocodile.filexplorer.workspace.remoteOrigin
 // What the explorer says about a folder that failed to open, is still loading or shows nothing.
 
 /** A way on from a listing that shows nothing. */
-internal enum class ListingHelp(val label: String) {
-    RETRY("Retry"), ACCESS("Locations & access…"), CONNECTION("Connection settings…"), PARENT("Go to parent"), GRANT("Grant")
+internal enum class ListingHelp(val label: String, /** The group of Settings it opens. */ val settings: SettingsGroup? = null) {
+    RETRY("Retry"), ACCESS("Storage access…", SettingsGroup.ACCESS), CONNECTION("Connection settings…"), PARENT("Go to parent"), GRANT("Grant")
 }
 
 /**
@@ -34,8 +34,8 @@ internal fun listingHelp(error: FsError, location: Location, hasParent: Boolean,
 /** Why no entry is on screen. Only [EMPTY] claims that the folder holds nothing. */
 internal enum class NothingShown(val text: String, val help: ListingHelp?) {
     EMPTY("Empty folder", null),
-    HIDDEN("Only hidden entries (hidden entries are turned off in View)", null),
-    PARTLY_HIDDEN("Only hidden entries were listed (hidden entries are turned off in View). This folder may hold more.", ListingHelp.RETRY),
+    HIDDEN("Only hidden entries (hidden entries are turned off in Settings)", null),
+    PARTLY_HIDDEN("Only hidden entries were listed (hidden entries are turned off in Settings). This folder may hold more.", ListingHelp.RETRY),
     NO_ACCESS("Nothing is visible without all-files access.", ListingHelp.GRANT),
     UNKNOWN("Nothing could be listed yet. This folder may not be empty.", ListingHelp.RETRY),
 }

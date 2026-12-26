@@ -103,7 +103,7 @@ enum class Failure(val error: FsError, internal val short: String) {
         val item = if (name.isBlank()) THIS_ITEM else "\"${visibleName(name)}\""
         val server = host ?: THE_SERVER
         return when (this) {
-            DENIED -> if (host == null) "FileXplorer is not allowed to use $item. Check Locations & access."
+            DENIED -> if (host == null) "FileXplorer is not allowed to use $item. Check Storage access in Settings."
                 else "Your account on $server is not allowed to do this with $item."
             READ_ONLY -> "This location is read-only. Choose another one."
             GONE -> "${start(item)} no longer exists. Refresh to update the list."

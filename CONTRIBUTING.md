@@ -11,7 +11,8 @@ Report security problems privately. See [SECURITY.md](SECURITY.md).
 Open a [bug report](https://github.com/muntedcrocodile/filexplorer/issues/new/choose).
 The most useful reports have:
 
-- the app version, from **View → About & licences**;
+- the app version, from **Settings → About → About & licences** (**View → About & licences** in
+  0.2.1);
 - the Android version, the ROM and the device;
 - where the files were: shared storage, a document folder, an archive, or a server
   and its protocol;

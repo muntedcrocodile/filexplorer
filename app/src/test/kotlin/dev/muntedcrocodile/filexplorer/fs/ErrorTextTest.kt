@@ -25,7 +25,7 @@ class ErrorTextTest {
     private fun local(errno: Int) = describe(IOException("raw text", Numbered(errno)), "x", null, number)
 
     @Test fun everyErrnoHasItsText() {
-        val denied = "FileXplorer is not allowed to use \"x\". Check Locations & access."
+        val denied = "FileXplorer is not allowed to use \"x\". Check Storage access in Settings."
         val full = "There is not enough free space for \"x\". Free up space and try again."
         val unsupported = "This location does not support this for \"x\"."
         val inUse = "\"x\" is in use. Close it and try again."

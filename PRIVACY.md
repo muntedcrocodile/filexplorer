@@ -15,16 +15,16 @@ The app is excluded from Android's cloud backup and device-to-device transfer.
 |---|---|---|
 | **Connections:** name, address, user name, share or path, the server's accepted key fingerprint, and any certificate authority you add | Until you delete the connection | **Connections** → Delete |
 | **Saved passwords and keys** | Only if you tick **Remember**, until you delete the connection, change its server, or the server rejects them | Untick **Remember** and save, or delete the connection |
-| **Tabs, folder history, bookmarks and view presets**, including the addresses of files and servers | History: up to 50 steps back and forward per tab. The rest until you remove it. Up to three older copies may be kept if the file could not be read | Close the tab, or remove the bookmark or preset. For older copies, clear the app's storage |
+| **Tabs, folder history, bookmarks and view presets**, including the addresses of files and servers | History: up to 50 steps back and forward per tab. The rest until you remove it. Up to three older copies may be kept if the file could not be read | Close the tab, delete the preset, or hold the bookmark in the tabs list and choose Remove bookmark. For older copies, clear the app's storage |
 | **Job records:** file names, addresses and results | Until you clear them | **Jobs** → Clear finished, or Remove on one job |
-| **Editor drafts:** the full text of unsaved work | Until you save or discard it. A draft you chose not to restore stays until you discard it | **Locations & access** → Recovery drafts. For damaged drafts, clear the app's storage |
-| **Editor save records:** details needed to recover an interrupted save | Until the save is finished, restored or discarded | **Locations & access** → Recovery drafts → Discard, on the interrupted save |
-| **Copies made for other apps.** Sharing a file, or opening it in another app, makes a full copy first. Only files from document providers are passed on directly | At least one hour, then removed at a later share or open. At most 512 MiB | **View** → Clear, after that hour |
-| **Thumbnails:** small pictures made from your files | Oldest removed first, at most 64 MiB | **View** → Clear |
-| **Copies of archives** from servers and document providers, and of archives inside other archives, made so they can be read. An archive taken out of an encrypted archive is stored without that encryption | Oldest removed first, at most 4 GiB. Copies that an unfinished job needs stay until it ends | **View** → Clear, beside archive copies. Finish or cancel unfinished jobs first |
+| **Editor drafts:** the full text of unsaved work | Until you save or discard it. A draft you chose not to restore stays until you discard it | **Settings** → Editor → Recovery drafts. For damaged drafts, clear the app's storage |
+| **Editor save records:** details needed to recover an interrupted save | Until the save is finished, restored or discarded | **Settings** → Editor → Recovery drafts → Discard, on the interrupted save |
+| **Copies made for other apps.** Sharing a file, or opening it in another app, makes a full copy first. Only files from document providers are passed on directly | At least one hour, then removed at a later share or open. At most 512 MiB | **Settings** → Cache → Clear cache, after that hour |
+| **Thumbnails:** small pictures made from your files | Oldest removed first, at most 64 MiB | **Settings** → Cache → Clear cache |
+| **Copies of archives** from servers and document providers, and of archives inside other archives, made so they can be read. An archive taken out of an encrypted archive is stored without that encryption | Oldest removed first, at most 4 GiB. Copies that an unfinished job needs stay until it ends | **Settings** → Cache → Clear, beside archive copies. Finish or cancel unfinished jobs first |
 | **Shell home folder:** anything you or your commands put there, such as `.zshrc` | Until you delete it | Delete the files |
 | **Temporary files** from terminal commands, thumbnails and archive jobs, and a list of which connections have thumbnails | Usually removed after use. Files left by terminal commands stay | **Clear cache** in Android's settings |
-| **Settings:** view, editor and terminal settings, and whether notifications were requested | Until you change them | Clear the app's storage |
+| **Settings:** view, editor, copy and move, and terminal settings, and whether notifications were requested | Until you change them | Clear the app's storage |
 
 Deleting a connection also deletes its saved password or key and its thumbnails.
 Everything else from that server stays until it expires or you clear it as shown above:

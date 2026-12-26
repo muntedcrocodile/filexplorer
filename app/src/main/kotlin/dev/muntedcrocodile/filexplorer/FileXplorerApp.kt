@@ -44,7 +44,7 @@ class FileXplorerApp : Application() {
 private class JobNotificationPermission : Application.ActivityLifecycleCallbacks {
     private var checked = false
 
-    private fun guidance() = AppState.show("Notifications are off. Follow progress in Jobs or enable notifications in Settings.")
+    private fun guidance() = AppState.show("Notifications are off. Follow progress in Jobs or enable notifications in Android's settings.")
 
     override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {
         if (activity !is MainActivity) return

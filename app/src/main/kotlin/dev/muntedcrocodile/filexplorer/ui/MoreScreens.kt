@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.ui
 
-import android.net.Uri
-import android.os.Environment
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -29,20 +27,17 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -58,10 +53,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
 import dev.muntedcrocodile.filexplorer.editor.SearchPatternException
-import dev.muntedcrocodile.filexplorer.fs.DocumentFileSystem
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.fs.visibleName
 import dev.muntedcrocodile.filexplorer.fs.visibleText
@@ -80,7 +72,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 @Composable
 fun OverlayHeader(title: String, onClose: () -> Unit, actions: @Composable () -> Unit = {}) {
@@ -433,87 +424,9 @@ fun SearchScreen(route: Overlay.Search, onClose: () -> Unit) {
     }
 }
 
-// ---------------------------------------------------------------- Locations & access
-
 @Composable
-fun LocationsScreen(tabId: String, pickTree: (String) -> Unit, onClose: () -> Unit) {
-    val context = LocalContext.current
-    val ws by Workspace.state.collectAsState()
-    var refresh by remember { mutableIntStateOf(0) }
-    val lifecycle = LocalLifecycleOwner.current.lifecycle
-    DisposableEffect(lifecycle) {
-        val obs = LifecycleEventObserver { _, e -> if (e == Lifecycle.Event.ON_RESUME) refresh++ }
-        lifecycle.addObserver(obs); onDispose { lifecycle.removeObserver(obs) }
-    }
-    val changes by Permissions.changes.collectAsState()
-    val trees by produceState<List<Uri>>(emptyList(), refresh, changes) {
-        value = withContext(Dispatchers.IO) { runCatching { Permissions.grantedTrees(context) } }
-            .onFailure { AppState.show("Could not read persisted folder permissions") }.getOrDefault(emptyList())
-    }
-    val allFiles = remember(refresh) { Permissions.hasAllFiles() }
-    var revoking by rememberSaveable { mutableStateOf<Uri?>(null) }
-    revoking?.let { tree -> RevokeDialog(tree) { revoking = null } }
-    fun go(l: Location) { onClose(); Workspace.navigate(tabId, l) }
-    Column(Modifier.fillMaxSize().background(Fx.bg)) {
-        OverlayHeader("Locations & access", onClose)
-        Column(Modifier.verticalScroll(rememberScrollState()).padding(10.dp)) {
-            SectionTitle("Storage access")
-            Text(if (allFiles) "All-files access: granted. Android still hides other apps' private data and some system folders; on GrapheneOS, Storage Scopes can also limit what is visible."
-                else "All-files access: not granted. Shared storage will only show what Android allows without it.",
-                color = if (allFiles) Fx.fg else Fx.warn, fontSize = 11.sp)
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.padding(vertical = 4.dp)) {
-                BarButton(if (allFiles) "Manage all-files access" else "Grant all-files access") { Permissions.requestAllFiles(context) }
-                BarButton("Add document folder…") { pickTree(tabId) }
-            }
-
-            SectionTitle("Places")
-            val places = listOf(
-                "Shared storage" to Location.Local(Environment.getExternalStorageDirectory().absolutePath),
-                "Downloads" to Location.Local(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS).absolutePath),
-                "Filesystem root" to Location.Local("/"),
-                "App home (shell home)" to Location.Local(java.io.File(context.filesDir, "home").absolutePath),
-                "Removable / other volumes" to Location.Local("/storage"),
-            )
-            places.forEach { (label, loc) -> LocationRow(label, loc.display) { go(loc) } }
-
-            SectionTitle("Document folders you granted")
-            if (trees.isEmpty()) Text("None. Use \"Add document folder…\" to grant a folder from any storage provider.", color = Fx.muted, fontSize = 10.sp)
-            trees.forEach { uri ->
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f).clickable { go(DocumentFileSystem.rootOf(uri)) }.padding(vertical = 4.dp)) {
-                        Text(visibleName(Uri.decode(uri.lastPathSegment ?: uri.toString())), fontSize = 12.sp, color = Fx.accent)
-                        Text(uri.toString(), fontSize = 9.sp, color = Fx.muted)
-                    }
-                    BarButton("Revoke", Fx.danger) { revoking = uri }
-                }
-            }
-
-            SectionTitle("Bookmarks")
-            if (ws.bookmarks.isEmpty()) Text("No bookmarks. Use ☆ in the path bar.", color = Fx.muted, fontSize = 10.sp)
-            ws.bookmarks.forEach { b ->
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        if (unavailable(b.location)) {
-                            Text(visibleName(b.name), color = Fx.fg, fontSize = 11.sp)
-                            Text(visibleName(b.location.display), color = Fx.muted, fontSize = 9.sp)
-                            RebindLocation(b.location) { Workspace.rebindBookmark(b, it) }
-                        } else LocationRow(b.name, b.location.display) { go(b.location) }
-                    }
-                    BarButton("Remove", Fx.danger) { Workspace.removeBookmark(b.location) }
-                }
-            }
-
-            SectionTitle("Remote")
-            LocationRow("Connections (SFTP, SMB, WebDAV)…", "Manage saved servers") { onClose(); AppState.push(Overlay.Connections) }
-            SectionTitle("Editor")
-            LocationRow("Recovery drafts…", "Unsaved edits kept by the editor") { onClose(); AppState.push(Overlay.Drafts) }
-        }
-    }
-}
-
-@Composable
-private fun LocationRow(label: String, detail: String, onClick: () -> Unit) {
-    Column(Modifier.fillMaxWidth().clickable(onClick = onClick).padding(vertical = 4.dp)) {
+internal fun LocationRow(label: String, detail: String, onClick: () -> Unit) {
+    Column(Modifier.fillMaxWidth().clickable(role = Role.Button, onClick = onClick).padding(vertical = 4.dp)) {
         Text(visibleName(label), fontSize = 12.sp, color = Fx.accent)
         Text(visibleName(detail), fontSize = 9.sp, color = Fx.muted)
     }

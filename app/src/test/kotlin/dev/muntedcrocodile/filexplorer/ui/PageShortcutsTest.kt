@@ -11,7 +11,7 @@ class PageShortcutsTest {
     private val opened = mutableListOf<String>()
     private var reachable = true
     private val shortcuts = PageShortcuts().apply {
-        bar = ShownBar(listOf("Tabs (1)", "Explore", "Terminal", "Jobs", "View").map { label ->
+        bar = ShownBar(listOf("Tabs (1)", "Explore", "Terminal", "Jobs", "Settings").map { label ->
             BarItem("", label, false, enabled = label != "Terminal", disabledReason = "why") { opened += label }
         }) { reachable }
     }
@@ -102,6 +102,6 @@ class PageShortcutsTest {
 
     @Test fun theSystemListUsesTheBarsLabels() {
         assertEquals(listOf("Tabs (1)" to KeyEvent.KEYCODE_1, "Explore" to KeyEvent.KEYCODE_2, "Terminal" to KeyEvent.KEYCODE_3,
-            "Jobs" to KeyEvent.KEYCODE_4, "View" to KeyEvent.KEYCODE_5), shortcuts.listed())
+            "Jobs" to KeyEvent.KEYCODE_4, "Settings" to KeyEvent.KEYCODE_5), shortcuts.listed())
     }
 }

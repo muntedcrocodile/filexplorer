@@ -63,7 +63,7 @@ object Thumbnails {
     /** Refresh: forget session failures and reload failed thumbnails on screen. */
     fun retryFailed() { pipeline?.retryFailed() }
 
-    /** Clear cache in View: memory, disk and remembered failures. Blocking disk I/O. */
+    /** Clear cache in Settings: memory, disk and remembered failures. Blocking disk I/O. */
     fun clearAll() { pipeline?.clearAll() }
 
     /** Wipes one connection's thumbnails (identity change or delete). Blocking disk I/O. */

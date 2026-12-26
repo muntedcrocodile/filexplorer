@@ -39,11 +39,12 @@ object FeatureScreens {
         dev.muntedcrocodile.filexplorer.editor.EditorScreen(location, tabId, onClose)
 
     @Composable
-    fun Connections(onClose: () -> Unit) {
-        dev.muntedcrocodile.filexplorer.remote.ConnectionsScreen(onOpen = { loc ->
+    fun Connections(edit: String?, onClose: () -> Unit) {
+        dev.muntedcrocodile.filexplorer.remote.ConnectionsScreen(edit, onOpen = { loc ->
             onClose()
             val tab = Workspace.state.value.activeTab
             if (tab != null) Workspace.navigate(tab.id, loc) else Workspace.openTab(loc)
+            AppState.leaveSettings()
         }, onClose = onClose)
     }
 

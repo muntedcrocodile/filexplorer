@@ -2,11 +2,9 @@
 package dev.muntedcrocodile.filexplorer.ui
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -17,16 +15,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.DrawerValue
-import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.Text
@@ -44,18 +36,15 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.disabled
-import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -112,7 +101,7 @@ internal fun AppRoot(shortcuts: PageShortcuts, onExit: () -> Unit) {
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 if (overlay == null) ModalNavigationDrawer(drawerState = drawer, drawerContent = {
                     ModalDrawerSheet(drawerContainerColor = Fx.panel, modifier = Modifier.width(300.dp)) {
-                        TabsDrawer(onDone = { scope.launch { drawer.close() } })
+                        TabsDrawer(opening = { drawer.targetValue == DrawerValue.Open }, onDone = { scope.launch { drawer.close() } })
                     }
                 }) {
                     Column(Modifier.fillMaxSize()) {
@@ -125,7 +114,7 @@ internal fun AppRoot(shortcuts: PageShortcuts, onExit: () -> Unit) {
                                 Page.TERMINAL -> TerminalPage(active.id)
                                 Page.JOBS -> JobsScreen()
                                 // Text typed there must outlive a visit to another page.
-                                Page.VIEW -> leftPages.SaveableStateProvider(page.name) { ViewScreen() }
+                                Page.SETTINGS -> leftPages.SaveableStateProvider(page.name) { SettingsScreen(pickTree) }
                             }
                         }
                         Box(Modifier.onSizeChanged { bottomBarHeight = it.height }) {
@@ -140,8 +129,7 @@ internal fun AppRoot(shortcuts: PageShortcuts, onExit: () -> Unit) {
                         when (overlay) {
                             is Overlay.Editor -> FeatureScreens.Editor(overlay.location, overlay.tabId) { AppState.pop() }
                             is Overlay.Search -> SearchScreen(overlay) { AppState.pop() }
-                            is Overlay.Locations -> LocationsScreen(overlay.tabId, pickTree) { AppState.pop() }
-                            is Overlay.Connections -> FeatureScreens.Connections { AppState.pop() }
+                            is Overlay.Connections -> FeatureScreens.Connections(overlay.edit) { AppState.pop() }
                             is Overlay.Drafts -> FeatureScreens.Drafts { AppState.pop() }
                             is Overlay.About -> AboutScreen { AppState.pop() }
                         }
@@ -218,7 +206,7 @@ private fun BottomBar(shortcuts: PageShortcuts, reachable: () -> Boolean, onTabs
             disabledReason = reason) { AppState.page = Page.TERMINAL },
         BarItem(if (waiting) "!" else "⇅", if (activeJobs > 0) "Jobs $activeJobs" else "Jobs", AppState.page == Page.JOBS,
             highlight = waiting) { AppState.page = Page.JOBS; answerConflict() },
-        BarItem("◫", "View", AppState.page == Page.VIEW) { AppState.page = Page.VIEW },
+        BarItem("⚙\uFE0E", "Settings", AppState.page == Page.SETTINGS) { AppState.page = Page.SETTINGS },
     )
     SideEffect { shortcuts.bar = ShownBar(items, reachable) }
     DisposableEffect(shortcuts) { onDispose { shortcuts.bar = null } }
@@ -244,54 +232,6 @@ private fun NavItem(item: BarItem, modifier: Modifier) {
         Text(item.glyph, color = color, fontSize = 15.sp, fontWeight = FontWeight.Bold)
         Text(item.label, color = color, fontSize = 9.sp, autoSize = navLabelAutoSize(LocalDensity.current.fontScale),
             textAlign = TextAlign.Center, softWrap = false, maxLines = 1)
-    }
-}
-
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
-private fun TabsDrawer(onDone: () -> Unit) {
-    val ws by Workspace.state.collectAsState()
-    Column(Modifier.fillMaxSize()) {
-        Row(Modifier.fillMaxWidth().padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("Tabs", color = Fx.fg, fontSize = 14.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f).semantics { heading() })
-            BarButton("+ New tab") { Workspace.openTab(ws.activeTab?.location ?: Workspace.home); onDone() }
-        }
-        Row(Modifier.padding(horizontal = 10.dp)) {
-            if (ws.split == null) BarButton("Split view") { Workspace.openSplit(); onDone() }
-            else BarButton("Close split") { Workspace.setSplit(null); onDone() }
-            BarButton("Locations & access…") { ws.active?.let { AppState.push(Overlay.Locations(it)) }; onDone() }
-        }
-        Text("Tap to switch · hold to show beside the active tab", color = Fx.muted, fontSize = 9.sp, modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp))
-        LazyColumn(Modifier.weight(1f)) {
-            itemsIndexed(ws.tabs, key = { _, t -> t.id }) { i, t ->
-                val isActive = t.id == ws.active
-                val isSplit = t.id == ws.split
-                val term = FeatureScreens.terminalState(t.id)
-                val missing = unavailable(t.location)
-                Row(Modifier.fillMaxWidth().background(if (isActive) Fx.selection else Color.Transparent)
-                    .combinedClickable(role = Role.Tab, onLongClickLabel = if (isActive) null else "Show beside the active tab",
-                        onClick = { Workspace.activate(t.id); AppState.page = Page.EXPLORE; onDone() },
-                        onLongClick = { if (!isActive) { Workspace.setSplit(t.id); onDone() } })
-                    .semantics {
-                        selected = isActive
-                        contentDescription = tabDescription(i + 1, t.location.name, t.location.display, missing, term)
-                        tabState(isActive, isSplit)?.let { stateDescription = it }
-                    }
-                    .padding(horizontal = 10.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text("${i + 1}. ${visibleName(t.location.name)}" + if (isActive) "  ●" else if (isSplit) "  ◐" else "",
-                            color = if (isActive) Fx.accent else Fx.fg, fontSize = 12.sp, fontWeight = if (isActive) FontWeight.Bold else FontWeight.Normal)
-                        Text(visibleName(t.location.display), color = Fx.muted, fontSize = 9.sp, maxLines = 2)
-                        if (missing) Text("Unavailable", color = Fx.warn, fontSize = 10.sp)
-                        if (term != null) Text(visibleName(term), color = Fx.muted, fontSize = 9.sp)
-                    }
-                    Box(Modifier.size(32.dp).clickable(role = Role.Button) { CloseTab.request(t.id) }
-                        .semantics { contentDescription = "Close tab ${visibleName(t.location.name)}" }, contentAlignment = Alignment.Center) {
-                        Icon(Icons.Default.Close, null, tint = Fx.muted, modifier = Modifier.size(16.dp))
-                    }
-                }
-            }
-        }
     }
 }
 
