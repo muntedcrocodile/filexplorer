@@ -449,8 +449,10 @@ and keeps the source. A stage written by a version without these flushes is
 not flushed when its job resumes.
 
 Removing or renaming one hard link changes the ctime of the others. When the
-same job has already removed another link to the same local device and inode,
-the source check ignores ctime and keeps every other comparison.
+same job removes a link, it looks at another one at once. If only ctime and the
+link count differ, it saves the new ctime with the removal and expects that one
+from then on. If the look or the save doesn't happen, the other links are kept.
+An edit that restores the file time in the instant before that look is missed.
 
 Each transfer records a fresh stage name before creation or conditional PUT,
 and the backup name before replacement. Recovery checks all three names.

@@ -650,6 +650,40 @@ class OperationJournalTest {
         assertTrue(message, message.contains("Check file and $backup"))
     }
 
+    /** The second link is removed after a restart, unless it was edited in the meantime or the job never saw it. */
+    private fun hardLinksAcrossARestart(edit: Boolean = false, dies: Boolean = false): List<ItemOutcome> {
+        val other = Files.createLink(source.resolve("other"), file)
+        Thread.sleep(20)
+        var dying = dies
+        FileSystems.register(object : LinkTimesFs(root) {
+            override fun delete(location: Location) {
+                super.delete(location)
+                if (dying) {
+                    dying = false
+                    throw CancellationException()
+                }
+            }
+        })
+        val spec = runBlocking { Operations.prepareDelete(listOf(FileSystems.of(source.loc()).stat(source.loc()))) }
+        Thread.sleep(20)
+        val next = interrupt(DeleteJob.kind, spec) { DeleteJob.run(spec, it) }
+        val left = listOf(file, other).single { Files.exists(it) }
+        if (edit) {
+            val time = Files.getLastModifiedTime(left)
+            Thread.sleep(20)
+            Files.writeString(left, "modified")
+            Files.setLastModifiedTime(left, time)
+        }
+        runBlocking { DeleteJob.run(spec, next) }
+        assertEquals(edit || dies, Files.exists(left))
+        if (edit) assertEquals("modified", Files.readString(left))
+        return next.results.map { it.outcome }
+    }
+
+    private val refused = listOf(ItemOutcome.DONE, ItemOutcome.FAILED, ItemOutcome.SKIPPED)
+    @Test fun aRestartBetweenTwoHardLinksRemovesBoth() = assertEquals(List(3) { ItemOutcome.DONE }, hardLinksAcrossARestart())
+    @Test fun aHardLinkEditedAfterARestartIsKept() = assertEquals(refused, hardLinksAcrossARestart(edit = true))
+    @Test fun aHardLinkIsKeptWhenTheAppDiedBeforeItLooked() = assertEquals(refused, hardLinksAcrossARestart(dies = true))
 
     @Test fun resumePutsBackAnOriginalWhoseRollbackWasInterrupted() {
         var restores = 0

@@ -5,6 +5,7 @@ import dev.muntedcrocodile.filexplorer.archive.FakeJobContext
 import dev.muntedcrocodile.filexplorer.archive.TestEnv
 import dev.muntedcrocodile.filexplorer.archive.loc
 import dev.muntedcrocodile.filexplorer.fs.Entry
+import dev.muntedcrocodile.filexplorer.fs.FileSystem
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
@@ -379,17 +380,6 @@ class OperationSafetyTest {
         assertEquals("two", Files.readString(dest.resolve("second")))
     }
 
-    /** Reports ctime and the link count, as Android's local storage does. */
-    private open inner class LinkTimesFs : TransferTestFs(root) {
-        override fun stat(location: Location): Entry {
-            val entry = super.stat(location)
-            val posix = Files.readAttributes(Path.of((location as Location.Local).path), "unix:ctime,nlink",
-                java.nio.file.LinkOption.NOFOLLOW_LINKS)
-            return entry.copy(changed = (posix["ctime"] as FileTime).toMillis(),
-                links = (posix["nlink"] as Number).toLong())
-        }
-    }
-
     private fun linkedPair(): List<Path> {
         val other = Files.createLink(source.resolve("other"), file)
         Thread.sleep(20) // creating a link changes ctime too, so leave the frozen value behind
@@ -397,7 +387,7 @@ class OperationSafetyTest {
     }
 
     @Test fun deletingAFolderRemovesBothHardLinksToOneFile() {
-        FileSystems.register(LinkTimesFs())
+        FileSystems.register(LinkTimesFs(root))
         linkedPair()
         val spec = runBlocking { Operations.prepareDelete(listOf(FileSystems.of(source.loc()).stat(source.loc()))) }
         Thread.sleep(20)
@@ -407,7 +397,7 @@ class OperationSafetyTest {
     }
 
     @Test fun resumedDeleteStillKnowsItRemovedTheOtherHardLink() {
-        FileSystems.register(LinkTimesFs())
+        FileSystems.register(LinkTimesFs(root))
         linkedPair()
         val spec = runBlocking { Operations.prepareDelete(listOf(FileSystems.of(source.loc()).stat(source.loc()))) }
         Thread.sleep(20)
@@ -419,7 +409,7 @@ class OperationSafetyTest {
     }
 
     @Test fun movingAFolderRemovesBothHardLinksToOneFile() {
-        FileSystems.register(LinkTimesFs())
+        FileSystems.register(LinkTimesFs(root))
         linkedPair()
         runBlocking { TransferJob.run(transfer(source), job) }
         assertEquals(job.results.toString(), List(3) { ItemOutcome.DONE }, job.results.map { it.outcome })
@@ -428,7 +418,7 @@ class OperationSafetyTest {
     }
 
     @Test fun resumedMoveStillKnowsItRemovedTheOtherHardLink() {
-        FileSystems.register(LinkTimesFs())
+        FileSystems.register(LinkTimesFs(root))
         linkedPair()
         val spec = transfer(source)
         val stopped = object : JobContext by job {
@@ -448,7 +438,7 @@ class OperationSafetyTest {
 
     @Test fun aHardLinkEditedAfterTheOtherWasDeletedIsKept() {
         val pair = linkedPair()
-        FileSystems.register(object : LinkTimesFs() {
+        FileSystems.register(object : LinkTimesFs(root) {
             override fun delete(location: Location) {
                 super.delete(location)
                 pair.singleOrNull { Files.exists(it) }?.let { Files.writeString(it, "edited since") }
@@ -460,8 +450,60 @@ class OperationSafetyTest {
         assertEquals("edited since", Files.readString(pair.single { Files.exists(it) }))
     }
 
+    /** The rest of a folder delete goes wrong for the second link in the way [fs] or [ctx] says. */
+    private fun deleteOfTheSecondLinkIsRefused(fs: FileSystem, ctx: JobContext = job) {
+        FileSystems.register(fs)
+        val pair = linkedPair()
+        val spec = runBlocking { Operations.prepareDelete(listOf(FileSystems.of(source.loc()).stat(source.loc()))) }
+        Thread.sleep(20)
+        runBlocking { DeleteJob.run(spec, ctx) }
+        assertEquals(listOf(ItemOutcome.DONE, ItemOutcome.FAILED, ItemOutcome.SKIPPED), job.results.map { it.outcome })
+        assertEquals(1, pair.count { Files.exists(it) })
+    }
+
+    @Test fun aHardLinkEditedWithTheSameLengthAndTimeIsKept() {
+        val edited = object : JobContext by job {
+            override fun commit(result: ItemResult, vararg paths: List<String>) {
+                job.commit(result, *paths)
+                if (job.results.size == 1) editKeepingLengthAndTime(Files.list(source).use { it.toList() }.single())
+            }
+        }
+        deleteOfTheSecondLinkIsRefused(LinkTimesFs(root), edited)
+        assertEquals("edited", Files.readString(Files.list(source).use { it.toList() }.single()))
+    }
+
+    private fun editKeepingLengthAndTime(path: Path) {
+        val time = Files.getLastModifiedTime(path)
+        Thread.sleep(20)
+        assertEquals(6, Files.size(path))
+        Files.writeString(path, "edited")
+        Files.setLastModifiedTime(path, time)
+    }
+
+    @Test fun aHardLinkIsKeptWhenTheLookAfterTheRemovalFails() {
+        var removed = false
+        deleteOfTheSecondLinkIsRefused(object : LinkTimesFs(root) {
+            override fun delete(location: Location) = super.delete(location).also { removed = true }
+            override fun stat(location: Location): Entry {
+                if (removed) {
+                    removed = false
+                    throw FsException(FsError.IO, "No answer")
+                }
+                return super.stat(location)
+            }
+        })
+    }
+
+    @Test fun aHardLinkWithANewOwnerIsKept() {
+        var owner = 1
+        deleteOfTheSecondLinkIsRefused(object : LinkTimesFs(root) {
+            override fun delete(location: Location) = super.delete(location).also { owner = 2 }
+            override fun stat(location: Location) = super.stat(location).copy(uid = owner)
+        })
+    }
+
     @Test fun aHardLinkRemovedOutsideTheJobStillCountsAsAChange() {
-        FileSystems.register(LinkTimesFs())
+        FileSystems.register(LinkTimesFs(root))
         val (_, other) = linkedPair()
         val spec = runBlocking { Operations.prepareDelete(listOf(FileSystems.of(file.loc()).stat(file.loc()))) }
         Thread.sleep(20)

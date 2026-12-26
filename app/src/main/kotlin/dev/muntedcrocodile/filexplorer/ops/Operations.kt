@@ -260,12 +260,12 @@ private fun JSONObject.entry(): Entry {
         device = number("device"), inode = number("inode"), changed = number("changed"), etag = opt("etag") as? String)
 }
 
-private fun Entry.matches(observed: Entry, childrenChanged: Boolean = false, linkRemoved: Boolean = false): Boolean {
+private fun Entry.matches(observed: Entry, childrenChanged: Boolean = false): Boolean {
     val now = if (location is Location.Document && inode != null) observed.bindExternalIdentity() else observed
     if (type != now.type || location != now.location || name != now.name ||
         device != now.device || inode != now.inode) return false
     if (childrenChanged && type == EntryType.DIRECTORY) return true
-    return size == now.size && modified == now.modified && (linkRemoved || changed == now.changed) &&
+    return size == now.size && modified == now.modified && changed == now.changed &&
         smbWriteTime == now.smbWriteTime && smbChangeTime == now.smbChangeTime &&
         sameValidator(this, now) && linkTarget == now.linkTarget && mode == now.mode
 }
@@ -313,9 +313,10 @@ private suspend fun plan(roots: List<Location>, selected: List<Entry>? = null, c
 
 private class Item(val index: Int, val source: Entry, val parent: Item?) {
     val key = index.toString() // index into the frozen plan, never a display name
-    /** This job removed or renamed another hard link to this file, which changed its ctime. */
-    var linkRemoved = false
-    fun matches(observed: Entry, childrenChanged: Boolean = false) = source.matches(observed, childrenChanged, linkRemoved)
+    /** The ctime seen after this job removed or renamed another hard link to this file. */
+    var changed: Long? = null
+    val expected get() = changed?.let { source.copy(changed = it) } ?: source
+    fun matches(observed: Entry, childrenChanged: Boolean = false) = expected.matches(observed, childrenChanged)
     fun recheck() { if (!matches(fs.stat(source.location))) invalid("Item changed. Kept ${source.name}") }
     var hasChildren = false
         private set
@@ -335,13 +336,47 @@ private class Item(val index: Int, val source: Entry, val parent: Item?) {
     }
 }
 
-/** Local hard links in one plan. Removing one changes the ctime of the others. */
-private class HardLinks(items: List<Item>) {
+/**
+ * Local hard links in one plan. Removing one changes the ctime of the others. The new ctime is
+ * saved in [state] under the first link's key. Without it the others count as changed and are kept.
+ */
+private class HardLinks(items: List<Item>, private val state: JSONObject) {
     private fun Item.identity() = source.takeIf {
         it.location is Location.Local && it.type != EntryType.DIRECTORY && it.device != null && it.inode != null
     }?.let { it.device to it.inode }
     private val groups = items.filter { it.identity() != null }.groupBy { it.identity() }.filterValues { it.size > 1 }
-    fun removed(item: Item) = groups[item.identity()]?.forEach { if (it !== item) it.linkRemoved = true }
+    private val gone = HashSet<Item>()
+    init {
+        for (group in groups.values) if (state.has(key(group))) expect(group, state.getLong(key(group)))
+    }
+    private fun key(group: List<Item>) = LINK_CHANGED + group.first().key
+    private fun expect(group: List<Item>, changed: Long) = group.forEach { it.changed = changed }
+    fun gone(item: Item) { gone.add(item) }
+
+    /**
+     * Call at once after this job removed or renamed [item]. All links show the same file, so one
+     * look is enough. Returns the state to save with the removal, or null if a link may have changed.
+     */
+    fun removed(item: Item): List<String>? {
+        gone.add(item)
+        val group = groups[item.identity()] ?: return null
+        val left = group.lastOrNull { it !in gone } ?: return null
+        val now = try { left.fs.stat(left.source.location) } catch (_: FsException) { return null }
+        val changed = now.changed ?: return null
+        val before = left.expected
+        if (before.changed == null || !before.copy(changed = changed).matches(now) || before.uid != now.uid || before.gid != now.gid) return null
+        state.put(key(group), changed)
+        expect(group, changed)
+        return listOf(key(group))
+    }
+}
+
+private const val LINK_CHANGED = "linkChanged"
+
+private fun JSONObject.validateLinkChanged(key: String, items: List<Item>) {
+    val source = items[key.removePrefix(LINK_CHANGED).planIndex(items.size)].source
+    valid(source.location is Location.Local && source.type != EntryType.DIRECTORY && source.changed != null &&
+        (opt(key) is Long || opt(key) is Int))
 }
 
 private fun JSONArray.items(): List<Item> {
@@ -456,13 +491,14 @@ object DeleteJob : JobKind {
             ctx.saveState(listOf("outcomes"))
         }
         val blocked = HashSet<Item>()
-        val links = HardLinks(items)
+        val links = HardLinks(items, ctx.state)
         var done = 0
         for (item in items.asReversed()) {
             ctx.checkpoint()
             val key = item.key
             if (!outcomes.has(key)) {
                 ctx.progress(0, null, done, items.size, item.rel)
+                var linkChanged: List<String>? = null
                 val result = try {
                     when {
                         item in missing && ctx.state.optString("deleting") != key ->
@@ -494,6 +530,7 @@ object DeleteJob : JobKind {
                             item.checkParents()
                             if (hidden != null) item.fs.delete(expected.location, hidden, expected)
                             else item.fs.deleteObserved(expected)
+                            linkChanged = links.removed(item)
                             ItemResult(item.rel, ItemOutcome.DONE)
                         }
                     }
@@ -504,9 +541,9 @@ object DeleteJob : JobKind {
                 ctx.state.remove("deleting")
                 ctx.state.remove("isolation")
                 outcomes.put(key, result.outcome.name)
-                ctx.commit(result, listOf("deleting"), listOf("isolation"), listOf("outcomes", key))
+                ctx.commit(result, *listOfNotNull(listOf("deleting"), listOf("isolation"), listOf("outcomes", key), linkChanged).toTypedArray())
             }
-            if (outcomes.getString(key) == ItemOutcome.DONE.name) links.removed(item)
+            if (outcomes.getString(key) == ItemOutcome.DONE.name) links.gone(item)
             else item.parent?.let { blocked.add(it) }
             done++
         }
@@ -891,7 +928,10 @@ private fun String.planIndex(size: Int): Int {
 }
 
 private fun JSONObject.validateDelete(items: List<Item>, results: List<ItemResult>) = decode {
-    keys().forEach { valid(it == "outcomes" || it == "deleting" || it == "isolation") }
+    keys().forEach {
+        if (it.startsWith(LINK_CHANGED)) validateLinkChanged(it, items)
+        else valid(it == "outcomes" || it == "deleting" || it == "isolation")
+    }
     val outcomes = if (has("outcomes")) getJSONObject("outcomes") else JSONObject()
     outcomes.keys().forEach { key ->
         key.planIndex(items.size)
@@ -955,6 +995,7 @@ private fun JSONObject.validateTransfer(
                 key.removePrefix("reported").planIndex(items.size)
                 valid(opt(key) == true)
             }
+            key.startsWith(LINK_CHANGED) -> validateLinkChanged(key, items)
             else -> valid(key in setOf("plan", "destination", "outcomes", "done", "renamed", "legacyOutcomes"))
         }
     }
@@ -1102,8 +1143,8 @@ private class TransferRun(
     private val verify = move || spec.optBoolean("verify")
     private val state = job.state
     private val outcomes = state.optJSONObject("outcomes") ?: JSONObject().also { state.put("outcomes", it) }
-    private val links = HardLinks(plan).also { links ->
-        plan.forEach { if (state.optJSONObject("item${it.key}")?.optString("phase") == "deleted") links.removed(it) }
+    private val links = HardLinks(plan, state).also { links ->
+        plan.forEach { if (state.optJSONObject("item${it.key}")?.optString("phase") == "deleted") links.gone(it) }
     }
     private val directories = HashMap<Item, Entry>()
     private val skipped = HashSet<Item>()
@@ -1229,7 +1270,7 @@ private class TransferRun(
         registerFolder(item, dir, final)
     }
 
-    private fun Item.record(outcome: Outcome, message: String? = null) {
+    private fun Item.record(outcome: Outcome, message: String? = null, linkChanged: List<String>? = null) {
         val saved = state.optJSONObject("item$key")
         val note = if (outcome == Outcome.FAILED && destination.location is Location.Remote &&
             saved?.optString("phase") == "writing") {
@@ -1247,15 +1288,16 @@ private class TransferRun(
         val told = if (notes.isEmpty()) note
             else (listOfNotNull(note?.trimEnd('.')?.ifEmpty { null }) + notes).joinToString(". ")
         notes.clear()
-        job.commit(ItemResult(rel, outcome.result, told), listOf("outcomes", key), listOf("item$key"))
+        job.commit(ItemResult(rel, outcome.result, told),
+            *listOfNotNull(listOf("outcomes", key), listOf("item$key"), linkChanged).toTypedArray())
     }
 
     private fun Item.receipt(): JSONObject = state.optJSONObject("item$key")
         ?: JSONObject().also { state.put("item$key", it) }
 
-    private fun Item.phase(value: String) {
+    private fun Item.phase(value: String, linkChanged: List<String>? = null) {
         receipt().put("phase", value)
-        job.saveState(listOf("item$key"))
+        job.saveState(*listOfNotNull(listOf("item$key"), linkChanged).toTypedArray())
     }
 
     private fun Entry.checkDestinationFolder() {
@@ -1582,7 +1624,7 @@ private class TransferRun(
                 if (!aliases(src, moved) || orMissing { item.fs.stat(src.location) } != null)
                     invalid("Interrupted move. Check $name and the original.")
                 receipt.put("phase", "deleted")
-                links.removed(item)
+                links.gone(item)
                 return item.record(Outcome.DONE, "Moved")
             }
         }
@@ -1651,8 +1693,7 @@ private class TransferRun(
             item.recheck()
             if (fs.move(src.location, dir, name) != null) {
                 receipt.put("phase", "deleted")
-                links.removed(item)
-                return item.record(Outcome.DONE, "Moved")
+                return item.record(Outcome.DONE, "Moved", links.removed(item))
             }
         }
         when (src.type) {
@@ -2120,6 +2161,7 @@ private class TransferRun(
             return
         }
         try {
+            var linkChanged: List<String>? = null
             if (phase == "deleting") {
                 if (!item.confirmedAbsent())
                     invalid("Interrupted deletion. The current source was kept.")
@@ -2152,9 +2194,10 @@ private class TransferRun(
                 item.phase("deleting")
                 item.checkParents()
                 item.fs.deleteObserved(expected)
+                linkChanged = links.removed(item)
             }
-            item.phase("deleted")
-            links.removed(item)
+            links.gone(item)
+            item.phase("deleted", linkChanged)
         } catch (e: FsException) {
             if (e.cause is InvalidCheckpoint) throw e
             issues.add(item)
