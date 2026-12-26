@@ -73,6 +73,9 @@ class PasteTest {
     private val owners = ArrayList<ThreadPoolExecutor>()
     /** Runs after the queue has taken the job and before the job looks at anything. */
     private var beforePlan: suspend () -> Unit = {}
+    /** Run once each, after the plan is saved and after the first copy is recorded. */
+    private var afterPlan: () -> Unit = {}
+    private var afterCopy: () -> Unit = {}
     private var promote = true
     private var failSave = false
     private var choice: ConflictChoice? = null
@@ -102,6 +105,14 @@ class PasteTest {
             override suspend fun run(spec: JSONObject, ctx: JobContext) {
                 beforePlan()
                 TransferJob.run(spec, object : JobContext by ctx {
+                    override fun saveState() {
+                        ctx.saveState()
+                        if (ctx.state.has("plan")) afterPlan.also { afterPlan = {} }()
+                    }
+                    override fun commit(result: ItemResult, vararg paths: List<String>) {
+                        ctx.commit(result, *paths)
+                        if (result.outcome == ItemOutcome.DONE) afterCopy.also { afterCopy = {} }()
+                    }
                     override suspend fun resolveConflict(existing: Entry, incomingName: String, incoming: Entry?): ConflictDecision {
                         val answer = choice ?: return ctx.resolveConflict(existing, incomingName, incoming)
                         if (answer == ConflictChoice.CANCEL) throw kotlinx.coroutines.CancellationException("Cancelled at conflict")
@@ -279,6 +290,66 @@ class PasteTest {
         // Nothing was changed, so the items are waiting again, also after Cut.
         assertEquals(where, listOf("b.txt", "a.txt"), NotedItems.noted.value?.items?.map { it.name })
         assertTrue(where, NotedItems.check(NotedItems.noted.value!!).asks)
+    }
+
+    /** Android's own storage: documents without an identity, and the same files as local paths with one. */
+    private fun androidStorage(): (Path) -> Location {
+        val top = "/storage/emulated/0"
+        val tree = "content://com.android.externalstorage.documents/tree/primary%3A"
+        val documents = Documents()
+        fun outside(l: Location) = documents.at(root.resolve((l as Location.Document).documentId.removePrefix("primary:")))
+        fun at(path: Path) = Location.Document(tree, "primary:" + root.relativize(path))
+        fun Entry.inside() = copy(location = at(Path.of((location as Location.Document).documentId)))
+        FileSystems.register(object : FileSystem by documents {
+            override fun handles(location: Location) = location is Location.Document && location.treeUri == tree
+            override fun stat(location: Location) = documents.stat(outside(location)).inside()
+            override fun list(dir: Location) = documents.list(outside(dir)).let { l -> l.copy(entries = l.entries.map { it.inside() }) }
+            override fun parent(location: Location): Location? = null
+            override fun openInput(location: Location, offset: Long) = documents.openInput(outside(location), offset)
+            override fun delete(location: Location) = documents.delete(outside(location))
+            override fun deleteObserved(expected: Entry) = super<FileSystem>.deleteObserved(expected)
+        })
+        FileSystems.register(object : FileSystem by JavaIoFileSystem {
+            override fun handles(location: Location) = location is Location.Local && location.path.startsWith("$top/")
+            override fun stat(location: Location) =
+                JavaIoFileSystem.stat(root.resolve((location as Location.Local).path.removePrefix("$top/")).loc()).copy(location = location)
+        })
+        return ::at
+    }
+
+    @Test fun aReplacedDocumentWithEqualFactsIsNeitherCopiedNorRemoved() = test {
+        val at = androidStorage()
+        for (inFolder in listOf(false, true)) for (cut in listOf(false, true)) for (copied in if (cut) listOf(false, true) else listOf(false)) {
+            val where = "in a folder: $inFolder, cut: $cut, copied: $copied"
+            for (dir in listOf(home, out)) dir.toFile().listFiles()!!.forEach { it.deleteRecursively() }
+            val folder = Files.createDirectory(home.resolve("folder"))
+            val a = write((if (inFolder) folder else home).resolve("a.txt"), old)
+            noteAt(cut, at(home), listOf(at(if (inFolder) folder else a)))
+            var inode: Any? = null
+            val replace = {
+                val facts = Files.getLastModifiedTime(a)
+                // Equal contents after the copy, because the contents are compared as well.
+                val other = write(root.resolve("other"), if (copied) old else new)
+                Files.setLastModifiedTime(other, facts)
+                Files.move(other, a, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                inode = Files.getAttribute(a, "unix:ino")
+            }
+            if (copied) afterCopy = replace else afterPlan = replace
+            val job = ended(pasteAll())
+            assertNotNull(where, inode)
+            assertTrue("$where: ${job.results}", job.results.any { it.outcome == ItemOutcome.FAILED })
+            assertEquals(where, if (copied) old else new, Files.readString(a))
+            assertEquals(where, inode, Files.getAttribute(a, "unix:ino"))
+            assertEquals(where, copied, Files.exists(out.resolve(if (inFolder) "folder/a.txt" else "a.txt")))
+        }
+        // Without a replacement the move is complete.
+        for (dir in listOf(home, out)) dir.toFile().listFiles()!!.forEach { it.deleteRecursively() }
+        val a = write(home.resolve("a.txt"), old)
+        noteAt(true, at(home), listOf(at(a)))
+        val job = ended(pasteAll())
+        assertEquals("${job.results}", JobStatus.COMPLETED, job.status)
+        assertFalse(Files.exists(a))
+        assertEquals(old, Files.readString(out.resolve("a.txt")))
     }
 
     // --- folders ---
