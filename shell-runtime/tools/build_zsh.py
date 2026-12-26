@@ -54,8 +54,8 @@ def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def fetch(name):
-    urls, digest = ARCHIVES[name]
+def fetch(name, archives=ARCHIVES):
+    urls, digest = archives[name]
     CACHE.mkdir(parents=True, exist_ok=True)
     path = CACHE / name
     if path.is_file() and sha(path) == digest:

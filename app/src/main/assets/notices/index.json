@@ -113,6 +113,16 @@
     ]
   },
   {
+    "name": "atuin 18.29.0, changed",
+    "summary": "MIT • Rust crates under their own licences",
+    "files": [
+      "filexplorer-atuin/notices/atuin-licence.txt",
+      "filexplorer-atuin/notices/atuin-sources.txt",
+      "filexplorer-atuin/notices/atuin-crates.txt"
+    ],
+    "modules": []
+  },
+  {
     "name": "Bouncy Castle",
     "summary": "MIT • modified • third-party notices",
     "files": [
@@ -136,6 +146,16 @@
       "terminal-notices/PROVENANCE.md",
       "filexplorer-shell/notices/SOURCES.txt",
       "terminal-notices/Apache-2.0.txt"
+    ],
+    "modules": []
+  },
+  {
+    "name": "fish 4.10.0, changed",
+    "summary": "GPL 2.0 and others • Rust crates under their own licences",
+    "files": [
+      "filexplorer-fish/notices/fish-licence.txt",
+      "filexplorer-fish/notices/fish-sources.txt",
+      "filexplorer-fish/notices/fish-crates.txt"
     ],
     "modules": []
   },

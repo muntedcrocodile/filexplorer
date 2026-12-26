@@ -9,7 +9,7 @@ android {
     compileSdk = 37
     buildToolsVersion = "36.0.0"
     defaultConfig { minSdk = 35; ndk { abiFilters += shellAbi } }
-    packaging { jniLibs { keepDebugSymbols += "**/libfilexplorer_zsh.so" } }
+    packaging { jniLibs { keepDebugSymbols += "**/libfilexplorer_*.so" } }
 }
 val shellOutput = layout.buildDirectory.dir("zsh")
 val sdk = androidComponents.sdkComponents.sdkDirectory
@@ -29,8 +29,34 @@ val buildPackagedShell by tasks.registering(Exec::class) {
     // Validate restored caches and unexpected extra files on every invocation.
     outputs.upToDateWhen { false }
 }
-tasks.named("preBuild").configure { dependsOn(buildPackagedShell) }
+val buildPackagedFish by tasks.registering(Exec::class) {
+    description = "Builds fish and atuin for Android arm64"
+    // One after the other: the scripts share the download folder and the log.
+    mustRunAfter(buildPackagedShell)
+    workingDir(rootProject.projectDir)
+    commandLine("python3", "shell-runtime/tools/build_fish.py")
+    environment("ANDROID_HOME", sdk.get().asFile.absolutePath)
+    environment("FX_SHELL_BUILD", layout.buildDirectory.get().asFile.absolutePath)
+    // The emulator build has only zsh, which the app falls back to.
+    enabled = !emulatorSmoke
+    // Gradle must look at these folders again after the script replaced them. The script checks them itself.
+    outputs.dirs(listOf("fish", "atuin").map { layout.buildDirectory.dir(it) })
+    outputs.upToDateWhen { false }
+}
+val programs = if (emulatorSmoke) emptyList() else listOf("fish", "atuin").map { layout.buildDirectory.dir(it).get() }
+tasks.named("preBuild").configure { dependsOn(buildPackagedShell, buildPackagedFish) }
 androidComponents.onVariants { variant ->
     variant.sources.jniLibs?.addStaticSourceDirectory(shellOutput.get().dir("jniLibs").asFile.absolutePath)
     variant.sources.assets?.addStaticSourceDirectory(shellOutput.get().dir("assets").asFile.absolutePath)
+    for (output in programs) {
+        variant.sources.jniLibs?.addStaticSourceDirectory(output.dir("jniLibs").asFile.absolutePath)
+        variant.sources.assets?.addStaticSourceDirectory(output.dir("assets").asFile.absolutePath)
+    }
+}
+// The Android plugin merges these folders without watching them. Without this, a changed program is
+// left out of the next build that is not a clean one.
+tasks.configureEach {
+    if (name.startsWith("merge") && (name.endsWith("JniLibFolders") || name.endsWith("Assets"))) {
+        inputs.files(programs).withPropertyName("packagedPrograms").withPathSensitivity(PathSensitivity.RELATIVE)
+    }
 }

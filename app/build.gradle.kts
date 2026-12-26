@@ -94,7 +94,7 @@ android {
         )
         // The packaged shell is executed from the installer-extracted nativeLibraryDir.
         jniLibs.useLegacyPackaging = true
-        jniLibs.keepDebugSymbols += "**/libfilexplorer_zsh.so"
+        jniLibs.keepDebugSymbols += listOf("zsh", "fish", "atuin").map { "**/libfilexplorer_$it.so" }
     }
     testOptions { unitTests.isReturnDefaultValues = true }
 }
@@ -135,9 +135,8 @@ val verifyRuntimeLicences by tasks.registering {
     val roots = listOf(
         file("src/main/assets"),
         project(":terminal").file("src/main/assets"),
-        project(":shell-runtime").layout.buildDirectory.dir("zsh/assets").get().asFile,
-    )
-    dependsOn(":shell-runtime:buildPackagedShell")
+    ) + listOf("zsh", "fish", "atuin").map { project(":shell-runtime").layout.buildDirectory.dir("$it/assets").get().asFile }
+    dependsOn(":shell-runtime:buildPackagedShell", ":shell-runtime:buildPackagedFish")
     inputs.property("runtime", apkRuntimeModules)
     inputs.files(roots)
     doLast {
