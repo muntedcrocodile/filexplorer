@@ -1549,7 +1549,8 @@ public final class TerminalEmulator {
                 int linesToMove = linesAfterCursor - linesToInsert;
                 mScreen.blockCopy(0, mCursorRow, mColumns, linesToMove, 0, mCursorRow + linesToInsert);
                 blockClear(0, mCursorRow, mColumns, linesToInsert);
-                mScreen.separateFromAbove(mCursorRow);
+                // Below the scroll region, no line moves.
+                if (linesToInsert > 0) mScreen.separateFromAbove(mCursorRow);
             }
             break;
             case 'M': // "${CSI}${N}M" - delete N lines (DL).
@@ -1560,7 +1561,7 @@ public final class TerminalEmulator {
                 int linesToMove = linesAfterCursor - linesToDelete;
                 mScreen.blockCopy(0, mCursorRow + linesToDelete, mColumns, linesToMove, 0, mCursorRow);
                 blockClear(0, mCursorRow + linesToMove, mColumns, linesToDelete);
-                mScreen.separateFromAbove(mCursorRow);
+                if (linesToDelete > 0) mScreen.separateFromAbove(mCursorRow);
             }
             break;
             case 'P': // "${CSI}{N}P" - delete ${N} characters (DCH).

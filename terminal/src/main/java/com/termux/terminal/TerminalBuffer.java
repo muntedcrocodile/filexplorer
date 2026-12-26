@@ -299,11 +299,12 @@ public final class TerminalBuffer {
                 int lastNonSpaceIndex = 0;
                 boolean justToCursor = false;
                 int textEnd = 0; // FileXplorer: text right of the cursor is kept, only the blanks after it are not.
+                // Not in the alternate screen: it has no scrollback for a row that this adds, and its programs draw it again.
                 if (cursorAtThisRow || oldLine.mLineWrap) {
                     // Take the whole line, either because of cursor on it, or if line wrapping.
                     lastNonSpaceIndex = oldLine.getSpaceUsed();
                     if (cursorAtThisRow) justToCursor = true;
-                    textEnd = lastNonSpaceIndex;
+                    if (!altScreen) textEnd = lastNonSpaceIndex;
                     if (!oldLine.mLineWrap) while (textEnd > 0 && oldLine.mText[textEnd - 1] == ' ') textEnd--;
                 } else {
                     for (int i = 0; i < oldLine.getSpaceUsed(); i++)

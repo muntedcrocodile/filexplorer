@@ -94,5 +94,28 @@ class TerminalReflowTest {
         assertEquals("one two three 4.", emulator.screen.transcriptText.trim())
     }
 
+    @Test fun insertingAndDeletingBelowTheScrollRegionMovesNothing() {
+        for (command in listOf("L", "M"))
+            assertEquals(command, long, widened("\u001b[3H$long\u001b[1;2r\u001b[4H\u001b[$command\u001b[r$away"))
+    }
+
+    /** The cursor is on the first row of a full screen, and the text right of it takes another row when narrower. */
+    private fun narrowedWithCursorOnTop(start: String): TerminalEmulator {
+        val emulator = TerminalEmulator(MockTerminalOutput(), 20, 8, 200, object : TerminalSessionClient {})
+        val bytes = "${start}one two three 4.\r\n${(2..8).joinToString("\r\n") { "row $it" }}\u001b[1;3H".toByteArray()
+        emulator.append(bytes, bytes.size)
+        emulator.resize(10, 8)
+        return emulator
+    }
+
+    @Test fun theAlternateScreenKeepsItsFirstRowAndCursor() {
+        val emulator = narrowedWithCursorOnTop("\u001b[?1049h\u001b[H")
+        assertEquals("one\nrow 2", emulator.screen.transcriptText.lines().take(2).joinToString("\n"))
+        assertEquals(listOf(0, 2), listOf(emulator.cursorRow, emulator.cursorCol))
+    }
+
+    @Test fun theNormalScreenKeepsTheTextInTheScrollback() =
+        assertEquals("one two three 4.\nrow 2", narrowedWithCursorOnTop("").screen.transcriptText.lines().take(2).joinToString("\n"))
+
     @Test fun aWrappedLineIsStillJoined() = assertEquals("$long\nnext", widened("$long\r\nnext"))
 }
