@@ -7,6 +7,7 @@ import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.jobs.CancelStatus
 import dev.muntedcrocodile.filexplorer.jobs.ForegroundSession
 import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
+import dev.muntedcrocodile.filexplorer.jobs.JobContext
 import dev.muntedcrocodile.filexplorer.jobs.JobForeground
 import dev.muntedcrocodile.filexplorer.jobs.JobJournal
 import dev.muntedcrocodile.filexplorer.jobs.JobQueue
@@ -126,7 +127,8 @@ class ExtractSlowTargetTest {
         val job = FakeJobContext()
         val copy = JSONObject().put("sources", JSONArray().put(Location.Archive(zip.loc(), "file").toJson()))
             .put("dest", out.loc().toJson()).put("move", false)
-        runBlocking { TransferJob.run(copy, job) }
+        // Its clock stands still. A slow machine would write more often.
+        runBlocking { TransferJob.run(copy, object : JobContext by job { override fun nanoTime() = 0L }) }
         assertEquals("${job.results}", ItemOutcome.DONE, job.results.single().outcome)
         assertArrayEquals(content, Files.readAllBytes(out.resolve("file")))
         assertEquals(content.size, writes.sum())
