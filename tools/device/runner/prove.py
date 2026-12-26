@@ -39,7 +39,7 @@ from frame import Run
 from painted import crop
 from phone import WORK, Phone, Refused, check_command, check_write
 from report import FAIL, PASS, UNCLEAR, Report
-from screen import Device, Node, Screen
+from screen import Device, Node, Screen, ScreenError
 from servers import Checker, servers
 from steps_archives import server_write
 from steps_lan import NO_ANSWER, Target
@@ -306,6 +306,10 @@ def play(sections, fault=None, clean=False, answer="text", short=False):
         return report, app, left, written
 
 
+def no_switch(*_):
+    raise ScreenError("the switch is not on the screen")
+
+
 def again_problems():
     """A run that was cut off goes on, and what failed can be played again alone."""
     wrong = []
@@ -409,6 +413,16 @@ def again_problems():
         stuck, _, _ = run("stuck", "folders", cut=NO_ACCESS)
         (stuck / "remote-route").mkdir()
         (stuck / "logcat-folders.pid").write_text("1 1\n")
+        # The app does not give the access back: the rest is still put back
+        app.tidied.clear()
+        given, runner.give_access = runner.give_access, no_switch
+        try:
+            _, report, _ = run("no-switch", "folders", resume=stuck)
+        finally:
+            runner.give_access = given
+        said = next(step["note"] for step in report.steps if step["step"] == "start-again")
+        expect(f"a switch that is not found keeps nothing else from being put back: {said}, {app.tidied}", "all-files access: the switch" in said
+               and {("logcat.sh", "stop", "folders"), ("remote-route-down.sh",)} <= app.tidied)
         app.cannot_undo = {("remote-route-down.sh",): "some reverse entries may still be on the phone", ("logcat.sh", "stop", "folders"): "STOP: process 1 did not stop"}
         _, report, _ = run("stuck-again", "folders", resume=stuck)
         said = next(step["note"] for step in report.steps if step["step"] == "start-again")

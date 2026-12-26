@@ -23,7 +23,7 @@ from checks import Unclear                               # noqa: E402
 from frame import Run, SectionOver                       # noqa: E402
 from phone import SETTINGS, WORK, Phone, Refused         # noqa: E402
 from report import FAIL, PASS, SKIPPED, UNCLEAR, Report, write_whole  # noqa: E402
-from screen import Device                                # noqa: E402
+from screen import Device, ScreenError                   # noqa: E402
 from servers import Checker, servers                     # noqa: E402
 from datacopy import data_copy                          # noqa: E402
 from settings import write as write_setting              # noqa: E402
@@ -399,7 +399,7 @@ def put_back(run, old):
     def one(what, act, *args, **more):
         try:
             act(*args, **more)
-        except (StepFailed, Unclear, OSError, subprocess.SubprocessError) as problem:
+        except (StepFailed, ScreenError, Unclear, OSError, subprocess.SubprocessError) as problem:
             problems.append(f"{what}: {problem}")
 
     def access():
