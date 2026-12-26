@@ -118,8 +118,9 @@ object Documents {
     class BeyondCheckLimit(val size: Long?, val modified: Long?) :
         Exception("The file changed elsewhere and is too large to check")
 
-    /** Encoded text holds at most four bytes per character plus a byte-order mark. */
-    internal val checkCap: Long get() = 4L * budget.maxChars + 16
+    /** Stateful charsets such as ISO-2022-JP add escape sequences around a character. The widest
+     * installed encoder declares nine bytes per character. The rest covers a byte-order mark. */
+    internal val checkCap: Long get() = 10L * budget.maxChars + 16
 
     /** Capture the precise version a conflict prompt refers to. Coarse timestamps,
      * inode reuse and missing validators all require comparing the actual bytes.

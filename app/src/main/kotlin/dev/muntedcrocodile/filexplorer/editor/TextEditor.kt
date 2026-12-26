@@ -93,6 +93,11 @@ private fun errorText(e: Throwable): String {
     return visibleText("$detail. ${syncFailure.message}")
 }
 
+/** A changed draft stops the save before anything is written, so there is no interrupted save to look for. */
+internal fun saveFailure(name: String, e: Throwable): String =
+    if (e.cause is DraftStore.Changed) "Your edits to ${visibleName(name)} changed while saving. The original is unchanged. Save again to include them."
+    else "Saving ${visibleName(name)} failed. ${errorText(e).trimEnd('.')}. Your edits remain here. Reopen to check for an interrupted save."
+
 /** Draft deletion suspends too. Only the final check on Main may authorize closing. */
 internal suspend fun finishSave(
     saved: Long,
@@ -476,7 +481,7 @@ private class EditSession(
         } catch (e: Exception) {
             coroutineContext.ensureActive()
             writeDraft()
-            tell("Couldn't save", "Saving ${visibleName(location.name)} failed. ${errorText(e)}. Your edits remain here. Reopen to check for an interrupted save.")
+            tell("Couldn't save", saveFailure(location.name, e))
             return false
         }
     }

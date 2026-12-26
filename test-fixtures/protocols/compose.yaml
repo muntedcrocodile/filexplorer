@@ -17,7 +17,7 @@ services:
   ssh:
     <<: *runtime
     command: [ssh]
-    ports: ["127.0.0.1:22222:22"]
+    ports: ["127.0.0.1:${FIXTURE_PORT_SSH:-22222}:22"]
     volumes:
       - ./.state/data/ssh:/data
       - ./.state/secrets/ssh:/secrets:ro
@@ -25,35 +25,35 @@ services:
   sftp-only:
     <<: *runtime
     command: [sftp-only]
-    ports: ["127.0.0.1:22223:22"]
+    ports: ["127.0.0.1:${FIXTURE_PORT_SFTP:-22223}:22"]
     volumes:
       - ./.state/data/sftp-only:/data
       - ./.state/secrets/sftp-only:/secrets:ro
   sftpgo:
     <<: *runtime
     command: [sftpgo]
-    ports: ["127.0.0.1:22224:2022"]
+    ports: ["127.0.0.1:${FIXTURE_PORT_SFTPGO:-22224}:2022"]
     volumes:
       - ./.state/data/sftpgo:/data
       - ./.state/secrets/sftpgo:/secrets:ro
   rclone:
     <<: *runtime
     command: [rclone]
-    ports: ["127.0.0.1:22225:2022"]
+    ports: ["127.0.0.1:${FIXTURE_PORT_RCLONE:-22225}:2022"]
     volumes:
       - ./.state/data/rclone:/data
       - ./.state/secrets/rclone:/secrets:ro
   smb:
     <<: *runtime
     command: [smb]
-    ports: ["127.0.0.1:24445:445"]
+    ports: ["127.0.0.1:${FIXTURE_PORT_SMB:-24445}:445"]
     volumes:
       - ./.state/data/smb:/data
       - ./.state/secrets/smb:/secrets:ro
   webdav:
     <<: *runtime
     command: [webdav]
-    ports: ["127.0.0.1:24443:443"]
+    ports: ["127.0.0.1:${FIXTURE_PORT_WEBDAV:-24443}:443"]
     volumes:
       - ./.state/data/webdav:/data
       - ./.state/secrets/webdav:/secrets:ro

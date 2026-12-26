@@ -59,7 +59,14 @@ subnet, and retain the same environment for **all** commands, for example:
 export FIXTURE_SUBNET=10.254.247.0/28
 ```
 
-This only configures this project's bridge; it changes no daemon pools or VPN
+The published loopback ports can be moved the same way with `FIXTURE_PORT_SSH`,
+`FIXTURE_PORT_SFTP`, `FIXTURE_PORT_SFTPGO`, `FIXTURE_PORT_RCLONE`, `FIXTURE_PORT_SMB`
+and `FIXTURE_PORT_WEBDAV`, for example when another checkout is using them. Set them
+for **all** commands: `up`, `endpoints` and `smoke` read them. The generated
+`known_hosts` names the default ports, and `recovery-smoke` works only with the
+defaults.
+
+The subnet only configures this project's bridge; it changes no daemon pools or VPN
 configuration. Docker installs the usual rules for this project's bridge/ports;
 the scripts edit no host firewall policy. Setup has no network;
 runtime services share a private bridge. All six host port publications
@@ -184,8 +191,10 @@ use the same ports and `https://10.0.2.2:24443/` with the generated CA trusted
 for that profile. The generated certificate includes that exact IP SAN;
 never disable hostname validation. The emulator route has not been tested.
 A physical phone cannot reach this host's `127.0.0.1`
-directly. Testing from a phone needs a separate local-only route, which these
-scripts do not set up. They use no ADB or port forwarding and change no network
+directly. Testing from a phone needs a separate route, which these scripts do not
+set up; see the
+[device testing procedure](../../docs/device-testing/procedure.md#remote-fixture-route).
+They use no ADB or port forwarding and change no network
 policy. Treat the host and emulator address/port as a profile
 setting, never as the operation's identity or credential evidence.
 
@@ -204,6 +213,10 @@ SFTP can expose `link-file`, `broken-link` and the directory loop `cycle -> .`.
 SMB deliberately disables symlink following; DAV disables symlink traversal and
 does not offer a POSIX link-creation/metadata contract. Do not treat a refused
 link traversal as a missing ordinary file or recurse into `cycle`.
+
+`Shared files/` holds a few neutral everyday files for screenshots, plus a folder
+whose name has spaces and quotes. Take remote screenshots inside `Shared files/`;
+the other names at the root are test cases.
 
 ```bash
 ./fixture.sh scenario mutate ssh       # in-place source bytes/size/mtime change

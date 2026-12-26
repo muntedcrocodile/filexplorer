@@ -29,6 +29,7 @@ import dev.muntedcrocodile.filexplorer.remote.RemotePaths
 import dev.muntedcrocodile.filexplorer.remote.RemoteStat
 import dev.muntedcrocodile.filexplorer.remote.SessionPool
 import dev.muntedcrocodile.filexplorer.remote.SftpSession
+import dev.muntedcrocodile.filexplorer.remote.WebDavSession
 import dev.muntedcrocodile.filexplorer.remote.requireStage
 import dev.muntedcrocodile.filexplorer.remote.smbCapabilities
 import dev.muntedcrocodile.filexplorer.remote.webDavCapabilities
@@ -38,11 +39,16 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -76,6 +82,12 @@ class RemoteExtractRequestsTest {
         var uploadTag: (String) -> String? = { it }
         /** How many looks at a new file still show its ETag as weak, as Apache does for about a second. */
         var weakLooks = 0
+        /** Runs before each write of an upload. */
+        var onWrite: () -> Unit = {}
+        /** Whether the part of an upload that arrived before it broke stays on the server. */
+        var keepsBroken = true
+        /** The answer to every PUT, instead of storing it. */
+        var refusal: FsException? = null
 
         fun contents() = files.mapValues { it.value.data.decodeToString() }
         fun put(path: String, text: String) { files[path] = Node(text.toByteArray(), ++versions) }
@@ -107,7 +119,15 @@ class RemoteExtractRequestsTest {
             return data.inputStream()
         }
         private fun store(path: String, finished: () -> Unit = {}) = object : FilterOutputStream(ByteArrayOutputStream()) {
+            private var broken = false
+            override fun write(b: ByteArray, off: Int, len: Int) {
+                broken = true
+                onWrite()
+                broken = false
+                out.write(b, off, len)
+            }
             override fun close() {
+                if (broken && !keepsBroken) return
                 files.getOrPut(path) { Node(ByteArray(0), ++versions, weakLooks = weakLooks) }.data = (out as ByteArrayOutputStream).toByteArray()
                 finished()
             }
@@ -121,6 +141,7 @@ class RemoteExtractRequestsTest {
         }
         override fun writeWithReceipt(path: String, write: (OutputStream) -> Unit): String? {
             sent(path, "PUT")
+            refusal?.let { throw it }
             store(path).use(write)
             return if (smb) null else uploadTag("\"${node(path).version}\"")
         }
@@ -428,6 +449,170 @@ class RemoteExtractRequestsTest {
             // The publisher fills the document that it has just created without another look at the folders.
             assertEquals("after $last changes", steps.take(if (last == 5) 6 else last), changed(docs))
         }
+    }
+
+    /** Pause may keep an upload open for long, and a server can drop it then. So a small file is finished first. */
+    @Test fun slowUploadStopsForCancelButNotForPause() {
+        val tar = root.resolve("slow.tar").also { TarFixtures.write(it) { tar -> tar.file("file", ByteArray(3 shl 20)) } }
+        for (protocol in listOf(Protocol.SMB, Protocol.WEBDAV)) {
+            val server = server(protocol, "/a")
+            val writes = AtomicInteger()
+            val paused = CopyOnWriteArrayList<Int>()
+            val shown = CopyOnWriteArrayList<Long>()
+            server.memory.onWrite = { writes.incrementAndGet(); Thread.sleep(20) }
+            val job = object : JobContext by FakeJobContext() {
+                override suspend fun checkpoint() { paused.add(writes.get()) }
+                override fun progress(bytesDone: Long, bytesTotal: Long?, itemsDone: Int, itemsTotal: Int?, current: String?) {
+                    shown.add(bytesDone)
+                }
+            }
+            runBlocking { ExtractJob.run(spec(tar, server), job) }
+            val all = writes.get()
+            assertTrue("$protocol: $all writes", all in 40..60)
+            assertEquals("$protocol: Pause looked at inside the file", emptyList<Int>(), paused.filter { it in 1 until all })
+            assertTrue("$protocol: $shown", shown.any { it in 1 until (3L shl 20) })
+
+            val other = server(protocol, "/b")
+            writes.set(0)
+            runBlocking {
+                val work = async(Dispatchers.IO, CoroutineStart.LAZY) { ExtractJob.run(spec(tar, other), FakeJobContext()) }
+                other.memory.onWrite = { if (writes.incrementAndGet() == 5) work.cancel(); Thread.sleep(20) }
+                work.join()
+                assertTrue("$protocol", work.isCancelled)
+            }
+            assertTrue("$protocol: ${writes.get()} writes", writes.get() in 5..20)
+            assertEquals("$protocol", emptyMap<String, String>(), other.memory.contents())
+        }
+    }
+
+    private fun spec(tar: java.nio.file.Path, server: Server) = ExtractJob.spec(tar.loc(), null, server.dest, null, null)
+
+    /** Extracts one large file. Its first upload breaks after a pause. */
+    private fun extractAcrossAPause(server: Server): FakeJobContext {
+        val tar = root.resolve("large.tar").also { path -> TarFixtures.write(path) { it.file("file", ByteArray(6 shl 20)) } }
+        var writing = false
+        var paused = false
+        var broken = false
+        server.memory.onWrite = {
+            writing = true
+            if (paused && !broken) {
+                broken = true
+                throw FsException(FsError.IO, "Upload broken")
+            }
+        }
+        val fake = FakeJobContext()
+        val job = object : JobContext by fake {
+            override suspend fun checkpoint() {
+                if (!writing || paused) return
+                kotlinx.coroutines.delay(1100)
+                paused = true
+            }
+        }
+        runBlocking { ExtractJob.run(spec(tar, server), job) }
+        assertTrue(broken)
+        return fake
+    }
+
+    private fun stages(server: Server) =
+        server.requests.map { it.substringAfter(' ') }.filter { "/.fxpart-" in it }.distinct().size
+
+    @Test fun uploadBrokenByAPauseIsMadeAgainOnceItsPartIsDeleted() {
+        for (protocol in listOf(Protocol.SMB, Protocol.WEBDAV)) {
+            val server = server(protocol, "/a")
+            val job = extractAcrossAPause(server)
+            assertEquals("$protocol", setOf("/a/file"), server.memory.contents().keys)
+            assertEquals("$protocol", ItemOutcome.DONE, job.results.single().outcome)
+            assertEquals("$protocol", 6L shl 20, job.state.getLong("bytes"))
+            assertEquals("$protocol", 2, stages(server))
+        }
+    }
+
+    /** The server could still finish the first upload, and then two partial files would be left. */
+    @Test fun uploadThatCouldStillAppearIsNotMadeAgain() {
+        val server = server(Protocol.WEBDAV, "/a")
+        server.memory.keepsBroken = false
+        val job = extractAcrossAPause(server)
+        assertEquals(emptySet<String>(), server.memory.contents().keys)
+        assertEquals(ItemOutcome.FAILED, job.results.single { it.name == "file" }.outcome)
+        assertEquals(1, stages(server))
+        assertNamed(server, job)
+    }
+
+    private fun stage(server: Server) =
+        server.requests.map { it.substringAfterLast('/') }.first { it.startsWith(".fxpart-") }
+
+    /** One result names the first upload's stage, and the state no longer needs to. */
+    private fun assertNamed(server: Server, job: FakeJobContext) {
+        val lost = job.results.single { it.name.startsWith(".fxpart-") }
+        assertEquals(stage(server) to ItemOutcome.FAILED, lost.name to lost.outcome)
+        assertTrue(lost.message, "Check stage ${stage(server)}" in lost.message.orEmpty())
+        assertFalse(job.state.has("pending"))
+    }
+
+    private fun assertNoneNamed(job: FakeJobContext) =
+        assertTrue(job.results.toString(), job.results.none { ".fxpart-" in it.toString() })
+
+    /** The last saved state that [wanted] accepts while one file is extracted, as a crash would leave it. */
+    private fun stateWhen(server: Server, wanted: (JSONObject) -> Boolean): JSONObject {
+        var saved: String? = null
+        val fake = FakeJobContext()
+        val job = object : JobContext by fake {
+            override fun saveState() {
+                if (fake.state.optJSONObject("pending")?.let(wanted) == true) saved = fake.state.toString()
+            }
+        }
+        runBlocking { ExtractJob.run(spec(archive(1), server), job) }
+        return JSONObject(saved!!)
+    }
+
+    private fun resume(server: Server, state: JSONObject) = FakeJobContext(recovered = true, state = state).also { job ->
+        runBlocking { ExtractJob.run(spec(root.resolve("files.tar"), server), job) }
+    }
+
+    private fun breakUploads(server: Server) {
+        server.memory.onWrite = { throw FsException(FsError.IO, "Upload broken") }
+    }
+
+    @Test fun uploadThatCouldStillAppearIsNamedAfterARestart() {
+        val server = server(Protocol.WEBDAV, "/a")
+        server.memory.keepsBroken = false
+        breakUploads(server)
+        val state = stateWhen(server) { !it.has("owner") }
+        server.memory.onWrite = {}
+        val job = resume(server, state)
+        assertNamed(server, job)
+        assertEquals(setOf("/a/one/two/file0"), server.memory.contents().keys)
+    }
+
+    @Test fun deletedPartIsNotNamedAfterARestart() {
+        val server = server(Protocol.WEBDAV, "/a")
+        breakUploads(server)
+        val state = stateWhen(server) { it.has("removing") }
+        assertTrue(server.memory.contents().isEmpty())
+        server.memory.onWrite = {}
+        assertNoneNamed(resume(server, state))
+    }
+
+    @Test fun refusedUploadIsNotNamed() {
+        val server = server(Protocol.WEBDAV, "/a")
+        server.memory.refusal = FsException(FsError.IO, "The server is out of space", WebDavSession.HttpStatus(507))
+        val job = FakeJobContext()
+        extract(server, 1, job)
+        assertEquals(ItemOutcome.FAILED, job.results.first().outcome)
+        assertNoneNamed(job)
+    }
+
+    @Test fun newArchiveThatCouldStillAppearIsNamed() {
+        val server = server(Protocol.WEBDAV, "/a")
+        server.memory.keepsBroken = false
+        breakUploads(server)
+        val source = Files.writeString(root.resolve("source"), "text").loc()
+        val job = FakeJobContext()
+        val failure = runCatching {
+            runBlocking { CreateJob.run(CreateJob.spec(listOf(source), server.dest, "a.zip", ArchiveFormat.ZIP, null), job) }
+        }.exceptionOrNull()
+        assertEquals("Upload broken", failure?.message)
+        assertNamed(server, job)
     }
 
     @Test fun finishedJobShowsAsManyItemsAsItsTotal() {

@@ -23,12 +23,52 @@ from another storage app.
   access and document folders in **Settings → Storage access**, connections in **Settings →
   Remote**, and recovery drafts in **Settings → Editor**.
 - Adding a document folder, or opening one or a server from Settings, shows it in Explore.
+- Extracting an archive writes in larger pieces. This should cost less time when Android's
+  shared storage is slow. Before, a small ZIP could then take minutes.
+- **Pause** and **Cancel** take effect inside a file while you extract. On a server, Pause can
+  still wait for up to 4 MB.
+- A cancelled job shows **Cancelling…** until it has really stopped changing files. Before, it
+  could show **Cancelled** after 35 seconds while it was still writing.
 
 ### Added
 
 - **Settings → Copy and move** sets what a copy or move starts with: keeping modification times,
   keeping permissions, and verifying copies by SHA-256. You can still change them for each copy
   or move.
+
+### Fixed
+
+- On storage where a new file has to be copied to its final name, a job that was stopped could
+  leave an empty file there without naming it in the result.
+- Opening unsaved changes from the list first settles a save that was interrupted, so you can
+  save to the same file again. If that save did finish, the saved file opens.
+- The unsaved changes you pick from the list are always the ones that open, also after another
+  editor kept newer ones for the same file.
+- When unsaved changes to a file change while it is being saved, the message says to save again
+  instead of telling you to look for an interrupted save.
+- Large files in encodings such as ISO-2022-JP can be saved in place. They were reported as
+  changed elsewhere and too large to check.
+- Files with long names keep their extension when shared or opened in another app, and long names
+  in scripts such as Chinese or Japanese no longer fail.
+- When two items in a folder have the same address, the row shows the details of the one that
+  rename, delete and other actions reach.
+- A thumbnail damaged by a power loss is made again instead of showing blank rows. Stored
+  thumbnails from 0.2.1 are made again once.
+- An APK no longer shows the icon of another APK with the same modification time.
+- If a server drops the connection while an archive job is paused, the job goes on after you resume
+  it: it extracts that file again, or starts the new archive again. It doesn't do this where the broken
+  upload could still appear on the server, as on some WebDAV servers. The result then names the file
+  to look for.
+- If a source file changes in a pause while it is being added to an archive, the job stops and says
+  so. Before, the archive could hold a mix of the old and the new file.
+- If Android closed the app while a file that could not be replaced was being put back, the
+  original stayed under a hidden `.fx-backup-` name. The job now puts it back when it goes on,
+  unless another file has taken its name. The result also names the spare `.fx-stage-` copy.
+- If a card was taken out during an interrupted delete or move, the job could report a file as
+  deleted that is still on the card. It now pauses. Put the card back, then choose **Resume**.
+- A copy or move from a server to the phone starts a file again if the server closed the
+  connection during a pause. Before, that file failed.
+- Deleting or moving a folder that holds two hard links to one file removes both.
 
 ## [0.2.1]
 

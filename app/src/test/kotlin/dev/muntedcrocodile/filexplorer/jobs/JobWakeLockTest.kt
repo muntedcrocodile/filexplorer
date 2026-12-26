@@ -303,8 +303,9 @@ class JobWakeLockTest {
         entered.await()
         lock.assertHeld(1)
         q.cancel(id)
-        q.await(id, JobStatus.CANCELLED)
+        lock.held.first { !it }
         assertEquals("The worker is still blocked", 1L, stuck.count)
+        assertTrue(q.jobs.value.single().cancelling)
         lock.assertReleased(1)
     }
 

@@ -7,6 +7,7 @@ import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.fs.sameValidator
 import dev.muntedcrocodile.filexplorer.fs.validateName
 import dev.muntedcrocodile.filexplorer.jobs.ConflictChoice
 import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
@@ -170,28 +171,47 @@ object CreateJob : JobKind {
         var done = 0L
         var count = 0
         var stored = 0
-        val final = publication.file("", name, replace, 0) { raw ->
+        val leftOut = HashSet<Item>()
+        val watch = PauseWatch(ctx)
+        suspend fun write(retry: Boolean) = publication.file("", name, replace, 0) { raw ->
+            done = 0L
+            count = 0
+            stored = 0
             val buffered = raw.buffered(Transfer.BUFFER)
             val writer = Writer.open(format, buffered, password)
             for (item in items) {
-                ctx.checkpoint()
+                watch.checkpoint()
                 ctx.progress(done, totalBytes, count, items.size, item.path)
                 val e = item.entry
-                when (e.type) {
+                // What the first attempt reported as left out stays out.
+                if (item !in leftOut) when (e.type) {
                     EntryType.DIRECTORY -> { writer.directory(item.path, e); stored++ }
                     EntryType.SYMLINK -> {
                         val target = e.linkTarget
-                        if (target == null) report(item.path, ItemOutcome.FAILED, "The link target could not be read")
-                        else { writer.symlink(item.path, e, target); stored++ }
+                        if (target == null) {
+                            leftOut.add(item)
+                            report(item.path, ItemOutcome.FAILED, "The link target could not be read")
+                        } else {
+                            if (retry) requireUnchanged(item)
+                            writer.symlink(item.path, e, target)
+                            stored++
+                        }
                     }
                     EntryType.FILE -> {
+                        if (retry) requireUnchanged(item)
                         val input = try {
                             FileSystems.of(item.location).openInput(item.location)
                         } catch (x: FsException) {
+                            // The first attempt may have stored it. Don't finish an archive that lost it.
+                            if (retry) throw x
+                            leftOut.add(item)
                             report(item.path, ItemOutcome.FAILED, x.userMessage); null
                         }
-                        input?.use { writer.file(item.path, e, it, ctx) { n -> ctx.progress(done + n, totalBytes, count, items.size, item.path) } }
+                        val before = watch.pauses
+                        input?.use { writer.file(item.path, e, it, watch) { n -> ctx.progress(done + n, totalBytes, count, items.size, item.path) } }
                             ?.let { done += it; stored++ }
+                        // Otherwise the file could be part old and part new.
+                        if (input != null && watch.pauses > before) requireUnchanged(item)
                     }
                     else -> Unit // collect() has already left out and reported special files.
                 }
@@ -201,8 +221,49 @@ object CreateJob : JobKind {
             buffered.flush()
             ctx.state.put("summary", "$stored items, " + formatBytes(done) + " before compression")
         }
+        val final = retryAfterPause(watch, publication, ::write)
         ctx.progress(done, totalBytes, count, items.size, null)
         finish(final, ctx, publication)
+    }
+
+    /**
+     * Runs [write] again when a stream breaks after a pause. Each further attempt needs another pause,
+     * and the partial file of the last one must be gone.
+     */
+    private suspend fun retryAfterPause(
+        watch: PauseWatch, publication: ArchivePublication, write: suspend (retry: Boolean) -> Entry,
+    ): Entry {
+        var retry = false
+        while (true) {
+            val before = watch.pauses
+            try {
+                return write(retry)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (!watch.explains(e, before) || publication.pending != null || publication.stageMayAppear) throw e
+            }
+            watch.checkpoint()
+            retry = true
+        }
+    }
+
+    /** Compares only what both looks report, because a folder's listing can say less than a look at one file. */
+    private fun requireUnchanged(item: Item) {
+        fun <T> same(a: T?, b: T?) = a == null || b == null || a == b
+        val then = item.entry
+        val now = try {
+            FileSystems.of(item.location).stat(item.location)
+        } catch (e: FsException) {
+            if (e.error != FsError.NOT_FOUND) throw e
+            null
+        }
+        if (now == null || now.type != then.type || !same(then.size, now.size) || !same(then.modified, now.modified) ||
+            !same(then.inode, now.inode) || !same(then.device, now.device) || !same(then.linkTarget, now.linkTarget) ||
+            (then.etag != null && now.etag != null && !sameValidator(then, now))) {
+            throw FsException(FsError.INVALID,
+                "${item.path} was changed or removed while the job was paused. No archive was created. Start again.")
+        }
     }
 
     private suspend fun collect(

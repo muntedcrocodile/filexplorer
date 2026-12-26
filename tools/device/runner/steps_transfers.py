@@ -1,0 +1,506 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Section "transfers": copy, move and replace, to and from each server, and inside the phone.
+
+After every step both ends are compared by SHA-256 with what the step must have done.
+"""
+import hashlib
+import random
+import re
+
+from checks import DIR, Unclear, below, job_problems, leftovers
+from phone import SHOWN_WORK, WORK
+from steps_connections import connection, ensure, server_folder
+from world import FilesLost, StepFailed, after_transfer
+
+PATHS = {"a.txt": 900, "b.bin": 3 * 1024 * 1024, "empty.txt": 0, "café 雪.txt": 1200,
+         "sub/c.txt": 700, "sub/deep/d.bin": 1024 * 1024}
+KEPT = "Source kept, because it may be the same file under another address"
+
+
+def make_tree(seed, empty=True):
+    """The same files in every run, so the pictures can be compared. Every seed has other contents."""
+    source, files = random.Random(seed), {"sub": None, "sub/deep": None, "sub/none": None}
+    for path, size in PATHS.items():
+        files[path] = source.randbytes(size if size or empty else 300)
+    return files
+
+
+def hashes(files):
+    return {path: DIR if data is None else hashlib.sha256(data).hexdigest() for path, data in files.items()}
+
+
+class Side:
+    """One end of a transfer: a tab, and a folder in it. [root] is the end's place in the world."""
+
+    def __init__(self, run, tab, place, base, inside=""):
+        self.run, self.tab, self.place, self.base, self.inside = run, tab, place, base, inside
+        self.now = None
+
+    def address(self, folder):
+        return f"{self.base}/{folder}"
+
+    def path(self, folder):
+        return f"{self.inside}{folder}"
+
+    def show(self, folder):
+        app = self.run.app
+        app.tab(self.tab)
+        if self.place == "phone":
+            app.go_phone(self.address(folder))
+        else:
+            self.show_on_server(folder)
+        app.refresh()
+
+    def show_on_server(self, folder):
+        app, wanted = self.run.app, folder.split("/")
+        if self.now is None:
+            server = self.run.servers[self.place]
+            app.open_connection(connection(self.place), server)
+            app.enter(server.address, "auto")
+            self.now = []
+        common = 0
+        while common < min(len(self.now), len(wanted)) and self.now[common] == wanted[common]:
+            common += 1
+        if common < len(self.now):
+            app.climb("/".join([self.base, *self.now[:common]]))
+        for i in range(common, len(wanted)):
+            app.enter("/".join([self.base, *wanted[:i]]), wanted[i])
+        self.now = wanted
+
+    def make(self, folder):
+        """A new folder, made with the app on a server and over adb on the phone."""
+        if self.place == "phone":
+            self.run.phone.make_folder(f"{WORK}/{self.path(folder)}")
+        else:
+            self.show_on_server_root()
+            self.run.app.new_folder(folder)
+        self.run.world.put(self.place, self.path(folder), {})
+
+    def show_on_server_root(self):
+        app, server = self.run.app, self.run.servers[self.place]
+        app.tab(self.tab)
+        app.open_connection(connection(self.place), server)
+        app.enter(server.address, "auto")
+        self.now = []
+
+
+def put(run, folder, files):
+    run.phone.put(f"{WORK}/{folder}", files)
+    run.world.put("phone", folder, hashes(files))
+
+
+def transfer(run, source, folder, names, target, into, *, move=False, answer=None, everything=0, picture=None, seconds=300):
+    """Do one copy or move through the app. Gives (status line, answers, answer for the rest)."""
+    app = run.app
+    app.clear_jobs()
+    target.show(into)
+    source.show(folder)
+    if everything:
+        app.select_all(everything)
+        names = [str(number) for number in range(everything)]
+    else:
+        app.select(names)
+    shot = picture and (lambda: run.picture(f"{picture}-dialog", f"The question where to {'move' if move else 'copy'} the selected items"))
+    title = app.transfer(names, target.address(into), move, shot)
+    asked = picture and answer and once(lambda merge: run.picture(f"{picture}-conflict", "The question about a file that already exists"))
+    line = app.finish(title, answer, seconds, asked)
+    if picture:
+        run.picture(f"{picture}-job", "The Jobs page with the finished job")
+    return line
+
+
+def once(act):
+    done = []
+
+    def first(merge):
+        if not merge and not done:
+            done.append(True)
+            act(merge)
+    return first
+
+
+def answers_of(app, base):
+    """The recorded answers, by path below [base], and the answer for the rest."""
+    given, rest = {}, None
+    for path, choice, for_all in app.asked:
+        if choice == "Merge":
+            continue
+        if not path.startswith(base + "/"):
+            raise StepFailed(f"the question named {path}, which is not at the destination")
+        given[path[len(base) + 1:]] = choice
+        rest = choice if for_all else rest
+    return given, rest
+
+
+def in_turn(*choices):
+    """Answer the questions in this order. The last answer is for all further ones."""
+    left = list(choices)
+    return lambda path: (left[0], True) if len(left) == 1 else (left.pop(0), False)
+
+
+def judge(line, notes, status="Completed", skipped=0):
+    notes.append(line)
+    if wrong := job_problems(line, status, skipped=skipped):
+        raise StepFailed("; ".join(wrong))
+
+
+def full_round(run, name, code):
+    """The steps M1 to M7 and M10 between the phone and [name], a server or "phone"."""
+    world, server = run.world, name != "phone"
+    near = Side(run, 1, "phone", SHOWN_WORK)
+    far = Side(run, 2, name, f"{run.servers[name].address}/auto") if server else Side(run, 2, "phone", SHOWN_WORK, "")
+    src, back, over, box = f"{name}/src", f"{name}/back", f"{name}/over", f"{name}/box"
+    there = "in" if server else f"{name}/in"
+    tree, tree2 = make_tree(f"{name} 1"), make_tree(f"{name} 2", empty=False)
+    step = lambda number, what: run.step(f"M{number}-{code}", what)
+
+    with step(0, f"Fixtures on the phone, folders on {name}"):
+        put(run, f"{src}/tree", tree)
+        put(run, f"{src}/tree2", tree2)
+        put(run, f"{src}/mv", make_tree(f"{name} 3"))
+        put(run, over, {path: data for path, data in make_tree(f"{name} 4").items() if path in ("a.txt", "b.bin")})
+        put(run, back, {})
+        put(run, box, {})
+        far.make(there)
+        world.check("fixtures")
+
+    with step(1, f"Copy two folders to {name}") as notes:
+        line = transfer(run, near, src, ["tree/", "tree2/"], far, there, picture=f"transfers-{name}-copy")
+        for folder, files in (("tree", tree), ("tree2", tree2)):
+            world.put(far.place, far.path(f"{there}/{folder}"), hashes(files))
+        judge(line, notes)
+        world.check("copy to")
+
+    with step(2, f"Copy a folder back from {name}") as notes:
+        line = transfer(run, far, there, ["tree/"], near, back)
+        world.put("phone", f"{back}/tree", hashes(tree))
+        judge(line, notes)
+        world.check("copy back")
+
+    for number, source, folder, target, into in ((3, near, f"{src}/tree2", far, f"{there}/tree"),
+                                                 (4, far, f"{there}/tree2", near, f"{back}/tree")):
+        way = f"to {name}" if number == 3 else f"from {name}"
+        with step(number, f"Copy {way} onto existing files: Replace, Keep both, Skip, then Replace for all") as notes:
+            line = transfer(run, source, folder, None, target, into, everything=5,
+                            answer=in_turn("Replace", "Keep both", "Skip", "Replace"),
+                            picture=f"transfers-{name}-onto" if number == 3 else None)
+            given, rest = answers_of(run.app, target.address(into))
+            notes.append(", ".join(f"{path}: {choice}" for path, choice in given.items()))
+            if list(given.values()) != ["Replace", "Keep both", "Skip", "Replace"] or rest != "Replace":
+                raise StepFailed("the four questions did not come as expected")
+            result, skipped = after_transfer(world.part(target.place, target.path(into)),
+                                             world.part(source.place, source.path(folder)), given, rest)
+            world.drop(target.place, target.path(into))
+            world.put(target.place, target.path(into), result)
+            world_check_first(run, line, notes, skipped, "copy onto existing files")
+
+    with step(5, f"Move a folder to {name}") as notes:
+        line = transfer(run, near, src, ["mv/"], far, there, move=True)
+        world.put(far.place, far.path(f"{there}/mv"), world.part("phone", f"{src}/mv"))
+        world.drop("phone", f"{src}/mv")
+        world_check_first(run, line, notes, 0, "move to")
+
+    with step(6, f"Move the folder back from {name}, into an empty folder") as notes:
+        line = transfer(run, far, there, ["mv/"], near, box, move=True)
+        world.put("phone", f"{box}/mv", world.part(far.place, far.path(f"{there}/mv")))
+        moved = world.part(far.place, far.path(f"{there}/mv"))
+        world.drop(far.place, far.path(f"{there}/mv"))
+        if name == "webdav":
+            stays_empty(run, far, f"{there}/mv", moved, notes)
+        world_check_first(run, line, notes, 0, "move back")
+
+    with step(7, f"Move from {name} with Replace: " + ("the source stays, and the job says so" if server else "the source goes")) as notes:
+        line = transfer(run, far, f"{there}/tree2", ["a.txt", "b.bin"], near, over, move=True, answer=lambda path: ("Replace", False))
+        given, rest = answers_of(run.app, near.address(over))
+        for path in ("a.txt", "b.bin"):
+            if given.get(path) != "Replace":
+                raise StepFailed(f"no question about {path}")
+            world.put("phone", over, {path: world.part(far.place, far.path(f"{there}/tree2"))[path]})
+            if not server:
+                world.drop(far.place, far.path(f"{there}/tree2/{path}"))
+        world_check_first(run, line, notes, 0, "move with Replace")
+        results = run.app.results()
+        notes += results
+        if server and sum(KEPT in each for each in results) != 2:
+            raise StepFailed("the job does not say that both sources were kept")
+
+    with step(10, f"Delete one folder on the phone and one on {name}") as notes:
+        for side, folder, victim, shot in ((near, box, "mv", None), (far, there, "tree2", f"transfers-{name}-delete")):
+            run.app.clear_jobs()
+            side.show(folder)
+            shots = [lambda: run.picture(shot, "The question before a folder is deleted for good")] if shot else []
+
+            def delete():
+                return run.app.finish(run.app.delete([victim], side.address(folder), picture=shots.pop() if shots else None))
+            tries = delete_again(run, side.place, f"auto/{side.path(folder)}/{victim}", delete, notes, lambda: side.show(folder))
+            world.drop(side.place, side.path(f"{folder}/{victim}"))
+            world.check(f"delete {victim}")
+            if tries > 1:
+                raise StepFailed(f"the folder went only after {tries} deletes")
+
+
+def not_done(run):
+    """The words of the newest job about every item that it did not do. The next clean start clears that job."""
+    d, found = run.device, dict.fromkeys(run.app.results())
+    for _ in range(8):
+        d.run("scroll", "down", "0.5", check=False)
+        found |= dict.fromkeys(match[0] for match in d.look().matching(r"(Done|Skipped|Failed)  .*"))
+    return [" ".join(each.split()) for each in found if not each.startswith("Done")]
+
+
+CHANGED = "Folder changed before deletion"
+MOST_TRIES = 8
+
+
+def delete_again(run, name, path, delete, notes, show):
+    """Delete the selected folder phone-test/[path]. On WebDAV the app refuses a folder whose version tag changed when its last
+    entry went. That is a known fault: there the delete is repeated, but only while nothing but empty folders is left
+    and the job says so about every folder. Gives the number of tries, which the notes tell with the exact words."""
+    app = run.app
+    for number in range(1, MOST_TRIES + 1):
+        app.select([f"{path.rpartition('/')[2]}/"])
+        line = delete()
+        if name != "webdav" or not line.startswith("Completed with problems"):
+            judge(line, notes)
+            if number > 1:
+                notes.append(f"{number} tries")
+                app.tidy(f"WebDAV, known fault: {path} went only after {number} deletes")
+            return number
+        words = not_done(run)
+        notes += [f"try {number}: {line}", *words]
+        left = below(run.checker.tree(run.servers[name]), path)
+        if files := [each for each, value in left.items() if value != DIR]:
+            raise StepFailed(f"files are left after the delete: {', '.join(files)}")
+        if odd := [each for each in words if each.startswith("Failed") and CHANGED not in each]:
+            raise StepFailed(f"not the known fault: {'; '.join(odd)}")
+        app.clear_jobs()
+        show()
+    raise StepFailed(f"{path} is still there after {MOST_TRIES} deletes")
+
+
+def stays_empty(run, far, folder, moved, notes):
+    """The README says that a move from WebDAV leaves the empty source folders. So exactly these may stay, and no file."""
+    now = run.server_tree(far.place)
+    left = [path for path in now if path == folder or path.startswith(folder + "/")]
+    allowed = {folder, *(f"{folder}/{path}" for path, value in moved.items() if value == DIR)}
+    run.world.expected[far.place].update({path: DIR for path in left if path in allowed})     # a file, or another name, still fails
+    notes.append(f"empty source folders that stay on WebDAV, as the README says: {', '.join(left) or 'none'}")
+
+
+def world_check_first(run, line, notes, skipped, what):
+    """The files first: a lost file matters more than what the job says."""
+    run.world.check(what)
+    judge(line, notes, skipped=skipped)
+
+
+def amounts(line):
+    """The part done and the total of "12 MB of 150 MB", as text."""
+    found = re.search(r"([\d.,]+ \w+) of ([\d.,]+ \w+)", line)
+    return found and found.groups()
+
+
+def in_bytes(amount):
+    """About how many bytes "4.2 MB" are."""
+    number, unit = amount.replace(",", "").split()
+    return float(number) * {"": 1, "k": 1e3, "K": 1e3, "M": 1e6, "G": 1e9}[unit.rstrip("iB")]
+
+
+def pause_and_resume(run):
+    """M8: pause a big copy in the middle of its big file, wait, and go on."""
+    app, d, world = run.app, run.device, run.world
+    near, far = Side(run, 1, "phone", SHOWN_WORK), Side(run, 2, "sftp", f"{run.servers['sftp'].address}/auto")
+    with run.step("M8", "Pause a copy of 150 MB in the middle of the big file, wait 10 s, Resume") as notes:
+        small = make_tree("pause")
+        put(run, "pause/src/tree", small)
+        run.phone.make_big(f"{WORK}/pause/src/big.bin", 150)
+        world.expected["phone"].update(only_new(world.expected["phone"], run.phone.tree(), "pause/src/big.bin"))
+        far.make("pause")
+        world.check("fixtures")
+        app.clear_jobs()
+        far.show("pause")
+        near.show("pause/src")
+        app.select(["tree/", "big.bin"])
+        title = app.transfer(["tree", "big.bin"], far.address("pause"))
+        app.page("Jobs")
+        others = sum(len(data) for data in small.values() if data)
+        moving(run, title, "big.bin", others)
+        d.tap("Pause", which=0)
+        before = app.until_status(title, "Paused")
+        inside = app.current(d.last, title) == "big.bin" and in_the_middle(before, others)
+        run.picture("transfers-paused", "The Jobs page with a paused copy", hide=(before,))
+        d.pause(10)
+        after = app.until_status(title, "Paused", 5)
+        notes.append(f"paused at {before}")
+        if amounts(before) != amounts(after):
+            raise StepFailed(f"the paused job went on: {before}, then {after}")
+        d.tap("Resume", which=0)
+        line = app.finish(title, seconds=900)
+        world.put("sftp", "pause", world.part("phone", "pause/src"))
+        world_check_first(run, line, notes, 0, "copy after a pause")
+        if not inside:
+            raise Unclear("not tested: the job was not paused in the middle of big.bin")
+
+
+def in_the_middle(line, others=0):
+    """Whether the job is past [others] bytes of small files, and has written a part of the big one."""
+    done, total = map(in_bytes, amounts(line) or ("0 B", "0 B"))
+    return others * 1.05 < done < total
+
+
+def moving(run, title, name=None, others=0):
+    """Wait until the job has written a part of its data, but not all. With [name], a part of this file."""
+    def partly(screen):
+        line = run.app.job(screen, title)
+        if line and line.startswith(("Completed", "Failed")):
+            raise Unclear("not tested: the job was over before it could be stopped in the middle")
+        return line and line.startswith("Running") and in_the_middle(line, others) and (not name or run.app.current(screen, title) == name) and line
+    return run.device.until(partly, "the job to be in the middle", 120, look=0.1)
+
+
+def only_new(expected, now, path):
+    if path not in now or path in expected:
+        raise Unclear(f"{path} was not made")
+    return {path: now[path]}
+
+
+# A job that a force-stop cut off
+
+def goes_on(run, title, notes, seconds=900):
+    """After a force-stop the app goes on by itself with a job that was running. Nobody taps Resume. Gives how it ended."""
+    app = run.app
+    app.start()
+    app.page("Jobs")
+    first = run.device.until(lambda screen: app.job(screen, title), "the job after the restart", 30)
+    notes.append(f"after the restart: {first}")
+    return app.finish(title, seconds=seconds)
+
+
+def whole_or_named(run, line, folder, value, notes, source=None, known=None):
+    """The two right ends of a job that was cut off while it wrote big.bin into [folder] on the phone.
+
+    Either the job completed, and the file is whole. Then this gives None. Or it stopped at the part that it cannot
+    know to be its own: the source stays, and the job names the exact file that lies in the folder. Then this gives that name.
+    With [source], a function that reads the source, the job is a move. [known] is a part that lay there before the job.
+    """
+    there, left = run.phone.tree(f"{WORK}/{folder}"), source and source()
+    if source and value not in (there.get("big.bin"), left):
+        run.world.check("a move that was cut off")       # raises, and stops the run
+        raise FilesLost("the whole file is at neither end")
+    if there.get("big.bin") not in (None, value):
+        raise StepFailed("a part of the file is on the phone under its final name")
+    stay, results = [path for path in leftovers(there) if path != known], run.app.results()
+    notes += [line, *(each.replace("\n", " ") for each in results)]
+    if "big.bin" in there:
+        judge(line, [])
+        if stay:
+            raise StepFailed(f"the job completed, but {', '.join(stay)} is left over")
+        if source and left is not None:
+            raise StepFailed("the job says Completed, but the source is still there")
+        return None
+    failed = [each for each in results if re.match(r"Failed  (.*/)?big\.bin", each)]
+    if job_problems(line, "Completed with problems", failed=1) or len(failed) != 1:
+        raise StepFailed(f"the file did not arrive, and the job does not say that it failed: {line}")
+    if "Source kept" not in failed[0]:
+        raise StepFailed(f"the job does not say that the source was kept: {failed[0]}")
+    named = re.findall(r"\.fx-stage-[0-9A-Za-z-]+", failed[0])
+    if stay != named or len(named) != 1:
+        raise StepFailed(f"left in the folder: {', '.join(stay) or 'nothing'}; named by the job: {', '.join(named) or 'nothing'}")
+    return named[0]
+
+
+def remove_left(run, folder, name):
+    """Delete the part that the job named. The app leaves that to the user."""
+    now = leftovers(run.phone.tree(f"{WORK}/{folder}"))
+    if now != [name]:
+        raise StepFailed(f"left over after the second try: {', '.join(now) or 'nothing'}, not only {name}")
+    run.phone.remove(f"{WORK}/{folder}/{name}")
+
+
+def stop_a_move(run, paused):
+    """M9: force-stop a big move from the server in the middle. At no moment may both ends lack the file."""
+    app, d, world, server = run.app, run.device, run.world, run.servers["sftp"]
+    near, far = Side(run, 1, "phone", SHOWN_WORK), Side(run, 2, "sftp", f"{server.address}/auto")
+    step, folder, what = ("M9-paused", "stop-paused", "Pause a move of 150 MB from the server, force-stop, reopen: it still waits. Then Resume") if paused else \
+                         ("M9", "stop", "Force-stop a move of 150 MB from the server, reopen: it goes on by itself")
+    on_server = lambda: run.server_tree("sftp").get(f"{folder}/big.bin")
+
+    def move():
+        app.clear_jobs()
+        near.show(folder)
+        far.show(folder)
+        app.select(["big.bin"])
+        return app.transfer(["big.bin"], near.address(folder), move=True)
+    with run.step(step, what) as notes:
+        put(run, folder, {})
+        far.make(folder)
+        value = run.checker.tree(server, "stall-src")["big.bin"]
+        app.clear_jobs()
+        far.show(folder)
+        app.tab(1)
+        app.open_connection(connection("sftp"), server)
+        app.enter(server.address, "stall-src")
+        app.select(["big.bin"])
+        line = app.finish(app.transfer(["big.bin"], far.address(folder)), seconds=900)
+        world.put("sftp", folder, {"big.bin": value})
+        world_check_first(run, line, notes, 0, "copy on the server")
+
+        title = move()
+        app.page("Jobs")
+        moving(run, title)
+        if paused:
+            d.tap("Pause", which=0)
+            before = app.until_status(title, "Paused")
+            if not in_the_middle(before):
+                raise Unclear("not tested: the job was not paused in the middle of big.bin")
+        run.phone.force_stop()
+        one_copy(run, folder, value)
+        if paused:
+            app.start()
+            app.page("Jobs")
+            d.until(lambda screen: app.job(screen, title), "the job after the restart", 30)
+            d.pause(10)
+            line = d.until(lambda screen: app.job(screen, title), "the job after the restart")
+            notes.append(f"after the restart: {line}")
+            if not line.startswith("Paused"):
+                raise StepFailed(f"the paused job did not wait after the restart: {line}")
+            one_copy(run, folder, value)
+            run.picture("transfers-restarted", "The Jobs page with a paused job after a restart", hide=(line,))
+            d.tap("Resume", which=0)
+            line = app.finish(title, seconds=900)
+        else:
+            line = goes_on(run, title, notes)
+        if left := whole_or_named(run, line, folder, value, notes, on_server):
+            line = app.finish(move(), seconds=900)
+            if whole_or_named(run, line, folder, value, notes, on_server, left):
+                raise StepFailed("the second move did not complete either")
+            remove_left(run, folder, left)
+        world.drop("sftp", f"{folder}/big.bin")
+        world.put("phone", folder, {"big.bin": value})
+        world.check("a move that was cut off")
+
+
+def one_copy(run, folder, value):
+    """The whole file is at the server or at the phone, also in the middle of the move."""
+    ends = [run.server_tree("sftp").get(f"{folder}/big.bin"), run.phone.tree(f"{WORK}/{folder}").get("big.bin")]
+    if value not in ends:
+        run.world.check("in the middle of a move")    # raises, and stops the run
+    if ends[1] not in (None, value):
+        raise StepFailed("a part of the file is on the phone under its final name")
+
+
+def transfers(run):
+    names = ("sftp", "smb", "webdav")
+    with run.step("M-start", "The connections to the servers"):
+        ensure(run, *names)
+        run.watch(*names)
+
+    def with_folder(name):
+        with run.step(f"M-folder-{name}", f"A folder on {name}, made with the app"):
+            server_folder(run, name)
+        full_round(run, name, name)
+    for name in names:            # one server's failure must not stop the others
+        run.part(lambda name=name: with_folder(name))
+    run.part(lambda: full_round(run, "phone", "phone"))
+    run.part(lambda: pause_and_resume(run))
+    for paused in (False, True):
+        run.part(lambda paused=paused: stop_a_move(run, paused))

@@ -27,12 +27,14 @@ import dev.muntedcrocodile.filexplorer.remote.Remote
 import dev.muntedcrocodile.filexplorer.remote.RemoteFileSystem
 import dev.muntedcrocodile.filexplorer.remote.RemoteNotes
 import dev.muntedcrocodile.filexplorer.remote.SftpChecks
+import dev.muntedcrocodile.filexplorer.remote.WebDavSession
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.security.MessageDigest
 import java.util.UUID
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
@@ -52,6 +54,13 @@ internal class ArchivePublication(
     private val fs = dest.fs
     private val state = ctx.state
     val pending get() = state.optJSONObject("pending")
+
+    /**
+     * The last failed file's stage was not found on the server. An aborted upload can still become
+     * visible later (ADR-0013), so another attempt could leave a second partial file. A result names it.
+     */
+    var stageMayAppear = false
+        private set
 
     // One full output read plus three checks per hard link (target before staging,
     // target before publication, published bytes). Leave a second pass for recovery.
@@ -77,6 +86,7 @@ internal class ArchivePublication(
 
     private fun begin(parent: String, name: String, approved: Entry?, ordinal: Int, link: Boolean = false): JSONObject {
         check(pending == null)
+        stageMayAppear = false
         val caps = fs.capabilities(dest.at(parent))
         if (!caps.publishNoReplace || (approved != null && !caps.recoverableReplace)) {
             throw FsException(FsError.UNSUPPORTED, "Safe publication unavailable. Choose Keep both or another destination.")
@@ -111,6 +121,23 @@ internal class ArchivePublication(
         return fs.createFile(dir, name).also { if (it is Location.Document) record(it) }
     }
 
+    /**
+     * Runs the request that creates the stage. After a clear refusal, or when nothing was sent, no
+     * stage can appear later. A failed write aborts a running upload, so it proves nothing.
+     */
+    private fun createStage(intent: JSONObject, parent: String, writeFailed: () -> Boolean, request: (Location) -> String?): String? {
+        var sent = false
+        try {
+            return dest.mutate(parent) { dir -> sent = true; request(dir) }
+        } catch (failure: FsException) {
+            val status = (failure.cause as? WebDavSession.HttpStatus)?.code
+            val refused = if (status != null) status in 400..499 || status == 507
+                else failure.error in setOf(FsError.ACCESS_DENIED, FsError.UNSUPPORTED, FsError.AUTH)
+            if (!sent || (refused && !writeFailed())) intent.put("refused", true)
+            throw failure
+        }
+    }
+
     private fun reportLeftover(intent: JSONObject, cause: Throwable) {
         val temp = intent.getString("temp")
         val artifact = intent.optString("stageName", temp)
@@ -137,17 +164,20 @@ internal class ArchivePublication(
         val dir = dest.at(parent)
         val digest = MessageDigest.getInstance("SHA-256")
         var length = 0L
+        var writeFailed = false
         val counted: suspend (OutputStream) -> Unit = { output ->
+            writeFailed = true
             write(object : java.io.FilterOutputStream(output) {
                 override fun write(b: Int) { out.write(b); digest.update(b.toByte()); length++ }
                 override fun write(b: ByteArray, off: Int, len: Int) { out.write(b, off, len); digest.update(b, off, len); length += len }
             })
+            writeFailed = false
         }
         try {
             if (dir is Location.Remote && Remote.pool.connection(dir.connectionId).protocol == Protocol.WEBDAV) {
                 // PUT creates this fresh name conditionally. There is no pre-created document.
                 val job = currentCoroutineContext().job
-                val tag = dest.mutate(parent) { checked ->
+                val tag = createStage(intent, parent, { writeFailed }) { checked ->
                     fs.writeWithReceipt(fs.child(checked, temp)) { out -> runBlocking(job) { counted(out) } }
                 }
                 val stage = dest.look(parent, temp) ?: conflict("Missing staged upload")
@@ -155,7 +185,9 @@ internal class ArchivePublication(
                 if (tag != null && !sameValidator(tag, length, stage.modified, stage.etag, stage.size, stage.modified)) conflict("Cannot verify staged upload " + temp)
                 own(intent, stage)
             } else {
-                val created = dest.mutate(parent) { create(intent, it, temp, "stageUrl") }
+                var made: Location? = null
+                createStage(intent, parent, { false }) { made = create(intent, it, temp, "stageUrl"); null }
+                val created = made
                 val stage = dest.look(parent, temp) ?: conflict("Missing staging file")
                 if (created is Location.Document && created != stage.location) conflict("Provider changed the staging document")
                 own(intent, stage)
@@ -194,6 +226,8 @@ internal class ArchivePublication(
             }
             intent.put("sha256", Transfer.hex(digest.digest())).put("length", length)
             dest.metadata(parent, written, modified, mode)
+            // The last write can take long. After a Cancel the file must not still get its name.
+            currentCoroutineContext().ensureActive()
             return publish(intent, approved) { stage ->
                 // publish looks at the stage again right after this, and compares it with [stage].
                 val checked = if (dir !is Location.Local) stage
@@ -259,6 +293,9 @@ internal class ArchivePublication(
             conflict("Staging entry changed: " + temp)
         }
         intent.put("sealed", receipt(stage))
+        // A copy exists under its final name before its receipt is saved. Leftovers must know that.
+        if (approved == null && !intent.optBoolean("link") && stage.location is Location.Local &&
+            fs.capabilities(dest.at(parent)).publishByCopy) intent.put("copies", true)
         ctx.saveState()
         verify(stage)
         val current = dest.look(parent, temp) ?: conflict("Staging entry disappeared")
@@ -491,9 +528,21 @@ internal class ArchivePublication(
                     intent.optJSONObject("directory")?.let(Location::fromJson) == dest.directory(parent)
             }
             if (!proven) conflict("Cannot verify ownership of " + temp + ". Check the partial file.")
+            if (directory is Location.Remote) {
+                // If the app stops after the deletion, the missing stage must not count as one that may still appear.
+                intent.put("removing", true)
+                ctx.saveState()
+            }
             deleteStage(parent, stage)
         }
+        // With an owner, the stage was already seen, so it can't appear for the first time later.
+        stageMayAppear = stage == null && directory is Location.Remote &&
+            !intent.has("owner") && !intent.optBoolean("removing") && !intent.optBoolean("refused")
         state.remove("pending")
-        ctx.saveState()
+        // One save for both, so that a crash can't lose the name.
+        if (stageMayAppear) ctx.commit(ItemResult(temp, ItemOutcome.FAILED,
+            "The upload of ${intent.getString("name")} was interrupted and may still appear on the server. " +
+                "Check stage $temp${Leftovers.place(directory, name = null)}."))
+        else ctx.saveState()
     }
 }

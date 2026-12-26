@@ -67,7 +67,9 @@ internal object Leftovers {
         fun add(read: () -> Remains?) {
             val remains = try { read() } catch (_: Exception) { null } ?: return
             val named = remains.check(lookup) ?: return
-            if (!remains.ownNames().all { reported(it) }) found.add(named)
+            // A direct move has only its final name, which another item's result can have too.
+            val known = if (remains.moving) named in told else remains.ownNames().all { reported(it) }
+            if (!known) found.add(named)
         }
         val indexes = state.keys().asSequence().mapNotNull { ITEM.matchEntire(it)?.groupValues?.get(1)?.toIntOrNull() }
         for (i in indexes.toList().sorted()) add { transfer(state, i) }
@@ -84,6 +86,8 @@ internal object Leftovers {
         val publishing: Boolean,
         /** The final name may be this job's own incomplete copy. */
         val partial: Boolean, val restoring: Boolean,
+        /** The final name may be an empty placeholder, or the moved item itself. */
+        val moving: Boolean = false,
         /** Already has a FAILED result. Add only a name that is certainly still there. */
         val decided: Boolean = false,
     ) {
@@ -94,6 +98,9 @@ internal object Leftovers {
             if (name == null) false else (if (dir == null) null else lookup.exists(dir, name)) ?: if (decided) false else null
 
         fun check(lookup: Lookup): ItemResult? {
+            // An empty item can be the placeholder, or an empty original that was already moved.
+            if (moving) return if (exists(name, lookup) == false) null else result("Check $name$place. " +
+                "If it is empty, check that the original is still in its old place before you delete it.")
             if (!publishing) {
                 // An aborted remote write can still become visible after a lookup misses it (ADR-0013).
                 if (stage == null || (exists(stage, lookup) == false && dir !is Location.Remote)) return null
@@ -138,16 +145,19 @@ internal object Leftovers {
     }
 
     /**
-     * Without this receipt a file at the final name is someone else's, or a finished move. A
-     * document is created before the app can record it, so there the receipt may be missing.
+     * Without this receipt a file at the final name is someone else's, or a finished move. Where
+     * publication has to copy ("copies"), and in a document folder, the file is created before the
+     * app can record it, so there the receipt may be missing.
      */
-    private fun JSONObject.createdIn(dir: Location?) = has("created") || dir is Location.Document
+    private fun JSONObject.createdIn(dir: Location?) = has("created") || optBoolean("copies") || dir is Location.Document
 
     private fun transfer(state: JSONObject, index: Int): Remains? {
         val receipt = state.optJSONObject("item$index") ?: return null
         val phase = receipt.optString("phase")
         val publishing = phase == "publishing" || phase == "restoring"
-        if (!publishing && phase !in setOf("writing", "copied", "verified")) return null
+        // Without an exclusive rename, a direct move first reserves its name with an empty file or folder.
+        val moving = phase == "moving"
+        if (!publishing && !moving && phase !in setOf("writing", "copied", "verified")) return null
         // A decided item reported or removed its stage, except once publication had started.
         val outcome = state.optJSONObject("outcomes")?.string(index.toString())
         if (outcome != null && !(publishing && outcome == ItemOutcome.FAILED.name)) return null
@@ -159,7 +169,7 @@ internal object Leftovers {
         return Remains(label(plan, index), dir, folder?.string("name"), receipt.getString("name"), receipt.string("stageName"),
             receipt.string("backup").takeIf { publishing }, publishing,
             partial = !receipt.has("replace") && receipt.createdIn(dir), restoring = phase == "restoring",
-            decided = outcome != null)
+            moving = moving, decided = outcome != null)
     }
 
     private fun archive(state: JSONObject): Remains? {

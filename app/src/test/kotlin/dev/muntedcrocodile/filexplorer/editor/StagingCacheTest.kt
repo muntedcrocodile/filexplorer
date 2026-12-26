@@ -82,6 +82,28 @@ class StagingCacheTest {
         assertEquals(0L, cache.size())
     }
 
+    @Test fun longNamesKeepTheirExtensionWithinTheByteLimit() = runBlocking {
+        val cache = StagingCache(tmp.newFolder())
+        val batch = cache.Batch()
+        suspend fun staged(name: String) = batch.stage(null, name, 4) { "data".byteInputStream() }.name
+        val ascii = "a".repeat(246) + ".pdf"
+        assertEquals(ascii, staged(ascii))
+        for (stem in listOf("報".repeat(200), "a" + "🦀".repeat(100), "é".repeat(140), "a".repeat(300))) {
+            val name = staged("$stem.pdf")
+            val bytes = name.toByteArray()
+            assertTrue("${bytes.size}", bytes.size in 250..255)
+            assertTrue(name, name.endsWith(".pdf"))
+            // Nothing was cut inside a character.
+            assertTrue(name, stem.startsWith(name.removeSuffix(".pdf")) && String(bytes) == name)
+        }
+        // Too long to be a file type, so it is shortened like the rest of the name.
+        for (name in listOf("note." + "報".repeat(200), "." + "a".repeat(300))) {
+            val short = staged(name)
+            assertTrue(short, name.startsWith(short) && short.toByteArray().size in 250..255)
+        }
+        batch.finish(false)
+    }
+
     @Test fun sameSizeDriftBeforeOrDuringCopyNeverPublishes() = runBlocking {
         val version = Opener.Version(Location.Local("/storage/file"), 4, 1, 2, 3, 4, 5, 6)
         assertNotNull(version.key)
