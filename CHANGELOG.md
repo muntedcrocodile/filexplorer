@@ -69,7 +69,7 @@ from another storage app.
 - A new folder is named in the result if the app was closed before the job had recorded it.
 - A folder on a WebDAV server that was listed within a second of a change in it can be deleted,
   copied or moved without **Refresh**.
-- Before a move deletes a document on Android's own storage, it checks once more that no other
+- Before a move or delete removes a document on Android's own storage, it checks once more that no other
   file has taken its place.
 - Opening unsaved changes from the list first settles a save that was interrupted, so you can
   save to the same file again. If that save did finish, the saved file opens.
