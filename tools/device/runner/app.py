@@ -47,6 +47,7 @@ class App:
         self.fingerprints = set() # what the current server may show
         self.trusted = set()      # the connections whose server key is known to be accepted
         self.tidied = []          # what the runner did to go on after an earlier failure: for the results
+        self.number = None        # of the active tab, if the runner chose it by its number or address
         self.old = False          # the installed version is 0.2.x, whose screens are in old_screens.py
 
     def tidy(self, what):
@@ -192,6 +193,7 @@ class App:
         self.drawer()
         self.device.seek("+ New tab")
         self.device.tap("+ New tab")
+        self.number = None
         self.closed_drawer()
 
     def two_tabs(self):
@@ -213,7 +215,9 @@ class App:
                 d.seek(re.compile(pattern))
             except ScreenError:
                 raise ScreenError(f"{what} is not in the tabs list") from None
-        d.tap(d.until(lambda screen: screen.matching(pattern), what)[0][0], which=0)
+        label = d.until(lambda screen: screen.matching(pattern), what)[0][0]
+        d.tap(label, which=0)
+        self.number = int(label.partition(".")[0])
         self.closed_drawer()
 
     def tab_at(self, address):
@@ -227,6 +231,7 @@ class App:
         self.drawer()
         d.seek(re.compile(pattern))
         d.tap(d.last.matching(pattern)[0][0], which=0)
+        self.number = None
         self.closed_drawer()
 
     def settings(self, group):
@@ -283,7 +288,7 @@ class App:
         while not d.last.has("More"):         # the tab's connection is gone, and the menu with it
             if not d.last.has("Back"):
                 self.leave_gone()
-                break
+                return self.go_phone(path, listed)
             d.tap("Back")
             d.pause(1)
             d.until(lambda screen: screen.has("More") or screen.has(UNAVAILABLE), "the file list")
@@ -296,13 +301,36 @@ class App:
         d.until(lambda screen: self.names(screen, path) and screen.has(NOT_LISTED), f"{path} and that it cannot be listed", 30)
 
     def leave_gone(self):
-        """A tab whose connection is gone, and that was nowhere before, cannot go anywhere else. So use another one."""
+        """A tab whose connection is gone, and that was nowhere before, cannot go anywhere else.
+        So close it, and give its number to a tab that can."""
+        number = self.number
         if self.old:
             old_screens.settings(self, "Storage access")
             self.device.tap("Shared storage")
-        else:
-            self.place("Shared storage")
+            return self.at("/storage/emulated/0")
+        self.place("Shared storage")
         self.at("/storage/emulated/0")
+        if number:
+            self.close_tab(number)
+            for _ in range(number):
+                if self.tab_count(self.device.look()) >= number:
+                    break
+                self.new_tab()
+            self.tab(number)
+        return None
+
+    def close_tab(self, number):
+        d, button = self.device, rf"Close tab {number}, .*"
+        self.drawer()
+        d.seek(re.compile(button))
+        d.tap(d.last.matching(button)[0][0])
+        d.pause(1)
+        if d.look().has("Close tab and end its shell?"):
+            d.tap("Close tab", which=-1)
+            d.gone("Close tab and end its shell?")
+        if d.look().matching(DRAWER):
+            d.back()
+        self.closed_drawer()
 
     def climb(self, address):
         """Go up to [address], a folder above the present one, by its name in the address line."""

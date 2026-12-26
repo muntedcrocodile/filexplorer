@@ -41,6 +41,7 @@ def tests(run):
 def prepare_app(run):
     """The app is open, has two tabs and may read all files."""
     run.app.start(relaunch=True)
+    run.app.old = run.device.look().has("View") and not run.device.last.has("Settings")      # version 0.2.x, for "update-before"
     run.app.allow_notifications()
     run.app.page("Explore")
     if run.prepared and not run.unsettled:

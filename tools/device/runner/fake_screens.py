@@ -54,7 +54,9 @@ class ScreensApp(ReleaseApp):
 
     def out_of_reach(self, label):
         return (label == "Delete permanently" and self.bad("a button is out of reach")
-                or label == "Keep both" and self.bad("an answer is out of reach"))
+                or label == "Keep both" and self.bad("an answer is out of reach")
+                or label.startswith("Changed since") and self.bad("a note about a changed file is out of reach")
+                or label == "Cancel copy" and self.top and self.bad("a button for the waiting files is out of reach"))
 
     def draw_new(self):
         super().draw_new()
