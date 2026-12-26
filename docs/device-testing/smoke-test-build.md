@@ -189,14 +189,14 @@ the app's private folder, and **Browse…** can't get from there to shared stora
 
 1. Tabs → **+ New tab**, then tap **Explore**. Go to `<fixture-root>/Documents` with More → **Go to
    local path…**. Tap **Bookmark** and save it.
-2. Open a second new tab at `<fixture-root>/Workspace/readings`. Open View and switch to **Editing
+2. Open a second new tab at `<fixture-root>/Workspace/readings`. Open Settings and switch to **Editing
    this tab only**. Set sizes to **Exact bytes**, time to **UTC** and order to **Files first**. Type
    `Test preset` as the preset name and tap **Save current**.
 3. Wait 5 seconds. Force-stop the app with adb and open it again.
 
 - **Expect:** Both tabs, the bookmark and `Test preset` are there. The readings tab shows exact bytes,
   UTC times and files first. The defaults for all tabs are unchanged.
-- **Evidence:** Screenshots of the Tabs drawer, Locations, View and the listing, before and after.
+- **Evidence:** Screenshots of the Tabs list, Settings and the listing, before and after.
 - **Result:** pass / fail / unclear
 
 #### S08 Unsaved draft survives a force-stop
@@ -211,7 +211,7 @@ the app's private folder, and **Browse…** can't get from there to shared stora
    adb -s "$ANDROID_SERIAL" shell cat /sdcard/FileXplorerFixtures/test-work/draft-note.txt
    ```
 
-3. Open the app, then Locations → **Recovery drafts…**. Check that the draft is listed.
+3. Open the app, then Settings → **Editor** → **Recovery drafts…**. Check that the draft is listed.
 4. Open the file with **Edit as text** and choose **Restore**. Save, and read the file again.
 
 - **Expect:** After the force-stop the file has only its first line, and the draft is listed. After
@@ -601,7 +601,7 @@ Always run this part.
    results, so scroll down to reach it.
 
 - **Expect:** Nothing of the run is left in the app. List anything that couldn't be removed.
-- **Evidence:** Screenshots of the Tabs drawer, Locations, Connections, Recovery drafts, View and
+- **Evidence:** Screenshots of the Tabs list, Connections, Recovery drafts, Settings and
   Jobs.
 - **Result:** pass / fail / unclear
 

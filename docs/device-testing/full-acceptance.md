@@ -78,11 +78,11 @@ Rows to plan ahead for:
 | L03 | Tap `..` up to `/storage/emulated/0`, then higher. Open `/`, `/system/bin` and `/data`. | `..` stops at the root. A folder Android won't list shows an access error, never an empty folder. The readable parts still open. | US 5, 25; Dec: Storage access |  |  |
 | L04 | List `Documents` and `Unusual names` at normal width and at 360 dp. | Rows wrap, nothing needs sideways scrolling, and the 250-byte name can be read in full in Details. | US 6, 73; Testing: UI | Approval |  |
 | L05 | Look at every page and dialog, including disabled buttons and warnings. | Ledger dark and green colours. Every label is readable, with no black-on-dark text and no clipping. | US 7, 8; Dec: Selected interface |  |  |
-| L06 | Open three tabs. Give each its own folder, history, selection and view override. Switch between them with the drawer, then close one. | Each tab keeps its own state. The drawer opens from the far-left **Tabs** button. Closing a tab leaves the others alone. | US 9, 10 |  |  |
-| L07 | Open split view with two folders. Close the partner tab. Then hold another tab in the drawer to show it beside the active one. | Two folders are visible. The same tab is never shown twice, and the active pane is marked. | US 11; Dec: Navigation model |  |  |
-| L08 | In split view, start a copy from the pane that wasn't active. | The dialog's default destination is the other visible pane. | US 11 |  |  |
+| L06 | Open three tabs. Give each its own folder, history, selection and view override. Switch between them in the **Tabs** list, then close one. | Each tab keeps its own state. The list opens from the far-left **Tabs** button. Closing a tab leaves the others alone. | US 9, 10 |  |  |
+| L07 | Open split view with two folders. Close the partner tab. Then hold a place or bookmark in the **Tabs** list and choose **Show beside the active tab**. | Two folders are visible. The same tab is never shown twice, and the active pane is marked. | US 11; Dec: Navigation model |  |  |
+| L08 | In split view, copy a file in the pane that wasn't active, touch the other pane and tap **Paste**. | Touching a pane makes it active. The copy lands in the pane that is active when you tap **Paste**. | US 11 |  |  |
 | L09 | Add and remove a bookmark. Change a folder through adb, then tap **Refresh**. | The bookmark works, and Refresh shows the change. | US 11 |  |  |
-| L10 | Use the system Back button on Jobs, on View, with a dialog open, with a selection, in a subfolder and at the start of the tab's history. | Jobs and View return to Explore. A dialog or selection closes first. Then Back follows the tab's history and finally closes the app. | Regression |  |  |
+| L10 | Use the system Back button on Jobs, on Settings, with a dialog open, with a selection, in a subfolder and at the start of the tab's history. | Jobs and Settings return to Explore. A dialog or selection closes first. Then Back follows the tab's history and finally closes the app. | Regression |  |  |
 
 ### Listing details and view settings
 
@@ -97,9 +97,9 @@ Rows to plan ahead for:
 | L17 | Switch between decimal, binary and exact sizes, and between local time and UTC. | The values are right for a known file. Sizes use two significant figures by default. | US 20, 22 |  |  |
 | L18 | Try each time preset, a custom format, an invalid one such as `%Q`, and the reference link. | The sample is right. An invalid format shows an error and the last valid one stays in use. The link opens in a browser. | US 23; Dec: Size/time formatting |  |  |
 | L19 | Change a setting for one tab, save a preset, apply it to another tab, then reset. Record and restore the global defaults. | The override affects one tab only. The preset applies fully. Reset goes back to the defaults. | US 24 |  |  |
-| L20 | Toggle every row on the View page. Clear each cache, once with a large staging cache. | Nothing on the page shifts. **Apply format** is readable when disabled. Clear doesn't stall the app. | Regression |  |  |
+| L20 | Open every group in Settings and toggle every row. Clear each cache, once with a large staging cache. | Nothing on the page shifts. **Apply format** is readable when disabled. Clear doesn't stall the app. | Regression |  |  |
 | L103 | List a folder in `$HOME/phone-test` whose file names decode to the same text. See [Names that look the same](#names-that-look-the-same). Force-stop and relaunch with that tab open. | No crash. The list shows `ok.txt` and one of the others, "partial listing" and "2 entries could not be read". The app starts with that tab open. | US 17 |  |  |
-| L107 | Put the phone in light mode. Look at the status bar on every main screen: file list, search, editor, terminal, Tabs, Locations, Connections, Jobs and View. Repeat after a cold start, with gesture and with 3-button navigation, and when switching the mode while the app is open. | The clock and icons are light and readable on the app's dark background each time. | US 7; Dec: Selected interface | Approval |  |
+| L107 | Put the phone in light mode. Look at the status bar on every main screen: file list, search, editor, terminal, Tabs, Connections, Jobs and Settings. Repeat after a cold start, with gesture and with 3-button navigation, and when switching the mode while the app is open. | The clock and icons are light and readable on the app's dark background each time. | US 7; Dec: Selected interface | Approval |  |
 
 ### Grid and thumbnails
 
@@ -229,7 +229,7 @@ Start a log per scenario, and run `app-processes.sh` where it says so.
 
 | ID | Do | Expect | Source | Needs | Result |
 |---|---|---|---|---|---|
-| L99 | View → **About & licences** → **Open-source licences**. Open every entry. | Each one is readable, Back returns to the list, and rows are at least 48 dp high. | Dec: Persistence/networking |  |  |
+| L99 | Settings → **About** → **Open-source licences**. Open every entry. | Each one is readable, Back returns to the list, and rows are at least 48 dp high. | Dec: Persistence/networking |  |  |
 | L110 | In the same list, look at the Bouncy Castle entry and open its texts. | The entry says that it is modified, and a text says which parts were left out. | Dec: Persistence/networking |  |  |
 | L100 | Note the app's traffic in `dumpsys netstats detail`, do only local work for 10 minutes, and check again. | No traffic for the app's uid. If Android doesn't show per-uid data, record unclear. | US 31 |  |  |
 | L101 | Scan every log capture of the run. Search the logs for the test passwords and the text typed in the terminal. | No crash or ANR. No password, typed text or visited folder is logged. | US 30, 64; Testing: Performance |  |  |
