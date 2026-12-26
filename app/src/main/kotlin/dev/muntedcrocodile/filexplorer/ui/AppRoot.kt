@@ -35,6 +35,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -195,14 +196,15 @@ private fun PaneFrame(tab: Tab, isActive: Boolean, content: PaneContent, modifie
             Text(if (isActive) "● Active pane" else "○ Tap to make active", color = if (isActive) Fx.accent else Fx.muted, fontSize = 9.sp, modifier = Modifier.weight(1f))
             if (!isActive) Text("Close split", color = Fx.muted, fontSize = 9.sp, modifier = Modifier.clickable(role = Role.Button) { Workspace.setSplit(null) }.padding(horizontal = 4.dp))
         }
-        // The touch itself goes on to what is under the finger.
-        val touch = if (isActive) Modifier else Modifier.pointerInput(tab.id) {
+        // The touch itself goes on to what is under the finger. This stays when the pane becomes active:
+        // taking it away during the touch would cancel the touch for everything inside too.
+        val inactive by rememberUpdatedState(!isActive)
+        Box(Modifier.weight(1f).pointerInput(tab.id) {
             awaitEachGesture {
                 awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-                Workspace.activate(tab.id)
+                if (inactive) Workspace.activate(tab.id)
             }
-        }
-        Box(Modifier.weight(1f).then(touch)) {
+        }) {
             ExplorerPane(tab.id, content, Modifier.fillMaxSize().semantics { paneTitle = folderPaneTitle(tab.location) })
         }
     }
