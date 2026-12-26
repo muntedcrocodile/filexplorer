@@ -34,6 +34,10 @@ record its rollback, so it did not start one, and no result named the backup.
   that is itself missing. An aborted remote write is always named, because it can
   still become visible later. The final name is listed only with a backup, or if it
   may be the job's own partial copy.
+- Where local storage can only publish by copying, the new file is there before its
+  receipt can be saved. The worker therefore saves that it is about to copy
+  (`"copies": true`) first. From then on the final name may be a partial copy. The
+  same goes for a direct move, which reserves its name with an empty file or folder.
 - The worker has 30 seconds. Then all its connections are closed, and 5 seconds later
   the next job gets its slot. The cancelled job isn't over: a worker that is stuck in
   one storage call can still change files when the call returns. It then stops, names

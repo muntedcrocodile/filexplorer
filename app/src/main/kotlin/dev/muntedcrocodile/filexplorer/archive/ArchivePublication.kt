@@ -262,6 +262,9 @@ internal class ArchivePublication(
             conflict("Staging entry changed: " + temp)
         }
         intent.put("sealed", receipt(stage))
+        // A copy exists under its final name before its receipt is saved. Leftovers must know that.
+        if (approved == null && !intent.optBoolean("link") && stage.location is Location.Local &&
+            fs.capabilities(dest.at(parent)).publishByCopy) intent.put("copies", true)
         ctx.saveState()
         verify(stage)
         val current = dest.look(parent, temp) ?: conflict("Staging entry disappeared")

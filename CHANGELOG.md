@@ -17,6 +17,11 @@ from another storage app.
 - A cancelled job shows **Cancelling…** until it has really stopped changing files. Before, it
   could show **Cancelled** after 35 seconds while it was still writing.
 
+### Fixed
+
+- On storage where a new file has to be copied to its final name, a job that was stopped could
+  leave an empty file there without naming it in the result.
+
 ## [0.2.1]
 
 First public release: a file manager and terminal for Android 15 and later on 64-bit ARM
