@@ -34,6 +34,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import dev.muntedcrocodile.filexplorer.fs.FileSystem
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
@@ -44,7 +45,7 @@ import dev.muntedcrocodile.filexplorer.ui.Fx
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
-private sealed interface Loading {
+internal sealed interface Loading {
     data object Busy : Loading
     data class Failed(val message: String, val draft: Draft?) : Loading
     data class Ready(val opened: Opened) : Loading
@@ -68,19 +69,8 @@ private fun EditorHost(location: Location, selected: Draft?, onClose: () -> Unit
     var recovery by remember(location) { mutableStateOf(selected) }
     var recoveryNotice by remember(location) { mutableStateOf<String?>(null) }
     LaunchedEffect(location, recovery) {
-        recoveryNotice = withContext(Dispatchers.IO) {
-            val journal = SaveJournal.of(context)
-            if (recovery != null || !journal.pending(location)) null else try {
-                journal.reconcile(FileSystems.of(location), location)
-            } catch (e: Exception) {
-                "Could not resolve an interrupted save. ${e.message}"
-            }
-        }
-        val draft = recovery
-        state = if (draft == null) openLocation(context, location, editLimit, tabId) else withContext(Dispatchers.IO) {
-            DraftStore.of(context).recover(draft.key)?.let { Loading.Ready(it) }
-                ?: Loading.Failed("The unsaved changes are missing, damaged or too large to edit safely.", null)
-        }
+        state = openOrRecover(SaveJournal.of(context), location, recovery, { FileSystems.of(location) },
+            notify = { recoveryNotice = it }) { openLocation(context, location, editLimit, tabId) }
     }
     Column(Modifier.fillMaxSize().background(Fx.bg).windowInsetsPadding(WindowInsets.safeDrawing)) {
         recoveryNotice?.let {
@@ -121,6 +111,25 @@ private fun EditorHost(location: Location, selected: Draft?, onClose: () -> Unit
                 }
             }
         }
+    }
+}
+
+/** Resolves an interrupted save, then opens the [selected] draft or the file itself. */
+internal suspend fun openOrRecover(
+    journal: SaveJournal, location: Location, selected: Draft?, fs: () -> FileSystem,
+    notify: (String?) -> Unit, openFile: suspend () -> Loading,
+): Loading {
+    notify(withContext(Dispatchers.IO) {
+        if (selected != null || !journal.pending(location)) null else try {
+            journal.reconcile(fs(), location)
+        } catch (e: Exception) {
+            "Could not resolve an interrupted save. ${e.message}"
+        }
+    })
+    if (selected == null) return openFile()
+    return withContext(Dispatchers.IO) {
+        journal.drafts.recover(selected.key)?.let { Loading.Ready(it) }
+            ?: Loading.Failed("The unsaved changes are missing, damaged or too large to edit safely.", null)
     }
 }
 

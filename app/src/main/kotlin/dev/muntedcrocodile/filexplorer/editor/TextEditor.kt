@@ -93,6 +93,9 @@ private fun errorText(e: Throwable): String {
     return visibleText("$detail. ${syncFailure.message}")
 }
 
+internal fun saveFailure(name: String, e: Throwable): String =
+    "Saving ${visibleName(name)} failed. ${errorText(e)}. Your edits remain here. Reopen to check for an interrupted save."
+
 /** Draft deletion suspends too. Only the final check on Main may authorize closing. */
 internal suspend fun finishSave(
     saved: Long,
@@ -476,7 +479,7 @@ private class EditSession(
         } catch (e: Exception) {
             coroutineContext.ensureActive()
             writeDraft()
-            tell("Couldn't save", "Saving ${visibleName(location.name)} failed. ${errorText(e)}. Your edits remain here. Reopen to check for an interrupted save.")
+            tell("Couldn't save", saveFailure(location.name, e))
             return false
         }
     }
