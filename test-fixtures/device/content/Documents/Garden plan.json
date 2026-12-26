@@ -1,0 +1,10 @@
+{
+  "season": "spring",
+  "beds": [
+    { "name": "North bed", "sunny": false, "plants": ["spinach", "chard"], "area_m2": 4.5 },
+    { "name": "Long border", "sunny": true, "plants": ["tomato", "basil", "marigold"], "area_m2": 7.2 },
+    { "name": "Herb corner", "sunny": true, "plants": ["thyme", "sage", "mint"], "area_m2": 1.8 }
+  ],
+  "watering": { "every_days": 2, "litres_per_m2": 5 },
+  "notes": null
+}

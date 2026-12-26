@@ -155,8 +155,10 @@ interface JobContext {
     val recovered: Boolean
 }
 
-/** Cause of an INVALID filesystem error when a worker cannot trust a saved checkpoint. */
-internal open class InvalidCheckpoint : Exception()
+/** Cause of an INVALID filesystem error when a worker cannot trust a saved checkpoint. The pause shows [prompt]. */
+internal open class InvalidCheckpoint(
+    val prompt: String = "Recovery uncertain. Check completed work before choosing Resume.",
+) : Exception()
 
 /**
  * An uncertain checkpoint that an explicit Resume may confirm. The pause shows [prompt],
@@ -167,10 +169,10 @@ internal open class InvalidCheckpoint : Exception()
  * any later uncertainty.
  */
 internal class ConfirmableCheckpoint(
-    val prompt: String,
+    prompt: String,
     val requested: List<String>,
     val given: List<String> = emptyList(),
-) : InvalidCheckpoint()
+) : InvalidCheckpoint(prompt)
 
 internal const val RESUME_CONFIRMATION = "resumeConfirmation"
 
@@ -752,14 +754,15 @@ internal class JobQueue(
                 } else if (task.interrupted) {
                     task.interrupted = false
                 } else if (cause is FsException && cause.cause is InvalidCheckpoint) {
+                    val checkpoint = cause.cause as InvalidCheckpoint
                     task.runnable.value = false
                     task.resumeFromCheckpoint = true
-                    val confirmable = cause.cause as? ConfirmableCheckpoint
+                    val confirmable = checkpoint as? ConfirmableCheckpoint
                     task.record.confirmation(confirmable?.let {
                         JSONObject().put("requested", JSONArray(it.requested)).put("given", JSONArray(it.given))
                     })
                     commit(task, task.snapshot.copy(status = JobStatus.PAUSED, recovered = false,
-                        current = confirmable?.prompt ?: "Recovery uncertain. Check completed work before choosing Resume."))
+                        current = checkpoint.prompt))
                 } else if (cause is CancellationException) {
                     finishCancelled(task)
                 } else if (cause != null) {

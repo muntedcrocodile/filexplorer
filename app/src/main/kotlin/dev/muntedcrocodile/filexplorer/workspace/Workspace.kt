@@ -7,6 +7,7 @@ import android.util.Log
 import dev.muntedcrocodile.filexplorer.archive.ArchivePasswords
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
+import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Listing
 import dev.muntedcrocodile.filexplorer.fs.Location
@@ -14,11 +15,14 @@ import java.io.File
 import java.util.UUID
 import dev.muntedcrocodile.filexplorer.remote.Remote
 import dev.muntedcrocodile.filexplorer.remote.withRemoteCancellation
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
@@ -77,13 +81,37 @@ data class DirState(
 )
 
 /** Lossy names or a faulty backend can give two entries one location, which list keys cannot tell apart. */
-private fun Listing.distinct(): Listing {
-    val unique = entries.distinctBy { it.location }
-    if (unique.size == entries.size) return this
+private suspend fun Listing.distinct(): Listing {
+    val seen = HashSet<Location>()
+    val repeated = LinkedHashSet<Location>()
+    for (e in entries) if (!seen.add(e.location)) repeated.add(e.location)
+    if (repeated.isEmpty()) return this
+    val reached = reached(repeated)
+    val unique = entries.distinctBy { it.location }.map { reached[it.location] ?: it }
     val message = "Some entries have the same address and are shown once."
     val joined = note?.let { it + (if (it.endsWith(".")) " " else "; ") + message } ?: message
     return copy(entries = unique, complete = false, note = joined)
 }
+
+/** Which file a shared address opens is the backend's choice, not the listing order. Ask it, so
+ * the row describes what operations will change. An address it cannot answer for is left out. */
+private suspend fun reached(addresses: Set<Location>): Map<Location, Entry> {
+    val found = HashMap<Location, Entry>()
+    // Each address is a round trip. A server that repeats everything must not stall the listing.
+    for (address in addresses.take(MAX_REPEATED_STATS)) {
+        currentCoroutineContext().ensureActive()
+        try {
+            FileSystems.of(address).stat(address).takeIf { it.location == address }?.let { found[address] = it }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (e is FsException && (e.error == FsError.DISCONNECTED || e.error == FsError.AUTH)) break
+        }
+    }
+    return found
+}
+
+private const val MAX_REPEATED_STATS = 100
 
 /** Copies of unreadable workspace files kept beside it. */
 private const val KEEP_ASIDE = 3
@@ -383,7 +411,7 @@ open class WorkspaceStore internal constructor(
         _dirs.value = dirs.value + (tabId to (previous?.copy(loading = true, error = null) ?: DirState(location)))
         val load = scope.launch(start = CoroutineStart.LAZY) {
             val result = try {
-                val listing = withRemoteCancellation { ArchivePasswords.withTab(tabId) { list(tabId, location) } }.distinct()
+                val listing = withRemoteCancellation { ArchivePasswords.withTab(tabId) { list(tabId, location).distinct() } }
                 DirState(location, false, listing.entries, listing.totalBlocks, listing.complete, listing.note, null, System.currentTimeMillis())
             } catch (e: FsException) {
                 DirState(location, false, error = e, loadedAt = System.currentTimeMillis())

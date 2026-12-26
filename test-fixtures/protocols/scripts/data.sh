@@ -19,5 +19,12 @@ seed_tree() {
   dd if=/dev/zero of="$root/transfers/payload.bin" bs=1048576 count=16 status=none
   printf 'BEGIN fixture v1\n' | dd of="$root/transfers/payload.bin" conv=notrunc status=none
   printf 'END fixture v1\n' | dd of="$root/transfers/payload.bin" bs=1 seek=16777201 conv=notrunc status=none
+  # Everyday-looking files for screenshots and for starting SSH in a quoted folder.
+  local shared="$root/Shared files" quoted="$root/Shared files/Folder with spaces 'and quotes'"
+  mkdir -p "$shared/Recipes" "$quoted"
+  printf 'Weekend jobs\n\n- Water the herbs\n- Fix the shed door\n- Return the library books\n' > "$shared/Weekend jobs.txt"
+  printf 'month,rainfall_mm\nJanuary,71.2\nFebruary,54.8\nMarch,48.1\n' > "$shared/Rainfall.csv"
+  printf '# Porridge\n\n1. Simmer 50 g of oats in 300 ml of milk for five minutes.\n2. Top with sliced apple.\n' > "$shared/Recipes/Porridge.md"
+  printf 'Library   Mon to Sat   09:00 to 18:00\n' > "$quoted/Opening times.txt"
   find "$root" -exec touch -h -d '2025-01-01 00:00:00 UTC' {} +
 }

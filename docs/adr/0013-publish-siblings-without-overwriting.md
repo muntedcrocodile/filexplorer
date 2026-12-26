@@ -448,18 +448,44 @@ power loss a SAF stage can be incomplete. The resumed job then fails that item
 and keeps the source. A stage written by a version without these flushes is
 not flushed when its job resumes.
 
+Removing or renaming one hard link changes the ctime of the others. When the
+same job removes a link, it looks at another one at once. If only ctime and the
+link count differ, it saves the new ctime with the removal and expects that one
+from then on. If the look or the save doesn't happen, the other links are kept.
+An edit that restores the file time in the instant before that look is missed.
+
 Each transfer records a fresh stage name before creation or conditional PUT,
 and the backup name before replacement. Recovery checks all three names.
 A remote write without a confirmed outcome can still become visible after
 a missing lookup. Keep and report its recorded stage name without retrying.
+
+A pause leaves the open streams idle, and a server may close them. If a copy
+fails with a connection or I/O error after its job was paused for a second or
+more, the item starts again once, under a new stage name. This requires that
+nothing was published and that the worker removed its own stage or found none.
+A copy or move to a server is never repeated and keeps the rule above. An
+archive job may write to a server again, but only after it found and deleted
+the broken stage. A read-back or source check that dies the same way is read
+again once. A failure without a pause, or a second failure, is the item's
+result.
+Creating an archive checks a source for changes only after a pause of a second
+or more while it was being read, and before a second attempt.
 
 Each WebDAV backup name embeds a fresh random UUID recorded for that job
 and item before MOVE. The exact journalled name provides ownership evidence
 across a MOVE that changes the ETag. Recovery checks the original's type
 and size and binds the exclusive restore to the checked backup validator.
 The publisher and recovery worker persist rollback intent before restoring.
-An interrupted rollback is reported with both names. A later lookup cannot
-prove a pending MOVE failed, so recovery never retries that rollback.
+A rollback that fails or times out is the item's result and names both files.
+It is never sent again. If the app stops during a rollback, or the job pauses
+before sending it, Resume sends it if the backup still passes the checks above
+and the original name is free. A first request that still arrives is harmless,
+because the backup name is unique and neither request overwrites. One gap remains
+on an SFTP server whose RENAME replaces files: another program that replaces the
+placeholder at that moment can lose its file (see
+[SFTP servers and occupied names](#sftp-servers-and-occupied-names)). If the retry
+fails, the worker looks up both names again. The result names the backup unless
+it is gone and a file has the original name.
 If confirmation fails the job reports both names. A writer that knows and
 reuses the private name can still interfere with recovery.
 When the original is confirmed at its backup name and the destination is
@@ -502,6 +528,11 @@ For SAF the worker indexes one complete listing per parent and adds its own
 creations. A miss still requires createDocument to return a distinct ID and
 the requested name. Conflicts invalidate the index. Publication checks for
 cancellation while copying and reading back the new document.
+
+Storage that was removed and a provider that stopped also answer “not found”.
+For a selected item, whose folder is not part of the plan, absence therefore
+counts only while that folder, or the root of its document tree, still
+resolves. Otherwise the job pauses and says so, and Resume looks again.
 
 After a copy-based move, a backend must enforce empty-only folder removal
 before the worker may delete a source folder. SAF and WebDAV cannot provide

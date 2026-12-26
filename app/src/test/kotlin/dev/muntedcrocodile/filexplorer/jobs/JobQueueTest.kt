@@ -110,6 +110,16 @@ class JobQueueTest {
 
     private fun disk(id: String) = JobRecord.decode(File(temp.root, "$id.json"))
 
+    @Test fun aPauseShowsTheReasonOfItsCheckpoint() = runBlocking {
+        withTimeout(30000) {
+            val q = queue { throw FsException(FsError.INVALID, "refused", InvalidCheckpoint("Storage unavailable.")) }
+            val id = q.submit()
+            starts.receive().promoted()
+            assertEquals("Storage unavailable.", q.await(id, JobStatus.PAUSED).current)
+            assertEquals("Storage unavailable.", disk(id).snapshot.current)
+        }
+    }
+
     @Test fun workerRejectingCheckpointPausesWithRecoveryUncertain() = runBlocking {
         withTimeout(30000) {
             val q = queue { throw FsException(FsError.INVALID, "damaged", InvalidCheckpoint()) }

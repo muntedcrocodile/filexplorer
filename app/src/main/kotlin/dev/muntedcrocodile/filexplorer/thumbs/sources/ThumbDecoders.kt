@@ -16,6 +16,7 @@ import androidx.compose.ui.graphics.toArgb
 import dev.muntedcrocodile.filexplorer.ui.Fx
 import java.io.FileDescriptor
 import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.max
 import kotlin.math.min
 
@@ -97,10 +98,14 @@ class AndroidThumbDecoders(context: Context) : ThumbDecoders {
      * Package-manager parsing needs a path, so it gets this process's magic link to the already
      * verified descriptor (`/proc/self/fd/N`): the file cannot be swapped for a FIFO, device or
      * symlink between the check and the parse. Icons keep alpha and are size-guarded ([IconGuard]).
+     *
+     * The platform caches an APK's resources process-wide by that path and reuses them while the
+     * modification time matches. Descriptor numbers are reused at once, so each decode spells the
+     * link differently ([fdLink]); otherwise an APK could get the icon of an earlier one.
      */
     override fun apkIcon(fd: FileDescriptor, px: Int): Bitmap? {
         ParcelFileDescriptor.dup(fd).use { pfd ->
-            val path = "/proc/self/fd/${pfd.fd}"
+            val path = fdLink(pfd.fd, apkLinks.getAndIncrement())
             val info = pm.getPackageArchiveInfo(path, PackageManager.PackageInfoFlags.of(0)) ?: return null
             val app = info.applicationInfo ?: return null
             app.sourceDir = path
@@ -152,6 +157,23 @@ class AndroidThumbDecoders(context: Context) : ThumbDecoders {
             while (r * r > n) r--
             while ((r + 1) * (r + 1) <= n) r++
             return r.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        }
+
+        /** Shared by every instance, as the platform's cache is. */
+        private val apkLinks = AtomicInteger()
+
+        private const val LINK_BITS = 12
+
+        /**
+         * A path to this process's descriptor [fd], different for each of 2^[LINK_BITS] successive
+         * [serial]s. Every bit adds a step that stays in the same folder, as text that
+         * `java.io.File` keeps (it would collapse a repeated slash). The count is bounded, so the
+         * cache keys left behind are too.
+         */
+        fun fdLink(fd: Int, serial: Int): String = buildString {
+            append("/proc/self/fd/")
+            for (bit in 0 until LINK_BITS) append(if (((serial ushr bit) and 1) == 0) "./" else "../fd/")
+            append(fd)
         }
 
         /** Embedded cover art larger than this is not decoded. */

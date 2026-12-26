@@ -6,7 +6,6 @@ import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.Location
 import kotlinx.coroutines.CancellationException
-import java.io.File
 import java.io.OutputStream
 import java.util.Collections
 import java.util.IdentityHashMap
@@ -20,7 +19,7 @@ internal object FakeBitmaps {
     fun new(): Bitmap = allocate.invoke(unsafe, Bitmap::class.java) as Bitmap
 }
 
-/** Codec over fake bitmaps: each encodes to "FAKE<id>" padded to its disk size. */
+/** Codec over fake bitmaps: each encodes to "FAKE<id>", padded so its cache file has its disk size. */
 internal class FakeCodec : ThumbCodec {
     private data class Info(val id: Int, val bytes: Int, val alpha: Boolean, val diskBytes: Int)
 
@@ -50,17 +49,17 @@ internal class FakeCodec : ThumbCodec {
         val info = synchronized(this) { infos.getValue(bitmap) }
         val head = "FAKE${info.id}\n".toByteArray()
         out.write(head)
-        out.write(ByteArray((info.diskBytes - head.size).coerceAtLeast(0)) { ' '.code.toByte() })
+        out.write(ByteArray((info.diskBytes - DiskThumbCache.TRAILER_BYTES - head.size).coerceAtLeast(0)) { ' '.code.toByte() })
         return true
     }
 
-    /** Runs inside [decode] before reading; returning false makes the decode fail. */
-    @Volatile var beforeDecode: ((File) -> Boolean)? = null
+    /** Runs inside [decode]; returning false makes the decode fail. */
+    @Volatile var beforeDecode: (() -> Boolean)? = null
 
-    override fun decode(file: File, extension: String): Bitmap? {
+    override fun decode(bytes: ByteArray, length: Int, extension: String): Bitmap? {
         decodes.incrementAndGet()
-        if (beforeDecode?.invoke(file) == false) return null
-        val text = file.readText()
+        if (beforeDecode?.invoke() == false) return null
+        val text = String(bytes, 0, length)
         if (!text.startsWith("FAKE")) return null
         return synchronized(this) { byId[text.removePrefix("FAKE").substringBefore('\n').toInt()] }
     }

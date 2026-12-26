@@ -1,0 +1,358 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Play the phone tests, and write one results page. See README.md.
+
+Run it only while you have the phone to yourself. It never takes a phone that somebody else uses.
+"""
+import argparse
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from app import App                                      # noqa: E402
+from checks import Unclear                               # noqa: E402
+from frame import Run, SectionOver                       # noqa: E402
+from phone import WORK, Phone, Refused                   # noqa: E402
+from report import FAIL, PASS, SKIPPED, UNCLEAR, Report  # noqa: E402
+from screen import Device                                # noqa: E402
+from servers import Checker, servers                     # noqa: E402
+from datacopy import data_copy                          # noqa: E402
+from steps_answers import answers                        # noqa: E402
+from steps_archives import archives                      # noqa: E402
+from steps_connections import OTHER_APP, connections, prepare_app, tests  # noqa: E402
+from steps_dav_folders import dav_folders                # noqa: E402
+from steps_dialogs import dialogs                       # noqa: E402
+from steps_find import find                              # noqa: E402
+from steps_folders import folders                        # noqa: E402
+from steps_idle import idle                              # noqa: E402
+from steps_idle_dark import idle_dark                    # noqa: E402
+from steps_lan import finish_lan, lan, read_target       # noqa: E402
+from steps_pages import pages                            # noqa: E402
+from steps_release import BEFORE_FILES, release, update_after, update_before  # noqa: E402
+from steps_restore import bring_back, read_expected      # noqa: E402
+from steps_servers import cleanup, servers as other_servers    # noqa: E402
+from steps_thumbnails import thumbnails                 # noqa: E402
+from steps_transfers import transfers                    # noqa: E402
+from steps_grid import grid                              # noqa: E402
+from steps_grid_servers import grid_servers              # noqa: E402
+from steps_look import look                              # noqa: E402
+from steps_smoke import smoke                            # noqa: E402
+from steps_terminal import terminal                      # noqa: E402
+from steps_trouble import trouble                        # noqa: E402
+from world import FilesLost, StepFailed                  # noqa: E402
+
+# Name: (function, what it covers, needs the servers, needs the app prepared)
+SECTIONS = {
+    "tests": (tests, "the app's own test package", False, False),
+    "connections": (connections, "one connection to each server, terminal, restart", True, False),
+    "transfers": (transfers, "copy, move, replace, pause, force-stop, resume, delete", True, True),
+    "archives": (archives, "copy out of archives, extract and create, on the phone and three servers", True, True),
+    "servers": (other_servers, "SFTPGo, rclone, links, hidden direction character", True, True),
+    "dialogs": (dialogs, "every part of the questions with text at twice its size, upright and on its side", True, True),
+    "find": (find, "Find and Replace in the editor, and the search for files", True, True),
+    "thumbnails": (thumbnails, "broken pictures on three servers, and the memory that 10,000 files need", True, True),
+    "idle": (idle, "changes on WebDAV about 6 and 9 seconds after the last request", True, True),
+    "idle-dark": (idle_dark, "a new folder on WebDAV after the screen was off for a minute", True, True),
+    "dav-folders": (dav_folders, "folders inside folders on WebDAV, deleted at the first try, five times", True, True),
+    "answers": (answers, "double taps on questions, unsaved text, and a file that changed elsewhere", True, True),
+    "pages": (pages, "Jobs, View, tabs, notifications, shortcuts, licences, and the list with large text", True, True),
+    "folders": (folders, "folders that cannot be listed, error texts, and files that Android hides", True, True),
+    "trouble": (trouble, "a dead and a stalled server, the form for a connection, and a copy with the screen off", True, True),
+    "terminal": (terminal, "the shells on the phone and over SSH: output, turning, cd, hostile output, exit", True, True),
+    "grid": (grid, "tiles, their sizes, thumbnails, selecting and moving around, with files on the phone", True, True),
+    "grid-servers": (grid_servers, "thumbnails from servers: they wait for copies, never ask, and go with their connection", True, True),
+    "look": (look, "pictures that only eyes can judge: line numbers, the pages of Open with and Share, the icon", True, True),
+    "datacopy": (data_copy, "a full copy of the app's own data, which must exist before the app is uninstalled", False, False),
+    "update-before": (update_before, "fill a fresh installation of the older release with things to keep", True, True),
+    "update-after": (update_after, "after the newer release was installed over it: everything is still there", True, False),
+    "release": (release, "the release build itself: identity, About, terminal, transfers, archives, grid", True, True),
+    "smoke": (smoke, "a short test of the release build right after a fresh installation, in about 40 minutes", True, False),
+    "restore": (bring_back, "bring the app's data back from a backup, by the written steps, and compare it", False, False),
+    "lan": (lan, "one connection to one server in the local network", False, True),
+}
+QUIET = ("restore", "lan")     # no picture is taken and no screen is kept
+ALONE = ("datacopy", "update-before", "update-after", "release", "smoke", *QUIET)   # each needs its own installed build, or a break after it
+PORTS = {"SSH": 22222, "SFTP": 22223, "SMB": 24445, "WEBDAV": 24443, "SFTPGO": 22224, "RCLONE": 22225}
+HELPERS = ("lib.sh", "identity.sh", "app-processes.sh", "app-state.sh", "logcat.sh", "crash-scan.sh",
+           "remote-route-up.sh", "remote-route-check.sh", "remote-route-down.sh", "remote-route-stall.sh")
+REQUIRED = ["MinifiedCryptoTest/cryptoProviderStarts", "MinifiedSmokeTest/listOpenSearchAndStartShell",
+            "MinifiedSmokeTest/fixedPatternsCompileOnAndroid"]
+
+
+class Stopped(Exception):
+    """Somebody asked the runner to stop."""
+
+
+NOT_TESTED = {
+    "Speech of TalkBack": "the runner cannot hear; the labels it would read are used by every step",
+    "Themed icons of the home screen": "they need a setting of the home screen, which the runner must not change",
+    "A document folder that its provider lists only in part": "it needs a provider that does that",
+}
+
+
+APP_CHANGES = """A run changes the data of the FileXplorer app on the phone:
+- it clears all finished jobs, and the app's kept thumbnails and copies
+- it deletes the connections whose names start with "auto-", and adds its own
+- it changes the first two tabs, and adds others
+- it writes auto-search, auto-copy, auto-home and auto-home.txt in the terminal's home folder, and removes the first three
+- it changes the app's all-files access, and saves a view preset with the name auto-view
+- the section "restore" overwrites the app's files, settings and connections with those of a backup"""
+
+
+def options(arguments):
+    here = Path(__file__).resolve().parent
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--list", action="store_true", help="show the sections and stop")
+    parser.add_argument("--prove", action="store_true", help="show that every check fails on a wrong result; needs no phone. With --sections, only the checks of those sections")
+    parser.add_argument("--test-app", action="store_true", help="required for a run on a phone: you confirm that this FileXplorer installation holds nothing you want to keep")
+    parser.add_argument("--sections", help="which sections to run, with commas (default: those that need no other build; see --list)")
+    parser.add_argument("--bundle", type=Path, help="folder with password, key-passphrase, client_key, client_key_encrypted, ca.crt and known_hosts")
+    parser.add_argument("--helpers", type=Path, default=here.parent, help="folder with the helper scripts (default: the one above this)")
+    parser.add_argument("--apk", type=Path, help="the APK that must be installed; its bytes are compared")
+    parser.add_argument("--before", type=Path, help="for update-after: the evidence folder of update-before")
+    parser.add_argument("--restored", type=Path, help="for restore: a private JSON file that tells what must be back, see README.md")
+    parser.add_argument("--lan-target", type=Path, help="for lan: a private file with the address and the port")
+    parser.add_argument("--clean", action="store_true", help="first delete the folders that an earlier run of this runner left")
+    parser.add_argument("--keep", action="store_true", help="don't delete the runner's folders at the end")
+    parser.add_argument("--required-test", action="append", help="Class/test that must run and pass; repeat for more (default: three)")
+    return parser.parse_args(arguments)
+
+
+def chosen_sections(parsed):
+    chosen = parsed.sections.split(",") if parsed.sections else [name for name in SECTIONS if name not in ALONE]
+    if unknown := [name for name in chosen if name not in SECTIONS]:
+        sys.exit("no such section: " + ", ".join(unknown))
+    if len(chosen) > 1 and not parsed.prove and (alone := [name for name in chosen if name in ALONE]):
+        sys.exit(f"{alone[0]} must run on its own")
+    return chosen
+
+
+def missing_helpers(folder):
+    """What to tell when the helper scripts are not where they should be, or None."""
+    missing = [name for name in HELPERS if not (folder / name).is_file()]
+    if missing:
+        return f"{folder} has no {', '.join(missing)}. Name the folder with the helper scripts with --helpers."
+    return None
+
+
+def settings(parsed):
+    """Read the environment and the bundle. Nothing here touches the phone."""
+    if not parsed.test_app:
+        sys.exit(f"{APP_CHANGES}\nIf this installation holds nothing that you want to keep, say so with --test-app.")
+    need = {name: os.environ.get(name) for name in ("ANDROID_SERIAL", "EVIDENCE_DIR", "FX_AGENT_DEVICE")}
+    if missing := [name for name, value in need.items() if not value]:
+        sys.exit("set " + ", ".join(missing) + "; FX_AGENT_DEVICE is the whole agent-device command line for this phone")
+    chosen = chosen_sections(parsed)
+    if missing := missing_helpers(parsed.helpers):
+        sys.exit(missing)
+    if chosen == ["update-after"] and not (parsed.before and all((parsed.before / name).is_file() for name in BEFORE_FILES)):
+        sys.exit("--before must name the evidence folder of a finished update-before")
+    if chosen == ["release"] and not parsed.apk:
+        sys.exit("release needs the APK that is installed: --apk")
+    for name, given, read in (("restore", parsed.restored, read_expected), ("lan", parsed.lan_target, read_target)):
+        if chosen == [name]:
+            try:
+                setattr(parsed, name, read(given))
+            except (AttributeError, OSError, ValueError) as problem:
+                sys.exit(f"{name} needs a private file, --{'restored' if name == 'restore' else 'lan-target'}: {problem if given else 'not given'}")
+    folder = Path(need["EVIDENCE_DIR"]).resolve()
+    if Path(__file__).resolve().parents[3] in [folder, *folder.parents]:
+        sys.exit("EVIDENCE_DIR must be outside the repository")
+    if (folder / "results.json").exists():
+        sys.exit("EVIDENCE_DIR already has results; use a new folder")
+    if not parsed.bundle or not (parsed.bundle / "known_hosts").is_file():
+        sys.exit("--bundle must name the folder with the test keys")
+    secrets = {"password": (parsed.bundle / "password").read_text().strip(),
+               "passphrase": (parsed.bundle / "key-passphrase").read_text().strip()}
+    if not all(secrets.values()):
+        sys.exit("the password or the passphrase is empty")
+    os.umask(0o077)
+    folder.mkdir(parents=True, exist_ok=True)
+    return need, chosen, folder, secrets
+
+
+def redactor(secrets, private):
+    hidden = sorted({value for value in [*secrets.values(), *private] if value}, key=len, reverse=True)
+
+    def redact(text):
+        for value in hidden:
+            text = text.replace(value, "[hidden]")
+        return text
+    return redact
+
+
+def build(parsed, need, folder, secrets):
+    package = os.environ.get("FX_PACKAGE", "dev.muntedcrocodile.filexplorer")
+    ports = {name: int(os.environ.get(f"FX_PORT_{name}", port)) for name, port in PORTS.items()}
+    lan_target = getattr(parsed, "lan", None)
+    redact = redactor(secrets, [need["ANDROID_SERIAL"], os.environ.get("FX_FIXTURE_HOST"), *(lan_target.private if lan_target else [])])
+    pictures = folder / "pictures"
+    pictures.mkdir(exist_ok=True)
+    phone = Phone(need["ANDROID_SERIAL"], package)
+    device = Device(need["FX_AGENT_DEVICE"], phone, package, pictures, redact)
+    run = Run(phone=phone, device=device, app=App(device, secrets), servers=servers(ports), ports=ports,
+               checker=Checker(parsed.bundle, ports["SSH"]), report=Report(folder, redact), folder=folder,
+               helpers=parsed.helpers, bundle=parsed.bundle, required_tests=parsed.required_test or REQUIRED, before=parsed.before)
+    run.restored, run.lan = parsed.restored, lan_target
+    return run
+
+
+def play(run, parsed, chosen):
+    """Everything between the first look at the phone and the teardown."""
+    report, undo = run.report, []
+    before = None
+    lost = False
+    run.device.quiet = any(name in QUIET for name in chosen)
+    try:
+        # First of all, and through agent-device: it refuses when another session of it holds the phone.
+        with run.step("start-session", "agent-device drives the phone"):
+            if chosen == ["tests"]:       # one of its tests needs an app without any data, so don't open the app
+                run.device.run("open", OTHER_APP)
+            else:
+                run.app.start(relaunch=True)
+    except SectionOver:
+        return                    # not our phone, so not even a teardown
+    try:
+        with run.step("start-identity", "The phone, its OS and the installed app") as notes:
+            run.phone.check_ready()
+            notes.append(run.helper("identity.sh", "auto", *([str(parsed.apk)] if parsed.apk else [])).splitlines()[-1])
+            if chosen != ["restore"]:            # whose written steps say when the app is closed
+                run.phone.force_stop()
+                run.helper("app-processes.sh", "start", "none")
+        needs_servers = any(SECTIONS[name][2] for name in chosen)
+        if needs_servers:
+            undo.append("route")
+            with run.step("start-route", "The route to the test servers is up"):
+                run.helper("remote-route-up.sh")
+                run.helper("remote-route-check.sh", "up")
+            with run.step("start-clean", "Nothing of an earlier run is left, and all other files are listed") as notes:
+                old = [name for name, server in run.servers.items() if run.checker.exists(server, "auto")]
+                on_phone = run.phone.exists(WORK)
+                follows = chosen == ["update-after"]
+                if (old or on_phone) and not parsed.clean and not follows:
+                    raise Unclear("folders of an earlier run are still there; look at them, then use --clean")
+                before = run.outside()
+                notes.append(f"{sum(map(len, before.values()))} files and folders that must stay as they are")
+            if (old or on_phone) and not follows:
+                with run.step("start-app", "The app opens"):
+                    prepare_app(run)
+                cleanup(run)
+        for name in chosen:
+            section(run, name)
+        # The test package leaves nothing in these folders, so its result doesn't matter here.
+        if needs_servers and not parsed.keep and chosen != ["update-before"] and all(each["result"] == PASS for each in report.steps if each["step"] != "S1"):
+            prepare_app(run)
+            cleanup(run)
+    except (FilesLost, Refused):
+        lost = True
+        print("Stopped. Everything on the phone and the servers stays as it is.", file=sys.stderr)
+    except (SectionOver, Stopped, KeyboardInterrupt) as reason:
+        report.add("stopped", "The run ended early", UNCLEAR, reason if isinstance(reason, Stopped) else "")
+    except Exception as problem:                # a mistake in the runner itself; the teardown must still run
+        report.add("runner", "The runner itself failed", UNCLEAR, repr(problem))
+    finally:
+        for each in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(each, signal.SIG_IGN)      # the teardown is short, and must finish
+        teardown(run, undo, before, lost)
+
+
+def section(run, name):
+    act, what, _, prepared = SECTIONS[name]
+    run.section = name
+    with run.step(f"{name}-log", "The log is being captured"):
+        run.helper("logcat.sh", "start", name)
+    try:
+        if prepared:
+            with run.step(f"{name}-app", "The app opens"):
+                prepare_app(run)
+        act(run)
+    except SectionOver:
+        run.report.add(name, f"The rest of the section: {what}", SKIPPED, "a step before it failed")
+    finally:
+        # The capture and its scan belong to the section also when files were lost.
+        with run.step(f"{name}-crashes", "No crash and no freeze of the app in the log", alone=True) as notes:
+            run.helper("logcat.sh", "stop", name)
+            notes.append(run.helper("crash-scan.sh", name).splitlines()[-1])
+        if name == "lan":
+            finish_lan(run)
+
+
+def route_down(run):
+    """Take the route down, with a second try. After that, say what may be left."""
+    for _ in range(2):
+        try:
+            run.helper("remote-route-down.sh")
+            run.helper("remote-route-check.sh", "down")
+            return
+        except (StepFailed, Unclear, OSError, subprocess.SubprocessError) as reason:
+            problem = reason
+    try:
+        ports = (run.folder / "remote-route/reversed-ports").read_text().split()
+    except OSError:
+        ports = []                 # remote-route-down.sh deletes its record when none of our entries is left
+    entries = f"adb reverse entries for the ports {', '.join(ports)}" if ports else "no adb reverse entry that is recorded as ours"
+    by_hand = "; ".join(f'adb -s "$ANDROID_SERIAL" reverse --remove tcp:{port}' for port in ports)
+    run.report.fact("Forwards that may be left", f"on the phone, {entries}; on this machine, the forwarder that remote-route-up.sh started. "
+                    "While you still have the phone to yourself, run remote-route-down.sh again with the same ANDROID_SERIAL and EVIDENCE_DIR. "
+                    "It removes both" + (f". The entries by hand: {by_hand}" if by_hand else ""))
+    raise StepFailed(f"two tries failed, see \"Forwards that may be left\": {problem}")
+
+
+def teardown(run, undo, before, lost):
+    with run.step("end-app", "The app is stopped and nothing of it runs", alone=True):
+        run.phone.force_stop()
+        run.helper("app-processes.sh", "end", "none")
+    if run.made:                  # after the app, whose terminal may still be writing there
+        with run.step("end-private", "No key and no copy of the app's data is left on the phone's shared storage", alone=True):
+            run.remove_made()
+    if before is not None:
+        with run.step("end-files", "All other files on the phone and the servers are as before", alone=True):
+            if wrong := run.outside_problems(before, run.outside()):
+                raise StepFailed("; ".join(wrong[:40]))
+    if "route" in undo:
+        with run.step("end-route", "The route is down and nothing of it is left", alone=True):
+            route_down(run)
+    if run.app.tidied:
+        run.report.fact("Done to go on after a failure", "; ".join(run.app.tidied))
+    if lost:
+        run.report.fact("Files lost or changed", "yes, see the failed step; nothing was deleted")
+    run.report.write()
+
+
+def main(arguments=None):
+    parsed = options(arguments)
+    if parsed.list:
+        for name, (_, what, _, _) in SECTIONS.items():
+            print(f"{name:14} {what}" + (" (on its own)" if name in ALONE else ""))
+        return 0
+    if parsed.prove:
+        from prove import prove
+        return prove(parsed.helpers, chosen_sections(parsed) if parsed.sections else None)
+    need, chosen, folder, secrets = settings(parsed)
+    for program in ("adb", "ssh", "bash"):
+        if not shutil.which(program):
+            sys.exit(f"{program} is not on PATH")
+
+    def stop(*_):
+        raise Stopped("the runner was asked to stop")
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGHUP, stop)
+    run = build(parsed, need, folder, secrets)
+    started = time.monotonic()
+    play(run, parsed, chosen)
+    for what, why in NOT_TESTED.items():
+        run.report.not_tested(what, why)
+    run.report.fact("Time", f"{(time.monotonic() - started) / 60:.0f} min")
+    run.report.write()
+    print(f"{run.report.verdict.upper()}: {folder / 'results.md'}")
+    return {PASS: 0, FAIL: 1}.get(run.report.verdict, 2)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

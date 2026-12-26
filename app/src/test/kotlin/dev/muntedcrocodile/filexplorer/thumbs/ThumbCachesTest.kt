@@ -119,23 +119,47 @@ class ThumbCachesTest {
         assertEquals(4096L, DiskThumbCache.BLOCK_BYTES)
     }
 
-    @Test fun truncatedEncodedImagesAreDetected() {
-        fun file(bytes: ByteArray) = tmp.newFile().apply { writeBytes(bytes) }
-        fun riff(payload: Int, actual: Int): ByteArray {
-            val size = 4 + payload
-            return "RIFF".toByteArray() + byteArrayOf(size.toByte(), (size shr 8).toByte(), (size shr 16).toByte(), (size shr 24).toByte()) +
-                "WEBP".toByteArray() + ByteArray(actual)
-        }
-        assertTrue(EncodedImages.isComplete(file(riff(payload = 300, actual = 300)), "webp"))
-        assertFalse(EncodedImages.isComplete(file(riff(payload = 300, actual = 120)), "webp"))
-        assertFalse(EncodedImages.isComplete(file("RIFX".toByteArray() + ByteArray(20)), "webp"))
+    /** Stores a thumbnail, lets [damage] rewrite its file, and expects a miss that a reload repairs. */
+    private fun assertDropped(damage: (ByteArray) -> ByteArray) {
+        val root = tmp.newFolder()
+        val cache = disk(root)
+        val k = key("a")
+        val picture = codec.bitmap(diskBytes = 1_000)
+        assertTrue(cache.put(k, picture))
+        val file = File(root, DiskThumbCache.relPath(k, "webp"))
+        val good = file.readBytes()
+        val bad = damage(good.copyOf())
+        assertFalse(bad.contentEquals(good))
+        file.writeBytes(bad)
+        val decodes = codec.decodes.get()
 
-        val iend = byteArrayOf(0, 0, 0, 0, 'I'.code.toByte(), 'E'.code.toByte(), 'N'.code.toByte(), 'D'.code.toByte(), 0xAE.toByte(), 0x42, 0x60, 0x82.toByte())
-        val png = byteArrayOf(0x89.toByte(), 'P'.code.toByte(), 'N'.code.toByte(), 'G'.code.toByte()) + ByteArray(200) + iend
-        assertTrue(EncodedImages.isComplete(file(png), "png"))
-        assertFalse(EncodedImages.isComplete(file(png.copyOf(150)), "png"))
-        assertFalse(EncodedImages.isComplete(file(ByteArray(0)), "png"))
-        assertFalse(EncodedImages.isComplete(File(tmp.root, "missing.png"), "png"))
+        val restarted = disk(root) // power loss: the next process finds the file
+        assertNull(restarted.get(k))
+        assertEquals("a damaged file must not reach the decoder", decodes, codec.decodes.get())
+        assertFalse(file.exists())
+        assertEquals(0, restarted.usedBytes())
+
+        assertTrue(restarted.put(k, picture))
+        assertSame(picture, restarted.get(k))
+    }
+
+    @Test fun aTruncatedFileIsDropped() {
+        for (length in listOf(0, 1, DiskThumbCache.TRAILER_BYTES, 500, 999)) assertDropped { it.copyOf(length) }
+    }
+
+    @Test fun aFullLengthFileWithAZeroedTailIsDropped() {
+        // Everything, a tail block, the whole trailer, or the checksum alone.
+        for (zeroed in listOf(1_000, 600, DiskThumbCache.TRAILER_BYTES, 4)) {
+            assertDropped { file -> file.also { it.fill(0, it.size - zeroed) } }
+        }
+    }
+
+    @Test fun aZeroedBlockBeforeAnIntactChecksumIsDropped() {
+        assertDropped { file -> file.also { it.fill(0, 300, 700) } }
+    }
+
+    @Test fun aFileFromBeforeTheChecksumIsAMissAndIsReplaced() {
+        assertDropped { file -> file.copyOf(file.size - DiskThumbCache.TRAILER_BYTES) }
     }
 
     @Test fun capIsASingleSixtyFourMiBConstant() {
@@ -164,13 +188,12 @@ class ThumbCachesTest {
         val k = key("a")
         cache.put(k, codec.bitmap(diskBytes = 500))
         val file = File(tmp.root, "thumbs/" + DiskThumbCache.relPath(k, "webp"))
-        file.writeText("garbage")
         val replacement = codec.bitmap(diskBytes = 600)
-        codec.beforeDecode = { _ ->
+        codec.beforeDecode = {
             codec.beforeDecode = null
             clock += 1_000
             assertTrue(cache.put(k, replacement)) // a writer replaces the file mid-decode
-            false // and this reader still saw the corrupt one
+            false // and this reader cannot decode the one it read
         }
         assertNull(cache.get(k))
         assertTrue(file.exists())

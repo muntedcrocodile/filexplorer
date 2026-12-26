@@ -42,6 +42,16 @@ internal open class TransferTestFs(private val root: Path) : FileSystem by JavaI
         super<FileSystem>.writeWithReceipt(location, write)
 }
 
+/** Reports ctime and the link count, as Android's local storage does. */
+internal open class LinkTimesFs(root: Path) : TransferTestFs(root) {
+    override fun stat(location: Location): Entry {
+        val entry = super.stat(location)
+        val posix = Files.readAttributes(Path.of((location as Location.Local).path), "unix:ctime,nlink", LinkOption.NOFOLLOW_LINKS)
+        return entry.copy(changed = (posix["ctime"] as java.nio.file.attribute.FileTime).toMillis(),
+            links = (posix["nlink"] as Number).toLong())
+    }
+}
+
 /**
  * WebDAV-like storage addressed by path alone. It reports validators that change with
  * contents but no device or inode, so a folder replaced at the same path differs only

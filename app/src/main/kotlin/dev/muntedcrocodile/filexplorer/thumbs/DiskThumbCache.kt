@@ -5,12 +5,15 @@ import android.graphics.Bitmap
 import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.nio.ByteBuffer
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.HexFormat
 import java.util.concurrent.atomic.AtomicLong
+import java.util.zip.CRC32
+import java.util.zip.CheckedOutputStream
 
 /**
  * Capped LRU of encoded thumbnails in app-private cache storage:
@@ -18,7 +21,10 @@ import java.util.concurrent.atomic.AtomicLong
  *
  * Recency is kept in memory during the session and mirrored to each file's modification time
  * (touched on every hit), which orders eviction after a restart. Writes go to a temp file that
- * is renamed into place. Corrupt or unreadable files are deleted and count as a miss.
+ * is renamed into place, without an fsync: power loss can leave a renamed file short, or full
+ * length with zeroed blocks, which still decodes to a picture with blank rows. So every file ends
+ * in a checksum of its contents ([TRAILER_BYTES]). Files that fail it, that have none (written by
+ * an older version) or that cannot be read or decoded are deleted and count as a miss.
  * Every method does blocking I/O; call off the main thread.
  */
 class DiskThumbCache(
@@ -50,7 +56,11 @@ class DiskThumbCache(
             }
         } ?: return null
         val file = File(root, rel)
-        val bitmap = runCatching { codec.decode(file, ext) }.getOrNull()
+        val bitmap = runCatching {
+            val bytes = file.readBytes()
+            val length = payloadLength(bytes)
+            if (length > 0) codec.decode(bytes, length, ext) else null
+        }.getOrNull()
         synchronized(this) {
             // The cache is this directory's only writer, so an unchanged stamp means the path
             // still holds the file that was read. A file replaced meanwhile is left alone.
@@ -80,10 +90,13 @@ class DiskThumbCache(
         if (!dir.isDirectory && !dir.mkdirs() && !dir.isDirectory) return false
         val temp = File(dir, "${target.name}.tmp${tempCounter.incrementAndGet()}")
         try {
-            val encoded = BufferedOutputStream(FileOutputStream(temp)).use { codec.encode(bitmap, ext, it) }
+            val encoded = BufferedOutputStream(FileOutputStream(temp)).use { out ->
+                val summed = CheckedOutputStream(out, CRC32())
+                codec.encode(bitmap, ext, summed).also { out.write(trailer(summed.checksum.value)) }
+            }
             val length = temp.length()
             val size = allocated(length)
-            if (!encoded || length <= 0 || size > capBytes) return false
+            if (!encoded || length <= TRAILER_BYTES || size > capBytes) return false
             synchronized(this) {
                 ensureLoaded()
                 if (!stillValid()) return false
@@ -180,6 +193,24 @@ class DiskThumbCache(
 
         /** Filesystem block size assumed for accounting (ext4/f2fs default). */
         const val BLOCK_BYTES = 4096L
+
+        /** Each file is the encoded picture, then [MAGIC], then the picture's CRC-32 (big endian). */
+        const val TRAILER_BYTES = 8
+
+        /** "FXT1" */
+        private const val MAGIC = 0x46585431
+
+        private fun trailer(crc: Long): ByteArray =
+            ByteBuffer.allocate(TRAILER_BYTES).putInt(MAGIC).putInt(crc.toInt()).array()
+
+        /** Length of the encoded picture in [file], or -1 when the trailer is missing or does not match. */
+        private fun payloadLength(file: ByteArray): Int {
+            val length = file.size - TRAILER_BYTES
+            if (length < 0) return -1
+            val crc = CRC32().apply { update(file, 0, length) }.value
+            val stored = file.copyOfRange(length, file.size)
+            return if (stored.contentEquals(trailer(crc))) length else -1
+        }
 
         private val HASH = Regex("[0-9a-f]{64}")
 
