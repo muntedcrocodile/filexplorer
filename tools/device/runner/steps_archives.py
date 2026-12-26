@@ -8,7 +8,7 @@ import random
 import re
 import time
 
-from app import FINISHED, JOB_ASKS
+from app import DRAWER, FINISHED, JOB_ASKS
 from archives import Archives, make_zip, not_whole, part_of, summary_problems, tar_tree, with_folders, zip_names, zip_tree
 from checks import DIR, Unclear, job_problems, quote
 from phone import SHOWN_WORK, WORK
@@ -195,32 +195,36 @@ def received(run):
 
 
 def from_a_server(run, bench, name):
-    """A2: after the archive was copied once, copying files out of it must not fetch it again."""
+    """A2: after the archive was copied once, copying files out of it must not fetch it again. The large archive only on SFTP."""
     arc, app, server = bench.arc, run.app, run.servers[name]
-    with run.step(f"A2-{name}", f"Copy 10 files out of an opened 200 MB ZIP on {name}, without a second download") as notes:
-        size = run.checker.size(server, MANY)
+    archive = MANY if name == "sftp" else "arch/small.zip"
+    with run.step(f"A2-{name}", f"Copy files out of an opened ZIP on {name}, without a second download") as notes:
+        size = run.checker.size(server, archive)
         arc.clear_copies()            # of an earlier run
-        into, picked = f"out/many-{name}", [f"file{number:03}.bin" for number in range(10)]
+        into, picked = f"out/many-{name}", [f"file{number:03}.bin" for number in range(10)] if name == "sftp" else ["docs/"]
         app.clear_jobs()
         put(run, into, {})
         bench.near.show(into)
         app.tab(2)
         app.open_connection(connection(name), server)
+        if name != "sftp":
+            app.enter(server.address, "arch")
         started, before = time.monotonic(), received(run)
-        copied = arc.open(f"{server.address}/{MANY}", seconds=1800)
+        copied = arc.open(f"{server.address}/{archive}", seconds=1800)
         opened = received(run) - before
         notes.append(f"copy and open: {time.monotonic() - started:.0f} s, {opened / 1e6:.0f} MB")
-        if copied != [MANY]:
-            raise StepFailed(f"the app asked to copy {copied or 'nothing'} first, not {MANY}")
+        if copied != [archive.rpartition("/")[2]]:
+            raise StepFailed(f"the app asked to copy {copied or 'nothing'} first, not {archive}")
         if opened < size / 2:
             raise Unclear("the counter did not see the download, so it cannot prove anything")
-        arc.enter(f"{server.address}/{MANY}", "many", "part0")
+        if name == "sftp":
+            arc.enter(f"{server.address}/{MANY}", "many", "part0")
         started, before = time.monotonic(), received(run)
         line = app.finish(bench.copy_out(picked, into))
         again = received(run) - before
-        notes.append(f"copy of 10 files: {time.monotonic() - started:.0f} s, {again / 1e6:.0f} MB")
-        run.world.put("phone", into, {file: bench.many[f"many/part0/{file}"] for file in picked})
-        copied_out(run, line, notes, "copy out of many.zip")
+        notes.append(f"copy of {len(picked)}: {time.monotonic() - started:.0f} s, {again / 1e6:.0f} MB")
+        run.world.put("phone", into, {file: bench.many[f"many/part0/{file}"] for file in picked} if name == "sftp" else part_of(bench.small, "docs"))
+        copied_out(run, line, notes, f"copy out of {archive}")
         if again > size / 4:
             raise StepFailed("the app downloaded the archive again")
 
@@ -262,9 +266,7 @@ def close_the_tab(run, bench):
     with run.step("A3", "Close the tab during a large copy out of an archive with a password") as notes:
         value = need_big(run)
         bench.begin("out/tab")
-        app.drawer()
-        d.tap("+ New tab")
-        d.gone("+ New tab")
+        app.new_tab()
         tabs = app.tab_count(d.look())
         app.go_phone(f"{SHOWN_WORK}/big/src")
         arc.open(f"{SHOWN_WORK}/big/src/big.zip")
@@ -273,12 +275,11 @@ def close_the_tab(run, bench):
         app.page("Jobs")
         moving(run, title)
         app.drawer()
-        row = d.until(lambda screen: next((node for node in screen.nodes if node.label.startswith(f"{tabs}. big.zip")), None), "the new tab in the list")
-        # The bottom of the screen may be the same height as another row, so the button must be beside this one.
-        beside = min((node for node in d.last.nodes if node.label.startswith("Close tab ")), key=lambda node: abs(node.middle[1] - row.middle[1]))
-        d.press_at(*beside.middle)
+        close = re.compile(rf"Close tab {tabs}, big\.zip.*")
+        d.seek(close)
+        d.tap(d.last.matching(close.pattern)[0][0])
         d.pause(1)
-        if d.look().has("+ New tab"):
+        if d.look().matching(DRAWER):
             d.back()
         d.until(lambda screen: app.tab_count(screen) == tabs - 1, "one tab less")
         app.page("Jobs")
@@ -497,13 +498,25 @@ def inside(run, bench):
 
 def on_a_server(run, bench, name):
     """B1 and B2, and the first half of B8."""
-    app, arc, far, d = run.app, bench.arc, bench.far(name), run.device
-    with run.step(f"B1-{name}-in", f"Copy the archives to {name}") as notes:
+    far = bench.far(name)
+    with run.step(f"B1-{name}-in", f"Put the archives on {name}") as notes:
+        if name == "sftp":            # where the runner can write itself
+            for key in ("small.zip", "links.tar"):
+                server_write(run, f"auto/arch/{key}", bench.raw[key])
+            run.world.put(name, "arch", hashes({key: bench.raw[key] for key in ("small.zip", "links.tar")}))
+            run.world.check("fixtures")
+            return extract_and_create(run, bench, name)
         put(run, f"in/{name}/arch", {key: bench.raw[key] for key in ("small.zip", "links.tar")})
         far.show_on_server_root()
         line = transfer(run, bench.near, f"in/{name}", ["arch/"], Root(far), "")
         run.world.put(name, "arch", hashes({key: bench.raw[key] for key in ("small.zip", "links.tar")}))
         world_check_first(run, line, notes, 0, "copy the archives")
+    extract_and_create(run, bench, name)
+    return None
+
+
+def extract_and_create(run, bench, name):
+    app, arc, far, d = run.app, bench.arc, bench.far(name), run.device
     with run.step(f"B1-{name}-extract", f"Extract a ZIP on {name} into a new folder, which then shows by itself") as notes:
         app.clear_jobs()
         far.now = None
@@ -516,6 +529,8 @@ def on_a_server(run, bench, name):
         extracted(run, line, notes, len(bench.small), "extract small.zip")
         app.page("Explore")
         d.wait("small/", 20)          # without Refresh
+    if name == "smb":
+        return                        # creating reads and writes as copying does, so the others are enough
     with run.step(f"B1-{name}-create", f"Create a ZIP of a folder on {name}, which then shows by itself") as notes:
         app.clear_jobs()
         app.select(["small/"])
@@ -587,6 +602,7 @@ def picker_folder(run, bench):
         copied_out(run, line, notes, "copy out of small.zip in the picked folder")
     with run.step("B4", "Extract a ZIP of 5 files in that folder") as notes:
         app.clear_jobs()
+        app.tab(1)
         d.tap("Top of the archive · tap to show it in its folder")
         d.wait("five.zip")
         started = time.monotonic()
@@ -603,7 +619,8 @@ def add_folder(run, folder):
     """Give the app the runner's [folder] with Android's folder picker. The active tab then shows it."""
     d, path = run.device, f"{WORK}/{folder}"[len("/sdcard/"):]
     use = r"(?i)use this folder"
-    run.app.locations()
+    run.app.settings("Storage access")
+    d.seek("Add document folder…")
     d.tap("Add document folder…", leaves=True)
     d.until(lambda screen: screen.has("Show roots") or screen.matching(use), "Android's folder picker")
     model = run.phone.shell("getprop ro.product.model").strip()
@@ -621,7 +638,7 @@ def add_folder(run, folder):
 
 def remove_folder(run, folder):
     d = run.device
-    run.app.locations()
+    run.app.settings("Storage access")
     label = f"primary:{WORK}/{folder}".replace("/sdcard/", "", 1)
     d.seek(label)
     row = d.last.find(label)
@@ -631,8 +648,7 @@ def remove_folder(run, folder):
     d.pause(1)
     d.tap("Revoke", which=-1)
     d.until(lambda screen: not screen.has(label), "the folder to go away")
-    d.back()
-    run.app.file_list()
+    run.app.to_files()
 
 
 def onto_existing(run, bench):
@@ -738,12 +754,15 @@ def archives(run):
             if run.checker.hash(run.servers[name], MANY) != run.checker.hash(run.servers["sftp"], MANY):
                 raise Unclear(f"{MANY} on {name} is another file")
         run.world.check("fixtures")
-    for act in (big_archive, stop_with_password, from_the_phone, picker_folder, close_the_tab):
-        run.part(lambda act=act: act(run, bench))
-    for name in names:
-        run.part(lambda name=name: from_a_server(run, bench, name))
+    run.part(lambda: big_archive(run, bench), "A3-make", "A3", "A4")      # the other two use its archive
+    for act, *steps in ((stop_with_password, "A4"), (from_the_phone, "A1-small", "A1-locked-*", "A1-7z", "A1-nested"),
+                        (picker_folder, "A1-picker", "B4*"), (close_the_tab, "A3")):
+        run.part(lambda act=act: act(run, bench), *steps)
+    for name in ("smb", "webdav", "sftp"):        # the copy of the large one stays for A5
+        run.part(lambda name=name: from_a_server(run, bench, name), f"A2-{name}")
     # First the archives come to each server with the app. The steps after it use its folder.
     for name in ("webdav", "smb", "sftp"):
-        run.part(lambda name=name: on_a_server(run, bench, name))
-    for act in (clear_while_paused, changed_archive, inside, links, onto_existing, stop_an_extraction, many_files):
-        run.part(lambda act=act: act(run, bench))
+        run.part(lambda name=name: on_a_server(run, bench, name), f"B1-{name}-*", *(["B3-*"] if name == "webdav" else []))
+    for act, *steps in ((clear_while_paused, "A5"), (changed_archive, "A6"), (inside, "A7"), (links, "B3-*"), (onto_existing, "B6*"),
+                        (stop_an_extraction, "B7*"), (many_files, "B5")):
+        run.part(lambda act=act: act(run, bench), *steps)

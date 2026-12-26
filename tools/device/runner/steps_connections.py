@@ -43,9 +43,13 @@ def prepare_app(run):
     run.app.start(relaunch=True)
     run.app.allow_notifications()
     run.app.page("Explore")
+    if run.prepared and not run.unsettled:
+        return run.app.two_tabs()
     allow_files(run)
     run.app.two_tabs()
     run.app.cancel_left()
+    run.prepared = True
+    return None
 
 
 ACCESS_SWITCH = "Allow access to manage all files"
@@ -127,9 +131,11 @@ def ensure(run, *names):
     run.app.to_files()
 
 
-def server_folder(run, name):
-    """The folder phone-test/auto on the server, made with the app."""
+def server_folder(run, name, with_app=False):
+    """The folder phone-test/auto on the server. It is made with the app if it has to be, or if that is what is tested."""
     server = run.servers[name]
+    if not with_app and run.checker.make_auto(name, server, run.app.secrets["password"]):
+        return
     if not run.checker.exists(server, "auto"):
         run.app.open_connection(connection(name), server)
         run.app.new_folder("auto")

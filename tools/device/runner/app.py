@@ -141,6 +141,26 @@ class App:
         self.start(relaunch=True)
         self.page("Explore")
 
+    def at_ease(self):
+        """Bring the app to its file list without a restart: nothing is open, selected or waiting. False if that does not work."""
+        d = self.device
+        try:
+            for _ in range(4):
+                screen = d.look()
+                if screen.matching(r'"(.+)" already exists') or screen.containing("Password for "):
+                    return False
+                if self.tab_count(screen) is not None and not screen.matching(DRAWER) and not screen.has("Cancel"):
+                    self.page("Explore")
+                    d.until(lambda screen: screen.has("Refresh") or screen.has(UNAVAILABLE), "the file list")
+                    self.clear_selection()
+                    self.drop_waiting()
+                    return True
+                d.back()
+                d.pause(1)
+        except ScreenError:
+            pass
+        return False
+
     def allow_notifications(self):
         """Android asks once, when the first terminal or job starts."""
         if self.device.look().has("Allow") and self.device.last.containing("notifications"):

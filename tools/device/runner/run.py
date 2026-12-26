@@ -5,7 +5,9 @@
 Run it only while you have the phone to yourself. It never takes a phone that somebody else uses.
 """
 import argparse
+import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -18,11 +20,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from app import App                                      # noqa: E402
 from checks import Unclear                               # noqa: E402
 from frame import Run, SectionOver                       # noqa: E402
-from phone import WORK, Phone, Refused                   # noqa: E402
+from phone import SETTINGS, WORK, Phone, Refused         # noqa: E402
 from report import FAIL, PASS, SKIPPED, UNCLEAR, Report  # noqa: E402
 from screen import Device                                # noqa: E402
 from servers import Checker, servers                     # noqa: E402
 from datacopy import data_copy                          # noqa: E402
+from settings import write as write_setting              # noqa: E402
 from steps_answers import answers                        # noqa: E402
 from steps_archives import archives                      # noqa: E402
 from steps_connections import OTHER_APP, connections, prepare_app, tests  # noqa: E402
@@ -36,7 +39,7 @@ from steps_lan import finish_lan, lan, read_target       # noqa: E402
 from steps_pages import pages                            # noqa: E402
 from steps_release import BEFORE_FILES, release, update_after, update_before  # noqa: E402
 from steps_restore import bring_back, read_expected      # noqa: E402
-from steps_servers import cleanup, servers as other_servers    # noqa: E402
+from steps_servers import between, cleanup, servers as other_servers    # noqa: E402
 from steps_thumbnails import thumbnails                 # noqa: E402
 from steps_transfers import transfers                    # noqa: E402
 from steps_grid import grid                              # noqa: E402
@@ -77,7 +80,8 @@ SECTIONS = {
     "lan": (lan, "one connection to one server in the local network", False, True),
 }
 QUIET = ("restore", "lan")     # no picture is taken and no screen is kept
-ALONE = ("datacopy", "update-before", "update-after", "release", "smoke", *QUIET)   # each needs its own installed build, or a break after it
+ALONE = ("datacopy", "update-before", "update-after", *QUIET)   # each needs its own installation, or a break after it
+RELEASE = ("smoke", "release")   # only for the release build. They may be together with others, but nobody gets them without asking
 PORTS = {"SSH": 22222, "SFTP": 22223, "SMB": 24445, "WEBDAV": 24443, "SFTPGO": 22224, "RCLONE": 22225}
 HELPERS = ("lib.sh", "identity.sh", "app-processes.sh", "app-state.sh", "logcat.sh", "crash-scan.sh",
            "remote-route-up.sh", "remote-route-check.sh", "remote-route-down.sh", "remote-route-stall.sh")
@@ -96,6 +100,7 @@ NOT_TESTED = {
 }
 
 
+LOST = "Files lost or changed"
 APP_CHANGES = """A run changes the data of the FileXplorer app on the phone:
 - it clears all finished jobs, and the app's kept thumbnails and copies
 - it deletes the connections whose names start with "auto-", and adds its own
@@ -112,6 +117,9 @@ def options(arguments):
     parser.add_argument("--prove", action="store_true", help="show that every check fails on a wrong result; needs no phone. With --sections, only the checks of those sections")
     parser.add_argument("--test-app", action="store_true", help="required for a run on a phone: you confirm that this FileXplorer installation holds nothing you want to keep")
     parser.add_argument("--sections", help="which sections to run, with commas (default: those that need no other build; see --list)")
+    parser.add_argument("--steps", help="only the parts of --sections that have these steps, with commas, such as M9,M8; what the section needs first is always played")
+    parser.add_argument("--failed", type=Path, help="the evidence folder of an earlier run: play again what did not pass there, and nothing else")
+    parser.add_argument("--resume", type=Path, help="the evidence folder of a run that was cut off: play the sections that it did not finish, and take its results over")
     parser.add_argument("--bundle", type=Path, help="folder with password, key-passphrase, client_key, client_key_encrypted, ca.crt and known_hosts")
     parser.add_argument("--helpers", type=Path, default=here.parent, help="folder with the helper scripts (default: the one above this)")
     parser.add_argument("--apk", type=Path, help="the APK that must be installed; its bytes are compared")
@@ -125,12 +133,49 @@ def options(arguments):
 
 
 def chosen_sections(parsed):
-    chosen = parsed.sections.split(",") if parsed.sections else [name for name in SECTIONS if name not in ALONE]
+    chosen = parsed.sections.split(",") if parsed.sections else [name for name in SECTIONS if name not in (*ALONE, *RELEASE)]
     if unknown := [name for name in chosen if name not in SECTIONS]:
         sys.exit("no such section: " + ", ".join(unknown))
     if len(chosen) > 1 and not parsed.prove and (alone := [name for name in chosen if name in ALONE]):
         sys.exit(f"{alone[0]} must run on its own")
     return chosen
+
+
+def earlier(folder):
+    try:
+        return json.loads((folder / "results.json").read_text())
+    except (OSError, ValueError):
+        sys.exit(f"{folder} has no results of an earlier run")
+
+
+def not_passed(old):
+    """{section: the steps to play again}. All of the section if one of them is not in a part that can be played alone."""
+    found = {}
+    for step in old["steps"]:
+        if step["section"] and step["result"] != PASS and step["result"] != SKIPPED:
+            found.setdefault(step["section"], []).append(step)
+    return {section: {step["step"] for step in steps} if all(step["part"] and not step["step"].startswith("restart-") for step in steps) else set()
+            for section, steps in found.items()}
+
+
+def what_to_play(parsed):
+    """{section: the only steps to play in it, or nothing for all of them}."""
+    if sum(map(bool, (parsed.sections, parsed.failed, parsed.resume))) > 1:
+        sys.exit("give only one of --sections, --failed and --resume")
+    if parsed.steps and not parsed.sections:
+        sys.exit("--steps needs --sections")
+    if parsed.failed:
+        found = not_passed(earlier(parsed.failed))
+    elif parsed.resume:
+        old = earlier(parsed.resume)
+        if LOST in old["facts"]:
+            sys.exit(f"that run lost a file. Look at it first: {old['facts'][LOST]}")
+        found = {section: set() for section, state in old["sections"].items() if state != "done"}
+    else:
+        return {name: set(parsed.steps.split(",")) if parsed.steps else set() for name in chosen_sections(parsed)}
+    if not found:
+        sys.exit("nothing is left to play")
+    return found
 
 
 def missing_helpers(folder):
@@ -148,7 +193,8 @@ def settings(parsed):
     need = {name: os.environ.get(name) for name in ("ANDROID_SERIAL", "EVIDENCE_DIR", "FX_AGENT_DEVICE")}
     if missing := [name for name, value in need.items() if not value]:
         sys.exit("set " + ", ".join(missing) + "; FX_AGENT_DEVICE is the whole agent-device command line for this phone")
-    chosen = chosen_sections(parsed)
+    parsed.only = what_to_play(parsed)
+    chosen = list(parsed.only)
     if missing := missing_helpers(parsed.helpers):
         sys.exit(missing)
     if chosen == ["update-after"] and not (parsed.before and all((parsed.before / name).is_file() for name in BEFORE_FILES)):
@@ -208,6 +254,9 @@ def play(run, parsed, chosen):
     report, undo = run.report, []
     before = None
     lost = False
+    if old := getattr(parsed, "resume", None):
+        report.take_over(earlier(old), old.name)
+    report.sections |= {name: "to do" for name in chosen}
     run.device.quiet = any(name in QUIET for name in chosen)
     try:
         # First of all, and through agent-device: it refuses when another session of it holds the phone.
@@ -225,6 +274,9 @@ def play(run, parsed, chosen):
             if chosen != ["restore"]:            # whose written steps say when the app is closed
                 run.phone.force_stop()
                 run.helper("app-processes.sh", "start", "none")
+        if old:
+            with run.step("start-again", "What the run before could not put back is as it was"):
+                put_back(run, old)
         needs_servers = any(SECTIONS[name][2] for name in chosen)
         if needs_servers:
             undo.append("route")
@@ -232,19 +284,19 @@ def play(run, parsed, chosen):
                 run.helper("remote-route-up.sh")
                 run.helper("remote-route-check.sh", "up")
             with run.step("start-clean", "Nothing of an earlier run is left, and all other files are listed") as notes:
-                old = [name for name, server in run.servers.items() if run.checker.exists(server, "auto")]
+                left = [name for name, server in run.servers.items() if run.checker.exists(server, "auto")]
                 on_phone = run.phone.exists(WORK)
                 follows = chosen == ["update-after"]
-                if (old or on_phone) and not parsed.clean and not follows:
+                if (left or on_phone) and not parsed.clean and not old and not follows:
                     raise Unclear("folders of an earlier run are still there; look at them, then use --clean")
                 before = run.outside()
                 notes.append(f"{sum(map(len, before.values()))} files and folders that must stay as they are")
-            if (old or on_phone) and not follows:
+            if (left or on_phone) and not follows:
                 with run.step("start-app", "The app opens"):
                     prepare_app(run)
                 cleanup(run)
-        for name in chosen:
-            section(run, name)
+        for number, name in enumerate(chosen):
+            section(run, name, getattr(parsed, "only", {}).get(name, ()), clean=number > 0 and needs_servers)
         # The test package leaves nothing in these folders, so its result doesn't matter here.
         if needs_servers and not parsed.keep and chosen != ["update-before"] and all(each["result"] == PASS for each in report.steps if each["step"] != "S1"):
             prepare_app(run)
@@ -262,16 +314,40 @@ def play(run, parsed, chosen):
         teardown(run, undo, before, lost)
 
 
-def section(run, name):
+def put_back(run, old):
+    """After a run that was cut off: its route and the phone's settings. Both are written down in its folder."""
+    if (old / "remote-route").is_dir():
+        run.helper("remote-route-down.sh", folder=old)
+    kept = old / "settings-before.txt"
+    first = {}
+    for line in kept.read_text().splitlines() if kept.is_file() else ():
+        if match := re.fullmatch(r"(system (\w+)|wm density) (null|reset|\d+(\.\d+)?)", line):
+            first.setdefault(match[2] or "density", match[3])
+    for name, value in first.items():
+        if name == "density":
+            run.phone.shell(f"wm density {value}")
+        elif name in SETTINGS:
+            write_setting(run.phone, name, value)
+
+
+def section(run, name, only=(), clean=False):
+    """[only] are the steps to play again. With [clean], first delete what the section before left."""
     act, what, _, prepared = SECTIONS[name]
-    run.section = name
+    run.section, run.only, run.found = name, only, set()
+    run.report.mark(name, "started")
     with run.step(f"{name}-log", "The log is being captured"):
         run.helper("logcat.sh", "start", name)
     try:
-        if prepared:
+        if prepared or clean:
             with run.step(f"{name}-app", "The app opens"):
                 prepare_app(run)
+        if clean:
+            with run.step(f"{name}-clean", "Nothing of the section before is left") as notes:
+                if left := between(run):
+                    notes.append(f"stays until the end: {', '.join(left)}")
         act(run)
+        if missing := sorted(set(only) - run.found):
+            run.report.add(f"{name}-steps", "The steps to play again", UNCLEAR, f"no part of this section has {', '.join(missing)}")
     except SectionOver:
         run.report.add(name, f"The rest of the section: {what}", SKIPPED, "a step before it failed")
     finally:
@@ -281,6 +357,7 @@ def section(run, name):
             notes.append(run.helper("crash-scan.sh", name).splitlines()[-1])
         if name == "lan":
             finish_lan(run)
+    run.report.mark(name, "done")
 
 
 def route_down(run):
@@ -321,7 +398,7 @@ def teardown(run, undo, before, lost):
     if run.app.tidied:
         run.report.fact("Done to go on after a failure", "; ".join(run.app.tidied))
     if lost:
-        run.report.fact("Files lost or changed", "yes, see the failed step; nothing was deleted")
+        run.report.fact(LOST, "yes, see the failed step; nothing was deleted")
     run.report.write()
 
 
@@ -329,7 +406,7 @@ def main(arguments=None):
     parsed = options(arguments)
     if parsed.list:
         for name, (_, what, _, _) in SECTIONS.items():
-            print(f"{name:14} {what}" + (" (on its own)" if name in ALONE else ""))
+            print(f"{name:14} {what}" + (" (on its own)" if name in ALONE else " (release build)" if name in RELEASE else ""))
         return 0
     if parsed.prove:
         from prove import prove

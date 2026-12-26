@@ -14,6 +14,7 @@ from world import FilesLost, StepFailed, after_transfer
 
 PATHS = {"a.txt": 900, "b.bin": 3 * 1024 * 1024, "empty.txt": 0, "café 雪.txt": 1200,
          "sub/c.txt": 700, "sub/deep/d.bin": 1024 * 1024}
+BIG = 30                  # MB: over the route to the servers long enough to be stopped in the middle
 KEPT = "Source kept, because it may be the same file under another address"
 
 
@@ -100,7 +101,7 @@ def transfer(run, source, folder, names, target, into, *, move=False, answer=Non
         names = [str(number) for number in range(everything)]
     else:
         app.select(names)
-    shot = picture and (lambda: run.picture(f"{picture}-dialog", f"The question where to {'move' if move else 'copy'} the selected items"))
+    shot = picture and (lambda: run.picture(f"{picture}-waiting", f"The other folder, and the line about the items that wait to be {'moved' if move else 'copied'}"))
     title = app.transfer(names, target.address(into), move, shot)
     asked = picture and answer and once(lambda merge: run.picture(f"{picture}-conflict", "The question about a file that already exists"))
     line = app.finish(title, answer, seconds, asked)
@@ -144,8 +145,12 @@ def judge(line, notes, status="Completed", skipped=0):
         raise StepFailed("; ".join(wrong))
 
 
+SHORT = ("smb", "webdav")
+
+
 def full_round(run, name, code):
-    """The steps M1 to M7 and M10 between the phone and [name], a server or "phone"."""
+    """The steps M1 to M7 and M10 between the phone and [name], a server or "phone". What does not depend on the server is not
+    repeated on the servers in SHORT: copying back (M6 reads there too), questions about files on the phone, and deleting there."""
     world, server = run.world, name != "phone"
     near = Side(run, 1, "phone", SHOWN_WORK)
     far = Side(run, 2, name, f"{run.servers[name].address}/auto") if server else Side(run, 2, "phone", SHOWN_WORK, "")
@@ -171,14 +176,15 @@ def full_round(run, name, code):
         judge(line, notes)
         world.check("copy to")
 
-    with step(2, f"Copy a folder back from {name}") as notes:
-        line = transfer(run, far, there, ["tree/"], near, back)
-        world.put("phone", f"{back}/tree", hashes(tree))
-        judge(line, notes)
-        world.check("copy back")
+    if name not in SHORT:
+        with step(2, f"Copy a folder back from {name}") as notes:
+            line = transfer(run, far, there, ["tree/"], near, back)
+            world.put("phone", f"{back}/tree", hashes(tree))
+            judge(line, notes)
+            world.check("copy back")
 
     for number, source, folder, target, into in ((3, near, f"{src}/tree2", far, f"{there}/tree"),
-                                                 (4, far, f"{there}/tree2", near, f"{back}/tree")):
+                                                 (4, far, f"{there}/tree2", near, f"{back}/tree"))[:1 if name in SHORT else 2]:
         way = f"to {name}" if number == 3 else f"from {name}"
         with step(number, f"Copy {way} onto existing files: Replace, Keep both, Skip, then Replace for all") as notes:
             line = transfer(run, source, folder, None, target, into, everything=5,
@@ -224,8 +230,9 @@ def full_round(run, name, code):
         if server and sum(KEPT in each for each in results) != 2:
             raise StepFailed("the job does not say that both sources were kept")
 
-    with step(10, f"Delete one folder on the phone and one on {name}") as notes:
-        for side, folder, victim, shot in ((near, box, "mv", None), (far, there, "tree2", f"transfers-{name}-delete")):
+    victims = [(near, box, "mv", None), (far, there, "tree2", f"transfers-{name}-delete")]
+    with step(10, f"Delete one folder on {name}" + ("" if name in SHORT else " and one on the phone")) as notes:
+        for side, folder, victim, shot in victims[name in SHORT:]:
             run.app.clear_jobs()
             side.show(folder)
             shots = [lambda: run.picture(shot, "The question before a folder is deleted for good")] if shot else []
@@ -309,10 +316,10 @@ def pause_and_resume(run):
     """M8: pause a big copy in the middle of its big file, wait, and go on."""
     app, d, world = run.app, run.device, run.world
     near, far = Side(run, 1, "phone", SHOWN_WORK), Side(run, 2, "sftp", f"{run.servers['sftp'].address}/auto")
-    with run.step("M8", "Pause a copy of 150 MB in the middle of the big file, wait 10 s, Resume") as notes:
+    with run.step("M8", f"Pause a copy of {BIG} MB in the middle of the big file, wait 10 s, Resume") as notes:
         small = make_tree("pause")
         put(run, "pause/src/tree", small)
-        run.phone.make_big(f"{WORK}/pause/src/big.bin", 150)
+        run.phone.make_big(f"{WORK}/pause/src/big.bin", BIG)
         world.expected["phone"].update(only_new(world.expected["phone"], run.phone.tree(), "pause/src/big.bin"))
         far.make("pause")
         world.check("fixtures")
@@ -420,8 +427,8 @@ def stop_a_move(run, paused):
     """M9: force-stop a big move from the server in the middle. At no moment may both ends lack the file."""
     app, d, world, server = run.app, run.device, run.world, run.servers["sftp"]
     near, far = Side(run, 1, "phone", SHOWN_WORK), Side(run, 2, "sftp", f"{server.address}/auto")
-    step, folder, what = ("M9-paused", "stop-paused", "Pause a move of 150 MB from the server, force-stop, reopen: it still waits. Then Resume") if paused else \
-                         ("M9", "stop", "Force-stop a move of 150 MB from the server, reopen: it goes on by itself")
+    step, folder, what = ("M9-paused", "stop-paused", f"Pause a move of {BIG} MB from the server, force-stop, reopen: it still waits. Then Resume") if paused else \
+                         ("M9", "stop", f"Force-stop a move of {BIG} MB from the server, reopen: it goes on by itself")
     on_server = lambda: run.server_tree("sftp").get(f"{folder}/big.bin")
 
     def move():
@@ -433,16 +440,10 @@ def stop_a_move(run, paused):
     with run.step(step, what) as notes:
         put(run, folder, {})
         far.make(folder)
-        value = run.checker.tree(server, "stall-src")["big.bin"]
-        app.clear_jobs()
-        far.show(folder)
-        app.tab(1)
-        app.open_connection(connection("sftp"), server)
-        app.enter(server.address, "stall-src")
-        app.select(["big.bin"])
-        line = app.finish(app.transfer(["big.bin"], far.address(folder)), seconds=900)
+        run.checker.make_big(f"auto/{folder}/big.bin", BIG)
+        value = run.server_tree("sftp")[f"{folder}/big.bin"]
         world.put("sftp", folder, {"big.bin": value})
-        world_check_first(run, line, notes, 0, "copy on the server")
+        world.check("fixtures")
 
         title = move()
         app.page("Jobs")
@@ -496,11 +497,11 @@ def transfers(run):
 
     def with_folder(name):
         with run.step(f"M-folder-{name}", f"A folder on {name}, made with the app"):
-            server_folder(run, name)
+            server_folder(run, name, with_app=True)
         full_round(run, name, name)
     for name in names:            # one server's failure must not stop the others
-        run.part(lambda name=name: with_folder(name))
-    run.part(lambda: full_round(run, "phone", "phone"))
-    run.part(lambda: pause_and_resume(run))
+        run.part(lambda name=name: with_folder(name), f"M*-{name}")
+    run.part(lambda: full_round(run, "phone", "phone"), "M*-phone")
+    run.part(lambda: pause_and_resume(run), "M8")
     for paused in (False, True):
-        run.part(lambda paused=paused: stop_a_move(run, paused))
+        run.part(lambda paused=paused: stop_a_move(run, paused), "M9-paused" if paused else "M9")

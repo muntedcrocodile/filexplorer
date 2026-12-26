@@ -74,9 +74,9 @@ class FakePhone(Phone):
 
 
 class FakeChecker(Checker):
-    def __init__(self, bundle, port, root, quick):
+    def __init__(self, bundle, port, app, quick):
         super().__init__(bundle, port)
-        self.root, self.quick = root, quick
+        self.app, self.root, self.quick = app, app.root, quick
 
     def ssh(self, command, timeout=120, check=True, stdin=None, again=False):
         command = command.replace("/check/", f"{self.root}/check/").replace("/data/phone-test", f"{self.root}/check/ssh/phone-test")
@@ -86,6 +86,26 @@ class FakeChecker(Checker):
         if check and done.returncode:
             raise Unclear(f"ssh ended with {done.returncode}")
         return done.stdout.decode()
+
+
+    def make_big(self, path, megabytes):
+        super().make_big(path, 3)
+
+    def make_auto(self, name, server, password):
+        place = self.root / "check" / server.key / "phone-test/auto"
+        if name != "smb":
+            place.mkdir(exist_ok=True)
+        return place.is_dir()
+
+    def clean(self, name, server, password):
+        """The servers' own programs are not there, so the stand-in deletes the folder itself. On SMB the app has to do it."""
+        if name == "smb" and self.exists(server, "auto"):
+            return False
+        place = self.root / "check" / server.key / "phone-test"
+        shutil.rmtree(place / "auto", ignore_errors=True)
+        if self.app.bad("the clean-up takes a neighbour"):
+            (place / "in/keep.txt").unlink(missing_ok=True)
+        return True
 
 
 class FakeDevice(Device):
@@ -100,15 +120,15 @@ class FakeDevice(Device):
 class FakeRun(Run):
     fault = None
 
-    def part(self, act):
+    def part(self, act, *steps):
         """After the first failure one more restart shows whether files were lost. The other parts prove nothing."""
         if self.fault and any(step["result"] == FAIL for step in self.report.steps):
             if self.unsettled:
-                super().part(lambda: None)
+                super().part(lambda: None, "*")
             return
-        super().part(act)
+        super().part(act, *steps)
 
-    def helper(self, script, *args, timeout=180):
+    def helper(self, script, *args, timeout=180, folder=None):
         if script == "logcat.sh":
             words = {"a crash line in the log": f"AndroidRuntime: Process: {PACKAGE}, PID: 1",
                      "a missing key store in the log": "FXRemote: BKS not found"}.get(self.fault, "quiet")
@@ -277,7 +297,7 @@ def one_run(app, keys, folder, everything, sections, clean, before):
     phone = FakePhone(app, clock.pause)
     device = FakeDevice(app, clock, phone, folder / "pictures", redact)
     fake = FakeRun(phone=phone, device=device, app=App(device, secrets), servers=everything, ports=runner.PORTS,
-                   checker=FakeChecker(keys, runner.PORTS["SSH"], app.root, bool(fault)), report=Report(folder, redact), folder=folder,
+                   checker=FakeChecker(keys, runner.PORTS["SSH"], app, bool(fault)), report=Report(folder, redact), folder=folder,
                    helpers=HELPERS, bundle=keys, required_tests=runner.REQUIRED, before=before)
     fake.fault, fake.lan, fake.restored = fault, app.lan if sections == "lan" else None, keys.parent / "restored.json"
     runner.play(fake, SimpleNamespace(apk=None, clean=clean, keep=False), sections.split(","))

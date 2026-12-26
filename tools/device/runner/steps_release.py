@@ -47,7 +47,7 @@ def terminal_line(run, command, wait=3):
 
 def to_drafts(run):
     d = run.device
-    run.app.locations()
+    run.app.settings("Editor")
     d.seek("Recovery drafts…")
     d.tap("Recovery drafts…")
     d.wait("Unsaved changes")

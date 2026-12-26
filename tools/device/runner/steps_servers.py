@@ -32,7 +32,7 @@ def rename(run, old, new):
     message = settled_words(d, before)
     leave(d)
     d.gone("New name")
-    d.tap("Clear selection")
+    run.app.clear_selection()
     return message
 
 
@@ -209,19 +209,42 @@ def servers(run):
         ensure(run, "sftp", "sftpgo", "rclone")
         server_folder(run, "sftpgo")
         run.watch("sftpgo")
-    run.part(lambda: sftpgo(run))
-    run.part(lambda: rclone(run))
-    run.part(lambda: links(run))
+    run.part(lambda: sftpgo(run), "N1*")
+    run.part(lambda: rclone(run), "N2*")
+    run.part(lambda: links(run), "N3", "N4")
+
+
+def clean_servers(run):
+    """Delete phone-test/auto on every server, over the servers' own protocols. Gives the names of those where it is still there."""
+    left = []
+    for name, server in run.servers.items():
+        if not run.checker.exists(server, "auto"):
+            continue
+        before = run.checker.tree(server)
+        if not run.checker.clean(name, server, run.app.secrets["password"]):
+            left.append(name)
+        if wrong := differences(without(before, "auto"), without(run.checker.tree(server), "auto")):
+            raise StepFailed(f"{name}: " + "; ".join(wrong))
+    return left
+
+
+def between(run):
+    """Before a section: nothing of the one before it is left, on the phone or on the servers."""
+    run.world = None
+    left = clean_servers(run)
+    run.phone.remove(WORK)
+    return left
 
 
 def cleanup(run):
-    """Delete what the runner made: phone-test/auto on each server with the app, and its folder on the phone."""
+    """Delete what the runner made: phone-test/auto on each server, and its folder on the phone. The app is only used where
+    nothing else works. That it deletes the right things is tested in the section "transfers"."""
     app, run.world = run.app, None
     with run.step("Z", "Delete the runner's own folders, and nothing else") as notes:
-        old = [name for name in run.servers if run.checker.exists(run.servers[name], "auto")]
-        ensure(run, *old)
-        for name in old:
+        for name in clean_servers(run):
             server = run.servers[name]
+            notes.append(f"{name}: deleted with the app")
+            ensure(run, name)
             before = run.checker.tree(server)
             app.clear_jobs()
             app.tab(2)

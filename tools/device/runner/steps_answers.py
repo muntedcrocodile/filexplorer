@@ -20,7 +20,7 @@ def only_the_list(run, address, seconds=2):
     d = run.device
     d.pause(seconds)
     screen = d.look()
-    if not run.app.shows(screen, address) or screen.has("Undo") or screen.has("Cancel") or screen.matching(r"\d+ selected"):
+    if not run.app.shows(screen, address) or screen.has("Undo") or screen.has("Cancel") or run.app.chosen(screen):
         raise StepFailed(f"after the double tap the screen is not the list any more: {' / '.join(sorted(words(screen)))[:300]}")
 
 
@@ -131,8 +131,25 @@ def trust(run):
         only_the_list(run, server.address)
         app.connections()
         app.delete_connection(name)
-        d.back()
-        app.file_list()
+        app.to_files()
+
+
+def paste(run):
+    """Copied items still wait after a Paste, so only the app's own guard keeps a second tap from copying them again."""
+    app, d, hand = run.app, run.device, Hand(run)
+    with run.step("C4-paste", "Two quick taps on Paste, and two slower ones: one job each, and nothing copied twice") as notes:
+        put(run, "answers/once", {})
+        app.clear_jobs()
+        Side(run, 2, "phone", SHOWN_WORK).show("answers/once")
+        Side(run, 1, "phone", SHOWN_WORK).show(LIST)
+        for name, gap in ((NAMES[10], 100), (NAMES[11], 250)):
+            app.tab(1)
+            app.select([name])
+            title = app.transfer([name], f"{SHOWN_WORK}/answers/once", final=lambda button, gap=gap: notes.append(hand.twice(button.label, gap)))
+            d.pause(3)
+            run.world.put("phone", "answers/once", hashes({name: f"{name}\n".encode()}))
+            judge(one_job(run, title), notes)
+            run.world.check("the double tap on Paste")
 
 
 def conflicts(run):
@@ -239,5 +256,6 @@ def answers(run):
         run.watch()
         put(run, LIST, {name: f"{name}\n".encode() for name in NAMES})
         run.world.check("fixtures")
-    for part in (delete, discard, overwrite, trust, conflicts, drafts):
-        run.part(lambda part=part: part(run))
+    for part, step in ((delete, "C4-delete"), (discard, "C4-discard"), (overwrite, "Q5-overwrite"), (paste, "C4-paste"), (trust, "C4-trust"),
+                       (conflicts, "P2"), (drafts, "P1")):
+        run.part(lambda part=part: part(run), step)
