@@ -131,7 +131,7 @@ internal fun ExplorerPane(tabId: String, content: PaneContent, modifier: Modifie
             Text(visibleName(tab.location.display), color = Fx.muted, fontSize = 11.sp)
             RebindLocation(tab.location) { Workspace.rebind(tabId, tab.location, it) }
             if (tab.back.isNotEmpty()) BarButton("Back") { Workspace.back(tabId) }
-            BarButton(ListingHelp.CONNECTION.label) { AppState.push(Overlay.Connections()) }
+            BarButton(ListingHelp.CONNECTION.label) { AppState.push(Overlay.Connections(tab.location.remoteOrigin()?.connectionId)) }
         }
         return
     }
@@ -182,7 +182,7 @@ internal fun ExplorerPane(tabId: String, content: PaneContent, modifier: Modifie
                 Workspace.cancelPending(tabId)
             }
             if (accessOff) {
-                Banner("All-files access is off: shared storage listings may be incomplete.", "Grant") { Permissions.requestAllFiles(context) }
+                Banner(accessOffText(Permissions.askedForAllFiles), "Grant") { Permissions.requestAllFiles(context) }
             }
             StatusLine(dir, visible.size, settings)
             Box {
@@ -234,7 +234,7 @@ internal fun ExplorerPane(tabId: String, content: PaneContent, modifier: Modifie
                         Workspace.activate(tabId) // Settings opens a granted folder in the active tab.
                         way.settings?.let(AppState::openSettings)
                     }
-                    ListingHelp.CONNECTION -> AppState.push(Overlay.Connections())
+                    ListingHelp.CONNECTION -> AppState.push(Overlay.Connections(tab.location.remoteOrigin()?.connectionId))
                     ListingHelp.PARENT -> parent?.let { Workspace.navigate(tabId, it) }
                     ListingHelp.GRANT -> Permissions.requestAllFiles(context)
                 }
@@ -474,13 +474,21 @@ private fun StatusLine(dir: dev.muntedcrocodile.filexplorer.workspace.DirState?,
     if (dir == null) return
     val loading by Thumbnails.loading.collectAsState()
     val failed by Thumbnails.failed.collectAsState()
-    val text = buildAnnotatedString {
+    val lasting = buildAnnotatedString {
         append(statusParts(dir, shown, s).joinToString(" · "))
-        ThumbStatus.loading(loading)?.let { withStyle(SpanStyle(color = Fx.focus)) { append(" · $it") } }
         ThumbStatus.failed(failed)?.let { withStyle(SpanStyle(color = Fx.warn)) { append(" · $it") } }
     }
-    Text(text, color = if (!dir.complete) Fx.warn else Fx.muted, fontSize = 9.sp,
-        modifier = Modifier.fillMaxWidth().background(Fx.panel2).padding(horizontal = 8.dp, vertical = 2.dp))
+    val text = buildAnnotatedString {
+        append(lasting)
+        ThumbStatus.loading(loading)?.let { withStyle(SpanStyle(color = Fx.focus)) { append(" · $it") } }
+    }
+    val color = if (!dir.complete) Fx.warn else Fx.muted
+    Box(Modifier.fillMaxWidth().background(Fx.panel2).padding(horizontal = 8.dp, vertical = 2.dp)) {
+        // Sets the height. The loading count comes and goes and is cut rather than given a line of its own,
+        // which would move the files down and up again.
+        Text(lasting, fontSize = 9.sp, modifier = Modifier.alpha(0f).clearAndSetSemantics {})
+        Text(text, color = color, fontSize = 9.sp, overflow = TextOverflow.Ellipsis, modifier = Modifier.matchParentSize())
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
