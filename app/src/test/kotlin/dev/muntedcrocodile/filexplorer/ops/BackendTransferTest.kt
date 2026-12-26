@@ -485,11 +485,13 @@ class BackendTransferTest {
         }
     }
 
+    private data class MidReplace(val job: FakeJobContext, val target: Path, val spec: JSONObject)
+
     /** A child is mid-replace under a SAF folder that the user deletes while the job is paused. */
     private fun midReplaceUnderDeletedSafFolder(
-        resumeFs: () -> TransferTestFs,
+        resumeFs: (JSONObject) -> TransferTestFs,
         pauses: Boolean = false,
-    ): Pair<FakeJobContext, Path> {
+    ): MidReplace {
         val provider = Provider()
         val sub = doc("sub")
         val replaced = sub.copy(documentId = "folder/sub/c")
@@ -523,7 +525,7 @@ class BackendTransferTest {
         provider.folders.remove(sub)
         provider.bytes.remove(replaced)
         provider.bytes.remove(untouched)
-        FileSystems.register(resumeFs())
+        FileSystems.register(resumeFs(first.state))
         val next = FakeJobContext(recovered = true, state = first.state) { _, _ -> error("Repeated conflict") }
         next.results.addAll(first.results)
         if (pauses) {
@@ -531,7 +533,7 @@ class BackendTransferTest {
             assertTrue(failure.cause is dev.muntedcrocodile.filexplorer.jobs.InvalidCheckpoint)
         } else runBlocking { TransferJob.run(spec, next) }
         assertEquals(0, provider.folderDeletes)
-        return next to target
+        return MidReplace(next, target, spec)
     }
 
     @Test fun failedRecoveryOfAMissingSafSourceStillNamesTheBackupAndStage() {
@@ -592,6 +594,71 @@ class BackendTransferTest {
             byName.getValue("folder/sub/c").message)
         assertTrue(byName.getValue("folder/sub").message!!.startsWith("Source no longer exists"))
         assertEquals("Source no longer exists", byName.getValue("folder/sub/d").message)
+    }
+
+    /** The destination folder can't be confirmed between the saved restore intent and the restore. */
+    private fun pausedBeforeRestoringAMissingSource(): MidReplace {
+        val sub = root.resolve("out/folder/sub")
+        var pauses = 0
+        val paused = midReplaceUnderDeletedSafFolder(pauses = true, resumeFs = { state ->
+            object : TransferTestFs(root) {
+                override fun stat(location: Location): Entry {
+                    val restoring = state.keys().asSequence().any {
+                        it.startsWith("item") && state.getJSONObject(it).optString("phase") == "restoring"
+                    }
+                    if (restoring && pauses == 0 && location == sub.loc()) {
+                        pauses++
+                        throw FsException(FsError.IO, "Provider process died")
+                    }
+                    return super.stat(location)
+                }
+                override fun restoreBackupExclusive(backup: Entry, name: String) {
+                    assertEquals("Restored without confirming the folder", 1, pauses)
+                    super.restoreBackupExclusive(backup, name)
+                }
+            }
+        })
+        assertEquals(1, pauses)
+        assertFalse(paused.job.results.any { it.name == "folder/sub/c" })
+        assertFalse(Files.exists(paused.target))
+        return paused
+    }
+
+    private fun hidden(dir: Path, prefix: String) = Files.list(dir).use { it.toList() }
+        .map { it.fileName.toString() }.filter { it.startsWith(prefix) }
+
+    @Test fun restorePausedBeforeItStartedIsRetriedForAMissingSource() {
+        val (job, target, spec) = pausedBeforeRestoringAMissingSource()
+        runBlocking { TransferJob.run(spec, job) }
+        assertEquals("old", Files.readString(target))
+        assertEquals(emptyList<String>(), hidden(target.parent, ".fx-backup-"))
+        val stage = hidden(target.parent, ".fx-stage-").single()
+        assertEquals("new", Files.readString(target.resolveSibling(stage)))
+        assertEquals("Restored c after interrupted publication. Source no longer exists. Check $stage.",
+            job.results.single { it.name == "folder/sub/c" }.message)
+    }
+
+    @Test fun retriedRestoreStillRefusesAReplacedBackup() {
+        val (job, target, spec) = pausedBeforeRestoringAMissingSource()
+        val backup = target.resolveSibling(hidden(target.parent, ".fx-backup-").single())
+        Files.move(backup, root.resolve("original"))
+        Files.writeString(backup, "not the original")
+        runBlocking { TransferJob.run(spec, job) }
+        assertFalse(Files.exists(target))
+        assertEquals("not the original", Files.readString(backup))
+        assertTrue(job.results.single { it.name == "folder/sub/c" }.message!!.contains(backup.fileName.toString()))
+    }
+
+    @Test fun resumeAfterTheOriginalIsAlreadyBackLeavesItAlone() {
+        val (job, target, spec) = pausedBeforeRestoringAMissingSource()
+        val backup = hidden(target.parent, ".fx-backup-").single()
+        Files.move(target.resolveSibling(backup), target)
+        val inode = Files.getAttribute(target, "unix:ino")
+        runBlocking { TransferJob.run(spec, job) }
+        assertEquals("old", Files.readString(target))
+        assertEquals(inode, Files.getAttribute(target, "unix:ino"))
+        assertEquals("new", Files.readString(target.resolveSibling(hidden(target.parent, ".fx-stage-").single())))
+        assertEquals(ItemOutcome.FAILED, job.results.single { it.name == "folder/sub/c" }.outcome)
     }
 
     @Test fun safSourceStillResolvingOutsideItsParentStillPauses() {

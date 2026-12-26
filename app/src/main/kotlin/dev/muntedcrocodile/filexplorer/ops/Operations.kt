@@ -698,13 +698,22 @@ private suspend fun List<Item>.checkDocumentSources(ctx: JobContext, deleting: B
         if (parent.location !is Location.Document) continue
         val outcome = outcomes?.opt(item.key)
         if (deleting && (outcome != null || ctx.state.opt("deleting") == item.key)) continue
-        if (!deleting && (outcome != null && outcome != "DONE" ||
-                ctx.state.optJSONObject("item${item.key}")?.opt("phase") in setOf("deleted", "deleting", "retained"))) continue
+        val phase = ctx.state.optJSONObject("item${item.key}")?.opt("phase")
+        // An earlier run may have found this folder gone and then paused before it reached the
+        // descendants, which can still have originals to put back.
+        val reported = !deleting && outcome == "FAILED" && phase == "published" && item.source.type == EntryType.DIRECTORY
+        if (!deleting && !reported && (outcome != null && outcome != "DONE" ||
+                phase in setOf("deleted", "deleting", "retained"))) continue
         ctx.checkpoint()
         val children = members.getOrPut(parent.location) {
             parent.contents().mapTo(HashSet()) { it.location to it.name }
         }
         if ((item.source.location to item.source.name) in children) continue
+        if (reported) {
+            if (children.none { it.first == item.source.location || it.second == item.source.name } && !item.resolves())
+                missing.add(item)
+            continue
+        }
         // Renamed, replaced or moved elsewhere in the grant is not a plain absence.
         valid(children.none { it.first == item.source.location || it.second == item.source.name })
         valid(!item.resolves())
@@ -1076,7 +1085,7 @@ private class TransferRun(
      * interrupted comes first in the plan and may have to be put back, so it never waits for this.
      */
     private suspend fun unlock(item: Item) {
-        if (unlocked || state.optJSONObject("item${item.key}")?.optString("phase") in setOf("publishing", "published")) return
+        if (unlocked || state.optJSONObject("item${item.key}")?.optString("phase") in setOf("publishing", "restoring", "published")) return
         unlocked = true
         ArchiveAccess.unlock(job, plan.filter {
             it.source.type != EntryType.DIRECTORY && !outcomes.has(it.key) && it !in missing && it.rel !in legacy
@@ -1143,7 +1152,7 @@ private class TransferRun(
         val name = receipt.getString("name")
         val dir = targetParent(item).location
         when (phase) {
-            "publishing" -> {
+            "publishing", "restoring" -> {
                 val replace = receipt.optJSONObject("replace")?.entry()
                 val backup = receipt.optString("backup").takeIf { it.isNotEmpty() }?.let { child(fs, dir, it) }
                 if (replace != null && backup != null && child(fs, dir, name) == null) {
@@ -1162,6 +1171,17 @@ private class TransferRun(
             }
         }
         item.record(Outcome.FAILED, item.goneMessage())
+    }
+
+    /** An earlier run reported this folder and then paused. Its descendants may still have originals to put back. */
+    private fun registerMissingFolder(item: Item) {
+        val receipt = state.optJSONObject("item${item.key}") ?: return
+        if (item.source.type != EntryType.DIRECTORY || receipt.optString("phase") != "published") return
+        if (item.parent != null && item.parent !in directories) return
+        val dir = targetParent(item).location
+        val final = receipt.getJSONObject("final").entry()
+        final.checkDestinationFolder()
+        registerFolder(item, dir, final)
     }
 
     private fun Item.record(outcome: Outcome, message: String? = null) {
@@ -1216,6 +1236,7 @@ private class TransferRun(
                 // Every missing item, including each descendant of a missing folder, gets a result.
                 if (item in missing && item.rel !in legacy) {
                     if (!outcomes.has(item.key)) recoverMissing(item)
+                    else registerMissingFolder(item)
                 } else if (item.parent in skipped) skipped.add(item)
                 else if (item.rel in legacy) restoreLegacy(item)
                 else if (!outcomes.has(item.key)) {
@@ -1519,14 +1540,23 @@ private class TransferRun(
                 return item.record(Outcome.DONE, "Moved")
             }
         }
-        if (phase == "restoring")
-            invalid("Restoration uncertain. Check $name and ${receipt.getString("backup")}. Source kept.")
+        if (phase == "restoring") {
+            // The app stopped while it put the original back. The backup name is unique and a restore
+            // never overwrites, so sending it again is harmless even if the first one still arrives.
+            val final = child(fs, dir, name)
+            val stage = child(fs, dir, receipt.getString("stageName"))
+            val backup = child(fs, dir, receipt.getString("backup"))
+            if (replace != null && backup != null && final == null) restoreBackup(item, replace, backup, sourceKept(stage))
+            if (replace != null && backup == null && final != null && final.isOriginal(replace))
+                invalid(restored(name, sourceKept(stage)))
+            invalid("Restoration uncertain. Check $name and ${receipt.getString("backup")}. ${sourceKept(stage)}.")
+        }
         if (phase == "publishing") {
             val final = child(fs, dir, name)
             val stage = child(fs, dir, receipt.getString("stageName"))
             val backup = receipt.optString("backup").takeIf { it.isNotEmpty() }?.let { child(fs, dir, it) }
             if (backup != null && final == null && replace != null) {
-                restoreBackup(item, replace, backup)
+                restoreBackup(item, replace, backup, sourceKept(stage))
             }
             val before = receipt.getJSONObject("stage").entry()
             if (replace == null) settleLink(item, dir, before)?.let { return finish(item, it, recovering = true) }
@@ -1608,15 +1638,21 @@ private class TransferRun(
         directories[item] = folder
     }
 
-    private suspend fun restoreBackup(item: Item, expected: Entry, backup: Entry, source: String = "Source kept"): Nothing {
+    /** The replaced file at another name. A rename changes its ctime, and on WebDAV its validators too. */
+    private fun Entry.isOriginal(expected: Entry) = type == expected.type && size == expected.size &&
+        linkTarget == expected.linkTarget && device == expected.device && inode == expected.inode &&
+        (expected.etag != null || (modified == expected.modified && smbWriteTime == expected.smbWriteTime &&
+            mode == expected.mode))
+
+    /** After a rollback the finished stage stays in the folder, so the result names it (ADR-0025). */
+    private fun sourceKept(stage: Entry?) = listOfNotNull("Source kept", stage?.let { "Check ${it.name}" }).joinToString(". ")
+
+    private fun restored(name: String, source: String) = "Restored $name after interrupted publication. $source."
+
+    private suspend fun restoreBackup(item: Item, expected: Entry, backup: Entry, source: String): Nothing {
         val savedName = item.receipt().getString("backup")
-        val dav = expected.etag != null
-        if (backup.name != savedName || backup.type != expected.type || backup.size != expected.size ||
-            backup.linkTarget != expected.linkTarget || backup.device != expected.device || backup.inode != expected.inode ||
-            (!dav && (backup.modified != expected.modified || backup.smbWriteTime != expected.smbWriteTime ||
-                backup.mode != expected.mode))) {
+        if (backup.name != savedName || !backup.isOriginal(expected))
             invalid("Cannot confirm the original. Check ${expected.name} and $savedName. $source.")
-        }
         job.checkpoint()
         try {
             item.phase("restoring")
@@ -1627,7 +1663,7 @@ private class TransferRun(
             if (e.cause is InvalidCheckpoint) throw e
             invalid("Restore unconfirmed. Check ${expected.name} and $savedName. ${e.userMessage.trimEnd('.')}. $source.")
         }
-        invalid("Restored ${expected.name} after interrupted publication. $source.")
+        invalid(restored(expected.name, source))
     }
 
     /**

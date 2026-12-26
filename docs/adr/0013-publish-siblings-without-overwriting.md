@@ -458,8 +458,12 @@ and item before MOVE. The exact journalled name provides ownership evidence
 across a MOVE that changes the ETag. Recovery checks the original's type
 and size and binds the exclusive restore to the checked backup validator.
 The publisher and recovery worker persist rollback intent before restoring.
-An interrupted rollback is reported with both names. A later lookup cannot
-prove a pending MOVE failed, so recovery never retries that rollback.
+A rollback that fails or times out is the item's result and names both files.
+It is never sent again. If the app stops during a rollback, or the job pauses
+before sending it, Resume sends it if the backup still passes the checks above
+and the original name is free. A first request that still arrives is harmless,
+because the backup name is unique and neither request overwrites. If the retry
+fails, the result names the backup.
 If confirmation fails the job reports both names. A writer that knows and
 reuses the private name can still interfere with recovery.
 When the original is confirmed at its backup name and the destination is
