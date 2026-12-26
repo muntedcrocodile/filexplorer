@@ -1,0 +1,497 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Shows that the checks work: a good app passes every step, and for each fault the right step fails.
+
+Uses the stand-in of fake_app.py. It proves the runner's checks, and says nothing about the real app.
+"""
+import base64
+import contextlib
+import hashlib
+import io
+import json
+import os
+import random
+import shutil
+import signal
+import subprocess
+import sys
+import tarfile
+import tempfile
+import zipfile
+from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
+from types import SimpleNamespace
+
+import pictures
+import run as runner
+import steps_thumbnails
+from app import App
+from checks import Unclear
+from datacopy import SAFE, UNSAFE
+from fake_app import LOCAL, SUGGESTION, Clock, quick_tree
+from fake_archives import lock
+from fake_restore import looks_kept
+from fake_dav_folders import rounds_problem
+from fake_look import OTHERS
+from fake_smoke import SmokeApp
+from faults import FAULTS
+from frame import Run
+from painted import crop
+from phone import WORK, Phone, Refused, check_command, check_write
+from report import FAIL, PASS, UNCLEAR, Report
+from screen import Device
+from servers import Checker, servers
+from steps_archives import server_write
+from steps_lan import NO_ANSWER, Target
+from steps_restore import NEEDED, read_expected
+
+HELPERS = Path(__file__).resolve().parents[1]
+PACKAGE = "dev.muntedcrocodile.filexplorer"
+LAN = "192.0.2.7"
+ALIEN = f"Copy 7 items → {LOCAL}/Documents"        # a job that is not the runner's
+steps_thumbnails.MANY = 1500      # the stand-in reads the folder again for every look
+# What was on the phone before the run, below the work folder. The run must stop, and leave it there.
+THERE = {"an earlier run left its folder": "load/client_key", "an earlier data copy is still on the phone": "appdata/appdata.tar"}
+LIMIT = 900                       # seconds of real time for one fault; far more than it needs, because the machine may be busy
+
+
+class FakePhone(Phone):
+    def __init__(self, app, pause):
+        super().__init__("FAKE", PACKAGE, pause)
+        self.app = app
+
+    def adb(self, *args, stdin=None, timeout=60):
+        check_command(args)
+        if args[0] == "get-state":
+            return 0, "device"
+        if args[0] == "pull":
+            data = (self.app.root / args[1].lstrip("/")).read_bytes()
+            Path(args[2]).write_bytes(data + b" " if args[1].endswith(".tar") and self.app.bad("the data copy changes on its way") else data)
+            return 0, ""
+        return self.app.shell(args[-1], stdin)
+
+    def make_big(self, path, megabytes):
+        super().make_big(path, 3 if megabytes <= 150 else 10)
+
+
+class FakeChecker(Checker):
+    def __init__(self, bundle, port, root, quick):
+        super().__init__(bundle, port)
+        self.root, self.quick = root, quick
+
+    def ssh(self, command, timeout=120, check=True, stdin=None, again=False):
+        command = command.replace("/check/", f"{self.root}/check/").replace("/data/phone-test", f"{self.root}/check/ssh/phone-test")
+        if self.quick and (tree := quick_tree(command)):
+            return tree
+        done = subprocess.run(["sh", "-c", command], input=stdin or b"", capture_output=True, check=False)
+        if check and done.returncode:
+            raise Unclear(f"ssh ended with {done.returncode}")
+        return done.stdout.decode()
+
+
+class FakeDevice(Device):
+    def __init__(self, app, clock, phone, folder, redact):
+        super().__init__("agent-device", phone, PACKAGE, folder, redact, clock.pause, clock)
+        self.app = app
+
+    def run(self, *args, stdin=None, check=True, timeout=90):
+        return self.app.command(*args, stdin=stdin)
+
+
+class FakeRun(Run):
+    fault = None
+
+    def part(self, act):
+        """After the first failure one more restart shows whether files were lost. The other parts prove nothing."""
+        if self.fault and any(step["result"] == FAIL for step in self.report.steps):
+            if self.unsettled:
+                super().part(lambda: None)
+            return
+        super().part(act)
+
+    def helper(self, script, *args, timeout=180):
+        if script == "logcat.sh":
+            words = {"a crash line in the log": f"AndroidRuntime: Process: {PACKAGE}, PID: 1",
+                     "a missing key store in the log": "FXRemote: BKS not found"}.get(self.fault, "quiet")
+            if args[1] == "lan":
+                words += f"\nFXRemote: connecting to {LAN}"
+            if args[0] == "start":
+                (self.folder / f"logcat-{args[1]}.log").write_text(words + "\n")
+            else:
+                (self.folder / f"crash-buffer-{args[1]}.log").write_text("")
+                if self.phone.app.bad("the address stays in a log"):
+                    (self.folder / f"logcat-{args[1]}.log").chmod(0o400)
+        elif script == "remote-route-stall.sh":
+            self.phone.app.stalled = args[0] == "start"
+        elif script == "remote-route-down.sh" and self.phone.app.bad("the route does not go down"):
+            (self.folder / "remote-route").mkdir(exist_ok=True)
+            (self.folder / "remote-route/reversed-ports").write_text("22224\n")
+            raise Unclear("some reverse entries may still be on the phone")
+        elif script == "crash-scan.sh":
+            os.environ.update(EVIDENCE_DIR=str(self.folder), ANDROID_SERIAL="FAKE", FX_PACKAGE=PACKAGE)
+            return super().helper(script, *args)        # the real one, on the log above
+        elif script == "app-state.sh" and args[0] == "snapshot":
+            state = {"uid": 10001, "versionCode": self.phone.app.version[1], "firstInstallTime": self.phone.app.installed, "dataDir": "/data/app",
+                     "signer": "abc", "notifications": "true", "allFilesAccess": "allow"}
+            (self.folder / f"app-state-{args[1]}.txt").write_text("".join(f"{name}={value}\n" for name, value in state.items()))
+        elif script == "app-state.sh":
+            os.environ.update(EVIDENCE_DIR=str(self.folder), ANDROID_SERIAL="FAKE", FX_PACKAGE=PACKAGE)
+            return super().helper(script, *args)        # the real comparison
+        elif script == "identity.sh":
+            name, code = self.phone.app.version
+            debuggable = "yes" if self.phone.app.bad("the build is debuggable") else "no"
+            given = "" if self.phone.app.bad("no APK is given") else f"apk sha256: {('1' if self.phone.app.bad('another APK is installed') else '0') * 64}\n"
+            (self.folder / "identity-auto.txt").write_text(f"versionCode={code}\nversionName={name}\nsignatures=PackageSignatures{{x}}\n"
+                                                           f"debuggable: {debuggable}\ninstalled base.apk sha256: {'0' * 64}\n{given}")
+        return "PASS"
+
+
+def fixtures(root, everything):
+    """Small copies of the test servers and the phone's storage."""
+    files = {"hello-phone.txt": b"Hello from the server.\n", "in/keep.txt": b"keep"}
+    for name, server in everything.items():
+        own = dict(files)
+        if name == "sftp":
+            own |= {"stall-src/big.bin": os.urandom(3_000_000), "linktest/target.txt": b"target", "linktest/photo\u202egpj.apk": b"apk"}
+        for path, data in own.items():
+            place = root / "check" / server.key / "phone-test" / path
+            place.parent.mkdir(parents=True, exist_ok=True)
+            place.write_bytes(data)
+            place.chmod(0o644)
+    archives(root)
+    (root / "check/ssh/phone-test/linktest/link.txt").symlink_to("target.txt")
+    (root / "sdcard/FileXplorerFixtures").mkdir(parents=True)
+    (root / "sdcard/FileXplorerFixtures/other.txt").write_bytes(b"other")
+
+
+def archives(root):
+    """The test archives, on the three servers that have them."""
+    first = root / "check/ssh/phone-test"
+    (first / "arch").mkdir()
+    small = {"f16.bin": 3000, "f12.bin": 2000, "docs/": 0, "docs/f09.bin": 900, "docs/f05.bin": 800, "docs/deep/": 0, "docs/deep/f10.bin": 700}
+    for name in ("small.zip", "locked.zip"):
+        with zipfile.ZipFile(first / "arch" / name, "w") as made:
+            for path, size in small.items():
+                made.writestr(path, random.Random(path).randbytes(size))
+    lock(first / "arch/locked.zip", "test1234")
+    with zipfile.ZipFile(first / "arch/outer.zip", "w") as made:
+        for name in ("small.zip", "locked.zip"):
+            made.write(first / "arch" / name, name)
+    with tarfile.open(first / "arch/links.tar", "w") as made:
+        for name, kind in (("one.txt", tarfile.REGTYPE), ("hard.txt", tarfile.LNKTYPE), ("soft.txt", tarfile.SYMTYPE), ("two.txt", tarfile.REGTYPE)):
+            info = tarfile.TarInfo(name)
+            info.type, info.linkname = kind, "" if kind == tarfile.REGTYPE else "one.txt"
+            data = name.encode() if kind == tarfile.REGTYPE else b""
+            info.size = len(data)
+            made.addfile(info, io.BytesIO(data))
+    with zipfile.ZipFile(first / "many.zip", "w") as made:
+        for number in range(60):
+            made.writestr(f"many/part{number // 15}/file{number:03}.bin", random.Random(number).randbytes(500))
+    (first / "types").mkdir()
+    for name in ("Soft chime.wav", "Trail guide.pdf", "big-noise.png", "broken.jpg", "broken.mp4", "clip.mp4", "sample.txt"):
+        (first / "types" / name).write_bytes(name.encode())
+    (first / "thumbs").mkdir()
+    for name in ("Harbour lights.jpg", "Coral waves.webp", "Soft confetti.gif", "Mountain portrait.jpg", "Leaf badge.png"):
+        (first / "thumbs" / name).write_bytes(name.encode())
+    (first / "pics200").mkdir()
+    for number in range(1, 201):
+        (first / f"pics200/p{number:03}.jpg").write_bytes(b"jpg%d" % number)
+    for key in ("smb", "webdav"):
+        shutil.copytree(first / "thumbs", root / "check" / key / "phone-test/thumbs")
+        shutil.copytree(first / "types", root / "check" / key / "phone-test/types")
+        shutil.copytree(first / "arch", root / "check" / key / "phone-test/arch")
+        shutil.copy(first / "many.zip", root / "check" / key / "phone-test/many.zip")
+
+
+def bundle(folder, ports):
+    folder.mkdir()
+    key = os.urandom(51)
+    (folder / "known_hosts").write_text("".join(f"[127.0.0.1]:{port} ssh-ed25519 {base64.b64encode(key).decode()}\n" for port in ports.values()))
+    for name, text in (("password", "pw-secret"), ("key-passphrase", "phrase-secret"), ("client_key", "key-secret"),
+                       ("client_key_encrypted", "locked-key"), ("ca.crt", "authority")):
+        (folder / name).write_text(text)
+    return "SHA256:" + base64.b64encode(hashlib.sha256(key).digest()).decode().rstrip("=")
+
+
+def play(sections, fault=None, clean=False, answer="text"):
+    """One whole run against the stand-in. Gives (report, the app, what is left, everything written)."""
+    with tempfile.TemporaryDirectory() as temporary:
+        root, keys = Path(temporary) / "world", Path(temporary) / "bundle"
+        everything = servers(runner.PORTS)
+        fixtures(root, everything)
+        fingerprint = bundle(keys, runner.PORTS)
+        if clean:
+            old = root / "sdcard/FileXplorerFixtures/test-work/auto"
+            old.mkdir(parents=True)
+            (old / "old.txt").write_text("old")
+        failed_before = clean and not set(sections.split(",")) & set(runner.ALONE)
+        app, before = SmokeApp(root, everything, {fingerprint}), None
+        app.lan, app.lan_answer = Target(LAN, 22), answer
+        if failed_before:
+            leave_behind(app, root)
+        if sections == "restore":
+            app.install(Path(temporary) / "restored.json")
+        for chosen in ("update-before", "update-after") if sections == "update-after" else (sections,):
+            folder = Path(temporary) / chosen.partition(",")[0]
+            (folder / "pictures").mkdir(parents=True)
+            if chosen == sections:
+                app.fault = fault
+            if fault in THERE and app.bad(fault):
+                earlier = root / "sdcard/FileXplorerFixtures/test-work/auto" / THERE[fault]
+                earlier.parent.mkdir(parents=True)
+                earlier.write_text("earlier")
+            if chosen == "update-after":
+                app.update()
+            report = one_run(app, keys, folder, everything, chosen, clean and not before, before)
+            before = folder
+        left = sorted(str(path.relative_to(root)) for path in root.rglob("*") if "auto" in path.parts)
+        files = [path for path in folder.rglob("*") if path.is_file()]
+        written = "\n".join(path.read_text(errors="replace") for path in files)
+        if sections in runner.QUIET and (kept := looks_kept(str(path.relative_to(folder)) for path in files)):
+            report.add("quiet", "No picture and no screen is kept", UNCLEAR, ", ".join(kept))
+        if failed_before and [job["title"] for job in app.jobs if job["status"] == "Paused"] != [ALIEN]:
+            report.add("tidy", "The runner cancels its own old jobs, and no other", FAIL, "")
+        if any(word in (folder / "results.json").read_text() for word in ("Float keyboard", "No suggestion", SUGGESTION)):
+            report.add("quiet", "The words of the keyboard are in no result", FAIL, "")
+        if named := [name for name in OTHERS if name in written]:
+            report.add("quiet", "Nothing of the home screen is kept", UNCLEAR, ", ".join(named))
+        return report, app, left, written
+
+
+def leave_behind(app, root):
+    """What a failed run leaves: a tab on a server that nobody trusted, two jobs, and unsaved text."""
+    work, sftp, sftpgo = "FileXplorerFixtures/test-work/auto", app.servers["sftp"], app.servers["sftpgo"]
+    app.tabs, app.connections, app.came = [sftp.address], {"auto-old": ("sftp", True)}, {0: "auto-old"}
+    blank = {"verb": "Copy", "plan": [None], "done": 0, "bytes": 0, "skipped": 0, "results": [], "question": None, "rest": None, "open": False,
+             "folders": [], "total": 0, "part": None, "working": None, "items": 3, "remote": False}
+    where = f"{LOCAL}/{work}/old"
+    app.jobs = [blank | {"title": f'Copy "x.txt" → {where}', "status": "Waiting for your choice", "question": ("x.txt", f"{where}/x.txt", False)},
+                blank | {"title": f"Copy 3 items → {sftp.address}/auto/old", "status": "Paused"}, blank | {"title": ALIEN, "status": "Paused", "results": [("Done", "a.txt", None)]}]
+    app.unsaved = {str(root / "check" / sftpgo.key / "phone-test/auto/in/tree/note.txt"): "old text",
+                   str(root / "sdcard" / work / "answers/list/row05.txt"): "old text"}
+
+
+def one_run(app, keys, folder, everything, sections, clean, before):
+    clock, fault = Clock(app), app.fault
+    secrets = {"password": "pw-secret", "passphrase": "phrase-secret"}
+    redact = runner.redactor(secrets, app.lan.private if sections == "lan" else [])
+    phone = FakePhone(app, clock.pause)
+    device = FakeDevice(app, clock, phone, folder / "pictures", redact)
+    fake = FakeRun(phone=phone, device=device, app=App(device, secrets), servers=everything, ports=runner.PORTS,
+                   checker=FakeChecker(keys, runner.PORTS["SSH"], app.root, bool(fault)), report=Report(folder, redact), folder=folder,
+                   helpers=HELPERS, bundle=keys, required_tests=runner.REQUIRED, before=before)
+    fake.fault, fake.lan, fake.restored = fault, app.lan if sections == "lan" else None, keys.parent / "restored.json"
+    runner.play(fake, SimpleNamespace(apk=None, clean=clean, keep=False), sections.split(","))
+    for each in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(each, signal.SIG_DFL)      # the runner's teardown ignores them
+    return fake.report
+
+
+def quietly(*args, **more):
+    with contextlib.redirect_stdout(io.StringIO()) as said, contextlib.redirect_stderr(io.StringIO()):
+        result = play(*args, **more)
+    return (*result, said.getvalue())
+
+
+def good_run(sections, answer="text"):
+    """Nothing is wrong: every step must pass, the runner's folders must be gone, and no secret written."""
+    clean = sections not in (["restore"], ["lan"]) and any(runner.SECTIONS[name][2] for name in sections)      # the others clean nothing up
+    report, _, left, written, said = quietly(",".join(sections), clean=clean, answer=answer)
+    problems = [f"{step['step']}: {step['result']}: {step['note']}" for step in report.steps if step["result"] != PASS]
+    if sections != ["update-before"]:            # which leaves its files for update-after
+        problems += [f"left: {path}" for path in left[:5]]
+    if sections == ["datacopy"] and not report.facts["Data copy"].startswith(SAFE):
+        problems.append("the results do not say that the data copy is complete")
+    problems += [f"{secret} was written" for secret in ("pw-secret", "phrase-secret", "key-secret", LAN) if secret in written + said]
+    if sections == ["lan"] and answer == "text":
+        again, steps = good_run(sections, "key")
+        problems += [f"when the server shows its key: {each}" for each in again]
+    return problems, len(report.steps)
+
+
+def with_fault(fault):
+    sections, step, stops, *same = FAULTS[fault]
+
+    def hangs(*_):
+        raise TimeoutError("the runner hangs")
+    signal.signal(signal.SIGALRM, hangs)
+    signal.alarm(LIMIT)
+    try:
+        report, app, left, _, _ = quietly(sections, same[0] if same else fault)
+    except TimeoutError:
+        return f"not finished in {LIMIT} s: the runner hangs, or this machine is very busy"
+    finally:
+        signal.alarm(0)
+    if app.dark:
+        return "the screen was left off"
+    if report.steps[-1]["step"] == "quiet":
+        return f"a picture or a screen was kept: {report.steps[-1]['note']}"
+    failed = [each["step"] for each in report.steps if each["result"] in (FAIL, UNCLEAR)]
+    if not app.used and "in the log" not in fault:
+        return "the fault never happened"
+    if not failed or failed[0] != step:
+        notes = [each["note"][:300] for each in report.steps if each["step"] in failed[:1]]
+        return f"expected {step} to fail first, but got {failed or 'no failure'} {notes}"
+    if report.verdict != FAIL and not next(each for each in report.steps if each["step"] == step)["result"] == report.verdict == UNCLEAR:
+        return f"the verdict is {report.verdict}"
+    if sections == "datacopy" and report.facts.get("Data copy") != UNSAFE:
+        return "the results do not say that the app must not be uninstalled"
+    if fault in THERE and not any(path.endswith(THERE[fault]) for path in left):
+        return "what was there before the run is gone"
+    if sections == "datacopy" and fault not in THERE and left:
+        return f"the copy of the app's data is still on the phone: {left[:5]}"
+    if fault.startswith(("the paused job is", "the paused job copies")) and not any(" → " in job["title"] and job["status"] == "Paused" for job in app.jobs):
+        return "the runner resumed a job on files that are not its own"
+    if app.copied_elsewhere:
+        return "the terminal listed or copied another folder"
+    if fault == "the route does not go down" and "22224" not in report.facts.get("Forwards that may be left", ""):
+        return "the results do not say which forwards may be left"
+    if ("Files lost or changed" in report.facts) != stops:
+        return "the run " + ("went on after a lost file" if stops else "stopped, although no file was lost")
+    if sections == "dav-folders" and not stops:
+        return rounds_problem(fault, report)
+    return None
+
+
+def guard_problems():
+    """Commands the runner must refuse, whatever a section asks for, and places it must not write to."""
+    refused = [("kill-server",), ("reconnect",), ("root",), ("reboot",), ("uninstall", PACKAGE), ("install", "x.apk"), ("reverse", "--remove-all"),
+               ("shell", "reboot"), ("shell", f"pm clear {PACKAGE}"), ("shell", f"pm uninstall {PACKAGE}"), ("shell", "pkill app"),
+               ("shell", "settings put global adb_enabled 0"), ("shell", "settings delete system volume_music"),
+               ("shell", "wm size 1080x2400"), ("shell", "wm density 640; reboot"), ("shell", "wm density 1"),
+               ("shell", "cat /sdcard/Download/filexplorer-backup.tar"), ("pull", "/sdcard/Download/x", "x"), ("push", "x", f"{WORK}/x")]
+    found = []
+    for args in refused:
+        with contextlib.suppress(Refused):
+            check_command(args)
+            found.append(f"not refused: adb {' '.join(args)}")
+    for path in ("/sdcard/Download/x", "/sdcard/FileXplorerFixtures", f"{WORK}/../x", f"{WORK}2/x", "/sdcard"):
+        with contextlib.suppress(Refused):
+            check_write(path)
+            found.append(f"not refused: writing to {path}")
+    for path in ("arch/small.zip", "auto/../arch/small.zip"):
+        with contextlib.suppress(Unclear):
+            server_write(None, path, b"")
+            found.append(f"not refused: writing to {path} on the server")
+    for said, answered in (("The server did not accept the user name or password.", True), ("Cannot reach [hidden] on port 22. The server may be off or blocked.", False),
+                           ("Could not connect to [hidden]. Check the address and that the server is running.", False)):
+        if bool(NO_ANSWER.search(said)) == answered:
+            found.append(f"taken for the wrong kind of answer: {said}")
+    with tempfile.TemporaryDirectory() as folder:
+        file = Path(folder) / "restored.json"
+        for name, right in (("test-home", True), ("my files", True), ("..", False), ("a/b", False), ("a'; rm x; '", False), ("a\nb", False), ("$(x)", False), ("", False)):
+            file.write_text(json.dumps(dict.fromkeys(NEEDED, 0) | {"home folder": name}))
+            try:
+                read_expected(file)
+            except ValueError:
+                accepted = False
+            else:
+                accepted = True
+            if accepted != right:
+                found.append(f"{'refused' if right else 'not refused'}: the home folder {name!r}")
+    try:
+        runner.settings(runner.options([]))
+        found.append("a run on a phone starts without --test-app")
+    except SystemExit as said:
+        if runner.APP_CHANGES not in str(said):
+            found.append(f"without --test-app the runner says only: {said}")
+    check_command(("shell", "ls"))
+    for allowed in ("settings put system font_scale 2.0", "wm density", "wm density 640", "wm density reset"):
+        check_command(("shell", allowed))
+    check_write(f"{WORK}/x")
+    return found
+
+
+def picture_problems():
+    """A changed clock counts as the same picture, and any other change as a changed one. The list has all that a person must see."""
+    def draw(path, clock, text, private=False):
+        subprocess.run(["convert", "-size", "300x600", "xc:black", "-fill", "white", "-draw", f"rectangle 10,10 {clock},40",
+                        "-draw", f"rectangle 50,300 {text},330", str(path)], check=True)
+        path.with_suffix(".json").write_text(json.dumps({"name": path.stem, "shows": "a test", "ignore": [[0, 0, 100000, 84]], "private": private}))
+    problems = []
+    with tempfile.TemporaryDirectory() as folder:
+        folder = Path(folder)
+        old, new = folder / "old", folder / "new"
+        old.mkdir()
+        new.mkdir()
+        for name, clock, text in (("clock", 80, 200), ("text", 40, 203), ("equal", 40, 200)):
+            draw(old / f"{name}.png", 40, 200)
+            draw(new / f"{name}.png", clock, text)
+        draw(old / "gone.png", 40, 200)
+        draw(new / "added.png", 40, 200)
+        (folder / "results.json").write_text(json.dumps({"facts": {"Error text, a test": "Not found."}, "look_at": [{"what": "a judgement", "evidence": ["pictures/equal.png"]}]}))
+        found, gone = pictures.compare(old, new)
+        if (found, gone) != ({"clock": "same", "text": "changed", "equal": "same", "added": "new"}, ["gone"]):
+            problems.append(f"{found}, gone {gone}")
+
+        def listed():
+            with contextlib.redirect_stdout(io.StringIO()):
+                pictures.main(["--accepted", str(old), "--new", str(new), "--out", f"{folder}/out"])
+            told = json.loads((folder / "out/pictures.json").read_text())
+            return {each["picture"]: each["why"] for each in told["look"]}, told["private"]
+
+        wanted = {"equal": "always looked at", "added": "new", "text": "changed", "gone": "no longer taken"}
+        for private in (False, True):
+            draw(new / "text.png", 40, 203, private)
+            if (told := listed()) != (wanted, ["text"] if private else []):
+                problems.append(f"the list is {told}")
+        if "a test: Not found." not in (folder / "out/pictures.md").read_text():
+            problems.append("the words of an error text are not on the list")
+        # A part of a picture must be that part, and nothing else.
+        subprocess.run(["convert", "-size", "120x200", "plasma:red-blue", "-depth", "8", "-define", "png:color-type=6", f"{folder}/whole.png"], check=True)
+        subprocess.run(["convert", f"{folder}/whole.png", "-crop", "40x50+30+90", "+repage", f"{folder}/right.png"], check=True)
+        (folder / "part.png").write_bytes(crop((folder / "whole.png").read_bytes(), 30, 90, 40, 50))
+        if pictures.pixels_changed(folder / "right.png", folder / "part.png", []) != 0:
+            problems.append("a part cut out of a picture is another part")
+    return problems
+
+
+def chosen_faults(sections):
+    return [fault for fault, (section, *_) in FAULTS.items() if section in sections]
+
+
+def prove(helpers=None, sections=None, names=None, jobs=4):
+    """Prove everything, or only the checks of some sections, or only some faults."""
+    global HELPERS
+    HELPERS = Path(helpers or HELPERS).resolve()
+    if missing := runner.missing_helpers(HELPERS):
+        sys.exit(missing)
+    sections, whole = sections or list(runner.SECTIONS), not sections
+    results = []
+
+    def tell(what, problems):
+        results.append(bool(problems))
+        word = "SKIPPED (no ImageMagick)" if problems is None else "FAIL" if problems else "PASS"
+        print(f"{word}: {what}" + "".join(f"\n      {each}" for each in problems or []), flush=True)
+    if whole and not names:
+        with contextlib.redirect_stdout(io.StringIO()):
+            guards, pictures_wrong = guard_problems(), picture_problems() if shutil.which("convert") else None
+        tell("the phone rules refuse what they must", guards)
+        tell("pictures: only real changes count, and the list names them all", pictures_wrong)
+    faults = names or chosen_faults(sections)
+    # Most of the time goes into waiting for small commands, so a few runs at once cost little.
+    pool = ProcessPoolExecutor(jobs, initializer=use_helpers, initargs=(HELPERS,))
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit("the proof was asked to stop"))
+    try:
+        together = [name for name in sections if name not in runner.ALONE]
+        groups = [] if names else [group for group in (together, *([name] for name in sections if name in runner.ALONE)) if group]
+        good = [(group, pool.submit(good_run, group)) for group in groups]
+        waiting = [(fault, pool.submit(with_fault, fault)) for fault in faults]
+        for group, result in good:
+            problems, steps = result.result()
+            tell(f"a good app passes all {steps} steps of {', '.join(group)}", problems)
+        for fault, result in waiting:
+            tell(f"{fault} -> {FAULTS[fault][1]}", [problem] if (problem := result.result()) else [])
+    finally:
+        pool.shutdown(cancel_futures=True)      # or the workers would outlive a proof that was stopped
+    print(json.dumps({"checked": len(results), "failed": sum(results)}))
+    return 1 if any(results) else 0
+
+
+def use_helpers(folder):
+    global HELPERS
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    HELPERS = folder
+
+
+if __name__ == "__main__":
+    sys.exit(prove(names=sys.argv[1:]))

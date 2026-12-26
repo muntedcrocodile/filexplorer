@@ -1,0 +1,216 @@
+# Scripted phone test
+
+One command plays the test steps on a phone, checks the files by SHA-256 at both ends after every
+step, takes named pictures and writes one results page. A second command compares the pictures later.
+
+**It was written for the screens of FileXplorer 0.2.1.** It finds buttons by their exact words, so a later version
+with other words or another layout needs changed steps. This page says what each section does. It holds no results.
+
+It needs `bash`, `python3` (3.10 or later, no packages), `adb`, `ssh` and
+[agent-device](https://github.com/callstackincubator/agent-device), a separate program that taps, types and reads the screen.
+Follow the [device testing rules](../../../AGENTS.md#device-testing) and the [procedure](../../../docs/device-testing/procedure.md) for everything around a run.
+
+## Run it
+
+Take the phone for yourself first, and keep it until the run is over. The runner installs nothing and uninstalls nothing. Switch the screen on, unlock the phone,
+and install the app.
+
+```bash
+export ANDROID_SERIAL=...          # the phone, from adb devices
+export EVIDENCE_DIR=...            # a new private folder outside the repository
+export FX_FIXTURE_HOST=...         # the machine with the test servers
+export FX_AGENT_DEVICE='...'       # the whole agent-device command line for this phone
+python3 tools/device/runner/run.py --test-app --bundle FOLDER --sections connections,transfers,archives,servers
+```
+
+**Use an installation of FileXplorer that holds nothing you want to keep.** With `--test-app` you confirm that. Without it a run stops
+before it touches the phone. A run changes the app's own data:
+
+- it clears all finished jobs, and the app's kept thumbnails and copies;
+- it deletes the connections whose names start with `auto-`, and adds its own;
+- it changes the first two tabs, and adds others;
+- it writes `auto-search`, `auto-copy`, `auto-home` and `auto-home.txt` in the terminal's home folder, and removes the first three;
+- it changes the app's all-files access, and saves a view preset with the name `auto-view`;
+- the section `restore` overwrites the app's files, settings and connections with those of a backup.
+
+**Keep the evidence folder private.** The pictures show the phone's status bar, and so can show the notification icons of other apps.
+The captured log covers the whole phone, not only this app. Look at every picture before you share it, and don't share the log.
+
+`--bundle` is the folder with `password`, `key-passphrase`, `client_key`, `client_key_encrypted`,
+`ca.crt` and `known_hosts`. Its secrets are read when needed, and never written to a file, a picture
+or a command line. If this folder does not lie in `tools/device/`, name the folder with the helper
+scripts with `--helpers FOLDER`, also for `--prove`.
+In `test-fixtures/protocols/.state` the first four are in `secrets/`, and the last two in `trust/`.
+
+Environment variables with a default: `FX_PACKAGE`, the ports `FX_PORT_SSH`, `FX_PORT_SFTP`, `FX_PORT_SMB`, `FX_PORT_WEBDAV`,
+`FX_PORT_SFTPGO` and `FX_PORT_RCLONE`, and `FX_STATUS_BAR`, the height of the phone's status bar in dp (24). The names of the
+steps, such as `M8` or `C3`, are only labels, and have nothing to do with the numbers in `docs/device-testing/`.
+
+| Option | Use |
+|---|---|
+| `--list` | Show the sections. |
+| `--prove` | Show that the checks work. Needs no phone. With `--sections`, only the checks of those sections. |
+| `--test-app` | Needed for every run on a phone, see above. `--list` and `--prove` don't need it. |
+| `--apk FILE` | Also compare the installed app with this file. |
+| `--before FOLDER` | For `update-after`: the evidence folder of `update-before`. |
+| `--restored FILE` | For `restore`: what the backup must bring back. See below. |
+| `--lan-target FILE` | For `lan`: a private file that starts with the address and the port, such as `192.0.2.7 port 22`. |
+| `--clean` | First delete the folders that an earlier run left. |
+| `--keep` | Keep the runner's folders after a good run. |
+
+The exit code is 0 for pass, 1 for fail and 2 for unclear. `results.md` is the page to read,
+`results.json` has the same for scripts.
+
+## What the test servers must hold
+
+`test-fixtures/protocols` has the servers, but **not yet all that the runner needs**. Until somebody adds it, only `--prove` and
+the sections `tests` and `datacopy` run without extra work. By hand, before the first run:
+
+- **A view of all servers over SSH.** The runner reads what is on a server without the app. For that the OpenSSH server must
+  show the data folder of each server, read-only, as `/check/ssh`, `/check/sftp-only`, `/check/smb`, `/check/webdav`,
+  `/check/sftpgo` and `/check/rclone`.
+- **A folder `phone-test`** at the top of each server's data, with a short text file `hello-phone.txt`. The runner works in
+  `phone-test/auto`, and compares everything else before and after.
+- **On the OpenSSH, SMB and WebDAV servers,** in `phone-test`:
+  - `arch/` with `small.zip`, `locked.zip` (the same files, password `test1234`), `outer.zip` (which holds both), and
+    `links.tar` (two files, a hard link and a symbolic link);
+  - `many.zip`, with many small files in folders;
+  - `types/`: `sample.txt`, `Trail guide.pdf`, `Soft chime.wav`, `clip.mp4`, `big-noise.png` (over the size limit for
+    thumbnails), and `broken.jpg` and `broken.mp4`, which cannot be decoded;
+  - `thumbs/`: `Harbour lights.jpg`, `Coral waves.webp`, `Soft confetti.gif`, `Mountain portrait.jpg` and `Leaf badge.png`
+    from `test-fixtures/device`.
+- **On the OpenSSH server only,** in `phone-test`: `pics200/` with `p001.jpg` to `p200.jpg`, `stall-src/big.bin` (150 MB), and
+  `linktest/` with `target.txt` (mode 0644), `link.txt` (a link to it) and a file whose name has the character U+202E.
+
+`fixtures()` and `archives()` in `prove.py` make small copies of all this, and show the exact names.
+
+## An uninstall, and an update
+
+These sections run on their own, because somebody has to install a build before or after them.
+The runner never does.
+
+1. `--sections datacopy` lets the app copy its own private data, takes the copy off the phone and
+   compares it with a list of all files. The copy is in a folder beside the evidence, with `-appdata`
+   at the end of its name. It is private, so keep it out of the evidence. The results say either
+   "The data copy is complete" or "Do NOT uninstall". Before you uninstall, store the copy on another machine.
+   At the end the copy on the phone's shared storage is removed, also after a failure.
+2. Install the older release, then run `--sections update-before`. It gives the app tabs, a bookmark, a preset,
+   connections, a document folder, an unsaved change and a paused copy, and leaves them there.
+3. Install the newer release over it with `adb install -r`. Then run `--sections update-after --before FOLDER`.
+4. `--sections release --apk FILE` checks the release build itself.
+
+## Smoke test of a release build
+
+`--sections smoke --apk FILE` takes about 40 minutes, right after a fresh installation of the signed release. It needs the
+route to the test servers, and not the app's test package. It compares the installed APK with FILE (without `--apk` that step
+is "unclear"), and gives the app its access to all files. On the phone, SFTP, SMB and WebDAV it moves, copies with Replace,
+copies back and deletes small files, compared by SHA-256 at both ends. It moves a file with Replace on the phone and from SFTP,
+and notes the hashes before and after. Then come a ZIP, the editor, the terminal, the grid, and from `idle` and `dav-folders` a new
+folder and a new name after pauses, and all five rounds. After a failure it goes on with the next part, unless a file was lost.
+
+## Changes on WebDAV after a pause
+
+`--sections idle` can run on its own. Apache closes a connection after 5 idle seconds, so each kind of change is made
+about 6 and about 9 seconds after the app's last request. The results give the pause as "at least … to at most …",
+because the app does not log its requests: the last one lies between a tap and the look that showed its result.
+A try counts only when the whole range lies between 5.5 and 9.8 seconds. After two tries that don't, the step is
+"unclear". A change that fails is a failure in any case.
+
+`--sections idle-dark` is one more step of this kind, and can run without the others in a few minutes. It types the name of
+a new folder, switches the screen off for 60 seconds and on again, and taps Create once. The folder must then be on the
+server. The step is "unclear: not tested" when the screen was off for less than 50 seconds by the phone's own clock, or
+the dialog or its text is gone. The notes say how long the phone really slept, because USB power can keep it awake.
+
+## Folders inside folders on WebDAV
+
+`--sections dav-folders` can run on its own. Five times it copies a tree, five folders deep, to WebDAV with the app, and
+deletes it with the app in one go. For about a second after a change Apache gives a folder a weak version tag, and an app
+that takes this for somebody else's change leaves empty folders behind. Each round has a result of its own (`DF-delete-1` to
+`-5`). A round that fails names every item the app did not delete, in the app's own words. Then the app deletes the rest, in up to
+8 more tries, and the next round follows. The results count the rounds: "5 of 5". A second tree beside it must stay as
+it is. If a file of that one is lost, the whole run stops.
+
+## A job that a force-stop cut off
+
+The app goes on by itself with a job that was running, and only a paused one waits. It never writes over a part
+that it cannot know to be its own. So a big file that was being written has two right ends, and `M9`, `M9-paused` and `A4`
+accept only these: the file is whole at its new place, and a moved one is gone from the old. Or the job ends "Completed with
+problems", the source is whole, and the job names the exact `.fx-stage-…` file in the target folder. Then the step does the
+same again, which must work, and deletes the named part. `M8` and `M9-paused` say "not tested" when the pause did not come inside the big file.
+
+## The other screens and the grid
+
+Without `--sections`, all sections run that need no installation. `--list` shows them. Some need a word:
+
+- `trouble` lets the route to the servers stand still for a moment, with `remote-route-stall.sh`, and always lets it go on.
+  It also switches the screen off for two minutes.
+- `terminal` judges by what commands write, because the text of a terminal is drawn. What it looks like is for a person.
+- `grid-servers` signs in with a wrong password on purpose. The app must do so exactly once for each server. The results give
+  the times in UTC, and somebody has to count the failed sign-ins in the servers' logs.
+- `look` opens Android's pages for "Open with" and "Share", and the list of all apps. It touches nothing there. Of the list of
+  all apps only the part with this app's icon is kept.
+
+**The gestures and the keyboard labels were tuned on one phone with one keyboard app.** Another phone or keyboard may need other values.
+Everything that depends on how fingers move is in `gestures.py`. The words by which the runner recognises the keyboard are at the top
+of `screen.py`. Correct them there.
+
+## A restore, and the local network
+
+These two also run on their own. They take no picture and keep no screen, because what they show may be private.
+Write their results nowhere public.
+
+- `--sections restore --restored FILE` needs a freshly installed app that nobody has opened yet, and the backup in
+  the phone's Download folder. It opens the app, types the restore line in the app's terminal, uses Force stop in
+  Android's settings, and compares what is back. Then it lets the paused job go on for a minute, and opens the app
+  again. It resumes only a copy whose source and destination both lie inside `FileXplorerFixtures` on the phone, and only
+  when that is the one unfinished job. It reads this from the app's own record, through the app's terminal. Otherwise it stops
+  before it taps Resume, and the step is "unclear". It never writes to the backup or deletes it. The file is JSON with these entries: `tabs`, `draft characters`,
+  `finished jobs` and `edit limit` (numbers), `bookmarks`, `presets`, `connections` and `host keys` (lists of names;
+  the last are the connections that know their server's key), `view` (labels on the View page, with true or false),
+  `time format`, `paused` (`{"done": 400, "total": 3001}`), `home folder` (the plain name of one folder in the terminal's home) and
+  `home`: for each path in it `[mode, "file", time, SHA-256]`, `[mode, "link", null, target]` or
+  `[mode, "folder", null, null]`.
+- `--sections lan --lan-target FILE` makes one SFTP connection from the app to that server, with a user and a password
+  that it makes up. Any answer is enough. It deletes the connection straight after, and takes the address out of
+  the log. The agent-device program may keep its own log, which the runner cannot clean.
+
+## What it touches
+
+- On the phone: only `FileXplorerFixtures/test-work/auto`. In the app: two tabs, and the connections
+  whose names start with `auto-`. It clears finished jobs, and the app's kept thumbnails and copies with the app's own "Clear cache".
+  The update sections also add what is named above, and `auto-home.txt` in the terminal's home.
+- On each server: the folder `phone-test/auto`, which it makes and deletes with the app, and for a moment
+  `phone-test/auto-terminal.txt`. On the OpenSSH server it also writes archives in `phone-test/auto` with its own sign-in. All other files are listed before and after, and must be the same.
+- Font size and rotation for `dialogs`, `pages` and `terminal`, the display size (`wm density`) for `grid`, and the app's
+  all-files access for `folders`. The old values go back after each check, also after a failed one. They are also in
+  `settings-before.txt`, for the case that the runner is killed. No other setting can be changed.
+- For a moment, folders in the terminal's home: `auto-search` for the section `find`, `auto-copy` and `auto-home` for `folders`.
+- A key is on shared storage only while the app imports it.
+
+Every part starts the app again. What an earlier failure left then asks or goes on: the runner cancels its own unfinished jobs,
+says "Don't connect" about a server whose key nobody accepted in this run, and discards old unsaved changes to its own files.
+The results list all of that under "Done to go on after a failure". Look there first when that line is in the results of a run
+without a failed step. A job of somebody else is never touched.
+
+After a failed step the rest of that part is skipped, and the next part starts. If a file is lost or
+changed that should not be, the run stops and deletes nothing. Look at the files before you use `--clean`.
+
+## Pictures
+
+```bash
+python3 tools/device/runner/pictures.py --accepted FOLDER --new EVIDENCE_DIR/pictures --out FOLDER
+```
+
+This needs ImageMagick, and runs away from the phone. It sends nothing anywhere. The clock, dates and times are left out of the
+comparison. Pictures never decide whether files are right.
+
+`pictures.md` is the one list to look at after a round. It has the pictures that only eyes can judge, with what to look for,
+every picture that is new, changed or gone, and the exact words of every error text. It also names the pictures that must
+never be published. Look at the others too before you publish one. What no run covers is under "Not tested" in `results.md`.
+
+## Add a step
+
+Put it in a `steps_*.py` file, inside `with run.step(...)`. Find things by their exact label, wait for
+the next screen instead of sleeping, tell `run.world` what the files must be, and call `check`. Then
+add a fault to `faults.py` for which the step must fail, and let the stand-in app make that mistake.
+`fake_app.py` and the other `fake_*.py` files are the stand-in.
