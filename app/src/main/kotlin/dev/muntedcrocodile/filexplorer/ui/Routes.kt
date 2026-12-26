@@ -16,7 +16,6 @@ internal fun saveRoute(page: Page, overlay: Overlay?, open: DialogRequest?): Str
     val route = JSONObject().put("page", page.name)
     when (overlay) {
         is Overlay.Search -> route.put("search", overlay.root.toJson()).put("tab", overlay.tabId)
-        is Overlay.Locations -> route.put("places", overlay.tabId)
         else -> Unit
     }
     when (dialog) {
@@ -40,7 +39,8 @@ internal fun restoreRoute(saved: String) {
     AppState.page = savedPage(route.getString("page"))
     if (AppState.overlays.isEmpty()) {
         if (route.has("search")) AppState.push(Overlay.Search(Location.fromJson(route.getJSONObject("search")), route.getString("tab")))
-        if (route.has("places")) AppState.push(Overlay.Locations(route.getString("places")))
+        // For a time this was a screen with the places and bookmarks. They are in the tabs list of Explore now.
+        if (route.has("places")) AppState.page = Page.EXPLORE
         // Up to 0.2.1 that screen also held storage access, which is in Settings now.
         if (route.has("locations")) AppState.openSettings(SettingsGroup.ACCESS)
     }

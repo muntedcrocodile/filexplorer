@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.ui
 
-import android.os.Environment
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -419,44 +418,6 @@ fun SearchScreen(route: Overlay.Search, onClose: () -> Unit) {
                     Text(visibleName(m.entry.name) + if (m.entry.isDirectory) "/" else "", color = if (m.entry.isDirectory) Fx.accent else Fx.fg, fontSize = 12.sp)
                     Text(visibleName(m.entry.location.display), color = Fx.muted, fontSize = 9.sp)
                     m.line?.let { Text(it, color = Fx.warn, fontSize = 10.sp, maxLines = 2) }
-                }
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------- Locations & access
-
-@Composable
-fun LocationsScreen(tabId: String, onClose: () -> Unit) {
-    val context = LocalContext.current
-    val ws by Workspace.state.collectAsState()
-    fun go(l: Location) { onClose(); Workspace.navigate(tabId, l) }
-    Column(Modifier.fillMaxSize().background(Fx.bg)) {
-        OverlayHeader("Locations & access", onClose)
-        Column(Modifier.verticalScroll(rememberScrollState()).padding(10.dp)) {
-            SectionTitle("Places")
-            val places = listOf(
-                "Shared storage" to Location.Local(Environment.getExternalStorageDirectory().absolutePath),
-                "Downloads" to Location.Local(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS).absolutePath),
-                "Filesystem root" to Location.Local("/"),
-                "App home (shell home)" to Location.Local(java.io.File(context.filesDir, "home").absolutePath),
-                "Removable / other volumes" to Location.Local("/storage"),
-            )
-            places.forEach { (label, loc) -> LocationRow(label, loc.display) { go(loc) } }
-
-            SectionTitle("Bookmarks")
-            if (ws.bookmarks.isEmpty()) Text("No bookmarks. Use ☆ in the path bar.", color = Fx.muted, fontSize = 10.sp)
-            ws.bookmarks.forEach { b ->
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        if (unavailable(b.location)) {
-                            Text(visibleName(b.name), color = Fx.fg, fontSize = 11.sp)
-                            Text(visibleName(b.location.display), color = Fx.muted, fontSize = 9.sp)
-                            RebindLocation(b.location) { Workspace.rebindBookmark(b, it) }
-                        } else LocationRow(b.name, b.location.display) { go(b.location) }
-                    }
-                    BarButton("Remove", Fx.danger) { Workspace.removeBookmark(b.location) }
                 }
             }
         }

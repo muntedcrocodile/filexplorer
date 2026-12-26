@@ -90,6 +90,7 @@ import dev.muntedcrocodile.filexplorer.remote.RemoteNotes
 import dev.muntedcrocodile.filexplorer.workspace.Format
 import dev.muntedcrocodile.filexplorer.workspace.SizeFormat
 import dev.muntedcrocodile.filexplorer.workspace.Strftime
+import dev.muntedcrocodile.filexplorer.workspace.ViewSettings
 import dev.muntedcrocodile.filexplorer.workspace.Workspace
 import dev.muntedcrocodile.filexplorer.workspace.WorkspaceState
 import dev.muntedcrocodile.filexplorer.workspace.remoteOrigin
@@ -342,6 +343,7 @@ fun DialogHost() {
     val close = { if (AppState.dialog === req) AppState.dialog = null }
     when (req) {
         is DialogRequest.Details -> DetailsDialog(req, close)
+        is DialogRequest.FolderInfo -> FolderInfoDialog(req, close)
         is DialogRequest.Create -> CreateDialog(req, close)
         is DialogRequest.Rename -> RenameDialog(req, close)
         is DialogRequest.Delete -> DeleteDialog(req, close)
@@ -401,26 +403,14 @@ internal fun staleDetails(name: String, e: Exception): String =
     else "Could not refresh these details. ${failureText(e).trimEnd('.')}.") + " These are the last known values."
 
 /** An archive member is read with the copy and password of its tab. */
-internal suspend fun currentEntry(req: DialogRequest.Details): Entry =
-    ArchivePasswords.withTab(req.tabId) { fileIo { FileSystems.of(req.entry.location).stat(req.entry.location) } }
+internal suspend fun currentEntry(req: DialogRequest.Details): Entry = readEntry(req.entry.location, req.tabId)
 
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun DetailsDialog(req: DialogRequest.Details, close: () -> Unit) {
-    val context = LocalContext.current
-    val read by produceState(req.entry to null as String?, req.entry) {
-        value = try {
-            currentEntry(req) to null
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            req.entry to staleDetails(req.entry.name, e)
-        }
-    }
-    val (e, stale) = read
-    val s = Workspace.state.collectAsState().value.let { it.tab(req.tabId)?.let { t -> it.settingsFor(t) } ?: it.defaults }
+private suspend fun readEntry(location: Location, tabId: String): Entry =
+    ArchivePasswords.withTab(tabId) { fileIo { FileSystems.of(location).stat(location) } }
+
+private fun detailRows(e: Entry, s: ViewSettings): List<Pair<String, String>> {
     fun t(v: Long?) = if (v == null) "not reported" else Strftime.format(v, s.timeFormat, s.utc) + if (s.utc) " UTC" else ""
-    val rows = buildList {
+    return buildList {
         add("Name" to visibleName(e.name))
         add("Address" to visibleName(e.location.display))
         add("Type" to e.type.name.lowercase().replace('_', ' '))
@@ -439,6 +429,67 @@ private fun DetailsDialog(req: DialogRequest.Details, close: () -> Unit) {
         e.mimeType?.let { add("MIME type" to visibleName(it)) }
         entryNotes(e)?.let { add(it) }
     }
+}
+
+@Composable
+private fun DetailRows(rows: List<Pair<String, String>>) = rows.forEach { (k, v) ->
+    Row(Modifier.padding(vertical = 1.dp).semantics(mergeDescendants = true) {}) {
+        Text(k, color = Fx.muted, fontSize = 10.sp, modifier = Modifier.weight(0.32f))
+        Text(v, fontSize = 11.sp, modifier = Modifier.weight(0.68f))
+    }
+}
+
+/** Never signs in to a server that is not the one [location] was saved for. */
+internal suspend fun readFolderInfo(req: DialogRequest.FolderInfo): Entry {
+    req.location.remoteOrigin()?.let {
+        if (!Remote.store.matches(it)) throw FsException(FsError.INVALID, "Its saved connection has changed or was removed.")
+    }
+    return readEntry(req.location, req.tabId)
+}
+
+internal fun folderInfoProblem(e: Throwable): String = "Could not read this folder. ${failureText(e)}"
+
+/** The details of a place or bookmark, without actions that would change the folder. */
+@Composable
+private fun FolderInfoDialog(req: DialogRequest.FolderInfo, close: () -> Unit) {
+    val read by produceState<Result<Entry>?>(null, req) {
+        value = try {
+            Result.success(readFolderInfo(req))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+    val ws by Workspace.state.collectAsState()
+    val settings = ws.tab(req.tabId)?.let(ws::settingsFor) ?: ws.defaults
+    val title = rememberTitle(visibleName(req.name))
+    AlertDialog(onDismissRequest = close, confirmButton = { TextButton(close) { Text("Close") } },
+        title = { TitleText(title) },
+        text = {
+            DialogBody(title) {
+                val result = read
+                DialogStatus(if (result == null) notice("Reading…") else result.exceptionOrNull()?.let { problem(folderInfoProblem(it)) })
+                DetailRows(result?.getOrNull()?.let { detailRows(it, settings) } ?: listOf("Address" to visibleName(req.location.display)))
+            }
+        })
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun DetailsDialog(req: DialogRequest.Details, close: () -> Unit) {
+    val context = LocalContext.current
+    val read by produceState(req.entry to null as String?, req.entry) {
+        value = try {
+            currentEntry(req) to null
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            req.entry to staleDetails(req.entry.name, e)
+        }
+    }
+    val (e, stale) = read
+    val s = Workspace.state.collectAsState().value.let { it.tab(req.tabId)?.let { t -> it.settingsFor(t) } ?: it.defaults }
     val entryParent = if (Integration.looksLikeArchive(e)) rememberParent(e.location) else null
     fun run(action: DetailAction) {
         when (action) {
@@ -474,12 +525,7 @@ private fun DetailsDialog(req: DialogRequest.Details, close: () -> Unit) {
         text = {
             Column(Modifier.heightIn(max = 520.dp).verticalScroll(rememberScrollState())) {
                 DialogStatus(stale?.let(::warning))
-                rows.forEach { (k, v) ->
-                    Row(Modifier.padding(vertical = 1.dp).semantics(mergeDescendants = true) {}) {
-                        Text(k, color = Fx.muted, fontSize = 10.sp, modifier = Modifier.weight(0.32f))
-                        Text(v, fontSize = 11.sp, modifier = Modifier.weight(0.68f))
-                    }
-                }
+                DetailRows(detailRows(e, s))
                 Text("Actions", color = Fx.muted, fontSize = 10.sp, modifier = Modifier.padding(top = 8.dp, bottom = 2.dp))
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     detailActions(e, Integration.looksLikeArchive(e)).forEach { action -> BarButton(action.label) { run(action) } }

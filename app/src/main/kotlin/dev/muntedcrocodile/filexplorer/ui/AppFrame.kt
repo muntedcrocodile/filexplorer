@@ -17,7 +17,6 @@ internal fun folderPaneTitle(location: Location) = "Folder ${visibleName(locatio
 internal fun overlayPaneTitle(overlay: Overlay): String = when (overlay) {
     is Overlay.Editor -> "File ${visibleName(overlay.location.name)}"
     is Overlay.Search -> "Search"
-    is Overlay.Locations -> "Locations & access"
     is Overlay.Connections -> "Connections"
     is Overlay.Drafts -> "Unsaved changes"
     is Overlay.About -> "About FileXplorer"

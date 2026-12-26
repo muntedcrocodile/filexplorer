@@ -13,9 +13,15 @@ from another storage app.
 - The page **View** is now **Settings** and holds all settings, in groups that open and close:
   View, Editor, Copy and move, Cache, Remote, About and Storage access. Only View is open at the
   start.
-- All-files access and document folders moved from **Locations & access** to **Settings → Storage
-  access**, connections to **Settings → Remote**, and recovery drafts to **Settings → Editor**.
-  **Locations & access** still has the places and bookmarks.
+- **Tabs** now opens one list with your places, bookmarks and tabs. A tab is listed under the place
+  or bookmark it is at. Tap one to open a tab there or go to its tab. If it has several tabs, a tap
+  opens or closes their list. The plus button adds a tab.
+- Hold a place or bookmark for a menu: show it beside the active tab, see its details, open the
+  connection settings, or remove the bookmark.
+- **Split view** moved from the tabs list to the three-dots menu of a folder.
+- The screen **Locations & access** is gone. Places and bookmarks are in the tabs list, all-files
+  access and document folders in **Settings → Storage access**, connections in **Settings →
+  Remote**, and recovery drafts in **Settings → Editor**.
 - Adding a document folder, or opening one or a server from Settings, shows it in Explore.
 
 ### Added

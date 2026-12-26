@@ -33,8 +33,8 @@ Screenshots: remove this comment's markers once the files exist.
   list follow each other when you change directory. Extra keys give you Esc, Tab, Ctrl, Alt, the
   arrows and more. SFTP connections can open an SSH terminal on the server, optionally in
   tmux.
-- **Browsing.** Tabs, a split view of two folders, bookmarks, and a path bar where you can
-  tap any parent folder. Lists can show permissions, owner, size, time and link target. Sort
+- **Browsing.** One list of places, bookmarks and open tabs, a split view of two folders, and a
+  path bar where you can tap any parent folder. Lists can show permissions, owner, size, time and link target. Sort
   by name, size, time, type and more, and save your view settings as presets.
 - **Grid and thumbnails.** Switch any tab to a grid. Images, videos, PDFs, APKs, text files
   and album art get thumbnails, in lists too. On servers, only images, videos and PDFs do.
