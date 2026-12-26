@@ -281,7 +281,7 @@ class DocumentFileSystem internal constructor(
     ): Location {
         validateName(name)
         val d = doc(dir)
-        d.externalPath()?.let { ReservedNames.check(joinPath(it.path, name)) }
+        ReservedNames.check(d, name)
         val uri = guard(d) { DocumentsContract.createDocument(resolver, d.documentUri(), mime, name) }
             ?: throw FsException(FsError.IO, "Provider refused to create $name")
         val created = Location.Document(d.treeUri, DocumentsContract.getDocumentId(uri))
@@ -311,6 +311,7 @@ class DocumentFileSystem internal constructor(
     override fun rename(location: Location, newName: String): Location {
         validateName(newName)
         val d = doc(location)
+        d.externalPath()?.parent?.let { ReservedNames.check(joinPath(it, newName)) }
         parent(location)?.let { p -> if (childOrNull(p, newName) != null) throw FsException(FsError.EXISTS, "Already exists: $newName") }
         val uri = guard(d) { DocumentsContract.renameDocument(resolver, d.documentUri(), newName) }
         val renamed = if (uri == null) d else Location.Document(d.treeUri, DocumentsContract.getDocumentId(uri))

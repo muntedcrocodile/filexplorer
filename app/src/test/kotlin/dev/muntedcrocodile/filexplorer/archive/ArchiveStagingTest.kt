@@ -8,6 +8,7 @@ import dev.muntedcrocodile.filexplorer.fs.Location
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
@@ -54,6 +55,31 @@ class ArchiveStagingTest {
         } finally {
             ArchiveStaging.budgetBytes = previous
         }
+    }
+
+    /** Each piece costs a look at the whole cache. A decoder returns about 512 bytes at a time. */
+    @Test fun smallPiecesAreCollectedAndCancelStopsBetweenThem() = runBlocking {
+        TestEnv.init()
+        val content = ByteArray(1 shl 20).also { java.util.Random(1).nextBytes(it) }
+        var reads = 0
+        var afterRead = {}
+        fun pieces() = object : java.io.FilterInputStream(content.inputStream()) {
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                reads++
+                return super.read(b, off, minOf(len, 512)).also { afterRead() }
+            }
+        }
+        var checks = 0
+        val file = ArchiveStaging.spool(pieces()) { checks++ }
+        org.junit.Assert.assertArrayEquals(content, file.readBytes())
+        ArchiveStaging.discard(file)
+        assertTrue("$checks checks for $reads reads", reads > 2000 && checks < 200)
+        reads = 0
+        val job = launch(Dispatchers.IO, start = kotlinx.coroutines.CoroutineStart.LAZY) { ArchiveStaging.spool(pieces()) {} }
+        afterRead = { if (reads == 3) job.cancel() }
+        job.join()
+        assertEquals(3, reads)
+        assertEquals(0L, ArchiveStaging.usedBytes())
     }
 
     @Test fun restagingAnUnchangedOuterCopyKeepsNestedCopies() = runBlocking {

@@ -453,14 +453,24 @@ object ArchiveStaging {
         active.remove(file)
     }
 
+    private const val COLLECT_NANOS = 200_000_000L
+
     private suspend fun copy(input: InputStream, file: File, size: Long?, progress: suspend (Long) -> Unit): Long {
         var count = 0L
         val buffer = ByteArray(256 * 1024)
         file.outputStream().use { out ->
             while (true) {
-                currentCoroutineContext().ensureActive()
-                val n = input.read(buffer)
-                if (n < 0) break
+                // A decoder can return as little as 512 bytes at a time. The checks below look at the whole
+                // cache, so small pieces are collected first, but not for so long that progress stops.
+                var n = 0
+                var ended = false
+                val since = System.nanoTime()
+                do {
+                    currentCoroutineContext().ensureActive()
+                    val read = input.read(buffer, n, buffer.size - n)
+                    if (read < 0) ended = true else n += read
+                } while (!ended && n < buffer.size && System.nanoTime() - since < COLLECT_NANOS)
+                if (n == 0) if (ended) break else continue
                 if (size != null && n > size - count) changed()
                 synchronized(this) {
                     evict(n.toLong())

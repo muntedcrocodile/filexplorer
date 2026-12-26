@@ -34,6 +34,8 @@ from another storage app.
   shared storage is slow. Before, a small ZIP could then take minutes.
 - **Pause** and **Cancel** take effect inside a file while you extract. On a server, Pause can
   still wait for up to 4 MB.
+- Copying files out of an opened archive also writes in larger pieces.
+- **Cancel** takes effect inside a file while you create a TAR archive.
 - A cancelled job shows **Cancelling…** until it has really stopped changing files. Before, it
   could show **Cancelled** after 35 seconds while it was still writing.
 
@@ -57,7 +59,8 @@ from another storage app.
 - On storage where a new file has to be copied to its final name, a job that was stopped could
   leave an empty file there without naming it in the result.
 - A cancelled move that was stuck in its last step on shared storage could still replace a file
-  that a later job had put under the same name. While it is stuck, other jobs now refuse that name.
+  that a later job had put under the same name. While it is stuck, other jobs now refuse that name,
+  and so do saving in the editor and renaming.
 - A move could remove a file that another app had edited at the last moment, if the storage reports
   times only to the second and the size stayed the same. Moving files from a server now takes at
   least 3 seconds. The same goes for files on the phone that were changed just before.
@@ -66,10 +69,11 @@ from another storage app.
   name, also after a lost connection, and when the destination folder was renamed in the meantime.
 - If the connection is lost just after a job was resumed, the result still names the hidden
   original of a file that was being replaced.
+- In an open job, tap the error to copy it, as with a result.
 - A new folder is named in the result if the app was closed before the job had recorded it.
 - A folder on a WebDAV server that was listed within a second of a change in it can be deleted,
   copied or moved without **Refresh**.
-- Before a move deletes a document on Android's own storage, it checks once more that no other
+- Before a move or delete removes a document on Android's own storage, it checks once more that no other
   file has taken its place.
 - Opening unsaved changes from the list first settles a save that was interrupted, so you can
   save to the same file again. If that save did finish, the saved file opens.

@@ -568,6 +568,9 @@ object DeleteJob : JobKind {
                                 .put("prefix", webDavDeletePrefix(expected.name)).put("hidden", hidden))
                             ctx.saveState(listOf("deleting"), listOf("isolation"))
                             item.checkParents()
+                            // The observation just made holds no identity for a document, but the plan can.
+                            if (location is Location.Document && !item.matches(item.fs.stat(location), childrenChanged = item.hasChildren))
+                                invalid("Source changed. Original kept.")
                             if (hidden != null) item.fs.delete(expected.location, hidden, expected)
                             else item.fs.deleteObserved(expected)
                             linkChanged = links.removed(item)
