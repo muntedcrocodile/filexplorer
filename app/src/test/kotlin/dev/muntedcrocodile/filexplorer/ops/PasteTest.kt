@@ -604,6 +604,38 @@ class PasteTest {
         assertEquals(old, Files.readString(other.resolve("a.txt")))
     }
 
+    /** The provider of the first destination never answers, and the user drops the items. */
+    @Test fun aSilentDestinationDoesNotHoldUpTheNextCut() = test {
+        val silent = Files.createDirectory(root.resolve("silent"))
+        val asked = CompletableDeferred<Unit>()
+        val answer = java.util.concurrent.CountDownLatch(1)
+        FileSystems.register(object : TransferTestFs(root) {
+            override fun stat(location: Location): Entry {
+                if (location == silent.loc()) {
+                    asked.complete(Unit)
+                    answer.await(30, TimeUnit.SECONDS)
+                }
+                return super.stat(location)
+            }
+        })
+        val a = write(home.resolve("a.txt"), old)
+        val b = write(home.resolve("b.txt"), old)
+        note(true, a)
+        val first = async(kotlinx.coroutines.Dispatchers.Default) { runCatching { pasteAll(silent.loc()) } }
+        try {
+            asked.await()
+            NotedItems.drop()
+            note(true, b)
+            assertEquals(JobStatus.COMPLETED, ended(pasteAll()).status)
+            assertEquals(listOf("b.txt"), names(out))
+        } finally {
+            answer.countDown()
+        }
+        assertEquals("These items are no longer waiting to be pasted.", first.await().exceptionOrNull()?.message)
+        assertEquals(old, Files.readString(a))
+        assertEquals(emptyList<String>(), names(silent))
+    }
+
     @Test fun somethingNewerIsNeverReplacedByAFailedCut() = test {
         val a = write(home.resolve("a.txt"), old)
         val b = write(home.resolve("b.txt"), "newer")

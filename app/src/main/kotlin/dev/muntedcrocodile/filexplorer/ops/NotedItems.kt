@@ -148,7 +148,8 @@ object NotedItems {
     // All below is guarded by this object's lock, which is never held during IO.
     private val holds = HashMap<String, Hold>()
     private val flights = HashMap<String, Flight>()
-    private var cutting: String? = null
+    /** Cuts that are being pasted. One whose destination doesn't answer must not hold up the next. */
+    private val cutting = HashSet<String>()
     /** Counts the notes and drops, so that a failed move can tell whether something newer came. */
     private var turn = 0
     private var taps = 0
@@ -328,13 +329,12 @@ object NotedItems {
         if (check.accepted.isEmpty()) refuse("There is nothing left to paste.")
         return using(note) {
             if (note.cut) synchronized(this) {
-                if (cutting != null) refuse("These items are already being pasted.")
-                cutting = note.id
+                if (!cutting.add(note.id)) refuse("These items are already being pasted.")
             }
             try {
                 Pasted(start(check, dest), check.unreadable)
             } finally {
-                if (note.cut) synchronized(this) { cutting = null }
+                if (note.cut) synchronized(this) { cutting.remove(note.id) }
             }
         }
     }
