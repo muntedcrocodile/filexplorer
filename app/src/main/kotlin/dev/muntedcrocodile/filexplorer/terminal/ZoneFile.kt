@@ -3,6 +3,7 @@ package dev.muntedcrocodile.filexplorer.terminal
 
 import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
+import java.io.File
 import java.time.Instant
 import java.util.Locale
 import java.util.TimeZone
@@ -12,12 +13,32 @@ import kotlin.math.abs
 internal object ZoneFile {
     private data class Kind(val offset: Int, val summer: Boolean, val name: String)
 
-    fun bytes(zone: TimeZone): ByteArray {
+    private val NAME = Regex("[A-Za-z]{3,6}")
+
+    /**
+     * Writes [file] with what [make] returns, unless it is there already for the same [key]. Making it
+     * takes about a tenth of a second on a phone, which each new shell would wait for.
+     */
+    @Synchronized
+    fun update(file: File, key: String, make: () -> ByteArray) {
+        val note = File(file.path + ".key")
+        // With a checksum, because Linux can write to the file.
+        fun line(content: ByteArray) = "$key ${content.contentHashCode()}"
+        if (file.isFile && note.isFile && note.readText() == line(file.readBytes())) return
+        val content = make()
+        ShellFiles.writeAtomically(file, content)
+        ShellFiles.writeAtomically(note, line(content).toByteArray())
+    }
+
+    /** [english] decides the names: Android has "AEDT" only in Australian English. */
+    fun bytes(zone: TimeZone, english: Locale): ByteArray {
         val rules = zone.toZoneId().rules
+        // Looking up a name is slow on Android, and a zone has hundreds of changes between a few kinds.
+        val known = HashMap<Pair<Int, Boolean>, Kind>()
         fun kind(at: Instant): Kind {
             val offset = rules.getOffset(at).totalSeconds
             val summer = rules.isDaylightSavings(at)
-            return Kind(offset, summer, name(zone, offset, summer))
+            return known.getOrPut(offset to summer) { Kind(offset, summer, name(zone, offset, summer, english)) }
         }
         val changes = generateSequence(rules.nextTransition(FIRST)) { rules.nextTransition(it.instant) }
             .map { it.instant }.takeWhile { it <= LAST }.toList()
@@ -52,10 +73,10 @@ internal object ZoneFile {
     }
 
     /** "CET" where the zone has such a name today, else the offset, as in "+0530". */
-    private fun name(zone: TimeZone, offset: Int, summer: Boolean): String {
+    private fun name(zone: TimeZone, offset: Int, summer: Boolean, english: Locale): String {
         val today = (zone.rawOffset + if (summer) zone.dstSavings else 0) / 1000
-        val name = zone.getDisplayName(summer, TimeZone.SHORT, Locale.ENGLISH)
-        if (offset == today && Regex("[A-Za-z]{3,6}").matches(name)) return name
+        val name = zone.getDisplayName(summer, TimeZone.SHORT, english)
+        if (offset == today && NAME.matches(name)) return name
         return digits(offset, "")
     }
 

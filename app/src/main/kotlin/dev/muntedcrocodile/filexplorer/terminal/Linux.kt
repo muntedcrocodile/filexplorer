@@ -9,6 +9,7 @@ import android.net.Network
 import android.util.Log
 import java.io.File
 import java.io.IOException
+import java.util.Locale
 import java.util.TimeZone
 
 /**
@@ -122,7 +123,11 @@ internal object Linux : ShellSystem {
 
     /** Linux has no list of time zones, so the app writes the phone's own. Read by every program that starts later. */
     private fun timeZone(context: Context) = File(ShellFiles.dir(folder(context)), "localtime").also {
-        ShellFiles.writeAtomically(it, ZoneFile.bytes(TimeZone.getDefault()))
+        val zone = TimeZone.getDefault()
+        val region = try { android.icu.util.TimeZone.getRegion(zone.id) } catch (_: IllegalArgumentException) { null }
+        ZoneFile.update(it, "1 ${zone.id} $region ${android.icu.util.TimeZone.getTZDataVersion()}") {
+            ZoneFile.bytes(zone, Locale.Builder().setLanguage("en").setRegion(region).build())
+        }
     }
 
     /** PRoot looks the file up by its name each time, so running shells see the new one. */
