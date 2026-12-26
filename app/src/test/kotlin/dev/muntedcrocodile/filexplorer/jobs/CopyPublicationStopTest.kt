@@ -16,6 +16,8 @@ import dev.muntedcrocodile.filexplorer.fs.Reservation
 import dev.muntedcrocodile.filexplorer.fs.RollbackMetadata
 import dev.muntedcrocodile.filexplorer.fs.movePublic
 import dev.muntedcrocodile.filexplorer.fs.publisher
+import dev.muntedcrocodile.filexplorer.ops.NotedItems
+import dev.muntedcrocodile.filexplorer.ops.Operations
 import dev.muntedcrocodile.filexplorer.ops.TransferJob
 import dev.muntedcrocodile.filexplorer.ops.TransferTestFs
 import java.io.File
@@ -189,12 +191,32 @@ class CopyPublicationStopTest {
     private fun transfer(place: Place, move: Boolean) = JSONObject().put("sources", JSONArray().put(place.source.loc().toJson()))
         .put("dest", place.out.loc().toJson()).put("move", move)
 
+    /** What Paste gives the queue after Copy or Cut. */
+    private fun pasted(place: Place, move: Boolean): JSONObject = runBlocking {
+        lateinit var saved: JSONObject
+        val submit = Operations.submit
+        Operations.submit = { _, _, spec, id -> saved = spec; id }
+        try {
+            val folder = place.root.loc()
+            val item = FileSystems.of(folder).list(folder).entries.single { it.location == place.source.loc() }
+            NotedItems.note(move, listOf(item), folder, "tab")
+            NotedItems.paste(NotedItems.check(NotedItems.noted.value!!), place.out.loc())
+        } finally {
+            Operations.submit = submit
+            NotedItems.drop()
+        }
+        saved.also { assertTrue(it.has("accepted")) }
+    }
+
     private val cases = listOf(
         Case("extract", ExtractJob) { ExtractJob.spec(zip.loc(), null, out.loc(), null, null) },
         Case("create", CreateJob) { CreateJob.spec(listOf(source.loc()), out.loc(), "saved.zip", ArchiveFormat.ZIP, null) },
         Case("copy", TransferJob) { transfer(this, move = false) },
         Case("move", TransferJob) { transfer(this, move = true) },
         Case("direct move", TransferJob, direct = true) { transfer(this, move = true) },
+        Case("paste after copy", TransferJob) { pasted(this, move = false) },
+        Case("paste after cut", TransferJob) { pasted(this, move = true) },
+        Case("direct paste after cut", TransferJob, direct = true) { pasted(this, move = true) },
     )
 
     private enum class Stop { CANCEL, CANCEL_THEN_KILL, KILL }
@@ -261,6 +283,9 @@ class CopyPublicationStopTest {
     @Test fun aCopyNamesWhatItLeaves() = stopEverywhere("copy")
     @Test fun aMoveKeepsTheOriginalUntilTheNewFileIsComplete() = stopEverywhere("move")
     @Test fun aDirectMoveNamesItsPlaceholder() = stopEverywhere("direct move")
+    @Test fun aPasteAfterCopyNamesWhatItLeaves() = stopEverywhere("paste after copy")
+    @Test fun aPasteAfterCutKeepsTheOriginalUntilTheNewFileIsComplete() = stopEverywhere("paste after cut")
+    @Test fun aDirectPasteAfterCutNamesItsPlaceholder() = stopEverywhere("direct paste after cut")
 
     /** Stops a direct move at [step] and ends the app, as Android can after a Cancel. Returns the job after the restart. */
     private fun killedMove(place: Place, sources: List<Path>, step: String, refused: Path? = null) = runBlocking {
