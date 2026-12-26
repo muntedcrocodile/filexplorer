@@ -10,8 +10,8 @@ from another storage app.
 
 ### Changed
 
-- Extracting an archive writes in larger pieces. When Android's shared storage was slow, a
-  small ZIP could take minutes.
+- Extracting an archive writes in larger pieces. This should cost less time when Android's
+  shared storage is slow. Before, a small ZIP could then take minutes.
 - **Pause** and **Cancel** take effect inside a file while you extract. On a server, Pause can
   still wait for up to 4 MB.
 - A cancelled job shows **Cancelling…** until it has really stopped changing files. Before, it

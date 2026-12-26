@@ -43,10 +43,16 @@ class ExtractSlowTargetTest {
     /** The length of each write that reached the storage. */
     private val writes = CopyOnWriteArrayList<Int>()
     private var beforeWrite: (length: Int) -> Unit = {}
+    /** Every look at the storage: a stat, a listing or an open for reading. */
+    private val looks = CopyOnWriteArrayList<String>()
 
     init {
         FileSystems.register(object : FileSystem by JavaIoFileSystem {
             override fun handles(location: Location) = location is Location.Local && location.path.startsWith(out.toString())
+            override fun stat(location: Location) = JavaIoFileSystem.stat(location).also { looks.add("stat ${location.name}") }
+            override fun list(dir: Location) = JavaIoFileSystem.list(dir).also { looks.add("list ${dir.name}") }
+            override fun openInput(location: Location, offset: Long) =
+                JavaIoFileSystem.openInput(location, offset).also { looks.add("read ${location.name}") }
             override fun openOutput(location: Location): OutputStream = object : FilterOutputStream(JavaIoFileSystem.openOutput(location)) {
                 override fun write(b: Int) = write(byteArrayOf(b.toByte()), 0, 1)
                 override fun write(b: ByteArray, off: Int, len: Int) {
@@ -109,6 +115,17 @@ class ExtractSlowTargetTest {
         assertEquals(content.size, writes.sum())
         assertTrue("${writes.size} writes", writes.size <= 50)
         assertTrue("${writes.max()} bytes in one write", writes.max() <= 64 * 1024)
+    }
+
+    /** Looking at a folder while a file in it is being written could slow the write down. */
+    @Test fun nothingLooksAtTheFolderWhileAFileIsWritten() {
+        archive(3 shl 20)
+        val before = CopyOnWriteArrayList<Int>()
+        beforeWrite = { before.add(looks.size) }
+        runBlocking { ExtractJob.run(spec, FakeJobContext()) }
+        assertTrue("${before.size} writes", before.size > 10)
+        assertTrue(before.first() > 0) // the looks before the file are seen
+        assertEquals(emptyList<String>(), looks.subList(before.first(), before.last()).toList())
     }
 
     @Test fun cancelStopsInsideAFileAndLeavesNothing() {
