@@ -548,12 +548,12 @@ class CopyPublicationStopTest {
      * destination fails, and with [onwards] every later one too. Returns whether the app was ended and
      * whether there were that many looks.
      */
-    private fun resumedOffline(exclusive: Boolean, killAt: Int, look: Int, onwards: Boolean, phases: MutableSet<String>): Pair<Boolean, Boolean> = runBlocking {
+    private fun resumedOffline(exclusive: Boolean, killAt: Int, look: Int, onwards: Boolean, phases: MutableSet<String>, direct: Boolean = false): Pair<Boolean, Boolean> = runBlocking {
         withTimeout(60_000) {
             val place = Place()
-            Files.write(place.out.resolve("a.txt"), other)
+            if (!direct) Files.write(place.out.resolve("a.txt"), other)
             val gate = Gate { count, _ -> count == killAt }
-            FileSystems.register(rollbackStorage(place, gate, exclusive))
+            FileSystems.register(if (direct) Storage(place.root, true, gate, exclusive) else rollbackStorage(place, gate, exclusive))
             val exited = CountDownLatch(1)
             val kind = object : JobKind by TransferJob {
                 override suspend fun run(spec: JSONObject, ctx: JobContext) = try { TransferJob.run(spec, ctx) } finally { exited.countDown() }
@@ -562,7 +562,7 @@ class CopyPublicationStopTest {
             val answers = launch {
                 queue.jobs.collect { all -> all.forEach { it.question?.answer?.complete(ConflictDecision(ConflictChoice.REPLACE)) } }
             }
-            val id = queue.submit(kind.kind, "Job", transfer(place, move = false))
+            val id = queue.submit(kind.kind, "Job", transfer(place, move = direct))
             while (gate.held == null && exited.count > 0) delay(1)
             answers.cancel()
             if (gate.held == null) return@withTimeout false to false
@@ -572,7 +572,7 @@ class CopyPublicationStopTest {
             assertTrue(exited.await(30, TimeUnit.SECONDS))
 
             val looks = AtomicInteger()
-            FileSystems.register(object : Storage(place.root, false, Gate { _, _ -> false }, exclusive) {
+            FileSystems.register(object : Storage(place.root, direct, Gate { _, _ -> false }, exclusive) {
                 override fun stat(location: Location): Entry {
                     if (File((location as Location.Local).path).parentFile == place.out.toFile()) {
                         val n = looks.incrementAndGet()
@@ -595,7 +595,68 @@ class CopyPublicationStopTest {
             again.cancel()
             val where = "exclusive $exclusive, killed ${gate.held}, look $look failed, onwards: $onwards"
             for (file in place.unfinished()) assertTrue("$where: $file is not named in ${done.results}", listOf(done).names(file))
+            if (!Files.exists(place.source)) for (result in done.results.filter { it.outcome == ItemOutcome.FAILED }) {
+                val message = result.message.orEmpty()
+                assertTrue("$where: $message", "Source kept" !in message && "a.txt" in message && "before you delete" in message)
+            }
             true to (looks.get() >= look)
+        }
+    }
+
+    /** The rename may have happened. Then the file at the new place is the only one. */
+    @Test fun aDirectMoveResumedWithoutAConnectionDoesNotCallTheSourceKept() {
+        for (exclusive in listOf(true, false)) for (onwards in listOf(true, false)) {
+            val phases = HashSet<String>()
+            var killAt = 0
+            do {
+                killAt++
+                var look = 1
+                var ran: Pair<Boolean, Boolean>
+                do ran = resumedOffline(exclusive, killAt, look++, onwards, phases, direct = true) while (ran.second)
+            } while (ran.first)
+            assertTrue("$phases", "moving" in phases && killAt > 2)
+        }
+    }
+
+    /** The resumed job fails before it looks at its items, with an error that names the files or doesn't. */
+    @Test fun aResumedJobThatFailsAtOnceNamesWhatItLeft() {
+        for (case in cases) for (named in listOf(false, true)) {
+            var killAt = 0
+            do {
+                killAt++
+                val ran = runBlocking {
+                    withTimeout(60_000) {
+                        val place = Place()
+                        val gate = Gate { count, _ -> count == killAt }
+                        FileSystems.register(Storage(place.root, case.direct, gate))
+                        val exited = CountDownLatch(1)
+                        val kind = object : JobKind by case.kind {
+                            override suspend fun run(spec: JSONObject, ctx: JobContext) = try { case.kind.run(spec, ctx) } finally { exited.countDown() }
+                        }
+                        val id = queue(place.journal, kind).let { queue ->
+                            queue.submit(kind.kind, "Job", case.spec(place)).also { while (gate.held == null && exited.count > 0) delay(1) }
+                        }
+                        if (gate.held == null) return@withTimeout false
+                        val saved = place.savedJobs()
+                        gate.killed = true
+                        gate.open()
+                        assertTrue(exited.await(30, TimeUnit.SECONDS))
+                        FileSystems.register(Storage(place.root, case.direct, Gate { _, _ -> false }))
+                        val left = place.unfinished()
+                        val error = "Provider failed" + if (named) ". Check ${left.joinToString()}" else ""
+                        val done = queue(saved, object : JobKind by case.kind {
+                            override suspend fun run(spec: JSONObject, ctx: JobContext) = throw FsException(FsError.IO, error)
+                        }).await(id) { it.status.finished }
+                        val where = "${case.name}, killed ${gate.held}, named: $named"
+                        assertEquals(where, error, done.error)
+                        for (file in left.filter { it.startsWith(".fx-") }) assertEquals("$where: $file in ${done.results}",
+                            if (named) 0 else 1, done.results.count { file in it.message.orEmpty() })
+                        if (!named) for (file in left) assertTrue("$where: $file is not named in ${done.results}", listOf(done).names(file))
+                        true
+                    }
+                }
+            } while (ran)
+            assertTrue("${case.name} $killAt", killAt > 2)
         }
     }
 
