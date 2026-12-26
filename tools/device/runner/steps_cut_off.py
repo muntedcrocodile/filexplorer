@@ -40,21 +40,35 @@ def still_there(there, old, new):
         raise StepFailed("a file that is neither the original nor the new one has the final name")
 
 
-# What the result must say when big.bin is missing: what to look for, with {old} and {new} for the hidden names of the two files.
-ADVICE = {
-    "which hidden file is the older one": r"\b(?:original|older|old)\b[^.]*?{old}(?![\w-])|{old} \((?:the )?(?:original|old)",
-    "which hidden file is the new one": r"\bnew\b[^.]*?{new}(?![\w-])|{new} \((?:the )?new",
-    "that the files are hidden": r"\bhidden\b(?! entries)",
-    "how to show hidden files": r"\bshow hidden entries\b",
-    "that a file can be renamed": r"\brenam(?:e|ing)\b",
-}
+OLD_ONE, NEW_ONE = re.compile(rf"The old file may (?:still )?be ({HIDDEN.pattern})"), re.compile(rf"the new one ({HIDDEN.pattern})")
+# What the app says about hidden files, sentence by sentence, and what somebody does not learn without it.
+BETWEEN = {"which hidden file is the old one, and which the new one": rf"The old file may be {HIDDEN.pattern}, the new one {HIDDEN.pattern}\.",
+           "that both are hidden": r"Both are hidden\.",
+           "how to see them": r"To see them, turn on Show hidden entries in Settings\.",
+           "how to get big.bin back": r"If big\.bin is missing, rename one of them to big\.bin\."}
+LEFT_OVER = {"which hidden file is the old one": rf"The old file may still be {HIDDEN.pattern}\.",
+             "that it is hidden": r"It is hidden\.",
+             "how to see it": r"To see it, turn on Show hidden entries in Settings\."}
+UNFINISHED = {"that the new file may be unfinished and is hidden": r"It may be unfinished and is hidden\.",
+              "how to see it": r"To see it, turn on Show hidden entries in Settings\.",
+              "that big.bin was not replaced": r"big\.bin was not replaced\."}
 
 
-def missing_advice(results, there, old, new):
-    """What the result does not tell somebody who finds no big.bin, only the two hidden files."""
-    said = " ".join(" ".join(results).split())
-    names = {which: "(?:" + "|".join(re.escape(path) for path, value in there.items() if value == each) + ")" for which, each in (("old", old), ("new", new))}
-    return [what for what, words in ADVICE.items() if not re.search(words.replace("{old}", names["old"]).replace("{new}", names["new"]), said, re.IGNORECASE)]
+def wrong_advice(results, there, old, new):
+    """What the result does not say about the hidden files that are left, or says wrongly. The checksums tell which file is which, not the names."""
+    said, wrong = " ".join(" ".join(results).split()), []
+    # The app can't always know how far the server came. Then it may speak of both files, with "If big.bin is missing".
+    texts = [BETWEEN] if "big.bin" not in there else [LEFT_OVER, BETWEEN] if there["big.bin"] == new else [UNFINISHED, BETWEEN]
+    missing = min(([what for what, words in text.items() if not re.search(words, said)] for text in texts), key=len)
+    if missing:
+        wrong.append(f"it does not say {', '.join(missing)}")
+    for which, pattern, value in (("old", OLD_ONE, old), ("new", NEW_ONE, new)):
+        for path in pattern.findall(said):
+            if path in there and there[path] != value:
+                wrong.append(f"it calls {path} the {which} file, but by its checksum that is {'the new file' if there[path] == new else 'the old file' if there[path] == old else 'neither'}")
+            elif path not in there and "big.bin" not in there:
+                wrong.append(f"it calls {path} the {which} file, but the server has no such file")
+    return wrong
 
 
 def told_right(line, results, there, old, new, between=False):
@@ -96,7 +110,7 @@ def settled(run, name, folder):
 
 def cut_off_replace(run, name, how, far, folder, aim, notes, advice):
     """Replace big.bin in [folder] on the server, and cut the job off in the phase [aim]. Gives the phase that was hit, or None.
-    [advice] gets what a result without big.bin does not say."""
+    [advice] gets what the result does not say, or says wrongly, about hidden files that are left."""
     app, d, world, source = run.app, run.device, run.world, "cut/new"
     size = int(run.phone.shell(f"stat -c %s {WORK}/{source}/big.bin"))
     new, old = world.part("phone", source)["big.bin"], world.part(name, folder)["big.bin"]
@@ -152,8 +166,9 @@ def cut_off_replace(run, name, how, far, folder, aim, notes, advice):
     notes.append(f"{SHOWN[hit] if hit else 'not cut off in time'}: {line}; {said}; on the server: {left}")
     # The last request may still arrive after the cut: from "whole" the older file can move aside, but nothing takes the name away again.
     told_right(line, results, end, old, new, between=how == "lost" and there is None and hit == ASIDE and aim in (WHOLE, ASIDE))
-    if "big.bin" not in end:
-        advice.append((SHOWN[aim], missing_advice(results, end, old, new), said))
+    # After a force-stop the app has looked at the files itself, and only an unfinished write is left for the user.
+    if leftovers(end) and (there is None or hit == WRITING):
+        advice.append((SHOWN[hit], wrong_advice(results, end, old, new), said))
     run.replacing = None
     # The files that the job named may stay for now.
     world.drop(name, folder)
@@ -180,7 +195,7 @@ def older_files(run, name, top, phases):
 
 
 def cut_replaces(run, name, how):
-    """M11: cut a Replace off in each of its phases, and then look at what the job told about files without their own name."""
+    """M11: cut a Replace off in each of its phases, and then look at what the job told about the hidden files that are left."""
     advice = []
     try:
         cut_each_phase(run, name, how, advice)
@@ -193,10 +208,10 @@ def cut_replaces(run, name, how):
 def tell_advice(run, name, how, advice):
     """A step of its own: the files are safe, but does the result also help to find them?"""
     if advice:
-        with run.step(f"M11-{name}-{how}-text", "A result without big.bin tells which hidden file is which, and how to show and rename them", alone=True) as notes:
+        with run.step(f"M11-{name}-{how}-text", "What the job says about the hidden files that are left is right, and helps to find them", alone=True) as notes:
             notes += [f"{when}: {said}" for when, _, said in advice]
-            if missing := list(dict.fromkeys(what for _, each, _ in advice for what in each)):
-                raise StepFailed(f"the result does not say: {'; '.join(missing)}")
+            if wrong := [f"the result of the Replace cut off {when} is not right: {'; '.join(each)}" for when, each, _ in advice if each]:
+                raise StepFailed("; ".join(wrong))
 
 
 def cut_each_phase(run, name, how, advice):

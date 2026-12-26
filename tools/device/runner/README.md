@@ -233,8 +233,9 @@ ended, or the app is stopped and opened again.
 The files on the server decide, compared by SHA-256, and not what the app shows. The original or the new file must be complete under its own
 name, `big.bin`, and `big.bin` must never be incomplete. After a force-stop the app is opened again and goes on by itself first. The name may be missing in one case only:
 the connection was lost after the older file moved aside and before the new one got its name. Then both files must be complete under their hidden
-names. A step of its own, such as `M11-sftp-lost-text`, checks that the result tells which of them is the older and which the new file, that they are
-hidden, and how to show and rename them. When it fails, it names what the result does not say. Every `.fx-stage-…` and `.fx-backup-…` file that is left must
+names. A step of its own, such as `M11-sftp-lost-text`, checks the app's words about every hidden file that is left: which is the old and which the new
+file, that they are hidden, how to see them, and what to rename when `big.bin` is missing. Which file is which is decided by the checksums on the
+server, not by the hidden names. When it fails, it names what the result does not say, or says wrongly. Every `.fx-stage-…` and `.fx-backup-…` file that is left must
 be named in the result, and the file on the phone must be as before. A job that says "Completed" must have left the new file and nothing else.
 
 The notes tell which phase was hit, what the job said, and what the server had. The third phase can last only milliseconds. A phase that was missed is tried a
