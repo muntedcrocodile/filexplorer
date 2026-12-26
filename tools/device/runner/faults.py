@@ -55,6 +55,7 @@ FAULTS = {
     "an option for one paste has no effect": ("paste", "K3", False),
     "an option for one paste stays": ("paste", "K3", False),
     "a move out of a document folder leaves a file": ("paste", "K4-out", False),
+    "a move out of a document folder deletes the folders": ("paste", "K4-out", False),
     "a move out of a document folder leaves a folder silently": ("paste", "K4-out", False),
     "a copy into a document folder is cut short": ("paste", "K4-into", False),
     "a job takes a document that was replaced": ("paste", "K4-replaced", True),

@@ -20,8 +20,7 @@ from world import FilesLost, StepFailed
 # The step as it is written for the user. It names the backup, so it can only be typed in the app, never sent over adb.
 RESTORE = "cd ~/../.. && B=/sdcard/Download/filexplorer-backup.tar && tar -xpf $B ./files && tar -xpf $B ./shared_prefs && tar -xpf $B ./no_backup"
 ACCESS = "Allow access to manage all files"
-SETTINGS_APP = "com.android.settings"
-FAMILY = "dev.muntedcrocodile.filexplorer"
+APP_PAGE = "am start -a android.settings.APPLICATION_DETAILS_SETTINGS -f 0x10008000"      # as a new task, without what was open before
 NEEDED = ("tabs", "bookmarks", "view", "time format", "presets", "edit limit", "connections", "host keys", "draft characters", "finished jobs", "paused", "home folder", "home")
 TIME = "strftime format"
 MINUTE = 60
@@ -69,19 +68,27 @@ def scroll_through(d, rows):
     return found
 
 
-def bookmark_rows(screen):
-    """(name, the whole row) of the bookmarks in the open tabs list, between the headings "Bookmarks" and "Tabs". Every place and
-    bookmark has a button "New tab in" its name, and nothing else there has one, so no name can hide a bookmark."""
-    heading = lambda name: next((node.box[1] for node in screen.nodes if re.fullmatch(rf"{name}(, \d+ tabs?( with the active one)?)?", node.label)), None)
-    first, last = heading("Bookmarks"), heading("Tabs")
-    if first is None and (last is not None or heading("Places") is not None):
-        return []
-    found = []
-    for y, name in sorted((node.middle[1], match[1]) for node in screen.nodes if (match := re.fullmatch(r"New tab in (.+)", node.label))):
-        if (first is None or y > first) and (last is None or y < last):
-            rows = [(abs(node.middle[1] - y), node.label) for node in screen.nodes if node.label.startswith(f"{name}, ")]
-            found.append((name, min(rows)[1] if rows else ""))
-    return found
+def bookmark_rows():
+    """A function of the screen, for one way through the open tabs list from its top. It gives (name, the whole row) of the bookmarks,
+    which are between the headings "Bookmarks" and "Tabs". Every place and bookmark has a button "New tab in" its name, and nothing
+    else there has one, so no name can hide a bookmark. It keeps in mind that the first heading has gone by, because then
+    the last bookmarks can be on the screen without it."""
+    inside = False
+
+    def rows(screen):
+        nonlocal inside
+        heading = lambda name: next((node.box[1] for node in screen.nodes if re.fullmatch(rf"{name}(, \d+ tabs?( with the active one)?)?", node.label)), None)
+        first, last = heading("Bookmarks"), heading("Tabs")
+        if first is None and not inside:
+            return []
+        inside = True
+        found = []
+        for y, name in sorted((node.middle[1], match[1]) for node in screen.nodes if (match := re.fullmatch(r"New tab in (.+)", node.label))):
+            if (first is None or y > first) and (last is None or y < last):
+                lines = [(abs(node.middle[1] - y), node.label) for node in screen.nodes if node.label.startswith(f"{name}, ")]
+                found.append((name, min(lines)[1] if lines else ""))
+        return found
+    return rows
 
 
 def job_rows(screen):
@@ -113,28 +120,18 @@ def open_first(run):
 
 
 def restore(run):
-    """Step 4: the one line in the terminal, then Force stop in Android's settings, which list the app by its name."""
+    """Step 4: the one line in the terminal, then Force stop in Android's settings."""
     app, d = run.app, run.device
-    if others := set(run.phone.shell(f"pm list packages {FAMILY}").split()) - {f"package:{run.phone.package}"}:
-        raise Unclear(f"another FileXplorer is installed, and Android's settings show the same name for both: {', '.join(sorted(others))}")
     app.page("Terminal")
     d.pause(5)
     app.allow_notifications()
     d.run("type", RESTORE)
     d.run("keyboard", "enter")
     d.pause(30)                   # what the terminal prints is drawn, not text, so the comparison tells whether it worked
+    # The app's own page in Android's settings. In their list another app could have the same name.
+    run.phone.shell(f"{APP_PAGE} -d package:{run.phone.package}")
     d.last = None
-    d.run("open", SETTINGS_APP, "--relaunch")
     d.pause(2)
-    d.seek("Apps")
-    d.tap("Apps", which=0)
-    d.pause(2)
-    if not d.look().has("FileXplorer"):
-        everything = d.until(lambda screen: screen.matching(r"See all \d+ apps"), "the list of all apps")
-        d.tap(everything[0][0])
-        d.pause(2)
-    d.seek("FileXplorer", tries=60)
-    d.tap("FileXplorer", which=0)
     d.wait("Force stop")
     d.tap("Force stop", which=0)
     d.wait("OK")
@@ -343,7 +340,7 @@ def everything(run, wanted, paused, notes, home=True):
         app.drawer()
         d.run("scroll", "top", check=False, timeout=60)
         d.look()
-        compared("bookmarks", sorted(wanted["bookmarks"]), sorted(name for name, _ in scroll_through(d, bookmark_rows)), wrong, notes)
+        compared("bookmarks", sorted(wanted["bookmarks"]), sorted(name for name, _ in scroll_through(d, bookmark_rows())), wrong, notes)
         d.back()
         app.closed_drawer()
 

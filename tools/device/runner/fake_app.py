@@ -66,6 +66,7 @@ class FakeApp(OldLook):
         self.selected, self.jobs, self.connections, self.trusted = [], [], {}, set()
         self.running, self.log, self.typed, self.text, self.count = False, [], "", {}, 0
         self.used, self.tidied = set(), set()
+        self.broken = {}         # a helper's command about an earlier run: what it says when it fails
         self.came, self.accepted = {}, False          # tab: the connection it uses; whether the editor may replace its file
         self.stages, self.cuts = 0, 0
         self.asking, self.since = None, 0.0           # the question on the screen, and when it came there
@@ -304,10 +305,9 @@ class FakeApp(OldLook):
         if not job["plan"]:
             self.end(job)
 
-    @staticmethod
-    def keeps_folders(job):
+    def keeps_folders(self, job):
         """The app never deletes the source folders of a move from WebDAV or a document folder."""
-        return job.get("keeps", False)
+        return job.get("keeps", False) and not ("from-document" in job["title"] and self.bad("a move out of a document folder deletes the folders"))
 
     def end(self, job):
         if job["status"] == "Failed":

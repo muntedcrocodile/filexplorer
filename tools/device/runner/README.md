@@ -47,8 +47,7 @@ scripts with `--helpers FOLDER`, also for `--prove`.
 In `test-fixtures/protocols/.state` the first four are in `secrets/`, and the last two in `trust/`.
 
 Environment variables with a default: `FX_PACKAGE`, the ID of the app under test. A test build with an ID of its own can be tested beside
-an installed FileXplorer. Every command to the phone names the ID, so it opens and stops only the test build. `restore` finds the app by its name in
-Android's settings, so it refuses to start when two are installed. `FX_ROUTE_MB`, the most MB in a second that go over the route (no limit). The ports `FX_PORT_SSH`, `FX_PORT_SFTP`, `FX_PORT_SMB`, `FX_PORT_WEBDAV`,
+an installed FileXplorer. Every command to the phone names the ID, so it opens and stops only the test build. `FX_ROUTE_MB`, the most MB in a second that go over the route (no limit). The ports `FX_PORT_SSH`, `FX_PORT_SFTP`, `FX_PORT_SMB`, `FX_PORT_WEBDAV`,
 `FX_PORT_SFTPGO` and `FX_PORT_RCLONE`, and `FX_STATUS_BAR`, the height of the phone's status bar in dp (24). The names of the
 steps, such as `M8` or `C3`, are only labels, and have nothing to do with the numbers in `docs/device-testing/`.
 
@@ -77,14 +76,14 @@ The exit code is 0 for pass, 1 for fail and 2 for unclear. `results.md` is the p
 with a new `EVIDENCE_DIR` and `--resume` with the old folder. It takes over the results of the sections that were done, first
 puts back the route and the phone's settings that the old run had changed, deletes what it left, and plays the section in the middle from
 its start, then the rest. The evidence of both runs belongs together: the new results name the files of the old folder.
-The run before must have had the same APK (`run.json` has its SHA-256), and the steps that `--steps` asked for stay the same. "All other files
+The run before must have had the same APK (`run.json` has its SHA-256; this counts for `--failed` too), and the steps that `--steps` asked for stay the same. "All other files
 are as before" counts from the first start: `outside-before.json` has that list, and damage from just before the cut stops the new run.
 A run that was cut off after its last section still has to clean up and compare. Until then its verdict is "unclear". A run that lost a file is not continued.
 
 `--failed FOLDER --clean` plays the failed steps again, each with the part that it belongs to. A step that prepares a whole section,
 such as `K-start`, brings the whole section back, and a section that never ran is played too. The steps before and after the sections, such as
 `end-files`, belong to every run. If the other files were not as before, they are compared with the first list again.
-The new results hold only what was played again, so keep both folders.
+The new results hold only what was played again, so keep both folders. With another APK, name the steps yourself, with `--sections` and `--steps`.
 
 ## What the test servers must hold
 
@@ -177,6 +176,7 @@ The runner never does.
    connections, a document folder, an unsaved change and a paused copy, and leaves them there. It sees by the
    bottom bar whether that release still has the screens of 0.2.x.
 3. Install the newer release over it with `adb install -r`. Then run `--sections update-after --before FOLDER`.
+   FOLDER is the one in which the section `update-before` was played, also when `--resume` finished that run in another folder.
 4. `--sections release --apk FILE` checks the release build itself.
 
 ## Smoke test of a release build

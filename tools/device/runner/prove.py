@@ -39,11 +39,11 @@ from frame import Run
 from painted import crop
 from phone import WORK, Phone, Refused, check_command, check_write
 from report import FAIL, PASS, UNCLEAR, Report
-from screen import Device
+from screen import Device, Node, Screen
 from servers import Checker, servers
 from steps_archives import server_write
 from steps_lan import NO_ANSWER, Target
-from steps_restore import NEEDED, read_expected
+from steps_restore import NEEDED, bookmark_rows, read_expected
 
 HELPERS = Path(__file__).resolve().parents[1]
 PACKAGE = "dev.muntedcrocodile.filexplorer"
@@ -136,6 +136,8 @@ class FakeRun(Run):
     def helper(self, script, *args, timeout=180, folder=None):
         if folder:
             self.phone.app.tidied.add((script, *args))      # what an earlier run had left
+            if problem := self.phone.app.broken.get((script, *args)):
+                raise Unclear(problem)
         if script == "logcat.sh":
             words = {"a crash line in the log": f"AndroidRuntime: Process: {PACKAGE}, PID: 1",
                      "a missing key store in the log": "FXRemote: BKS not found"}.get(self.fault, "quiet")
@@ -306,8 +308,8 @@ def again_problems():
         app = SmokeApp(root, everything, {bundle(keys, runner.PORTS)})
         app.lan, app.lan_answer = Target(LAN, 22), "text"
 
-        def run(name, sections, fault=None, cut=None, clean=False, **parsed):
-            folder = Path(temporary) / name
+        def run(name, sections, fault=None, cut=None, clean=False, apk_now="0", **parsed):
+            folder, app.apk = Path(temporary) / name, apk_now
             (folder / "pictures").mkdir(parents=True)
             app.fault, app.used, app.count = fault, set(), 0
             report = one_run(app, keys, folder, everything, sections, clean, None, cut, **parsed)
@@ -319,10 +321,9 @@ def again_problems():
         expect(f"a run that was cut off is not {old['verdict']}", old["verdict"] == UNCLEAR)
         expect("only the sections that were not finished are played again", list(asked(resume=first)) == ["paste", "servers"])
         # Another app, or a file that was damaged just before the cut
-        app.apk = "2"
-        _, report, steps = run("other", "paste,servers", resume=first)
+        _, report, steps = run("other", "paste,servers", resume=first, apk_now="2")
         expect(f"another APK must be refused, and nothing played with it: {steps}", report.verdict != PASS and "start-same" in steps and "K1-copy" not in steps)
-        app.apk, beside = "0", root / "sdcard/FileXplorerFixtures/other.txt"
+        beside = root / "sdcard/FileXplorerFixtures/other.txt"
         beside.write_bytes(b"damaged")
         _, report, steps = run("damaged", "paste,servers", resume=first)
         expect(f"damage from before the cut must stop the run: {steps}", report.verdict == FAIL and runner.LOST in report.facts and "K1-copy" not in steps)
@@ -383,10 +384,81 @@ def again_problems():
         _, report, _ = run("left", "archives,transfers", clean=True, only={"archives": {"B1-smb-in"}, "transfers": {"M-folder-smb"}})
         expect(f"the app must make the folder itself: {[step for step in report.steps if step['result'] != PASS]}",
                report.verdict == PASS and any(step["step"] == "M-start" and "deleted with the app" in step["note"] for step in report.steps))
+        _, report, steps = run("route-other-app", "", failed=route, apk_now="2")
+        expect(f"--failed must refuse another APK, and take nothing for passed: {steps}", report.verdict != PASS and "start-same" in steps)
+        # What cannot be put back keeps nothing else from it, and is told
+        stuck, _, _ = run("stuck", "folders", cut=NO_ACCESS)
+        (stuck / "remote-route").mkdir()
+        (stuck / "logcat-folders.pid").write_text("1 1\n")
+        app.broken = {("remote-route-down.sh",): "some reverse entries may still be on the phone", ("logcat.sh", "stop", "folders"): "STOP: process 1 did not stop"}
+        _, report, _ = run("stuck-again", "folders", resume=stuck)
+        said = next(step["note"] for step in report.steps if step["step"] == "start-again")
+        expect("the access must come back although the route stays", "access" in app.trusted)
+        expect(f"both failures must be told: {said}", report.verdict != PASS and "did not stop" in said and "reverse entries" in said)
+        app.broken = {("logcat.sh", "stop", "folders"): "STOP: the capture had already ended, so the log may have a gap"}
+        _, report, _ = run("stuck-well", "folders", resume=stuck)
+        expect(f"a capture that ended by itself is no failure: {[step for step in report.steps if step['result'] != PASS]}", report.verdict == PASS)
+        app.broken = {}
+        # Cut off while the results are written
+        wrong.extend(half_written(first))
         # A run that lost a file is not to be continued by itself
         (first / "results.json").write_text(json.dumps(old | {"facts": {runner.LOST: "yes"}}))
         expect("a run that lost a file goes on without a word", "lost a file" in asked(resume=first))
     return wrong
+
+
+def half_written(folder):
+    """The machine goes off when half of the new results is written. The ones before must still be there, whole."""
+    report, before = Report(folder), (folder / "results.json").read_text()
+
+    class Half(io.TextIOWrapper):
+        def write(self, text):
+            super().write(text[:len(text) // 2])
+            self.flush()
+            raise Cut
+    real = Path.open
+    Path.open = lambda path, mode="r", *_, **__: Half(io.FileIO(path, "w")) if mode == "w" else real(path, mode)
+    try:
+        with contextlib.suppress(Cut):
+            report.write()
+    finally:
+        Path.open = real
+    return [] if (folder / "results.json").read_text() == before else ["half of the results is written over the ones before"]
+
+
+def update_again_problems():
+    """A run of update-before that was cut off after its section leaves what update-after needs, also when it goes on."""
+    with tempfile.TemporaryDirectory() as temporary, contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        root, keys = Path(temporary) / "world", Path(temporary) / "bundle"
+        everything = servers(runner.PORTS)
+        fixtures(root, everything)
+        app = SmokeApp(root, everything, {bundle(keys, runner.PORTS)})
+        app.old = True
+
+        def run(name, sections, before=None, cut=None, **parsed):
+            folder = Path(temporary) / name
+            (folder / "pictures").mkdir(parents=True)
+            return folder, one_run(app, keys, folder, everything, sections, False, before, cut, **parsed)
+        first, _ = run("first", "update-before", cut="end-files")
+        _, ended = run("ended", "", resume=first)
+        app.update()
+        _, after = run("after", "update-after", before=first)
+        return [f"{what}: {[(step['step'], step['note'][:200]) for step in report.steps if step['result'] != PASS]}"
+                for what, report in (("the end of update-before alone", ended), ("update-after then", after)) if report.verdict != PASS]
+
+
+def bookmark_problems():
+    """The tabs list goes by in three looks. The heading of the bookmarks is not on the last one."""
+    def look(*rows):
+        nodes = []
+        for number, row in enumerate(rows):
+            for label, x in ((row, 0), (f"New tab in {row.partition(',')[0]}", 900))[:2 if ", /" in row else 1]:
+                nodes.append(Node(len(nodes), -1, "text", label, frozenset((label,)), (x, number * 100, 100, 90), True, None, False, False, f"e{len(nodes)}", False))
+        return Screen(nodes)
+    rows, found = bookmark_rows(), []
+    for each in (look("Places", "Phone, /sdcard", "Home, /home"), look("Home, /home", "Bookmarks", "one, /1", "two, /2"), look("two, /2", "last, /3", "Tabs", "+ New tab")):
+        found += [name for name, _ in rows(each) if name not in found]
+    return [] if found == ["one", "two", "last"] else [f"the bookmarks are {found}"]
 
 
 def leave_behind(app, root):
@@ -638,6 +710,7 @@ def prove(helpers=None, sections=None, names=None, jobs=4):
     if whole and not names:
         with contextlib.redirect_stdout(io.StringIO()):
             guards, pictures_wrong = guard_problems(), picture_problems() if shutil.which("convert") else None
+        tell("the restore section finds a bookmark whose heading has gone by", bookmark_problems())
         tell("the phone rules refuse what they must", guards)
         tell("pictures: only real changes count, and the list names them all", pictures_wrong)
     faults = names or chosen_faults(sections)
@@ -648,7 +721,7 @@ def prove(helpers=None, sections=None, names=None, jobs=4):
         alone = (*runner.ALONE, *runner.RELEASE)
         together = [name for name in sections if name not in alone]
         groups = [] if names else [group for group in (together, *([name] for name in sections if name in alone), whole * ["smoke", "servers"]) if group]
-        more = pool.submit(again_problems) if whole and not names else None
+        more = [pool.submit(each) for each in (again_problems, update_again_problems)] if whole and not names else []
         good = [(group, pool.submit(good_run, group)) for group in groups]
         repeated = [] if names else [name for name in sections if name in REPEATED.values()]
         fewer = [(group, pool.submit(good_run, group, short=True)) for group in ([name for name in repeated if name != "release"], [name for name in repeated if name == "release"]) if group]
@@ -659,8 +732,9 @@ def prove(helpers=None, sections=None, names=None, jobs=4):
         for group, result in fewer:
             problems, steps = result.result()
             tell(f"a good app passes all {steps} steps of {', '.join(group)} with --short", problems)
-        if more:
-            tell("a run that was cut off goes on, and failed steps are played again alone", more.result())
+        for what, result in zip(("a run that was cut off goes on, and failed steps are played again alone",
+                                 "the end of update-before alone leaves what update-after needs"), more):
+            tell(what, result.result())
         for fault, result in waiting:
             tell(f"{fault} -> {FAULTS[fault][1]}", [problem] if (problem := result.result()) else [])
     finally:
