@@ -1,0 +1,11 @@
+# Display options for the converter
+display:
+  decimals: 3
+  show_symbols: true
+  theme: "dark"
+defaults:
+  from: km
+  to: mi
+favourites:
+  - { from: ft, to: m }
+  - { from: in, to: cm }

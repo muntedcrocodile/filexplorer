@@ -1,0 +1,7 @@
+Notes on keeping a weather diary
+
+- Write at the same time each day. Morning is easiest.
+- Record what you can see before you look at any instrument.
+- Cloud cover in eighths is quick to estimate and easy to compare later.
+- A plain jar with a ruler makes a good enough rain gauge.
+- Leave a blank line when you miss a day. Do not guess afterwards.
