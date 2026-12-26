@@ -39,6 +39,14 @@ ARCHIVES = {
 LEFT_OUT = {'musl-utils', 'scanelf'}  # in HOST_IMAGE, but not in ours
 CREATED = ['dev', 'proc', 'sys', 'tmp', 'storage', 'system', 'apex', 'linkerconfig', 'usr/local/bin']
 
+# Files on shared storage belong to another user than the one that Linux shows, so git refuses them.
+GIT_CONFIG = b'''# Written by FileXplorer. git trusts repositories on shared storage, whose owner Android decides.
+[safe]
+\tdirectory = /storage/*
+\tdirectory = /sdcard
+\tdirectory = /sdcard/*
+'''
+
 
 def make_system(image, out, left_out=frozenset()):
     """The image without the packages in left_out, and always the same bytes. Runs nothing."""
@@ -79,6 +87,9 @@ def make_system(image, out, left_out=frozenset()):
             folder = tarfile.TarInfo(name)
             folder.type, folder.mode = tarfile.DIRTYPE, 0o755
             members[name] = (folder, None)
+    config = tarfile.TarInfo('etc/gitconfig')
+    config.mode = 0o644
+    members[config.name] = (config, GIT_CONFIG)
     with tarfile.open(out, 'w', format=tarfile.USTAR_FORMAT) as target:
         for name, (member, content) in sorted(members.items()):
             if not (member.isfile() or member.isdir() or member.issym()):

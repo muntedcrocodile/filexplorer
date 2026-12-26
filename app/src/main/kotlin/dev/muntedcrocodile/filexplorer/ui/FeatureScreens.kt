@@ -67,7 +67,7 @@ object FeatureScreens {
     /** One-line shell status for the tabs drawer. */
     fun terminalState(tabId: String): String? {
         val s = TerminalRegistry.get(tabId) ?: return null
-        return if (s.exitCode.value != null) "Shell exited" else "Shell in " + (s.cwd.value ?: "?")
+        return if (s.exitCode.value != null) "Shell exited" else s.cwd.value?.let { "Shell in $it" } ?: "Shell open"
     }
 
     @Composable

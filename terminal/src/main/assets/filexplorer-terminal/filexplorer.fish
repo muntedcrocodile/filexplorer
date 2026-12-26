@@ -180,4 +180,10 @@ if set -q FILEXPLORER_ATUIN
     end
 end
 
+# fish shows only what was typed before a shell started and in that shell. The search above also has
+# what was typed meanwhile in others, Android or Linux, so "history" takes that in first.
+function _fx_merge_history --on-event fish_preexec
+    string match -qr '^\s*(builtin\s+)?history\b' -- "$argv[1]"; and builtin history merge
+end
+
 true # the first prompt must not show a failure status from this file

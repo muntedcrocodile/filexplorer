@@ -110,6 +110,22 @@ class LocalShellSessionTest {
         assertNull(sync.pendingCd.value)
     }
 
+    @Test fun aRefusedFolderIsForgottenOnceTheShellIsSomewhereElseOrWhereTheUserWants() {
+        val sync = LocalDirectorySync { _, _ -> true }
+        sync.start()
+        sync.handle(ShellProtocol.Message.Ready(ShellProtocol.VERSION))
+        sync.handle(ShellProtocol.Message.Cwd("/a"))
+        sync.refuse("no")
+        sync.handle(ShellProtocol.Message.Idle)
+        assertEquals("no", sync.lastCdError.value)
+        sync.handle(ShellProtocol.Message.Cwd("/b"))
+        assertNull(sync.lastCdError.value)
+        sync.refuse("no")
+        sync.requestCd("/b")
+        assertNull(sync.lastCdError.value)
+        assertNull(sync.pendingCd.value)
+    }
+
     @Test fun unavailableOrMismatchedChannelCannotPublishPaths() {
         sync.requestCd("/waiting")
         sync.handle(ShellProtocol.Message.Ready("unsupported"))

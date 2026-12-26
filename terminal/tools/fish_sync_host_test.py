@@ -33,9 +33,9 @@ LINUX = None  # folder with proot, proot_loader and the unpacked system
 LIBRARIES = ['/lib64', '/usr/lib/x86_64-linux-gnu', '/lib/x86_64-linux-gnu']  # for the fish of this machine
 
 
-def linux_command(fish, root, start):
+def linux_command(fish, root, home, start):
     command = [str(LINUX / 'proot'), '-0', '--link2symlink', '--kill-on-exit', '-r', str(LINUX / 'system')]
-    for folder in ['/dev', '/proc', '/sys', str(root), str(Path(fish).parent), *filter(os.path.exists, LIBRARIES)]:
+    for folder in ['/dev', '/proc', '/sys', str(root), str(home), str(Path(fish).parent), *filter(os.path.exists, LIBRARIES)]:
         command += ['-b', folder]
     return [*command, '-w', str(start), fish, '-l', '-i']
 
@@ -66,7 +66,7 @@ class Fish(Shell):
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 200, 0, 0))
         if LINUX:
             env.update(PROOT_LOADER=str(LINUX / 'proot_loader'), PROOT_TMP_DIR=str(root), PATH=f'{bin_}:/usr/bin:/bin:/sbin')
-        command = linux_command(fish, root, self.start) if LINUX else [fish, '-fish', '-i']
+        command = linux_command(fish, root, self.home, self.start) if LINUX else [fish, '-fish', '-i']
         setup = """
 import fcntl, os, sys, termios
 slave, requests, reports = map(int, sys.argv[1:4])
@@ -605,6 +605,23 @@ def _(sh, root, rounds):
     return race(sh, root, b'\x1b[200~echo ' + b'p' * 3000 + b'\x1b[201~', rounds)
 
 
+@case('history lists what another shell ran meanwhile')
+def _(sh, root):
+    prompt_ready(sh)
+    sh.run('echo mine-(math 1+1)', rb'mine-2')
+    other = Fish(FISH, root / 'other', home=sh.home)
+    try:
+        prompt_ready(other)
+        other.run('echo theirs-(math 1+2)', rb'theirs-3')
+        other.event({'idle'})
+        time.sleep(1)  # fish writes the file in the background
+    finally:
+        other.close()
+    sh.run('history > ../list; echo done-(math 2+2)', rb'done-4')
+    listed = (root / "list").read_text().splitlines()
+    assert {"echo mine-(math 1+1)", "echo theirs-(math 1+2)"} <= set(listed), listed
+
+
 # ---- history search. "real" needs --atuin; the others use a stand-in or none.
 
 @case('atuin: Ctrl-R opens the search, Enter only puts the command on the line', atuin='real')
@@ -688,7 +705,8 @@ def main():
     ap.add_argument('--rounds', type=int, default=25)
     ap.add_argument('--linux')
     args = ap.parse_args()
-    fish = os.path.abspath(args.fish)
+    global FISH
+    FISH = fish = os.path.abspath(args.fish)
     if args.linux:
         global LINUX
         LINUX = Path(args.linux).resolve()

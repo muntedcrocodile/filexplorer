@@ -135,11 +135,11 @@ internal open class LocalShellSession(
         onLifecycleChanged()
     }
 
-    /** Only after an installation or update of the app, and only if the terminal was opened very soon. */
+    /** After an installation or update of the app or a removal of the system, and only if the terminal was opened very soon. */
     private fun makeReady(dir: String, choice: LocalShell) {
         preparing = true
         _exitCode.value = null
-        terminal.printNotice("\n[Preparing Linux. This happens once after an update.]\n")
+        terminal.printNotice("\n[Preparing Linux. This takes a moment, and later starts are fast.]\n")
         thread(name = "linux-prepare") {
             val failure = try {
                 choice.makeReady(context)
@@ -297,7 +297,11 @@ internal class LocalDirectorySync(private val deliver: (Long, String) -> Boolean
         }
         if (!_syncAvailable.value) return
         when (message) {
-            is ShellProtocol.Message.Cwd -> _cwd.value = message.path
+            is ShellProtocol.Message.Cwd -> {
+                _cwd.value = message.path
+                // The user went elsewhere, so an older failure says nothing about this folder.
+                _lastCdError.value = null
+            }
             is ShellProtocol.Message.CdOk -> {
                 _cwd.value = message.path
                 resolve(message.id, error = null)
@@ -334,7 +338,11 @@ internal class LocalDirectorySync(private val deliver: (Long, String) -> Boolean
                 _lastCdError.value = "Shell directory sync is unavailable"
                 return
             }
-            if (_pendingCd.value == path || (_pendingCd.value == null && _cwd.value == path)) return
+            if (_pendingCd.value == path) return
+            if (_pendingCd.value == null && _cwd.value == path) {
+                _lastCdError.value = null
+                return
+            }
             pendingId = nextRequestId++
             _pendingCd.value = path
             if (_syncAvailable.value) sendRequest(pendingId, path)

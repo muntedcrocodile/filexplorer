@@ -9,6 +9,7 @@ import android.net.Network
 import android.util.Log
 import java.io.File
 import java.io.IOException
+import java.util.TimeZone
 
 /**
  * The small Linux of the app: Alpine's base system under PRoot, which needs no root access. The
@@ -22,7 +23,10 @@ internal object Linux {
     private const val SDCARD = "/storage/emulated/0"
 
     // Android's own programs need these. fish and atuin are such programs.
-    private val ANDROID_FOLDERS = listOf("/system", "/apex", "/linkerconfig", "/vendor", "/product", "/system_ext", "/odm")
+    private val ANDROID_FOLDERS = listOf("/system", "/apex", "/vendor", "/product", "/system_ext", "/odm")
+
+    // For Android's linker. Apps may read this file, but on some phones not the folder it is in.
+    private const val LINKER_CONFIG = "/linkerconfig/ld.config.txt"
 
     private var files: LinuxFiles? = null
     private var watching = false
@@ -46,16 +50,19 @@ internal object Linux {
         val home = ShellFiles.home(context)
         // Not in the system folder: a link that the user puts there could lead anywhere.
         val names = nameServers(context)
+        val zone = timeZone(context)
         val scratch = ShellFiles.dir(File(context.cacheDir, "proot"))
         val memory = ShellFiles.dir(File(context.cacheDir, "shm"))
         ShellFiles.writeOnce(File(home, INSTALL_SCRIPT), context.assets.open("filexplorer-terminal/$INSTALL_SCRIPT").use { it.readBytes() })
 
         val shared = listOf(home, File(context.filesDir, "fish"), File(context.filesDir, "terminfo"), libraries, File("/storage")) +
-            (ANDROID_FOLDERS + listOf("/dev", "/proc", "/sys")).map(::File)
+            (ANDROID_FOLDERS + listOf("/dev", "/proc", "/sys")).map(::File).filter { it.isDirectory }
         val paths = LinuxPaths(root, shared, mapOf("/sdcard" to SDCARD))
         val argv = mutableListOf(proot.path, "-0", "--link2symlink", "--kill-on-exit", "-r", root.path)
-        for (folder in shared) if (folder.exists()) argv += listOf("-b", folder.path)
+        for (folder in shared) argv += listOf("-b", folder.path)
+        if (File(LINKER_CONFIG).isFile) argv += listOf("-b", LINKER_CONFIG)
         argv += listOf("-b", "$SDCARD:/sdcard", "-b", "${names.path}:/etc/resolv.conf", "-b", "${memory.path}:/dev/shm")
+        argv += listOf("-b", "${zone.path}:/etc/localtime")
 
         val env = LinkedHashMap<String, String>()
         for (line in android.environment) {
@@ -96,6 +103,11 @@ internal object Linux {
         return file
     }
 
+    /** Linux has no list of time zones, so the app writes the phone's own. Read by every program that starts later. */
+    private fun timeZone(context: Context) = File(ShellFiles.dir(folder(context)), "localtime").also {
+        ShellFiles.writeAtomically(it, ZoneFile.bytes(TimeZone.getDefault()))
+    }
+
     /** Written in place, because PRoot shows this very file inside. */
     @Synchronized
     private fun writeNames(file: File, properties: LinkProperties?) {
@@ -108,7 +120,7 @@ internal object Linux {
     }
 
     private val KEPT = setOf(
-        "HOME", "TERM", "TERMINFO", "COLORTERM", "LANG", "SHELL", "TZ", "ANDROID_ROOT", "ANDROID_DATA",
+        "HOME", "TERM", "TERMINFO", "COLORTERM", "LANG", "SHELL", "ANDROID_ROOT", "ANDROID_DATA",
         "ANDROID_ART_ROOT", "ANDROID_I18N_ROOT", "ANDROID_TZDATA_ROOT",
         ZshIntegration.SYNC_ENV, FishIntegration.REQUESTS_ENV, FishIntegration.ATUIN_ENV,
     )
