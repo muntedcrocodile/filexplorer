@@ -21,6 +21,7 @@ DRAWER = r"(Places|Bookmarks)(, .*)?|\+ New tab|\d+\. .+"       # one of these i
 PASTE = r"Paste(, \d+ waiting)?"        # the button while it can be used
 WAITING = r"(Copied|Cut) (.+) from (.+)"             # the line above the bar, until the first Paste
 CHECKED = ("Some items are different since Copy", "Some items are different since Cut", "The items no longer exist", "The items can't be read now")
+LICENCES = "OPEN-SOURCE LICENCES"          # the app shows the headings in its pages in capitals
 NOT_PASTED = "Nothing was pasted"
 # The groups of the page Settings, with the words below the heading of a closed one
 GROUPS = {"View": r"Sizes, time, sorting, listing, presets", "Editor": r"Edit limit, recovery drafts",

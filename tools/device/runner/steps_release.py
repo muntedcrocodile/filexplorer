@@ -8,6 +8,7 @@ import re
 import shutil
 import time
 
+from app import LICENCES
 from checks import DIR, Unclear
 from editor import open_text, write
 from phone import SHOWN_WORK, WORK
@@ -320,7 +321,7 @@ def release(run):
             d.tap(name)
             d.until(lambda screen: screen.containing(part), f"the licence text of {name}")
             d.back()
-            d.wait("Open-source licences")
+            d.seek(LICENCES)
         app.to_files()
     with run.step("V2-terminal", "The terminal runs echo and ls, and ends with exit", alone=True) as notes:
         app.restart()

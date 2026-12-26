@@ -212,7 +212,7 @@ def full_round(run, name, code):
         moved = world.part(far.place, far.path(f"{there}/mv"))
         world.drop(far.place, far.path(f"{there}/mv"))
         if name == "webdav":
-            stays_empty(run, far, f"{there}/mv", moved, notes)
+            stays_empty(run, far.place, f"{there}/mv", moved, notes)
         world_check_first(run, line, notes, 0, "move back")
 
     with step(7, f"Move from {name} with Replace: " + ("the source stays, and the job says so" if server else "the source goes")) as notes:
@@ -300,13 +300,14 @@ def delete_auto(run, name, notes):
         raise StepFailed(f"{name}: " + "; ".join(wrong))
 
 
-def stays_empty(run, far, folder, moved, notes):
-    """The README says that a move from WebDAV leaves the empty source folders. So exactly these may stay, and no file."""
-    now = run.server_tree(far.place)
+def stays_empty(run, place, folder, moved, notes):
+    """The README says that a move from WebDAV or a document folder leaves the empty source folders. So exactly these may stay, and no file."""
+    now = run.phone.tree() if place == "phone" else run.server_tree(place)
     left = [path for path in now if path == folder or path.startswith(folder + "/")]
     allowed = {folder, *(f"{folder}/{path}" for path, value in moved.items() if value == DIR)}
-    run.world.expected[far.place].update({path: DIR for path in left if path in allowed})     # a file, or another name, still fails
-    notes.append(f"empty source folders that stay on WebDAV, as the README says: {', '.join(left) or 'none'}")
+    run.world.expected[place].update({path: DIR for path in left if path in allowed})     # a file, or another name, still fails
+    notes.append(f"empty source folders that stay, as the README says: {', '.join(left) or 'none'}")
+    return left
 
 
 def world_check_first(run, line, notes, skipped, what):

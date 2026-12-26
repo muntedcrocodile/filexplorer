@@ -103,7 +103,7 @@ class ReleaseApp(ArchiveApp):
         self.node(f"FileXplorer {version} ({self.version[1]})")
         self.node("Free software under the GNU Affero General Public License v3.0 or later. Source: x")
         self.node("Copyright © 2026 FileXplorer contributors")
-        self.node("Open-source licences")
+        self.node("OPEN-SOURCE LICENCES")
         for name in ("FileXplorer", "Bouncy Castle"):
             self.node(name, lambda name=name: self.show("licence", name))
 

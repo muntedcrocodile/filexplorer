@@ -35,28 +35,24 @@ DIALOGS = {
 }
 
 
-def reachable(d, pattern, count=1, tries=12):
-    """Scroll until [count] whole labels that match [pattern] are on the screen, none of them cut to less than a line."""
-    def seen(screen):
+def missing_parts(d, parts, tries=20):
+    """The patterns in [parts] of which no whole label comes onto the screen, not even cut to one line, while everything is scrolled
+    down and then up. It does not stop where a scroll changes nothing: a text that is taller than its room looks the same all the
+    time that it goes by, and the next part comes after it."""
+    left = [part if isinstance(part, tuple) else (part, 1) for part in parts]
+
+    def seen(screen, pattern, count):
         labels = {word for node in screen.nodes for word in node.words if re.fullmatch(pattern, word, re.S)}
         return sum(node.box[3] >= d.pixels(12) for label in labels for node in screen.all(label)) >= count
+    for direction in ("down",) * tries + ("up",) * tries:
+        screen = d.look()
+        left = [part for part in left if not seen(screen, *part)]
+        if not left:
+            return []
+        d.run("scroll", direction, "0.4", check=False)
+        d.pause(0.5)
     screen = d.look()
-    for direction in ("down", "up"):
-        for _ in range(tries):
-            if seen(screen):
-                return True
-            before = [(node.label, node.box) for node in screen.nodes]
-            d.run("scroll", direction, "0.4", check=False)
-            d.pause(0.5)
-            screen = d.look()
-            if [(node.label, node.box) for node in screen.nodes] == before:
-                break
-    return seen(screen)
-
-
-def missing_parts(d, parts):
-    pairs = [part if isinstance(part, tuple) else (part, 1) for part in parts]
-    return [pattern.replace("\\", "") for pattern, count in pairs if not reachable(d, pattern, count)]
+    return [pattern.replace("\\", "") for pattern, count in left if not seen(screen, pattern, count)]
 
 
 def one_dialog(run, name):
@@ -86,7 +82,7 @@ def one_dialog(run, name):
                 run.picture(f"dialogs-{name}-{'wide' if wide else 'upright'}",
                             f"The question {button!r} with very large text, with the phone {way}. It may be scrolled")
             notes.append(f"{way}: {len(parts)} parts reached")
-        d.seek(end)
+        d.seek(end, patience=5)
         d.tap(end)
         d.gone(parts[0] if name == "waiting" else end)
         app.drop_waiting()
@@ -116,7 +112,7 @@ def different(run):
                                 f"The question about items that changed since Copy, with very large text and the phone {way}. It may be scrolled")
                     notes.append(f"{way}: {len(DIFFERENT)} parts reached")
                     if wide:
-                        d.seek("Paste 2 items")
+                        d.seek("Paste 2 items", patience=5)
                         d.tap("Paste 2 items")
                         d.gone("Paste 2 items")
         line = app.finish(app.transfer(list(NAMES), f"{SHOWN_WORK}/big-font/new", go=go, checked=question))
@@ -146,8 +142,9 @@ def conflict(run):
                                 f"The question about an existing file, with very large text and the phone {way}. It may be scrolled")
                     notes.append(f"{way}: {len(CONFLICT)} parts reached")
                     if wide:
+                        d.seek(ALL_CONFLICTS, patience=5)
                         d.set_check(ALL_CONFLICTS, True)
-                        d.seek("Skip")
+                        d.seek("Skip", patience=5)
                         d.tap("Skip")
                         d.until(lambda screen: not screen.matching(r'"(.+)" already exists'), "the question to go away")
         except (StepFailed, ScreenError, Unclear):

@@ -128,6 +128,7 @@ class FakeApp(OldLook):
         # Files in an archive don't change by themselves. Their archive does, and the stand-in for archives sees to that.
         job["accepted"] = {str(path): self.identity(path) for path, goal, _ in job["plan"] if goal and path.is_file() and "!/" not in source}
         job["remote"] = self.server_of(source) is not None
+        job["keeps"] = self.server_of(source) == "webdav" or source.startswith("content://")
         if target and self.server_of(target) == "rclone" and not self.bad("rclone writes"):
             job.update(status="Failed", plan=[], results=[("Failed", names[0], "This server cannot take files safely.")])
         self.jobs.insert(0, job)
@@ -174,7 +175,8 @@ class FakeApp(OldLook):
             if not (source.name == "none" and self.bad("an empty folder is lost")):
                 goal.mkdir(exist_ok=True)
             job["answer"] = None
-            return self.next(job, name)
+            kept = job["verb"] == "Move" and self.keeps_folders(job) and not self.bad("a move out of a document folder leaves a folder silently")
+            return self.next(job, name, "Source folder kept" if kept else None)
         if job.get("accepted") and self.other_now(job, source):
             if job.get("cut"):
                 goal.with_name(job.pop("cut")).unlink(missing_ok=True)
@@ -302,10 +304,15 @@ class FakeApp(OldLook):
         if not job["plan"]:
             self.end(job)
 
+    @staticmethod
+    def keeps_folders(job):
+        """The app never deletes the source folders of a move from WebDAV or a document folder."""
+        return job.get("keeps", False)
+
     def end(self, job):
         if job["status"] == "Failed":
             return
-        if not self.fault == "a moved file stays":
+        if not self.fault == "a moved file stays" and not self.keeps_folders(job):
             for folder in job["folders"]:
                 if folder.exists() and not any(path.is_file() for path in folder.rglob("*")):
                     shutil.rmtree(folder)

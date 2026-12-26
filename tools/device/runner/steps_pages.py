@@ -3,13 +3,13 @@
 import contextlib
 import re
 
-from app import DRAWER
+from app import DRAWER, LICENCES
 from checks import Unclear, quote
 from datacopy import type_command
 from gestures import Hand
 from phone import SHOWN_WORK, WORK
 from screen import ScreenError
-from settings import changed
+from settings import changed, screen_size
 from steps_archives import SFTP_HOME, server_write
 from steps_connections import ensure
 from steps_transfers import Side, hashes, judge, put
@@ -89,11 +89,8 @@ def list_with_large_text(run):
             app.select(["one.txt"])
             with changed(run, font_scale=size):
                 d.pause(2)
-                found = re.search(r"\bcur=(\d+)x(\d+)", phone.shell("dumpsys window displays", check=False))
-                if not found:
-                    raise Unclear("the phone does not tell the size of its screen")
                 screen = d.until(lambda screen: app.chosen(screen) == 1 and screen, "the selected file")
-                if missing := outside(screen, int(found[1]), int(found[2])):
+                if missing := outside(screen, *screen_size(phone)):
                     raise StepFailed(f"not on the screen, or cut off: {', '.join(missing)}")
                 run.picture(f"pages-list-{size.replace('.', '-')}", f"The file list with one selected file and the bar below it, with text at {size} times its size")
                 d.tap("More", which=-1)
@@ -317,20 +314,33 @@ def waiting_job(run, number):
     return title
 
 
+def put_off_again(run, names):
+    """A tap on Jobs asks every question again that was put off, one after the other. Put them off once more."""
+    app, d = run.app, run.device
+    app.page("Jobs")
+    while names:
+        name = d.until(lambda screen: next((found[1] for found in screen.matching(CONFLICT) if found[1] in names), None),
+                       f"Jobs to ask again about {' and '.join(sorted(names))}")
+        d.pause(1)
+        d.tap("Decide later")
+        names = names - {name}
+    d.gone("Decide later")
+
+
 def decide_later(run):
     app, d = run.app, run.device
     for number in (1, 2, 3):
         put(run, f"pages/ask{number}", {f"ask{number}.txt": f"new {number}\n".encode()})
     put(run, "pages/asked", {f"ask{number}.txt": f"old {number}\n".encode() for number in (1, 2, 3)})
     Side(run, 2, "phone", SHOWN_WORK).show("pages/asked")
-    with run.step("Q1-later", "Decide later on two jobs: both wait on the Jobs page, and both can be answered") as notes:
+    with run.step("Q1-later", "Decide later on two jobs: Jobs in the bottom bar asks both again, both wait on the Jobs page, and both can be answered") as notes:
         app.clear_jobs()
         titles = []
         for number in (1, 2):
             titles.append(waiting_job(run, number))
             d.tap("Decide later")
             d.gone("Decide later")
-        app.page("Jobs")
+        put_off_again(run, {"ask1.txt", "ask2.txt"})
         d.until(lambda screen: len(screen.all("Answer…")) == 2 and all((app.job(screen, title) or "").startswith(WAITING) for title in titles),
                 "two jobs that wait for an answer")
         for left in (1, 0):
@@ -411,7 +421,7 @@ def licences(run):
     with run.step("Q7", "About has the copyright and all licences, and the AGPL can be read to its end") as notes:
         to_settings(run, "About", "About & licences")
         d.tap("About & licences")
-        d.wait("Open-source licences")
+        d.wait(LICENCES)
         if not d.last.containing("Copyright ©"):
             raise StepFailed("About has no copyright line")
         for name in COMPONENTS:
@@ -428,7 +438,7 @@ def licences(run):
                 raise StepFailed("the end of the AGPL cannot be reached")
             hand.fling(True, 3)
         d.back()
-        d.wait("Open-source licences")
+        d.seek(LICENCES)         # the page keeps its place
         app.to_files()
         found = re.search(r"\btargetSdk=(\d+)", run.phone.shell(f"dumpsys package {run.phone.package}", check=False))
         notes.append(f"targetSdk {found[1] if found else 'not told by the phone'}")

@@ -11,7 +11,7 @@ from checks import Unclear, quote
 from phone import SHOWN_WORK, WORK
 from steps_archives import add_folder, remove_folder
 from steps_connections import ensure, server_folder
-from steps_transfers import BIG, Side, hashes, in_the_middle, judge, make_tree, moving, only_new, put
+from steps_transfers import BIG, Side, hashes, in_the_middle, judge, make_tree, moving, only_new, put, stays_empty
 from world import FilesLost, StepFailed
 
 KEEP_TIMES = "Keep modification times where supported"
@@ -274,10 +274,16 @@ def documents(run):
             app.select(["tree/", "single.txt"])
             line = app.finish(app.transfer(["tree/", "single.txt"], near.address("paste/from-document"), move=True))
             world.put("phone", "paste/from-document", world.part("phone", "paste/for-document"))
+            moved = world.part("phone", "paste/document/tree")
             for name in ("tree", "single.txt"):
                 world.drop("phone", f"paste/document/{name}")
+            left = stays_empty(run, "phone", "paste/document/tree", moved, notes)
             world.check("the move out of the document folder")
             judge(line, notes)
+            told = "\n".join(app.results())
+            if silent := [path for path in left if not re.search(
+                    rf"Done  {re.escape(path.removeprefix('paste/document/'))}\n\s*Source folder kept", told)]:
+                raise StepFailed(f"the job does not say that it left these folders: {', '.join(silent)}")
         with run.step("K4-replaced", "A document is replaced after Paste by one of the same size and time: the move leaves the new one where it is") as notes:
             replaced_document(run, address, in_document, far, notes)
     finally:

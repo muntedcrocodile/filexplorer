@@ -44,9 +44,13 @@ class ScreensApp(ReleaseApp):
         lines = sorted({node["rect"]["y"] for node in nodes if node["rect"]["y"] >= 100})
         if self.wide:
             lines = [y for y in lines if not any(node["rect"]["y"] == y and self.out_of_reach(node["label"]) for node in nodes)]
+        # On its side, a text can be taller than its room. Then only every third scroll changes what is seen.
+        slow = 3 if self.wide else 1
         window = 4 if self.wide else 6
-        self.slide = min(self.slide, max(0, len(lines) - window))
-        seen = lines[self.slide:self.slide + window]
+        last = max(0, len(lines) - window)
+        self.slide = min(self.slide, (last + 1) // 2 * slow)
+        first = min(self.slide // slow * 2, last)
+        seen = lines[first:first + window]
         for node in nodes:
             if node["rect"]["y"] >= 100 and node["rect"]["y"] not in seen:
                 node["hidden"] = True
@@ -251,7 +255,7 @@ class ScreensApp(ReleaseApp):
     def command(self, *args, stdin=None):
         name = args[0]
         if name == "scroll" and self.big:
-            self.slide = max(0, self.slide + (2 if args[1] == "down" else -2))
+            self.slide = max(0, self.slide + (1 if args[1] == "down" else -1))
         elif name == "scroll" and args[1] == "top":
             self.offset = 0
         elif name == "swipe":
@@ -291,7 +295,9 @@ class ScreensApp(ReleaseApp):
                 self.system[words[3]] = value
             return 0, ""
         if command == "dumpsys window displays":
-            return 0, "init=1440x3200 560dpi cur=" + ("3200x1440" if self.wide else "1440x3200")
+            # A copy of the screen for a viewer comes first here. It is no part of the phone.
+            own = "3200x1440" if self.wide else "1440x3200"
+            return 0, "".join(f"  Display: mDisplayId={number}\n    init={size} 560dpi cur={size} app={size}\n" for number, size in ((7, "622x1280"), (0, own)))
         if command.startswith("dumpsys meminfo"):
             total = 100_000 + min(self.flings, 50) * 1000
             if self.grid and self.flings > 10 and self.bad("the grid needs too much memory"):

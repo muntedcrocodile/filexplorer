@@ -111,37 +111,38 @@ the sections `tests` and `datacopy` run without extra work. By hand, before the 
 
 ## How long a full round takes
 
-About ten hours of phone time for a release, without repeats. Split it: `--resume` and `--failed` make that cheap.
-"Measured" is one earlier run on a phone, with the older and longer steps. "Counted" was never measured: it is the number of looks and taps that
-the section makes in `--prove`, at the 0.7 to 2 seconds that one took in the measured sections, and the fixed waits. Correct the numbers after the next round.
+About eight hours of phone time for a release, without repeats. Split it: `--resume` and `--failed` make that cheap.
+"Measured now" is a run of the present steps on a phone. Those three sections took about 0.7 seconds for each look and tap, and 0.7 of the time that was
+counted for them before. "Measured" is an earlier run, with the older and longer steps. "Counted" was never measured: it is the number of looks and taps that
+the section makes in `--prove`, corrected by that 0.7, and the fixed waits. Correct the numbers after the next round.
 
 | Section | Minutes | Basis |
 |---|---|---|
 | `tests` | 5 | Guess |
 | `connections` | 25 | Measured 29 |
 | `transfers` | 40 | Measured 37 to 60, with 150 MB files |
-| `paste` | 20 | Counted |
-| `archives` | 75 | Counted; the 200 MB archive is read from three servers |
+| `paste` | 15 | Measured now: 13, without `K4-replaced` |
+| `archives` | 55 | Counted; the 200 MB archive is read from three servers |
 | `servers` | 10 | Measured 12 |
-| `dialogs` | 20 | Measured 16, with one question less |
+| `dialogs` | 10 | Measured now: 10, but five of its questions failed |
 | `find` | 22 | Measured 25 |
-| `thumbnails` | 30 | Counted; most of it is the scrolling through 10,000 files |
-| `idle`, `idle-dark` | 20, 4 | Counted |
+| `thumbnails` | 21 | Counted; most of it is the scrolling through 10,000 files |
+| `idle`, `idle-dark` | 18, 4 | Counted; `idle` has 5 minutes of fixed waits |
 | `dav-folders` | 23 | Measured 25 |
-| `answers` | 17 | Counted |
-| `pages` | 20 | Counted |
-| `folders` | 25 | Counted |
-| `trouble` | 25 | Counted, with 9 minutes of fixed waits and 300 MB copies |
-| `terminal` | 10 | Counted |
-| `grid`, `grid-servers` | 35, 35 | Counted |
-| `look` | 5 | Counted |
-| **All of these in one run** | **about 465** | |
+| `answers` | 12 | Counted |
+| `pages` | 14 | Measured now: 13, without `D2-1-3`, `D2-2-0`, `Q1-notice` and most of `Q7` |
+| `folders` | 17 | Counted |
+| `trouble` | 20 | Counted, with 9 minutes of fixed waits and 300 MB copies |
+| `terminal` | 7 | Counted |
+| `grid`, `grid-servers` | 25, 25 | Counted |
+| `look` | 4 | Counted |
+| **All of these in one run** | **about 370** | |
 | `smoke` | 46 | Measured 55 |
 | `release` | 51 | Counted, against `smoke` |
-| `update-before`, `update-after` | 12, 20 | Counted; without the time to install |
+| `update-before`, `update-after` | 9, 15 | Counted; without the time to install |
 | `datacopy`, `restore`, `lan` | 10 each | Guess; only when they are needed |
 
-`--short` saves about 27 minutes: 5 in `transfers`, 10 in `archives`, 6 in `smoke` and 6 in `release`. The results name what it leaves out. On SMB and WebDAV these
+`--short` saves about 24 minutes: 5 in `transfers`, 7 in `archives`, 6 in `smoke` and 6 in `release`. The results name what it leaves out. On SMB and WebDAV these
 are copying a folder back (`M2`), the questions about files on the phone (`M4`), and deleting on the phone (a part of `M10`). `A2` reads a small archive there,
 not the one of 200 MB. No ZIP is created on SMB (`B1-smb-create`), and `smoke` plays two of the five WebDAV rounds.
 
