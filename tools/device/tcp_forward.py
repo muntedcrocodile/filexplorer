@@ -3,12 +3,14 @@
 
 Started and stopped by the remote-route scripts. One process holds every listener and
 connection, so stopping its recorded PID ends them all. It never logs the target host.
+With FX_ROUTE_MB, each direction of a connection moves at most about that many MB in a second.
 """
 import asyncio
 import os
 import sys
 
 HOST = os.environ["FX_FIXTURE_HOST"]
+RATE = float(os.environ.get("FX_ROUTE_MB") or 0) * 1_000_000
 
 
 async def pump(reader, writer):
@@ -16,6 +18,8 @@ async def pump(reader, writer):
         while data := await reader.read(65536):
             writer.write(data)
             await writer.drain()
+            if RATE > 0:
+                await asyncio.sleep(len(data) / RATE)
         if writer.can_write_eof():
             writer.write_eof()  # keep the other direction open, as TCP does
     except OSError:

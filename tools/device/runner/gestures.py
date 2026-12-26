@@ -167,9 +167,8 @@ class Grid:
         return found
 
     def count(self):
-        """The number in the bar "N selected", or 0."""
-        match = self.d.look().matching(r"(\d+) selected")
-        return int(match[0][1]) if match else 0
+        """The number in the bar below the files."""
+        return self.run.app.chosen(self.d.look())
 
     # Selecting
 
@@ -201,5 +200,4 @@ class Grid:
             raise ScreenError(f"{what}: {number} selected: {', '.join(sorted(found))}; wanted {len(names)}: {', '.join(sorted(names))}")
 
     def clear(self):
-        self.d.tap("Clear selection")
-        self.d.until(lambda screen: not screen.matching(r"\d+ selected"), "no selection")
+        self.run.app.clear_selection()

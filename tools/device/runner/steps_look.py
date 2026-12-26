@@ -95,7 +95,7 @@ def look(run):
         run.phone.make_folder(WORK)
         run.watch()
         put(run, "look", {"lines.txt": "".join(f"This is line {number}\n" for number in range(1, LINES + 1)).encode(), TURNED: numbered(1)["n001.png"]})
-    for part in (line_numbers, other_apps, launcher_icon):
-        run.part(lambda part=part: part(run))
+    for part, steps in ((line_numbers, "Q5-numbers"), (other_apps, "N4-*"), (launcher_icon, "Q7-icon")):
+        run.part(lambda part=part: part(run), steps)
     with run.step("look-files", "No file changed"):
         run.world.check("looking")

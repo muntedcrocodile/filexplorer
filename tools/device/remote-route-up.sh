@@ -6,7 +6,7 @@
 # the fixture ports on a private network, such as a VPN. On the phone it only adds adb
 # reverse entries.
 # Environment: FX_FIXTURE_HOST (required), FX_PORT_SSH, FX_PORT_SFTP, FX_PORT_SMB, FX_PORT_WEBDAV,
-#   FX_PORT_SFTPGO, FX_PORT_RCLONE.
+#   FX_PORT_SFTPGO, FX_PORT_RCLONE, FX_ROUTE_MB (the most MB in a second, for servers that are near).
 set -euo pipefail
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=lib.sh
@@ -15,6 +15,7 @@ source "$here/lib.sh"
 source "$here/route.sh"
 [[ -n ${FX_FIXTURE_HOST:-} ]] || die 'set FX_FIXTURE_HOST to the coordinating machine'
 command -v python3 >/dev/null || die 'python3 is needed for the forwarder'
+[[ ${FX_ROUTE_MB:-1} =~ ^[1-9][0-9]*$ ]] || die 'FX_ROUTE_MB must be a whole number, 1 or more'
 [[ ! -e $route_pid && ! -s $route_reversed ]] || die 'a route is already recorded; run remote-route-down.sh first'
 
 # Refuse ports that are in use. Those entries belong to someone else.
