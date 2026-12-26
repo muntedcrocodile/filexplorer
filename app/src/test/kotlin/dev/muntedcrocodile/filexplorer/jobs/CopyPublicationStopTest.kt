@@ -41,6 +41,7 @@ import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -56,6 +57,8 @@ class CopyPublicationStopTest {
     @get:Rule val temp = TemporaryFolder()
     private val owners = mutableListOf<ExecutorService>()
     private val content = ByteArray(3000).also { Random(1).nextBytes(it) }
+    /** What a second job writes. */
+    private val other = ByteArray(3000).also { Random(2).nextBytes(it) }
 
     @After fun shutdown() {
         owners.forEach { it.shutdown() }
@@ -85,7 +88,7 @@ class CopyPublicationStopTest {
     }
 
     /** Uses the app's own code for storage without exclusive rename and links. Stops before and after each change. */
-    private class Storage(root: Path, private val direct: Boolean, private val gate: Gate) : TransferTestFs(root) {
+    private open class Storage(root: Path, private val direct: Boolean, private val gate: Gate) : TransferTestFs(root) {
         private fun path(location: Location) = (location as Location.Local).path
         private fun <T> change(what: String, name: String, action: () -> T): T {
             gate.step("before $what $name")
@@ -160,17 +163,18 @@ class CopyPublicationStopTest {
         val source: Path = Files.write(root.resolve("a.txt"), content)
         val out: Path = Files.createDirectory(root.resolve("out"))
         val journal: File = Files.createDirectory(root.resolve("jobs")).toFile()
-        val zip: Path = root.resolve("in.zip").also { file ->
+        val zip = zip("in.zip", content)
+        fun zip(name: String, bytes: ByteArray): Path = root.resolve(name).also { file ->
             ZipOutputStream(Files.newOutputStream(file)).use {
                 it.putNextEntry(ZipEntry("a.txt"))
-                it.write(content)
+                it.write(bytes)
                 it.closeEntry()
             }
         }
         private fun whole(file: Path) = if (file.toString().endsWith(".zip")) {
             runCatching { ZipFile(file.toFile()).use { zip -> zip.getInputStream(zip.getEntry("a.txt")).readBytes() } }
                 .getOrNull()?.contentEquals(content) == true
-        } else Files.readAllBytes(file).contentEquals(content)
+        } else Files.readAllBytes(file).let { it.contentEquals(content) || it.contentEquals(other) }
 
         /** Incomplete files under their final names, and every hidden file. */
         fun unfinished() = out.toFile().list()!!.filter { it.startsWith(".fx") || !whole(out.resolve(it)) }
@@ -258,7 +262,57 @@ class CopyPublicationStopTest {
     @Test fun aMoveKeepsTheOriginalUntilTheNewFileIsComplete() = stopEverywhere("move")
     @Test fun aDirectMoveNamesItsPlaceholder() = stopEverywhere("direct move")
 
-    /** The first job hangs inside the file it is writing under the final name. */
+    /** Stops a direct move at [step] and ends the app, as Android can after a Cancel. Returns the job after the restart. */
+    private fun killedMove(place: Place, sources: List<Path>, step: String, refused: Path? = null) = runBlocking {
+        withTimeout(60_000) {
+            val gate = Gate { _, name -> name == step }
+            FileSystems.register(object : Storage(place.root, true, gate) {
+                override fun move(location: Location, newParent: Location, newName: String) =
+                    if (location == refused?.loc()) throw FsException(FsError.ACCESS_DENIED, "Permission denied: $newName")
+                    else super.move(location, newParent, newName)
+            })
+            val exited = CountDownLatch(1)
+            val kind = object : JobKind by TransferJob {
+                override suspend fun run(spec: JSONObject, ctx: JobContext) =
+                    try { TransferJob.run(spec, ctx) } finally { exited.countDown() }
+            }
+            val queue = queue(place.journal, kind)
+            val id = queue.submit(kind.kind, "Job", transfer(place, move = true)
+                .put("sources", JSONArray().apply { sources.forEach { put(it.loc().toJson()) } }))
+            while (gate.held == null) delay(1)
+            queue.cancel(id)
+            queue.await(id) { it.cancelling }
+            val saved = place.savedJobs()
+            gate.killed = true
+            gate.open()
+            assertTrue(exited.await(30, TimeUnit.SECONDS))
+            queue(saved, TransferJob).await(id) { it.status.finished }
+        }
+    }
+
+    /** Both files are called a.txt. The failure of the first says nothing about the second one's placeholder. */
+    @Test fun aPlaceholderIsNamedAlsoAfterAnotherFileWithItsNameFailed() {
+        val place = Place()
+        val sources = listOf("one", "two").map { Files.write(Files.createDirectory(place.root.resolve(it)).resolve("a.txt"), content) }
+        val job = killedMove(place, sources, "after create a.txt", refused = sources[0])
+        assertEquals(listOf("a.txt"), place.unfinished())
+        assertTrue(sources.all { Files.exists(it) })
+        assertEquals("${job.results}", 2, job.results.size)
+        assertEquals("${job.results}", 1, job.results.count { "Check a.txt in " in it.message.orEmpty() })
+    }
+
+    /** An empty file at the new place can be the only copy. The result must not call it a placeholder. */
+    @Test fun anEmptyFileThatWasMovedIsNotCalledAPlaceholder() {
+        val place = Place()
+        Files.write(place.source, ByteArray(0))
+        val job = killedMove(place, listOf(place.source), "after rename to a.txt")
+        assertTrue(!Files.exists(place.source) && Files.size(place.out.resolve("a.txt")) == 0L)
+        val message = job.results.single().message.orEmpty()
+        assertTrue(message, "Check a.txt in " in message)
+        assertTrue(message, message.endsWith("If it is empty, check that the original is still in its old place before you delete it."))
+    }
+
+    /** The first job hangs inside the file it is writing under the final name. The second one has other contents. */
     private fun extractAgain(choice: ConflictChoice, kill: Boolean) = runBlocking {
         withTimeout(60_000) {
             val place = Place()
@@ -273,15 +327,21 @@ class CopyPublicationStopTest {
             assertEquals(listOf("a.txt"), place.unfinished().filterNot { it.startsWith(".fx") })
 
             val answers = launch { queue.jobs.collect { all -> all.forEach { it.question?.answer?.complete(ConflictDecision(choice)) } } }
-            val second = queue.submit(ExtractJob.kind, "Second", spec)
+            val second = queue.submit(ExtractJob.kind, "Second",
+                ExtractJob.spec(place.zip("second.zip", other).loc(), null, place.out.loc(), null, null))
             val next = queue.await(second) { it.status.finished }
             answers.cancel()
             // The first job still writes, so it isn't shown as cancelled.
             assertEquals(CancelStatus.CANCELLING, cancel.value)
             assertTrue(queue.await(first) { true }.cancelling)
-            if (choice == ConflictChoice.KEEP_BOTH) {
-                assertEquals(JobStatus.COMPLETED, next.status)
-                assertTrue("a (1).txt" !in place.unfinished() && Files.exists(place.out.resolve("a (1).txt")))
+            val finished = when (choice) {
+                ConflictChoice.KEEP_BOTH -> place.out.resolve("a (1).txt")
+                ConflictChoice.REPLACE -> place.out.resolve("a.txt")
+                else -> null
+            }
+            if (finished != null) {
+                assertEquals("$choice: ${next.results}", JobStatus.COMPLETED, next.status)
+                assertArrayEquals(other, Files.readAllBytes(finished))
             }
 
             val jobs = if (kill) {
@@ -298,7 +358,20 @@ class CopyPublicationStopTest {
             }
             assertEquals(JobStatus.CANCELLED, jobs.single { it.id == first }.status)
             val where = "$choice, killed: $kill"
-            for (file in place.unfinished()) assertTrue("$where: $file is not named in ${jobs.map { it.results }}", jobs.names(file))
+            // The first job wakes up last. It must not touch what the second one has finished.
+            if (finished != null) assertArrayEquals(where, other, Files.readAllBytes(finished))
+            for (file in place.unfinished()) {
+                val bytes = Files.readAllBytes(place.out.resolve(file))
+                fun startOf(whole: ByteArray) = bytes.isNotEmpty() && bytes.contentEquals(whole.copyOf(bytes.size))
+                val owner = when {
+                    file.startsWith(".fx-backup-") -> second // only the second job replaces a file
+                    startOf(content) -> first
+                    startOf(other) -> second
+                    else -> error("$where: nobody's file $file")
+                }
+                val job = jobs.single { it.id == owner }
+                assertTrue("$where: ${job.title} doesn't name $file: ${job.results}", listOf(job).names(file))
+            }
         }
     }
 

@@ -67,7 +67,9 @@ internal object Leftovers {
         fun add(read: () -> Remains?) {
             val remains = try { read() } catch (_: Exception) { null } ?: return
             val named = remains.check(lookup) ?: return
-            if (!remains.ownNames().all { reported(it) }) found.add(named)
+            // A direct move has only its final name, which another item's result can have too.
+            val known = if (remains.moving) named in told else remains.ownNames().all { reported(it) }
+            if (!known) found.add(named)
         }
         val indexes = state.keys().asSequence().mapNotNull { ITEM.matchEntire(it)?.groupValues?.get(1)?.toIntOrNull() }
         for (i in indexes.toList().sorted()) add { transfer(state, i) }
@@ -90,14 +92,15 @@ internal object Leftovers {
         val decided: Boolean = false,
     ) {
         /** Random job-owned names. The final name alone could match any message. */
-        fun ownNames() = if (moving) listOf(name) else listOfNotNull(stage, backup)
+        fun ownNames() = listOfNotNull(stage, backup)
 
         private fun exists(name: String?, lookup: Lookup): Boolean? =
             if (name == null) false else (if (dir == null) null else lookup.exists(dir, name)) ?: if (decided) false else null
 
         fun check(lookup: Lookup): ItemResult? {
-            if (moving) return if (exists(name, lookup) == false) null
-                else result("Check $name$place. If it is empty, the original is still in its old place.")
+            // An empty item can be the placeholder, or an empty original that was already moved.
+            if (moving) return if (exists(name, lookup) == false) null else result("Check $name$place. " +
+                "If it is empty, check that the original is still in its old place before you delete it.")
             if (!publishing) {
                 // An aborted remote write can still become visible after a lookup misses it (ADR-0013).
                 if (stage == null || (exists(stage, lookup) == false && dir !is Location.Remote)) return null

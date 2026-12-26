@@ -610,6 +610,20 @@ class JobCancelTest {
         assertTrue(find().single().message!!, " in the folder Download/Photos." in find().single().message!!)
     }
 
+    /** Two files with one name from different folders. The first one's failure doesn't tell about the second. */
+    @Test fun aDirectMoveIsNamedOnceAlsoAfterAnotherItemWithItsNameFailed() {
+        val planned = { JSONObject().put("name", "a.txt").put("parent", -1) }
+        val state = JSONObject().put("plan", JSONArray().put(planned()).put(planned()))
+            .put("destination", JSONObject().put("name", "folder").put("location", Location.Local("/folder").toJson()))
+            .put("outcomes", JSONObject().put("0", "FAILED"))
+            .put("item1", JSONObject().put("name", "a.txt").put("phase", "moving"))
+        val failed = ItemResult("a.txt", ItemOutcome.FAILED, "Permission denied: a.txt")
+        fun find(vararg results: ItemResult) = Leftovers.find(JSONObject(), state, results.toList(), Leftovers.UNKNOWN)
+        val named = find(failed).single()
+        assertTrue(named.message!!, "Check a.txt in /folder." in named.message!!)
+        assertEquals("Names are not repeated", emptyList<ItemResult>(), find(failed, named))
+    }
+
     @Test fun cancelledUploadLeavesNoUnnamedStageAndStartsNoFurtherItem() = runBlocking {
         withTimeout(120_000) {
             val server = Server()
