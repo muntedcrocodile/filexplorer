@@ -34,7 +34,12 @@ class LinuxFilesTest {
     private fun system(world: String = "busybox\n") = tar(
         Entry("bin", '5'), Entry("bin/busybox", text = "program"), Entry("bin/sh", '2', link = "/bin/busybox"),
         Entry("etc", '5'), Entry("etc/apk", '5'), Entry("etc/apk/world", text = world, mode = 420),
+        Entry("usr", '5'), Entry("usr/share", '5'), Entry("usr/share/filexplorer", '5'),
+        Entry("usr/share/filexplorer/world", text = world, mode = 420),
     )
+
+    /** Where the names of lost programs are kept. */
+    private val lost by lazy { File(temp.root, "lost") }
 
     private class Stopped : RuntimeException()
 
@@ -50,19 +55,25 @@ class LinuxFilesTest {
         var stop = 0
         while (stop < steps) {
             val base = File(temp.root, "linux$stop")
-            LinuxFiles(base, "one", { system().inputStream() }).prepare()
-            File(base, "one/etc/apk/world").writeText("busybox\ngit\n")
+            lost.delete()
+            LinuxFiles(base, "one", lost, { system("busybox\nold-base\n").inputStream() }).prepare()
+            File(base, "one/etc/apk/world").writeText("busybox\nold-base\ngit=2.52.0-r0\n")
+            File(base, "one/usr/local/bin").mkdirs()
+            File(base, "one/usr/local/bin/bun").writeText("bun")
             Files.createSymbolicLink(File(base, "one/home").toPath(), home.toPath())
             var done = 0
-            val interrupted = LinuxFiles(base, "two", { system().inputStream() }) { if (done++ == stop) throw Stopped() }
+            val interrupted = LinuxFiles(base, "two", lost, { system().inputStream() }) { if (done++ == stop) throw Stopped() }
             try { interrupted.prepare(); steps = done } catch (_: Stopped) { }
-            if (interrupted.ready) complete(interrupted.root) else complete(File(base, "one"))
+            if (interrupted.root.isDirectory) complete(interrupted.root) else complete(File(base, "one"))
+            // The app starts a shell in it without a second look, so nothing may be left to do.
+            if (interrupted.ready) assertEquals(listOf("git", "+bun"), interrupted.missingPrograms())
 
-            val next = LinuxFiles(base, "two", { system().inputStream() })
+            val next = LinuxFiles(base, "two", lost, { system().inputStream() })
             next.prepare()
             complete(next.root)
-            assertEquals("stopped at $stop", setOf("two", "packages"), base.list()!!.toSet())
-            assertEquals(listOf("git"), next.missingPackages())
+            assertEquals("stopped at $stop", setOf("two"), base.list()!!.toSet())
+            assertEquals(listOf("git", "+bun"), next.missingPrograms())
+            assertTrue(next.ready)
             assertEquals("mine", File(home, "mine").readText())
             stop++
         }
@@ -73,7 +84,7 @@ class LinuxFilesTest {
         val outside = temp.newFolder("outside").also { File(it, "photo").writeText("photo") }
         val base = File(temp.root, "linux")
         var stopAt = ""
-        val files = LinuxFiles(base, "one", { system().inputStream() }) { if (it == stopAt) throw Stopped() }
+        val files = LinuxFiles(base, "one", lost, { system().inputStream() }) { if (it == stopAt) throw Stopped() }
         files.prepare()
         Files.createSymbolicLink(File(files.root, "folder").toPath(), outside.toPath())
         Files.createSymbolicLink(File(files.root, "file").toPath(), File(outside, "photo").toPath())
@@ -93,14 +104,23 @@ class LinuxFilesTest {
         complete(files.root)
     }
 
-    @Test fun packagesAreForgottenOnceTheyAreBackOrShown() {
+    @Test fun programsStayOnTheListUntilTheyAreBack() {
         val base = File(temp.root, "linux")
-        LinuxFiles(base, "one", { system("busybox\ngit\npython3\n\$(reboot)\n").inputStream() }).prepare()
-        val two = LinuxFiles(base, "two", { system().inputStream() }).apply { prepare() }
-        assertEquals(listOf("git", "python3"), two.missingPackages())
-        File(two.root, "etc/apk/world").writeText("busybox\ngit\npython3\n")
-        assertEquals(emptyList<String>(), two.missingPackages())
-        assertFalse(File(base, "packages").exists())
+        LinuxFiles(base, "one", lost, { system().inputStream() }).prepare()
+        File(base, "one/etc/apk/world").writeText("busybox\ngit\npython3\n\$(reboot)\n")
+        val two = LinuxFiles(base, "two", lost, { system().inputStream() }).apply { prepare() }
+        repeat(2) { assertEquals(listOf("git", "python3"), two.missingPrograms()) }
+
+        // A second update before the user did anything, and with one program back.
+        File(two.root, "etc/apk/world").writeText("busybox\npython3\njq\n")
+        val three = LinuxFiles(base, "three", lost, { system().inputStream() }).apply { prepare() }
+        assertEquals(listOf("git", "python3", "jq"), three.missingPrograms())
+        assertTrue(Linux.lostPrograms(three.missingPrograms() + "+bun")!!.contains("Missing: git, python3, jq, Bun."))
+
+        File(three.root, "etc/apk/world").writeText("busybox\ngit\npython3\njq\n")
+        assertEquals(emptyList<String>(), three.missingPrograms())
+        assertFalse(lost.exists())
+        assertNull(Linux.lostPrograms(three.missingPrograms()))
     }
 
     @Test fun badArchivesAreRefusedAndWriteNothingOutside() {
@@ -118,7 +138,7 @@ class LinuxFilesTest {
         )
         for ((name, archive) in bad) {
             val base = File(temp.root, "bad/$name")
-            val files = LinuxFiles(base, "one", { archive.inputStream() })
+            val files = LinuxFiles(base, "one", lost, { archive.inputStream() })
             try { files.prepare(); fail(name) } catch (_: IOException) { }
             assertFalse(name, files.ready)
             assertEquals(name, 1, File(temp.root, "bad").list()!!.size)

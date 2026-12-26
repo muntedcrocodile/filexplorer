@@ -48,6 +48,7 @@ python3 terminal/tools/fish_sync_host_test.py --fish /tmp/fish/fish --atuin /tmp
 python3 shell-runtime/tools/build_linux.py --host /tmp/linux
 python3 terminal/tools/fish_sync_host_test.py --fish /tmp/fish/fish --atuin /tmp/fish/atuin --linux /tmp/linux
 python3 terminal/tools/linux_stop_host_test.py /tmp/linux
+python3 terminal/tools/restore_programs_host_test.py --linux /tmp/linux
 ```
 
 ### zsh

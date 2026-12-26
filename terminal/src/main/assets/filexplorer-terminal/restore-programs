@@ -1,0 +1,92 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Installs the programs again that were in the Linux system of FileXplorer before an update of the app
+# replaced it. The app wrote their names into a file. A name leaves that file only when the program is
+# back, when Alpine Linux no longer has it, or with --forget.
+#   restore-programs            says what, from where and how much, asks, then installs
+#   restore-programs --forget   stops the reminder
+
+list=$FILEXPLORER_PROGRAMS
+if [ ! -f /etc/alpine-release ] || [ -z "$list" ]; then
+    echo 'This works only in the Linux terminal of FileXplorer.' >&2
+    exit 1
+fi
+if [ "$1" = --forget ]; then
+    rm -f "$list" && echo 'FileXplorer no longer reminds you. Nothing was installed.'
+    exit
+fi
+if [ ! -s "$list" ]; then
+    echo 'No programs are missing.'
+    exit 0
+fi
+
+ask() {
+    printf '%s [y/N] ' "$1"
+    read -r answer || return 1
+    case $answer in y | Y | yes | Yes) return 0 ;; esac
+    return 1
+}
+
+later() {
+    echo "$1 The list is kept. Run restore-programs again at any time." >&2
+    exit "${2:-1}"
+}
+
+# Replaced in one step, so that an interruption leaves the old list or the new one.
+forget() {
+    grep -vxF -- "$1" "$list" >"$list.new"
+    [ $? -le 1 ] && mv "$list.new" "$list"
+}
+
+trap 'echo; later "Stopped."' INT TERM HUP
+
+names=
+bun=
+while read -r name; do
+    case $name in
+        +bun) bun=1 ;;
+        [A-Za-z0-9]*) names="$names $name" ;;
+    esac
+done <"$list"
+
+if [ -n "$names" ]; then
+    echo "Programs from Alpine Linux:$names"
+    echo "From: $(sed -n 's|^\(https*://[^/]*\)/.*|\1|p' /etc/apk/repositories | sort -u | tr '\n' ' ')"
+    echo 'To see their size, the list of programs is needed first, about 3 MB.'
+    ask 'Download the list?' || later 'Nothing was downloaded.' 0
+    trap 'rm -f /var/cache/apk/APKINDEX.*' EXIT
+    apk update >/dev/null || later 'The list could not be downloaded.'
+
+    found=
+    for name in $names; do
+        if answer=$(apk add --simulate "$name" 2>&1); then
+            found="$found $name"
+        else
+            case $answer in
+                *"$name (no such package)"*)
+                    echo "Alpine Linux no longer has $name. It is skipped."
+                    forget "$name"
+                    ;;
+                *) echo "apk cannot install $name now. It stays on the list." ;;
+            esac
+        fi
+    done
+    if [ -n "$found" ]; then
+        # The answer "n" makes apk stop after it has said what it would do.
+        # shellcheck disable=SC2086
+        echo n | apk add --interactive $found | sed '/Do you want to continue/,$d'
+        ask 'Install them?' || later 'Nothing was installed.' 0
+        # shellcheck disable=SC2086
+        apk add $found || later 'apk could not install everything.'
+        for name in $found; do forget "$name"; done
+    fi
+fi
+
+if [ -n "$bun" ]; then
+    recommended-install bun
+    [ -x /usr/local/bin/bun ] || later 'Bun was not installed.'
+    forget +bun
+fi
+[ -s "$list" ] && later 'Not everything was installed.'
+rm -f "$list"
+echo 'Done.'

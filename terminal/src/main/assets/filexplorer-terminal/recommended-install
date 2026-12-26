@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Installs git, Python and Bun in the Linux terminal of FileXplorer. It asks before it downloads
 # anything. FileXplorer put this file here once and never changes it again. Edit it as you like.
+#   recommended-install        asks for each part
+#   recommended-install bun    only Bun
 
 BUN=1.5.0
 case $(uname -m) in
@@ -23,7 +25,9 @@ ask() {
     return 1
 }
 
-cat <<END
+only=$1
+if [ "$only" != bun ]; then
+    cat <<END
 This can download and install programs into the Linux system of this app.
 Nothing is downloaded before you agree.
 
@@ -34,7 +38,11 @@ Nothing is downloaded before you agree.
    Storage:  about 50 MB
    Checked:  by apk, with the keys of Alpine Linux
 
-2. Bun $BUN
+END
+fi
+[ "$only" = bun ] || printf '2. '
+cat <<END
+Bun $BUN
    From:     $BUN_URL
              and a small library (1 MB) from Alpine Linux
    Download: about 70 MB
@@ -42,13 +50,14 @@ Nothing is downloaded before you agree.
    Checked:  with a fixed SHA-256 checksum in this script
 
 The servers see your network address, as with any download. An update of the Linux system in
-FileXplorer removes these programs. Then run this script again. Your home folder stays.
+FileXplorer removes these programs, and FileXplorer then offers to install them again. Your home
+folder stays.
 
 END
 
 packages=
 bun=
-ask 'Install git and Python?' && packages='git python3 py3-pip'
+[ "$only" != bun ] && ask 'Install git and Python?' && packages='git python3 py3-pip'
 ask 'Install Bun?' && bun=1 && packages="$packages libstdc++"
 if [ -z "$packages" ]; then
     echo 'Nothing was downloaded.'

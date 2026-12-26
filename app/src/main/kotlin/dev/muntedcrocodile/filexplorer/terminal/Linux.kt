@@ -36,10 +36,13 @@ internal object Linux {
         val assets = context.assets
         val version = assets.open("$ASSETS/version").use { it.readBytes() }.decodeToString().trim()
         if (!Regex("[A-Za-z0-9][A-Za-z0-9.-]*").matches(version)) throw IOException("bad version of the Linux system")
-        LinuxFiles(folder(context), version, { assets.open("$ASSETS/system.tar") }).also { files = it }
+        LinuxFiles(folder(context), version, programs(context), { assets.open("$ASSETS/system.tar") }).also { files = it }
     }
 
     private fun folder(context: Context) = File(context.filesDir, "linux")
+
+    /** Linux sees this file too, so that "restore-programs" can take names off the list. */
+    private fun programs(context: Context) = File(ShellFiles.dir(File(context.filesDir, "fish")), "linux-programs")
 
     /** How to run [command] inside, in [dir] if Linux can see that folder and else at home. */
     fun environment(context: Context, android: ShellEnvironment, command: List<String>): ShellEnvironment {
@@ -69,7 +72,15 @@ internal object Linux {
             val (key, value) = line.split('=', limit = 2)
             if (key in KEPT) env[key] = value
         }
-        env["PATH"] = File(context.filesDir, "fish/bin").path + ":/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+        // Programs of the app that make sense only in Linux.
+        val tools = ShellFiles.dir(File(context.filesDir, "fish/linux-bin"))
+        for (name in listOf("restore-programs", INSTALL_SCRIPT)) {
+            val tool = File(tools, name)
+            ShellFiles.copyAsset(context, "filexplorer-terminal/$name", tool)
+            if (!tool.canExecute() && !tool.setExecutable(true, true)) throw IOException("cannot prepare $name")
+        }
+        env["FILEXPLORER_PROGRAMS"] = programs(context).path
+        env["PATH"] = File(context.filesDir, "fish/bin").path + ":${tools.path}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
         env["XDG_DATA_DIRS"] = File(context.filesDir, "fish/share").path + ":/usr/local/share:/usr/share"
         env["TMPDIR"] = "/tmp"
         env["PROOT_LOADER"] = loader.path
@@ -77,13 +88,14 @@ internal object Linux {
         return ShellEnvironment(proot, argv, env, android.requestFile, paths, command)
     }
 
-    /** What to say above the first prompt after the system was replaced. */
-    fun notice(context: Context): String? {
-        val files = files(context)
-        val missing = files.missingPackages()
+    /** What to say above the prompt while programs that an update removed are not back. */
+    fun notice(context: Context): String? = lostPrograms(files(context).missingPrograms())
+
+    internal fun lostPrograms(missing: List<String>): String? {
         if (missing.isEmpty()) return null
-        files.forgetMissingPackages()
-        return "\n[The Linux system was updated. Your home folder is unchanged. To get your programs back, run:\napk add ${missing.joinToString(" ")}]\n"
+        val names = missing.map { if (it == LinuxFiles.BUN) "Bun" else it }
+        val shown = names.take(8).joinToString(", ") + if (names.size > 8) " and ${names.size - 8} more" else ""
+        return "\n[An update replaced the Linux system. Missing: $shown.\nTo install them again: restore-programs. To stop this message: restore-programs --forget]\n"
     }
 
     /** Android has no resolv.conf, so the app writes the name servers that Android itself uses. */

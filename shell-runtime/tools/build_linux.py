@@ -37,7 +37,7 @@ ARCHIVES = {
                  'b1382140c8e6c1b83d2aa7a1e2f1ea96d049110e9e75f79ea64af63ec0fa5a53'),
 }
 LEFT_OUT = {'musl-utils', 'scanelf'}  # in HOST_IMAGE, but not in ours
-CREATED = ['dev', 'proc', 'sys', 'tmp', 'storage', 'system', 'apex', 'linkerconfig', 'usr/local/bin']
+CREATED = ['dev', 'proc', 'sys', 'tmp', 'storage', 'system', 'apex', 'linkerconfig', 'usr/local/bin', 'usr/share/filexplorer']
 
 # Files on shared storage belong to another user than the one that Linux shows, so git refuses them.
 GIT_CONFIG = b'''# Written by FileXplorer. git trusts repositories on shared storage, whose owner Android decides.
@@ -90,6 +90,10 @@ def make_system(image, out, left_out=frozenset()):
     config = tarfile.TarInfo('etc/gitconfig')
     config.mode = 0o644
     members[config.name] = (config, GIT_CONFIG)
+    # What the app compares the user's packages with, once a newer system replaces this one.
+    original = tarfile.TarInfo('usr/share/filexplorer/world')
+    original.mode = 0o644
+    members[original.name] = (original, members['etc/apk/world'][1])
     with tarfile.open(out, 'w', format=tarfile.USTAR_FORMAT) as target:
         for name, (member, content) in sorted(members.items()):
             if not (member.isfile() or member.isdir() or member.issym()):

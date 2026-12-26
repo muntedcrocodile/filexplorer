@@ -94,7 +94,8 @@ Three things reach the network outside those connections:
 
 - **The terminal.** Commands you run have the app's network access and go wherever you
   send them. In the Linux terminal, `apk` downloads programs from the servers of Alpine Linux,
-  and `recommended-install` also from GitHub. Both do so only when you start them. These servers
+  as do `restore-programs` and `recommended-install`, which can also download Bun from GitHub. They
+  do so only when you start them. These servers
   see your network address. The app itself downloads nothing for the terminal.
 - **Document providers.** If you add a folder from a cloud storage app, that app does its
   own networking under its own privacy policy. Looking at such a folder can make it

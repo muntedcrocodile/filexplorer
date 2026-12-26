@@ -204,7 +204,11 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
 - Working with many files is slower in Linux than in the Android terminal. Folders that only
   Android can show are refused there.
 - When an update of the app brings a new Linux system, the programs you installed in it are
-  removed. The app tells you which. Your home folder stays.
+  removed. The Linux terminal tells you which, and `restore-programs` installs them again. Your home
+  folder stays.
+- git in Linux trusts repositories on shared storage, `/storage` and `/sdcard`, although Android and not
+  you owns their files. Other apps with access to your files can change these repositories, and a
+  repository can make git run programs. To check the owner again, delete the lines in `/etc/gitconfig`.
 - SSH terminals do not follow the file list, and Android may end them while the app is
   in the background. SMB, WebDAV, folder-picker folders and archives have no terminal.
 - Turning the phone can overwrite the last line of output in the terminal. Run the command

@@ -36,6 +36,8 @@ manager. This record allows them, within the limits below.
   terminal. The folder follows in both directions. A folder that Linux cannot see is refused.
 - The system comes with the app. It is unpacked into the app's private storage, beside its final
   place, and renamed when it is complete. A new version replaces the system and never the home folder.
+- Linux gets the phone's time zone and name servers from the app, new for each shell. git in it
+  trusts repositories on shared storage, whose files belong to Android, and there only.
 - The app downloads nothing for it. `apk add` and the script `recommended-install` download programs
   when the user starts them. The script first says what it downloads, from where and how much.
 - PRoot is changed: a program stopped with Ctrl+Z stays stopped, and all programs end if PRoot ends.
@@ -67,8 +69,10 @@ manager. This record allows them, within the limits below.
 - We must follow security fixes for OpenSSL, BusyBox, musl, apk-tools, fish, atuin and PRoot, and
   release a new version of the app for them. `apk upgrade` brings Alpine's fixes earlier, and
   replaces our copies with Alpine's.
-- Programs that the user installs with `apk` are lost when a new version of the app replaces the
-  system. The app names them once, so that they can be installed again.
+- Programs that the user installs with `apk` are removed when a new version of the app replaces the
+  system. The app keeps their names. Each new Linux shell says what is missing, and `restore-programs`
+  installs them again after it has asked. A name leaves the list when the program is back, when Alpine
+  no longer has it, or with `restore-programs --forget`.
 - Programs in Linux use musl's memory allocator, also on systems that harden Android's.
 - The emulator build has zsh only. Removing zsh needs fish for x86_64 first.
 

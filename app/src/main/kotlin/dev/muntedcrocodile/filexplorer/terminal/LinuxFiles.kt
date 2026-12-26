@@ -26,6 +26,8 @@ import java.util.UUID
 internal class LinuxFiles(
     private val base: File,
     private val version: String,
+    /** Outside [base]: the programs that were lost with an older system, one name in each line. */
+    private val programs: File,
     private val open: () -> InputStream,
     /** Called before every step, so that a test can stop there. */
     private val step: (String) -> Unit = {},
@@ -33,9 +35,9 @@ internal class LinuxFiles(
     /** The unpacked system. Everything in it belongs to the user of the Linux terminal. */
     val root = File(base, version)
     private val removed = File(base, "removed")
-    private val packages = File(base, "packages")
 
-    val ready: Boolean get() = root.isDirectory
+    /** False also while an older system is left, because the user's programs in it may not be noted yet. */
+    val ready: Boolean get() = root.isDirectory && leftovers().isEmpty()
 
     /** True after [remove], until the user opens a Linux terminal again. */
     val wasRemoved: Boolean get() = removed.exists()
@@ -43,7 +45,7 @@ internal class LinuxFiles(
     /** Unpacks the system if this version is not there yet, then deletes older ones. */
     @Throws(IOException::class)
     fun prepare() = synchronized(LOCK) {
-        if (!ready) {
+        if (!root.isDirectory) {
             if (!base.isDirectory && !base.mkdirs()) throw IOException("cannot create the Linux folder")
             val fresh = File(base, "new-${UUID.randomUUID()}").toPath()
             step("unpack")
@@ -57,7 +59,7 @@ internal class LinuxFiles(
         removed.delete()
         for (old in leftovers()) {
             step("packages")
-            rememberPackages(old)
+            rememberPrograms(old)
             step("delete")
             TarFiles.deleteTree(old.toPath())
         }
@@ -69,41 +71,43 @@ internal class LinuxFiles(
         if (!base.isDirectory) return@synchronized
         removed.writeText("")
         // Renamed first, so that an interrupted removal never leaves half a system in place.
-        if (ready) {
+        if (root.isDirectory) {
             step("rename")
             Files.move(root.toPath(), File(base, "old-${UUID.randomUUID()}").toPath(), StandardCopyOption.ATOMIC_MOVE)
         }
-        packages.delete()
+        programs.delete()
         for (old in leftovers()) {
             step("delete")
             TarFiles.deleteTree(old.toPath())
         }
     }
 
-    /** Packages that the user had added to an earlier system and that this one does not have. */
-    fun missingPackages(): List<String> = synchronized(LOCK) {
-        if (!packages.isFile) return emptyList()
-        val missing = packages.readLines() - world(root)
-        if (missing.isEmpty()) packages.delete()
+    /** The user's programs of an earlier system that this one does not have. They stay on the list until they are back. */
+    fun missingPrograms(): List<String> = synchronized(LOCK) {
+        if (!programs.isFile) return emptyList()
+        val missing = programs.readLines().filter { it.isNotEmpty() } - programs(root).toSet()
+        if (missing.isEmpty()) programs.delete()
         missing
     }
 
-    fun forgetMissingPackages() = synchronized(LOCK) { packages.delete() }
-
     private fun leftovers() = base.listFiles { f -> f != root && Files.isDirectory(f.toPath(), NOFOLLOW_LINKS) }.orEmpty().toList()
 
-    private fun rememberPackages(old: File) {
+    private fun rememberPrograms(old: File) {
         if (old.name.startsWith("new-")) return
-        val known = if (packages.isFile) packages.readLines() else emptyList()
-        val all = (known + (world(old) - world(root))).distinct()
-        if (all.isNotEmpty()) ShellFiles.writeAtomically(packages, (all.joinToString("\n") + "\n").toByteArray())
+        val known = if (programs.isFile) programs.readLines() else emptyList()
+        val all = (known + (programs(old) - packages(old, IMAGE_LIST).toSet() - programs(root).toSet())).distinct()
+        if (all.isNotEmpty()) ShellFiles.writeAtomically(programs, (all.joinToString("\n") + "\n").toByteArray())
     }
 
-    /** The list of packages that the user asked for. A system changed beyond recognition has none. */
-    private fun world(system: File): List<String> = try {
-        val file = system.toPath().resolve("etc/apk/world")
+    private fun programs(system: File) =
+        packages(system, "etc/apk/world") + listOfNotNull(BUN.takeIf { Files.isRegularFile(system.toPath().resolve("usr/local/bin/bun"), NOFOLLOW_LINKS) })
+
+    /** The names in a list of packages. A system changed beyond recognition has none. */
+    private fun packages(system: File, list: String): List<String> = try {
+        val file = system.toPath().resolve(list)
         if (file.toRealPath().startsWith(system.toPath().toRealPath()) && Files.size(file) < 100_000) {
-            Files.readAllLines(file).map { it.trim() }.filter { PACKAGE.matches(it) }
+            // Without a wanted version, which a newer Alpine does not have.
+            Files.readAllLines(file).map { it.trim() }.filter { PACKAGE.matches(it) }.map { it.split(VERSION, 2).first() }
         } else emptyList()
     } catch (_: IOException) {
         emptyList()
@@ -115,9 +119,14 @@ internal class LinuxFiles(
         // Not every file system allows this for a folder.
     }
 
-    private companion object {
-        val LOCK = Any()
-        val PACKAGE = Regex("[A-Za-z0-9][A-Za-z0-9._+=<>~@:-]*")
+    companion object {
+        private val LOCK = Any()
+        /** What the user can add to, in the system as it came with the app. */
+        private const val IMAGE_LIST = "usr/share/filexplorer/world"
+        /** Not a package. The script recommended-install puts it there. */
+        const val BUN = "+bun"
+        private val VERSION = Regex("[=<>~@]")
+        private val PACKAGE = Regex("[A-Za-z0-9][A-Za-z0-9._+=<>~@:-]*")
     }
 }
 
