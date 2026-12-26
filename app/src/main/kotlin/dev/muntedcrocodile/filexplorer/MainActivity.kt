@@ -45,7 +45,21 @@ class MainActivity : ComponentActivity() {
         Workspace.load(this)
         savedInstanceState?.getString("route")?.let { restoreRoute(it) } ?: handle(intent)
         setContent { FxTheme { AppRoot(pageShortcuts, onExit = ::finish) } }
-        window.decorView.postDelayed({ error("Deliberate crash to prove that smoke sees it") }, 3_000)
+        // Deliberate hang to prove that smoke sees it. Android gives an ordered broadcast 10 seconds.
+        val action = "$packageName.HANG"
+        val hang = object : android.content.BroadcastReceiver() {
+            override fun onReceive(context: android.content.Context, intent: android.content.Intent) {
+                android.util.Log.e("SmokeProof", "Deliberate hang starts")
+                while (true) Thread.sleep(1_000)
+            }
+        }
+        registerReceiver(hang, android.content.IntentFilter(action), RECEIVER_NOT_EXPORTED)
+        window.decorView.postDelayed({
+            sendOrderedBroadcast(
+                android.content.Intent(action).setPackage(packageName).addFlags(android.content.Intent.FLAG_RECEIVER_FOREGROUND),
+                null,
+            )
+        }, 3_000)
     }
 
     /** Runs before any view, so the terminal and the editor never see a page shortcut. */
