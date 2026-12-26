@@ -45,9 +45,9 @@ also checked the destination and the items just before the job started.
 
 ## Consequences
 
-The folder tells only about its direct entries: a change deeper inside a noted folder
-is not noticed at Paste. A move still verifies every file before it deletes the
-original.
+A folder's own facts only show that entries were added to it, removed from it or renamed
+in it. Paste doesn't notice an edit inside one of its files, or anything deeper. A move
+still verifies every file before it deletes the original.
 
 Storage that gives no identity can't prove that an item is the same one. There Paste
 compares address, type, size and time, as jobs do.
