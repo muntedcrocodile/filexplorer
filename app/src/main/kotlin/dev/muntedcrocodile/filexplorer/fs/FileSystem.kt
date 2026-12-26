@@ -80,6 +80,8 @@ data class Capabilities(
     val localShell: Boolean = false,
     /** Why a capability is limited, shown to the user. */
     val note: String? = null,
+    /** Why the location could not be reached. The other values are then only cautious defaults. */
+    val unreachable: String? = null,
     /** Can publish a staged regular file without overwriting another entry. */
     val publishNoReplace: Boolean = false,
     /** Can retain a recoverable backup during replacement. Does not imply atomicity. */

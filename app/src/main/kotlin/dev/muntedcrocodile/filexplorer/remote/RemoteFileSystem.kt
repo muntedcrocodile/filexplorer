@@ -87,7 +87,7 @@ class RemoteFileSystem(private val pool: SessionPool) : FileSystem, WebDavCollec
             val caps = pool.use(r) { it.capabilities() }
             if (caps.mayOverwrite && r in guaranteed) caps.copy(mayOverwrite = false) else caps
         } catch (e: FsException) {
-            Capabilities(note = "Not connected: ${e.userMessage}", mayOverwrite = true)
+            Capabilities(note = "Not connected: ${e.userMessage}", unreachable = e.userMessage, mayOverwrite = true)
         }
     }
 
