@@ -53,7 +53,9 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -228,7 +230,9 @@ private fun SelectionBar(tab: Tab, content: PaneContent, noted: Noted?, selected
                 else -> Fx.accentText
             }
             // Its width has to be its text's, the others share what is left.
-            val width = if (action == BarAction.SELECTION) Modifier else Modifier.weight(1f).widthIn(min = iconSize() + 4.dp)
+            // Each share is in proportion to what the button needs, so none gets less than that.
+            val needs = iconSize() + 4.dp + if (action == BarAction.PASTE && number > 0) numberWidth(number) else 0.dp
+            val width = if (action == BarAction.SELECTION) Modifier else Modifier.weight(needs.value).widthIn(min = needs)
             val waiting = noted.takeIf { action == BarAction.PASTE }
             Box(width.heightIn(min = rowHeight())
                 // The list and Cancel have to be reachable where Paste can't be used. The tap then does nothing.
@@ -257,9 +261,18 @@ private fun SelectionBar(tab: Tab, content: PaneContent, noted: Noted?, selected
     }
 }
 
+private val numberStyle = TextStyle(fontFamily = Fx.mono, fontSize = 9.sp, lineHeight = 11.sp, fontWeight = FontWeight.Bold)
+
+/** What [Number] takes, with a little to spare for rounding. */
+@Composable
+private fun numberWidth(number: Int): Dp {
+    val text = rememberTextMeasurer().measure("$number", numberStyle, softWrap = false, maxLines = 1).size.width
+    return with(LocalDensity.current) { text.toDp() } + 12.dp
+}
+
 @Composable
 private fun Number(number: Int, enabled: Boolean) {
-    Text("$number", color = if (enabled) Fx.bg else Fx.muted, fontSize = 9.sp, lineHeight = 11.sp, fontWeight = FontWeight.Bold,
+    Text("$number", color = if (enabled) Fx.bg else Fx.muted, style = numberStyle,
         softWrap = false, maxLines = 1, modifier = Modifier.padding(start = 2.dp)
             .background(if (enabled) Fx.focus else Color.Transparent, RoundedCornerShape(50)).padding(horizontal = 4.dp, vertical = 1.dp))
 }
