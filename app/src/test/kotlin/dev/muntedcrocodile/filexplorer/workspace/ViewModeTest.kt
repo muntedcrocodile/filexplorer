@@ -81,6 +81,12 @@ class ViewModeTest {
         assertEquals(ViewMode.GRID, store.mode(id))
     }
 
+    @Test fun aGridAloneOverridesTheDefaults() {
+        assertEquals(false, ViewOverrides(viewMode = ViewMode.GRID).isEmpty)
+        assertEquals(true, ViewOverrides(viewMode = ViewMode.LIST).isEmpty)
+        assertEquals(true, ViewOverrides().isEmpty)
+    }
+
     @Test fun resetOverridesReturnsToList() = withStore { store ->
         val id = store.openTab(a)
         store.setViewMode(id, ViewMode.GRID)
