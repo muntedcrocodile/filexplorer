@@ -34,6 +34,8 @@ from another storage app.
   shared storage is slow. Before, a small ZIP could then take minutes.
 - **Pause** and **Cancel** take effect inside a file while you extract. On a server, Pause can
   still wait for up to 4 MB.
+- Copying files out of an opened archive also writes in larger pieces.
+- **Cancel** takes effect inside a file while you create a TAR archive.
 - A cancelled job shows **Cancelling…** until it has really stopped changing files. Before, it
   could show **Cancelled** after 35 seconds while it was still writing.
 

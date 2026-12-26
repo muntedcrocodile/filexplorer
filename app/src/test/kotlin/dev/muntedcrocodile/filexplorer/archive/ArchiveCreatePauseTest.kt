@@ -8,8 +8,10 @@ import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
 import dev.muntedcrocodile.filexplorer.jobs.JobContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
 import java.io.InputStream
@@ -74,6 +76,31 @@ class ArchiveCreatePauseTest {
         assertArrayEquals(bytes, ArchiveFileSystem.openInput(Location.Archive(out.resolve("a.zip").loc(), "source"))
             .use { it.readBytes() })
         assertEquals(ItemOutcome.DONE, fake.results.single().outcome)
+    }
+
+    @Test fun cancelStopsATarInsideAFile() = runBlocking {
+        val file = Files.write(root.resolve("source"), bytes)
+        val source = Location.Remote(UUID.randomUUID().toString(), file.toString())
+        var reads = 0
+        var afterRead = {}
+        FileSystems.register(object : FileSystem by FakeProviderFileSystem {
+            override fun handles(location: Location) = location == source
+            override fun openInput(location: Location, offset: Long): InputStream =
+                object : java.io.FilterInputStream(FakeProviderFileSystem.openInput(location, offset)) {
+                    override fun read(b: ByteArray, off: Int, len: Int): Int {
+                        reads++
+                        return super.read(b, off, minOf(len, 1024)).also { afterRead() }
+                    }
+                }
+        })
+        val job = launch(kotlinx.coroutines.Dispatchers.IO, start = kotlinx.coroutines.CoroutineStart.LAZY) {
+            CreateJob.run(CreateJob.spec(listOf(source), out.loc(), "a.tar", ArchiveFormat.TAR, null), fake)
+        }
+        afterRead = { if (reads == 3) job.cancel() }
+        job.join()
+        assertEquals(3, reads)
+        assertEquals(emptyList<String>(), out.toFile().list()!!.toList())
+        assertTrue(Files.exists(file))
     }
 
     @Test fun sourceDroppedDuringAPauseIsReadAgain() {

@@ -17,6 +17,8 @@ import dev.muntedcrocodile.filexplorer.jobs.JobKind
 import dev.muntedcrocodile.filexplorer.jobs.JobManager
 import dev.muntedcrocodile.filexplorer.jobs.Transfer
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import net.lingala.zip4j.model.ZipParameters
 import net.lingala.zip4j.model.enums.AesKeyStrength
 import net.lingala.zip4j.model.enums.CompressionMethod
@@ -446,6 +448,8 @@ object CreateJob : JobKind {
             var total = 0L
             var sinceCheck = 0L
             while (total < size) {
+                // Pause waits for 4 MB, because a server can drop an upload that stands still. Cancel doesn't.
+                currentCoroutineContext().ensureActive()
                 val n = input.read(buf, 0, minOf(buf.size.toLong(), size - total).toInt())
                 if (n < 0) throw FsException(FsError.IO, "$path became shorter while it was being archived")
                 tar.write(buf, 0, n)
