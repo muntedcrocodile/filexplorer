@@ -106,10 +106,12 @@ internal fun TabsDrawer(opening: () -> Boolean, onDone: () -> Unit) {
         Workspace.openTab(location)
         explore()
     }
+    var lastShown by remember { mutableStateOf<Location?>(null) }
     fun rowsNow(list: TabsList) = tabsRows(list, AppState.closedSections, AppState.closedFolders, Workspace.state.value.active)
     fun listRow(rows: List<TabsRow>, folder: ListedFolder) =
         rows.indexOfFirst { it is TabsRow.Folder && it.folder.location == folder.location && it.folder.listsItsTabs }
     fun showList(folder: ListedFolder, list: TabsList) {
+        lastShown = folder.location
         AppState.closedSections -= checkNotNull(folder.listedUnder)
         AppState.closedFolders -= folder.location
         val next = rowsNow(list)
@@ -125,10 +127,10 @@ internal fun TabsDrawer(opening: () -> Boolean, onDone: () -> Unit) {
         val folder = latest.now(drawn) ?: return
         val now = rowsNow(latest)
         val row = now.getOrNull(listRow(now, folder)) as? TabsRow.Folder
-        when (val tap = tapOn(folder, listShown = row != null && row.open && state.shows(row.key))) {
+        when (val tap = tapOn(folder, listShown(row, row != null && state.shows(row.key), lastShown))) {
             FolderTap.OpenTab -> newTab(folder.location)
             is FolderTap.GoTo -> { Workspace.activate(tap.tabId); explore() }
-            FolderTap.ToggleList -> AppState.closedFolders = AppState.closedFolders.toggled(folder.location)
+            FolderTap.ToggleList -> { lastShown = null; AppState.closedFolders = AppState.closedFolders.toggled(folder.location) }
             FolderTap.ShowList -> showList(folder, latest)
         }
     }
