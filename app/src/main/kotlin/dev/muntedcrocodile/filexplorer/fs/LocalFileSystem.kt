@@ -5,10 +5,12 @@ import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
 import android.system.StructStat
+import dev.muntedcrocodile.filexplorer.archive.ArchivePaths
 import dev.muntedcrocodile.filexplorer.jobs.SignOfLife
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.security.DigestInputStream
@@ -143,6 +145,7 @@ object LocalFileSystem : FileSystem {
     override fun createDirectory(dir: Location, name: String): Location {
         validateName(name)
         val p = joinPath(path(dir), name)
+        ReservedNames.check(p)
         errno(p, creating = true) { Os.mkdir(p, 0x1ff) } // 0777 & ~umask
         return Location.Local(p)
     }
@@ -150,6 +153,7 @@ object LocalFileSystem : FileSystem {
     override fun createFile(dir: Location, name: String): Location {
         validateName(name)
         val p = joinPath(path(dir), name)
+        ReservedNames.check(p)
         errno(p, creating = true) {
             val fd = Os.open(p, OsConstants.O_CREAT or OsConstants.O_EXCL or OsConstants.O_WRONLY or OsConstants.O_CLOEXEC, 0x1b6)
             Os.close(fd)
@@ -456,6 +460,35 @@ private fun LocalMoveOps.tryRename(from: String, to: String): Boolean = when (va
     else -> fail(to, code)
 }
 
+/**
+ * Names that a direct move of this process has reserved. Its last rename replaces whatever has the
+ * name by then, and can still happen long after the job was cancelled. Until it has returned, nothing
+ * else in the app may replace the reservation or fill the name.
+ */
+internal object ReservedNames {
+    private val names = HashSet<String>()
+
+    // Shared storage ignores case, and one folder can have several paths.
+    private fun key(path: String) = File(path).absoluteFile.let { file ->
+        joinPath(file.parentFile?.let { try { it.canonicalPath } catch (_: IOException) { it.path } } ?: "/", ArchivePaths.folded(file.name))
+    }
+
+    private fun refuse(): Nothing = throw FsException(FsError.INVALID,
+        "Another job is still moving an item to this name. Try again when that job has ended")
+
+    fun check(path: String) {
+        if (synchronized(names) { names.isEmpty() }) return
+        val key = key(path)
+        if (synchronized(names) { key in names }) refuse()
+    }
+
+    fun hold(path: String, move: () -> Unit) {
+        val key = key(path)
+        if (!synchronized(names) { names.add(key) }) refuse()
+        try { move() } finally { synchronized(names) { names.remove(key) } }
+    }
+}
+
 private fun LocalMoveOps.present(name: String): Entry? = try {
     stat(name)
 } catch (e: FsException) {
@@ -467,9 +500,13 @@ private fun LocalMoveOps.present(name: String): Entry? = try {
  * filling the reservation after the final check can be overwritten. An empty directory
  * substituted before the first lstat can also be replaced, but rename rejects a nonempty one.
  * FUSE offers no conditional rename and refusing it would disable shared-storage moves.
+ * Other jobs of the app keep away from the name, see [ReservedNames].
  */
 internal fun LocalMoveOps.movePublic(from: String, to: String) {
-    if (tryRename(from, to)) return
+    if (!tryRename(from, to)) ReservedNames.hold(to) { moveReserved(from, to) }
+}
+
+private fun LocalMoveOps.moveReserved(from: String, to: String) {
     val directory = stat(from).type == EntryType.DIRECTORY
     var reserved: Reservation? = null
     try {
@@ -517,6 +554,7 @@ internal fun LocalMoveOps.publisher(
         },
         install = { stage, name -> installExclusive(stage, joinPath(dir, name), onCreated = onCreated) },
         remove = { unlink(path(it.location), false) },
+        preflight = { ReservedNames.check(path(it.location)) },
         restore = { backup, name, _ -> installExclusive(stat(path(backup)), joinPath(dir, name), rollback = caps) })
 }
 
@@ -529,6 +567,7 @@ internal fun LocalMoveOps.installExclusive(
     if (stage.type != EntryType.FILE && stage.type != EntryType.SYMLINK) {
         throw FsException(FsError.UNSUPPORTED, "Only files and links can be published")
     }
+    ReservedNames.check(to)
     if (!tryRename(from, to)) {
         if (stage.type != EntryType.FILE) throw FsException(FsError.UNSUPPORTED, "Cannot publish a link here")
         when (val code = link(from, to)) {

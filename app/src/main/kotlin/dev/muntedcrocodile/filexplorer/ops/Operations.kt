@@ -17,6 +17,9 @@ import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.fs.ReservedNames
+import dev.muntedcrocodile.filexplorer.fs.joinPath
+import dev.muntedcrocodile.filexplorer.fs.sameFolderValidator
 import dev.muntedcrocodile.filexplorer.fs.sameValidator
 import dev.muntedcrocodile.filexplorer.fs.validateName
 import dev.muntedcrocodile.filexplorer.jobs.ConflictChoice
@@ -186,7 +189,7 @@ internal fun Entry.bindExternalIdentity(): Entry {
 }
 
 // Resolve only Android's external storage provider. Other document IDs are opaque.
-private fun Location.Document.externalPath(): File? {
+internal fun Location.Document.externalPath(): File? {
     if (!isExternalStorage()) return null
     val volume = documentId.substringBefore(':')
     val relative = documentId.substringAfter(':', "/")
@@ -1772,6 +1775,8 @@ private class TransferRun(
                     invalid("Interrupted folder creation. Check $name before retrying.")
                 val folder = if (replace != null) {
                     if (replace.type != EntryType.DIRECTORY) invalid("Cannot safely replace a file with a folder. Choose Keep both.")
+        // Local storage checks this again before each change.
+        if (dir is Location.Local) ReservedNames.check(joinPath(dir.path, name))
                     replace.recheck()
                     replace
                 } else {
