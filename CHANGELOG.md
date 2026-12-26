@@ -23,6 +23,13 @@ from another storage app.
   access and document folders in **Settings → Storage access**, connections in **Settings →
   Remote**, and recovery drafts in **Settings → Editor**.
 - Adding a document folder, or opening one or a server from Settings, shows it in Explore.
+- **Copy to…** and **Move to…** are now **Copy**, **Cut** and **Paste**. Copy or cut what you
+  selected, open the folder where it should go, and tap **Paste**. The dialog that asked for a
+  destination is gone.
+- The bar below the files is always there and the same for lists and grids: **Selection**, Copy,
+  Cut, Paste, Delete, More and Info. A button you can't use is grey. With two folders on screen,
+  the bar belongs to the active one, and touching a folder makes it active. The two folders now
+  keep their places when you do that.
 - Extracting an archive writes in larger pieces. This should cost less time when Android's
   shared storage is slow. Before, a small ZIP could then take minutes.
 - **Pause** and **Cancel** take effect inside a file while you extract. On a server, Pause can
@@ -33,8 +40,15 @@ from another storage app.
 ### Added
 
 - **Settings → Copy and move** sets what a copy or move starts with: keeping modification times,
-  keeping permissions, and verifying copies by SHA-256. You can still change them for each copy
-  or move.
+  keeping permissions, and verifying copies by SHA-256.
+- What you copied or cut waits in a line above the bar, and after the first paste as a number on
+  **Paste**. Tap the line or hold Paste to see the items, change the three settings for them, or
+  cancel. Copied items can be pasted more than once, cut items once. They are forgotten when the
+  app is closed completely or Android ends it.
+- Paste first checks every item. If some were changed or deleted, or can't be read, it names them
+  and asks before it starts.
+- Pasting copied items into the folder they are in makes a second copy under a new name.
+- Tap **Selection** to see everything that is selected, untick items, or deselect all.
 
 ### Fixed
 

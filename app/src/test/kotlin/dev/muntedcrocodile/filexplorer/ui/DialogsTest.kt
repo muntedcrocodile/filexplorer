@@ -8,7 +8,6 @@ import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
-import dev.muntedcrocodile.filexplorer.fs.Listing
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.jobs.ConflictQuestion
 import dev.muntedcrocodile.filexplorer.jobs.JobSnapshot
@@ -149,28 +148,6 @@ class DialogsTest {
     private val here = Location.Local("/here")
     private val other = Location.Local("/other")
 
-    @Test fun transferWithoutAnotherPlaceAsksForOneInsteadOfFailing() {
-        assertEquals(here, defaultDestination(emptyList(), here) { true })
-        assertEquals(DestinationCheck.Choose, destinationCheck(here, here, false, null))
-        // A source whose connection changed is still not a chosen destination.
-        assertEquals(DestinationCheck.Choose, destinationCheck(here, here, true, null))
-    }
-
-    @Test fun transferNeverStartsOnAnUnavailableDestination() {
-        val gone = Location.Remote("gone", "/")
-        val candidates = listOf("Tab" to gone, "Bookmark b" to other)
-        assertEquals(other, defaultDestination(candidates, here) { it != gone })
-        assertEquals(here, defaultDestination(candidates, here) { false })
-    }
-
-    @Test fun destinationSaysWhyItCannotBeUsedYet() {
-        assertEquals(DestinationCheck.Checking, destinationCheck(other, here, false, null))
-        assertEquals(DestinationCheck.Unavailable, destinationCheck(other, here, true, null))
-        val failed = DestinationCheck.Failed("Permission denied")
-        assertEquals(failed, destinationCheck(other, here, false, failed))
-        assertEquals(DestinationCheck.Ready(true), destinationCheck(other, here, false, DestinationCheck.Ready(true)))
-    }
-
     @Test fun deleteWarnsAboutUnlistedItemsOnlyWhereTheyCanBeDeleted() {
         fun warns(at: Location, type: EntryType = EntryType.DIRECTORY, protocol: Protocol? = null) =
             deleteMayExceedList(listOf(Entry(at, "x", type))) { protocol }
@@ -182,15 +159,6 @@ class DialogsTest {
         assertFalse(warns(remote, protocol = Protocol.SMB))
         assertFalse(warns(here))
         assertFalse(warns(Location.Document("content://p/tree/t", "x"), EntryType.FILE))
-    }
-
-    @Test fun pickerListsFoldersAndMarksAnIncompleteListing() {
-        fun entry(name: String, type: EntryType) = Entry(Location.Local("/$name"), name, type)
-        val entries = listOf(entry("b", EntryType.DIRECTORY), entry("f", EntryType.FILE), entry("A", EntryType.DIRECTORY))
-        assertEquals(listOf("A", "b"), pickerState(Listing(entries, note = "Not a problem")).folders.map { it.name })
-        assertNull(pickerState(Listing(entries, note = "Not a problem")).note)
-        assertEquals("2 unread", pickerState(Listing(entries, complete = false, note = "2 unread")).note)
-        assertNotNull(pickerState(Listing(emptyList(), complete = false)).note)
     }
 
     private fun files(n: Int) = (1..n).map { Entry(Location.Local("/f$it"), "f$it", EntryType.FILE) }
