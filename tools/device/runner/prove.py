@@ -100,12 +100,12 @@ class FakeChecker(Checker):
             place.mkdir(exist_ok=True)
         return place.is_dir()
 
-    def clean(self, name, server, password):
+    def clean(self, name, server, password, folder="auto"):
         """The servers' own programs are not there, so the stand-in deletes the folder itself. On SMB the app has to do it."""
-        if name == "smb" and self.exists(server, "auto"):
+        if name == "smb" and self.exists(server, folder):
             return False
         place = self.root / "check" / server.key / "phone-test"
-        shutil.rmtree(place / "auto", ignore_errors=True)
+        shutil.rmtree(place / folder, ignore_errors=True)
         if self.app.bad("the clean-up takes a neighbour"):
             (place / "in/keep.txt").unlink(missing_ok=True)
         return True
@@ -121,11 +121,11 @@ class FakeDevice(Device):
 
 
 class FakeRun(Run):
-    fault = None
+    fault, goes_on = None, False
 
     def part(self, act, *steps):
         """After the first failure one more restart shows whether files were lost. The other parts prove nothing."""
-        if self.fault and any(step["result"] == FAIL for step in self.report.steps):
+        if self.fault and not self.goes_on and any(step["result"] == FAIL for step in self.report.steps):
             if self.unsettled:
                 super().part(lambda: None, "*")
             return
@@ -438,6 +438,42 @@ def again_problems():
     return wrong
 
 
+@contextlib.contextmanager
+def one_world():
+    """A function that plays one run after the other against the same stand-in. Gives (that function, the app, what is left of the runner's own)."""
+    with tempfile.TemporaryDirectory() as temporary, contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        root, keys = Path(temporary) / "world", Path(temporary) / "bundle"
+        everything = servers(runner.PORTS)
+        fixtures(root, everything)
+        app = ReplaceApp(root, everything, {bundle(keys, runner.PORTS)})
+        app.lan, app.lan_answer = Target(LAN, 22), "text"
+
+        def run(name, sections, fault=None, clean=False, before=None, **more):
+            folder = Path(temporary) / name
+            (folder / "pictures").mkdir(parents=True)
+            app.fault, app.used, app.count = fault, set(), 0
+            report = one_run(app, keys, folder, everything, sections, clean, before, **more)
+            return folder, report, {step["step"]: step["result"] for step in report.steps}
+        yield run, app, lambda: [str(path.relative_to(root)) for path in sorted(root.rglob("*")) if "auto" in path.parts]
+
+
+def kept_problems():
+    """What the runner must not delete: the files of a part that failed, a Replace that lost both files, and what update-after needs."""
+    wrong = []
+
+    def expect(what, right):
+        if not right:
+            wrong.append(what)
+    with one_world() as (run, app, ours):
+        both = {"cut-off": {"M11-sftp-lost", "M11-sftp-stop"}}
+        _, report, steps = run("part", "cut-off", fault="a cut-off Replace does not name the older file", goes_on=True, only=both)
+        expect(f"one part fails, and the next one passes: {steps}", steps.get("M11-sftp-lost") == FAIL and steps.get("M11-sftp-stop") == PASS)
+        expect(f"nothing counts as lost: {report.facts}", runner.LOST not in report.facts)
+        expect(f"the files of the part that failed stay, and only those: {ours()}", any("/cut-sftp-lost/aside/.fx-backup-" in path for path in ours())
+               and not any(path.startswith("check/") and "cut-sftp-stop" in path for path in ours()))
+    return wrong
+
+
 def half_written(folder):
     """The machine goes off when half of the new results is written. The ones before must still be there, whole."""
     report, before = Report(folder), (folder / "results.json").read_text()
@@ -554,7 +590,7 @@ def stop_at(fake, step):
     fake.step = watched
 
 
-def one_run(app, keys, folder, everything, sections, clean, before, cut=None, stop=None, short=False, **parsed):
+def one_run(app, keys, folder, everything, sections, clean, before, cut=None, stop=None, short=False, goes_on=False, **parsed):
     clock, fault, app.busy = Clock(app), app.fault, 0.0
     secrets = {"password": "pw-secret", "passphrase": "phrase-secret"}
     redact = runner.redactor(secrets, app.lan.private if sections == "lan" else [])
@@ -564,7 +600,7 @@ def one_run(app, keys, folder, everything, sections, clean, before, cut=None, st
                    checker=FakeChecker(keys, runner.PORTS["SSH"], app, bool(fault)), report=Report(folder, redact), folder=folder,
                    helpers=HELPERS, bundle=keys, required_tests=runner.REQUIRED, before=before)
     fake.fault, fake.lan, fake.restored = fault, app.lan if sections == "lan" else None, keys.parent / "restored.json"
-    fake.short = short
+    fake.short, fake.goes_on = short, goes_on
     if cut:
         cut_at(fake, cut)
     if stop:
@@ -850,7 +886,7 @@ def prove(helpers=None, sections=None, names=None, jobs=4):
         alone = (*runner.ALONE, *runner.RELEASE)
         together = [name for name in sections if name not in alone]
         groups = [] if names else [group for group in (together, *([name] for name in sections if name in alone), whole * ["smoke", "servers"]) if group]
-        more = [pool.submit(each) for each in (again_problems, update_again_problems)] if whole and not names else []
+        more = [pool.submit(each) for each in (again_problems, update_again_problems, kept_problems)] if whole and not names else []
         good = [(group, pool.submit(good_run, group)) for group in groups]
         repeated = [] if names else [name for name in sections if name in REPEATED.values()]
         fewer = [(group, pool.submit(good_run, group, short=True)) for group in ([name for name in repeated if name != "release"], [name for name in repeated if name == "release"]) if group]
@@ -862,7 +898,7 @@ def prove(helpers=None, sections=None, names=None, jobs=4):
             problems, steps = result.result()
             tell(f"a good app passes all {steps} steps of {', '.join(group)} with --short", problems)
         for what, result in zip(("a run that was cut off goes on, and failed steps are played again alone",
-                                 "the end of update-before alone leaves what update-after needs"), more):
+                                 "the end of update-before alone leaves what update-after needs", "the runner keeps what somebody still needs"), more):
             tell(what, result.result())
         for fault, result in waiting:
             tell(f"{fault} -> {FAULTS[fault][1]}", [problem] if (problem := result.result()) else [])

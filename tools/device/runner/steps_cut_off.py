@@ -166,13 +166,12 @@ def cut_replaces(run, name, how):
                 far.now = None
                 hit = {cut_off_replace(run, name, how, far, f"{tops[-1]}/{phase}", phase, notes) for phase in missed}
                 missed = [phase for phase in missed if phase not in hit]
-        # All that the jobs named has been looked at. The next section must not find it.
-        if not run.checker.clean(name, server, run.app.secrets["password"]):
-            for top in tops:
+        # All that the jobs named has been looked at. The next section must not find it. What another part kept after a failure stays.
+        for top in tops:
+            if not run.checker.clean(name, server, run.app.secrets["password"], f"auto/{top}"):
                 run.app.clear_jobs()
                 far.show_on_server_root()
-                delete_again(run, name, f"auto/{top}", lambda top=top: run.app.finish(run.app.delete([top], far.base)), [], far.show_on_server_root)
-        for top in tops:
+                delete_again(run, name, f"auto/{top}", lambda: run.app.finish(run.app.delete([top], far.base)), [], far.show_on_server_root)
             world.drop(name, top)
         world.check("the delete of what was left")
         if missed:

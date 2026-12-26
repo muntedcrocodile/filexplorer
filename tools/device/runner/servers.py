@@ -121,14 +121,16 @@ class Checker:
             self.change(name, server, password, "mkdir /data/phone-test/auto", lambda: [f'mkdir "{server.folder}/auto"\n'], "MKCOL", "mkdir phone-test/auto")
         return self.exists(server, "auto")
 
-    def clean(self, name, server, password):
-        """Delete phone-test/auto on [server] without the app, which would need a minute for it. Gives whether it is gone now."""
-        if self.exists(server, "auto"):
-            self.change(name, server, password, "rm -rf /data/phone-test/auto", lambda: self.removing(server), "DELETE", "deltree phone-test/auto")
-        return not self.exists(server, "auto")
+    def clean(self, name, server, password, folder="auto"):
+        """Delete phone-test/auto, or the [folder] in it, on [server] without the app, which would need a minute for it. Gives whether it is gone now."""
+        if not re.fullmatch(r"auto(/[A-Za-z0-9-]+)?", folder):
+            raise Unclear(f"the runner never deletes {folder}")
+        if self.exists(server, folder):
+            self.change(name, server, password, f"rm -rf /data/phone-test/{folder}", lambda: self.removing(server, folder), "DELETE", f"deltree phone-test/{folder}", folder)
+        return not self.exists(server, folder)
 
-    def change(self, name, server, password, shell, sftp, web, smb):
-        """One change with the program that fits [server]. Whoever calls this looks at the result, so a failure only means that nothing happened."""
+    def change(self, name, server, password, shell, sftp, web, smb, folder="auto"):
+        """One change of [folder] with the program that fits [server]. Whoever calls this looks at the result, so a failure only means that nothing happened."""
         try:
             if name == "sftp":
                 self.ssh(shell)
@@ -136,7 +138,7 @@ class Checker:
                 self.tool(self.sftp(server), "".join(sftp()))
             elif server.kind.startswith("WebDAV"):
                 self.tool(["curl", "--silent", "--show-error", "--fail", "--cacert", str(self.bundle / "ca.crt"), "--config", "-", "--request", web,
-                           f"{server.address}/auto/"], f'user = "fixture:{password}"\n')
+                           f"{server.address}/{folder}/"], f'user = "fixture:{password}"\n')
             elif shutil.which("smbclient"):
                 self.tool(["smbclient", "//127.0.0.1/files", "--port", str(server.port), "--user", "fixture", "--command", smb], "", {"PASSWD": password})
         except Unclear:
@@ -149,10 +151,10 @@ class Checker:
             line += ["-o", option]
         return [*line, "fixture@127.0.0.1"]
 
-    def removing(self, server):
+    def removing(self, server, folder="auto"):
         """sftp has no command for a whole folder: first every file, then the folders from the inside."""
-        tree = self.tree(server, "auto")
-        base = f"{server.folder}/auto"
+        tree = self.tree(server, folder)
+        base = f"{server.folder}/{folder}"
         shown = lambda path: '"' + re.sub(r'(["\\*?\[\]])', r"\\\1", f"{base}/{path}") + '"'
         for path, value in tree.items():
             if value != DIR:
