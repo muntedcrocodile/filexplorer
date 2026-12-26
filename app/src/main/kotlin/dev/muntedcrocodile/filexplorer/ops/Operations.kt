@@ -309,8 +309,8 @@ private fun Entry.contents(): List<Entry> {
 /** Preorder, with each item anchored to a parent index and an immutable source observation. */
 private suspend fun plan(
     roots: List<Location>, selected: List<Entry>? = null,
-    /** Whether a selected folder may have other contents by now, and whether the plan keeps the identity [selected] had. */
-    newContents: Boolean = false, bind: Boolean = selected != null, check: suspend () -> Unit,
+    /** Whether a selected folder may have other contents by now. */
+    newContents: Boolean = false, check: suspend () -> Unit,
 ): JSONArray {
     val result = JSONArray()
     val active = LinkedHashMap<Location, Entry>()
@@ -321,7 +321,12 @@ private suspend fun plan(
         val entry = FileSystems.of(location).stat(location)
         if (observed != null && !observed.matches(entry, childrenChanged = newContents && parent < 0)) invalid("Item changed. Kept ${observed.name}")
         val index = result.length()
-        val planned = if (bind) entry.bindExternalIdentity() else entry
+        val planned = when {
+            selected == null -> entry
+            // The identity just compared. Looking it up again could find another file.
+            observed?.inode != null -> entry.copy(device = observed.device, inode = observed.inode)
+            else -> entry.bindExternalIdentity()
+        }
         result.put(planned.snapshot().put("parent", parent))
         if (entry.type == EntryType.DIRECTORY) {
             check()
@@ -614,7 +619,7 @@ object TransferJob : JobKind {
             if (done.length() > 0) state.put("done", done)
             ArchiveAccess.unlock(ctx, sources)
             val accepted = spec.accepted(sources)
-            val plan = plan(sources, accepted, newContents = !spec.getBoolean("move"), bind = false, ctx::checkpoint)
+            val plan = plan(sources, accepted, newContents = !spec.getBoolean("move"), ctx::checkpoint)
             ctx.checkpoint()
             val items = plan.items()
             val directory = Operations.checkDestination(items.filter { it.parent == null }.map { it.source }, dest, spec.newNames(), ctx::checkpoint, targetFs)
