@@ -1944,6 +1944,12 @@ private class TransferRun(
                         if (notes.isEmpty()) throw e
                         throw FsException(FsError.CANCELLED, "Cancelled")
                     }
+        /** The complete stage, if publication failed and may have left it. Null if [message] names it already. */
+        fun leftStage(message: String?): String? {
+            if (!publishing || receipt.optString("phase") !in setOf("publishing", "restoring")) return null
+            val stage = receipt.getString("stageName")
+            return if (message?.contains(stage) == true) null else unobservedStage(item, stage)
+        }
                 }
                 val temp = ".fx-stage-${UUID.randomUUID()}"
                 receipt.remove("stage")
@@ -2087,7 +2093,9 @@ private class TransferRun(
             if (publishing && replace != null && receipt.optString("phase") in setOf("publishing", "restoring")) {
                 // The publisher may have a rollback MOVE in flight. A lookup
                 // cannot determine its outcome. Never issue a second rollback.
-                invalid("${failure.userMessage}. Check $name and ${receipt.getString("backup")}. Source kept.")
+                val backup = receipt.getString("backup")
+                val names = leftStage(failure.userMessage)?.let { "$name, $backup and $it" } ?: "$name and $backup"
+                invalid("${failure.userMessage}. Check $names. Source kept.")
             }
             if (publishing && replace == null && receipt.optString("phase") == "publishing") {
                 val settled = try { settleLink(item, dir, receipt.getJSONObject("stage").entry()) }
@@ -2095,12 +2103,12 @@ private class TransferRun(
                     catch (lookup: IOException) { failure.addSuppressed(lookup); null }
                 if (settled != null) return finish(item, settled, recovering = true)
             }
-            cleanup()?.let { throw FsException(failure.error, withStage(failure.userMessage, it), failure) }
+            (cleanup() ?: leftStage(failure.userMessage))?.let { throw FsException(failure.error, withStage(failure.userMessage, it), failure) }
             // Not after a rollback either: that original has just been moved away and back.
             watch.clean = !publishing && rejected == null && dir !is Location.Remote
             throw failure
         } catch (failure: IOException) {
-            cleanup()?.let { throw IOException(withStage(failure.message, it), failure) }
+            (cleanup() ?: leftStage(failure.message))?.let { throw IOException(withStage(failure.message, it), failure) }
             // A write to a server can still take effect after it was found missing (ADR-0013).
             watch.clean = !publishing && dir !is Location.Remote
             throw failure
@@ -2128,7 +2136,10 @@ private class TransferRun(
         targetParent(item)
         val now = orMissing { fs.stat(stage.location) }
         when {
-            now == null -> null
+            now == null -> {
+                targetParent(item) // in a folder renamed since then, the stage is only out of sight
+                null
+            }
             stage.matches(now) || (stage.sameLocalIdentity(now) && stage.type == now.type) -> {
                 if (now.location is Location.Remote || now.etag != null) fs.deleteObserved(now) else fs.delete(stage.location)
                 null
