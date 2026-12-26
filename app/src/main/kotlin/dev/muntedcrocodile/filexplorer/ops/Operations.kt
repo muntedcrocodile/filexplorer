@@ -258,12 +258,12 @@ private fun JSONObject.entry(): Entry {
         device = number("device"), inode = number("inode"), changed = number("changed"), etag = opt("etag") as? String)
 }
 
-private fun Entry.matches(observed: Entry, childrenChanged: Boolean = false): Boolean {
+private fun Entry.matches(observed: Entry, childrenChanged: Boolean = false, linkRemoved: Boolean = false): Boolean {
     val now = if (location is Location.Document && inode != null) observed.bindExternalIdentity() else observed
     if (type != now.type || location != now.location || name != now.name ||
         device != now.device || inode != now.inode) return false
     if (childrenChanged && type == EntryType.DIRECTORY) return true
-    return size == now.size && modified == now.modified && changed == now.changed &&
+    return size == now.size && modified == now.modified && (linkRemoved || changed == now.changed) &&
         smbWriteTime == now.smbWriteTime && smbChangeTime == now.smbChangeTime &&
         sameValidator(this, now) && linkTarget == now.linkTarget && mode == now.mode
 }
@@ -311,6 +311,10 @@ private suspend fun plan(roots: List<Location>, selected: List<Entry>? = null, c
 
 private class Item(val index: Int, val source: Entry, val parent: Item?) {
     val key = index.toString() // index into the frozen plan, never a display name
+    /** This job removed or renamed another hard link to this file, which changed its ctime. */
+    var linkRemoved = false
+    fun matches(observed: Entry, childrenChanged: Boolean = false) = source.matches(observed, childrenChanged, linkRemoved)
+    fun recheck() { if (!matches(fs.stat(source.location))) invalid("Item changed. Kept ${source.name}") }
     var hasChildren = false
         private set
     init { parent?.hasChildren = true }
@@ -329,6 +333,15 @@ private class Item(val index: Int, val source: Entry, val parent: Item?) {
     }
 }
 
+/** Local hard links in one plan. Removing one changes the ctime of the others. */
+private class HardLinks(items: List<Item>) {
+    private fun Item.identity() = source.takeIf {
+        it.location is Location.Local && it.type != EntryType.DIRECTORY && it.device != null && it.inode != null
+    }?.let { it.device to it.inode }
+    private val groups = items.filter { it.identity() != null }.groupBy { it.identity() }.filterValues { it.size > 1 }
+    fun removed(item: Item) = groups[item.identity()]?.forEach { if (it !== item) it.linkRemoved = true }
+}
+
 private fun JSONArray.items(): List<Item> {
     val items = ArrayList<Item>(length())
     for (i in 0 until length()) {
@@ -345,7 +358,7 @@ private fun Item.checkRemoval(): Entry {
         if (source.contents().isNotEmpty()) invalid("Folder is no longer empty. Kept ${source.name}")
     }
     val observed = fs.stat(source.location)
-    if (!source.matches(observed, childrenChanged = hasChildren)) invalid("Source changed. Original kept.")
+    if (!matches(observed, childrenChanged = hasChildren)) invalid("Source changed. Original kept.")
     return observed
 }
 
@@ -422,6 +435,7 @@ object DeleteJob : JobKind {
             ctx.saveState(listOf("outcomes"))
         }
         val blocked = HashSet<Item>()
+        val links = HardLinks(items)
         var done = 0
         for (item in items.asReversed()) {
             ctx.checkpoint()
@@ -470,7 +484,8 @@ object DeleteJob : JobKind {
                 outcomes.put(key, result.outcome.name)
                 ctx.commit(result, listOf("deleting"), listOf("isolation"), listOf("outcomes", key))
             }
-            if (outcomes.getString(key) != ItemOutcome.DONE.name) item.parent?.let { blocked.add(it) }
+            if (outcomes.getString(key) == ItemOutcome.DONE.name) links.removed(item)
+            else item.parent?.let { blocked.add(it) }
             done++
         }
         ctx.progress(0, null, done, items.size, null)
@@ -1065,6 +1080,9 @@ private class TransferRun(
     private val verify = move || spec.optBoolean("verify")
     private val state = job.state
     private val outcomes = state.optJSONObject("outcomes") ?: JSONObject().also { state.put("outcomes", it) }
+    private val links = HardLinks(plan).also { links ->
+        plan.forEach { if (state.optJSONObject("item${it.key}")?.optString("phase") == "deleted") links.removed(it) }
+    }
     private val directories = HashMap<Item, Entry>()
     private val skipped = HashSet<Item>()
     private val issues = HashSet<Item>()
@@ -1508,7 +1526,7 @@ private class TransferRun(
         val dir = targetParent(item).location
         if (!receipt.has("name")) {
             item.checkParents()
-            if (!src.matches(item.fs.stat(src.location)))
+            if (!item.matches(item.fs.stat(src.location)))
                 return item.record(Outcome.CHANGED, "Source changed before copying. Source kept.")
             var name = src.name
             checkAlias(src.location, dir, name)
@@ -1537,6 +1555,7 @@ private class TransferRun(
                 if (!aliases(src, moved) || orMissing { item.fs.stat(src.location) } != null)
                     invalid("Interrupted move. Check $name and the original.")
                 receipt.put("phase", "deleted")
+                links.removed(item)
                 return item.record(Outcome.DONE, "Moved")
             }
         }
@@ -1590,7 +1609,7 @@ private class TransferRun(
         job.checkpoint()
         targetParent(item)
         item.checkParents()
-        if (!src.matches(item.fs.stat(src.location)))
+        if (!item.matches(item.fs.stat(src.location)))
             return item.record(Outcome.CHANGED, "Source changed before copying. Source kept.")
         // Only the local backend offers exclusive native moves with a reconcilable inode.
         // A recovered folder may now contain descendants outside the frozen plan.
@@ -1601,9 +1620,10 @@ private class TransferRun(
             item.phase("moving")
             job.checkpoint()
             targetParent(item)
-            src.recheck()
+            item.recheck()
             if (fs.move(src.location, dir, name) != null) {
                 receipt.put("phase", "deleted")
+                links.removed(item)
                 return item.record(Outcome.DONE, "Moved")
             }
         }
@@ -1746,7 +1766,7 @@ private class TransferRun(
                 job.checkpoint()
                 targetParent(item)
                 item.checkParents()
-                src.recheck()
+                item.recheck()
                 attempted = temp
                 val staged = if (src.type == EntryType.SYMLINK) {
                     fs.stat(fs.createSymlink(dir, temp, requireNotNull(src.linkTarget)))
@@ -1760,7 +1780,7 @@ private class TransferRun(
                     targetParent(item)
                     owned?.recheck()
                     item.checkParents()
-                    src.recheck()
+                    item.recheck()
                     val etag = item.fs.openInput(src.location).use { input ->
                         fs.writeWithReceipt(path) { output ->
                             // The backend's blocking writer calls us synchronously on the IO worker.
@@ -1800,7 +1820,7 @@ private class TransferRun(
             val unfinished = if (replace == null) emptyList() else unfinishedSources(item, stage, replace)
             job.checkpoint()
             item.checkParents()
-            if (!src.matches(item.fs.stat(src.location))) {
+            if (!item.matches(item.fs.stat(src.location))) {
                 val note = "Source changed while copying. Source kept."
                 return item.record(Outcome.CHANGED, cleanup()?.let { withStage(note, it) } ?: note)
             }
@@ -1830,7 +1850,7 @@ private class TransferRun(
                         verifyOriginal = { _, _ ->
                             try {
                                 val current = orMissing { item.fs.stat(src.location) }
-                                if (current == null || !src.matches(current)) invalid(ALIAS)
+                                if (current == null || !item.matches(current)) invalid(ALIAS)
                                 // An answer isn't enough: a renamed document keeps its ID.
                                 unfinished.forEach { other ->
                                     val now = if (other.distinct) other.seen
@@ -2042,7 +2062,7 @@ private class TransferRun(
                     verifyBytes(item, final)
                     // Some backends expose only coarse timestamps or no validators at all.
                     item.checkParents()
-                    src.recheck()
+                    item.recheck()
                     val current = item.fs.openInput(src.location).use { Transfer.hash(it, "SHA-256", job) }
                     if (Transfer.hex(current) != receipt.getString("hash")) invalid("Source changed. Original kept.")
                 }
@@ -2058,6 +2078,7 @@ private class TransferRun(
                 item.fs.deleteObserved(expected)
             }
             item.phase("deleted")
+            links.removed(item)
         } catch (e: FsException) {
             if (e.cause is InvalidCheckpoint) throw e
             issues.add(item)

@@ -448,6 +448,10 @@ power loss a SAF stage can be incomplete. The resumed job then fails that item
 and keeps the source. A stage written by a version without these flushes is
 not flushed when its job resumes.
 
+Removing or renaming one hard link changes the ctime of the others. When the
+same job has already removed another link to the same local device and inode,
+the source check ignores ctime and keeps every other comparison.
+
 Each transfer records a fresh stage name before creation or conditional PUT,
 and the backup name before replacement. Recovery checks all three names.
 A remote write without a confirmed outcome can still become visible after

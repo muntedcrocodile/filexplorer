@@ -336,6 +336,98 @@ class OperationSafetyTest {
         assertEquals("two", Files.readString(dest.resolve("second")))
     }
 
+    /** Reports ctime and the link count, as Android's local storage does. */
+    private open inner class LinkTimesFs : TransferTestFs(root) {
+        override fun stat(location: Location): Entry {
+            val entry = super.stat(location)
+            val posix = Files.readAttributes(Path.of((location as Location.Local).path), "unix:ctime,nlink",
+                java.nio.file.LinkOption.NOFOLLOW_LINKS)
+            return entry.copy(changed = (posix["ctime"] as FileTime).toMillis(),
+                links = (posix["nlink"] as Number).toLong())
+        }
+    }
+
+    private fun linkedPair(): List<Path> {
+        val other = Files.createLink(source.resolve("other"), file)
+        Thread.sleep(20) // creating a link changes ctime too, so leave the frozen value behind
+        return listOf(file, other)
+    }
+
+    @Test fun deletingAFolderRemovesBothHardLinksToOneFile() {
+        FileSystems.register(LinkTimesFs())
+        linkedPair()
+        val spec = runBlocking { Operations.prepareDelete(listOf(FileSystems.of(source.loc()).stat(source.loc()))) }
+        Thread.sleep(20)
+        runBlocking { DeleteJob.run(spec, job) }
+        assertEquals(job.results.toString(), List(3) { ItemOutcome.DONE }, job.results.map { it.outcome })
+        assertFalse(Files.exists(source))
+    }
+
+    @Test fun resumedDeleteStillKnowsItRemovedTheOtherHardLink() {
+        FileSystems.register(LinkTimesFs())
+        linkedPair()
+        val spec = runBlocking { Operations.prepareDelete(listOf(FileSystems.of(source.loc()).stat(source.loc()))) }
+        Thread.sleep(20)
+        assertThrows(CancellationException::class.java) { runBlocking { DeleteJob.run(spec, stopAfterCommit()) } }
+        val next = recovered()
+        runBlocking { DeleteJob.run(spec, next) }
+        assertEquals(next.results.toString(), List(3) { ItemOutcome.DONE }, next.results.map { it.outcome })
+        assertFalse(Files.exists(source))
+    }
+
+    @Test fun movingAFolderRemovesBothHardLinksToOneFile() {
+        FileSystems.register(LinkTimesFs())
+        linkedPair()
+        runBlocking { TransferJob.run(transfer(source), job) }
+        assertEquals(job.results.toString(), List(3) { ItemOutcome.DONE }, job.results.map { it.outcome })
+        assertFalse(Files.exists(source))
+        for (name in listOf("file", "other")) assertEquals("source", Files.readString(dest.resolve("source/$name")))
+    }
+
+    @Test fun resumedMoveStillKnowsItRemovedTheOtherHardLink() {
+        FileSystems.register(LinkTimesFs())
+        linkedPair()
+        val spec = transfer(source)
+        val stopped = object : JobContext by job {
+            override fun saveState(vararg paths: List<String>) {
+                if (state.keys().asSequence().any { it.startsWith("item") && state.getJSONObject(it).optString("phase") == "deleted" })
+                    throw CancellationException()
+            }
+        }
+        assertThrows(CancellationException::class.java) { runBlocking { TransferJob.run(spec, stopped) } }
+        assertEquals(1, Files.list(source).use { it.count() })
+        val next = recovered()
+        runBlocking { TransferJob.run(spec, next) }
+        assertTrue(next.results.toString(), next.results.all { it.outcome == ItemOutcome.DONE })
+        assertFalse(Files.exists(source))
+        for (name in listOf("file", "other")) assertEquals("source", Files.readString(dest.resolve("source/$name")))
+    }
+
+    @Test fun aHardLinkEditedAfterTheOtherWasDeletedIsKept() {
+        val pair = linkedPair()
+        FileSystems.register(object : LinkTimesFs() {
+            override fun delete(location: Location) {
+                super.delete(location)
+                pair.singleOrNull { Files.exists(it) }?.let { Files.writeString(it, "edited since") }
+            }
+        })
+        val spec = runBlocking { Operations.prepareDelete(listOf(FileSystems.of(source.loc()).stat(source.loc()))) }
+        runBlocking { DeleteJob.run(spec, job) }
+        assertEquals(listOf(ItemOutcome.DONE, ItemOutcome.FAILED, ItemOutcome.SKIPPED), job.results.map { it.outcome })
+        assertEquals("edited since", Files.readString(pair.single { Files.exists(it) }))
+    }
+
+    @Test fun aHardLinkRemovedOutsideTheJobStillCountsAsAChange() {
+        FileSystems.register(LinkTimesFs())
+        val (_, other) = linkedPair()
+        val spec = runBlocking { Operations.prepareDelete(listOf(FileSystems.of(file.loc()).stat(file.loc()))) }
+        Thread.sleep(20)
+        Files.delete(other)
+        runBlocking { DeleteJob.run(spec, job) }
+        assertEquals(ItemOutcome.FAILED, job.results.single().outcome)
+        assertTrue(Files.exists(file))
+    }
+
     @Test fun deleteRefusesChangedTargetBetweenConfirmationAndAdmission() {
         val spec = runBlocking { Operations.prepareDelete(listOf(fs.stat(file.loc()))) }
         Files.writeString(file, "a different document")
