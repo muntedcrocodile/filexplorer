@@ -8,7 +8,10 @@ terminal/src/main/assets/filexplorer-terminal/filexplorer.fish.
 
     python3 shell-runtime/tools/build_fish.py --host /path/to/folder
     python3 terminal/tools/fish_sync_host_test.py --fish /path/to/folder/fish [--atuin /path/to/folder/atuin]
-                                                  [--only TEXT] [--rounds N]
+                                                  [--only TEXT] [--rounds N] [--linux FOLDER]
+
+With --linux the same shell runs inside the small Linux system under PRoot, as in the Linux
+terminal of the app. FOLDER comes from "build_linux.py --host".
 
 While a request waits, the test sends the wake-up signal every few milliseconds, whether the shell
 is idle or not. The app is much more careful, so a pass here does not depend on its timing.
@@ -24,6 +27,17 @@ from zsh_sync_host_test import Shell, prompt_ready  # noqa: E402
 
 CONFIG = Path(__file__).resolve().parents[1] / 'src/main/assets/filexplorer-terminal/filexplorer.fish'
 VI = 'fish_vi_key_bindings\n'
+
+
+LINUX = None  # folder with proot, proot_loader and the unpacked system
+LIBRARIES = ['/lib64', '/usr/lib/x86_64-linux-gnu', '/lib/x86_64-linux-gnu']  # for the fish of this machine
+
+
+def linux_command(fish, root, start):
+    command = [str(LINUX / 'proot'), '-0', '--link2symlink', '--kill-on-exit', '-r', str(LINUX / 'system')]
+    for folder in ['/dev', '/proc', '/sys', str(root), str(Path(fish).parent), *filter(os.path.exists, LIBRARIES)]:
+        command += ['-b', folder]
+    return [*command, '-w', str(start), fish, '-l', '-i']
 
 
 class Fish(Shell):
@@ -50,9 +64,13 @@ class Fish(Shell):
         self.evt_r, evt_w = os.pipe()
         self.master, slave = os.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 200, 0, 0))
+        if LINUX:
+            env.update(PROOT_LOADER=str(LINUX / 'proot_loader'), PROOT_TMP_DIR=str(root), PATH=f'{bin_}:/usr/bin:/bin:/sbin')
+        command = linux_command(fish, root, self.start) if LINUX else [fish, '-fish', '-i']
         setup = """
 import fcntl, os, sys, termios
-slave, requests, reports = map(int, sys.argv[1:])
+slave, requests, reports = map(int, sys.argv[1:4])
+command = sys.argv[4:]
 fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
 for fd in (0, 1, 2):
     os.dup2(slave, fd)
@@ -62,10 +80,10 @@ if 'FILEXPLORER_SYNC' in os.environ:
     os.dup2(100, 3)
     os.dup2(101, 4)
 os.closerange(5 if 'FILEXPLORER_SYNC' in os.environ else 3, max(slave, requests, reports, 101) + 1)
-os.execve(os.environ['SHELL'], ['-fish', '-i'], os.environ)
+os.execve(command[0], command[0 if command[0].endswith('proot') else 1:], os.environ)
 """
         self.child = subprocess.Popen(
-            [sys.executable, '-I', '-c', setup, str(slave), str(req_r), str(evt_w)],
+            [sys.executable, '-I', '-c', setup, str(slave), str(req_r), str(evt_w), *command],
             start_new_session=True, cwd=self.start, env=env, pass_fds=(slave, req_r, evt_w))
         os.close(slave); os.close(req_r); os.close(evt_w)
         self.output, self.lock = b'', threading.Lock()
@@ -154,6 +172,8 @@ os.execve(os.environ['SHELL'], ['-fish', '-i'], os.environ)
         return any(e[0] in ('cdok', 'cderr') and e[1] == str(rid) for e in self.log)
 
     def cwd(self):
+        if LINUX:  # PRoot only imitates the folder, so ask what the shell reported
+            return next(e[1] for e in reversed(self.log) if e[0] == 'cwd')
         return os.readlink(f'/proc/{self.child.pid}/cwd')
 
     def run(self, text, pattern, timeout=60):
@@ -189,7 +209,8 @@ def deferred(sh, root, begin, finish, ready=0.3):
 
 @case('startup reports ready with its process, the initial folder and idle, and prints no greeting')
 def _(sh, root):
-    assert sh.event({'ready'}) == ('ready', '1', str(sh.child.pid))
+    ready = sh.event({'ready'})
+    assert ready[:2] == ('ready', '1') and (LINUX or ready[2] == str(sh.child.pid)), ready
     assert sh.event({'cwd'}) == ('cwd', str(sh.start))
     sh.event({'idle'})
     time.sleep(0.3)
@@ -223,7 +244,7 @@ def _(sh, root):
         sh.cd(i, path)
         event = sh.event({'cdok', 'cderr'})
         assert event == ('cdok', str(i), os.fsdecode(path)), (name, event)
-        assert os.readlink(b'/proc/%d/cwd' % sh.child.pid) == path, name
+        assert LINUX or os.readlink(b'/proc/%d/cwd' % sh.child.pid) == path, name
 
 
 @case('missing, not a folder, not allowed: reported, folder kept')
@@ -232,7 +253,7 @@ def _(sh, root):
     (root / 'file').write_text('x')
     (root / 'locked').mkdir(mode=0)
     for i, (name, reason) in enumerate([('nope', 'missing'), ('file', 'notdir'), ('locked', 'denied')], 1):
-        if name == 'locked' and os.geteuid() == 0:
+        if name == 'locked' and (os.geteuid() == 0 or LINUX):  # nothing is forbidden to root
             continue
         sh.cd(i, root / name)
         assert sh.event({'cdok', 'cderr'}) == ('cderr', str(i), str(root / name), reason)
@@ -440,7 +461,11 @@ def _(sh, root):
 def _(sh, root):
     prompt_ready(sh)
     sh.type('exec sh\r')
-    sh.event({'<eof>'})
+    if LINUX:  # PRoot keeps the pipe open, but "busy" already ended the requests
+        sh.event({'busy'})
+        time.sleep(1)
+    else:
+        sh.event({'<eof>'})
     for _ in range(20):
         os.kill(sh.child.pid, signal.SIGURG)
     sh.run('echo al$((1+1))ve', rb'al2ve')
@@ -463,12 +488,24 @@ def _(sh, root):
     assert sh.event({'cdok'}) == ('cdok', '1', str(root))
 
 
+def cat_answers(sh):
+    """Keys sent while a program is still being started can get lost, also without the app."""
+    for attempt in range(20):
+        mark = sh.mark()
+        sh.type('started\r')
+        try:
+            return sh.wait_output(rb'started\r\n.*started', mark, 3)
+        except AssertionError:
+            pass
+    raise AssertionError('cat does not answer')
+
+
 @case('Ctrl+Z suspends, fg resumes')
 def _(sh, root):
     prompt_ready(sh)
     sh.type('cat\r')
     sh.event({'busy'})
-    time.sleep(0.3)
+    cat_answers(sh)  # Ctrl+Z before that would hit no program
     sh.type(b'\x1a')
     sh.event({'idle'})
     time.sleep(0.3)
@@ -624,7 +661,7 @@ def _(sh, root):
         except OSError:
             pass  # another user's process, or one that has just ended
     # With python3 installed, fish also makes completions from the man pages in the background.
-    assert set(names) <= {'fish', 'sh', 'python3'}, names
+    assert set(names) <= {'fish', 'sh', 'python3', 'proot'}, names
 
 
 for name, script in (('missing', None), ('failing', 'exit 7'), ('hanging', 'exec sleep 60'), ('crashing', 'kill -SEGV $$')):
@@ -649,8 +686,15 @@ def main():
     ap.add_argument('--atuin')
     ap.add_argument('--only', default='')
     ap.add_argument('--rounds', type=int, default=25)
+    ap.add_argument('--linux')
     args = ap.parse_args()
     fish = os.path.abspath(args.fish)
+    if args.linux:
+        global LINUX
+        LINUX = Path(args.linux).resolve()
+        if not (LINUX / 'system').is_dir():
+            (LINUX / 'system').mkdir()
+            subprocess.run(['tar', 'xf', LINUX / 'system.tar', '-C', LINUX / 'system'], check=True)
     passed = failed = skipped = 0
     for name, fn, options in CASES:
         options = dict(options)
