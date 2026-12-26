@@ -10,6 +10,7 @@ import dev.muntedcrocodile.filexplorer.thumbs.SourcePlan
 import dev.muntedcrocodile.filexplorer.thumbs.ThumbKey
 import java.io.FileDescriptor
 import java.io.IOException
+import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import dev.muntedcrocodile.filexplorer.thumbs.MemoryThumbCache
@@ -46,7 +47,8 @@ class SourcesTest {
 
     /** Records every decoder call; produces no bitmaps (android.jar stubs). */
     private class FakeDecoders : ThumbDecoders {
-        val calls = ArrayList<String>()
+        /** Loads run in parallel, and adding to a plain list at the same time can throw. */
+        val calls: MutableList<String> = Collections.synchronizedList(ArrayList())
         var textLines: List<String>? = null
         var imageFailure: Exception? = null
         override fun image(fd: FileDescriptor, px: Int): Bitmap? { calls += "image:$px"; imageFailure?.let { throw it }; return null }
