@@ -457,6 +457,14 @@ and the backup name before replacement. Recovery checks all three names.
 A remote write without a confirmed outcome can still become visible after
 a missing lookup. Keep and report its recorded stage name without retrying.
 
+A pause leaves the open streams idle, and a server may close them. If a copy
+fails with a connection or I/O error after its job was paused for a second or
+more, the item starts again once, under a new stage name. This requires that
+nothing was published and that the worker removed its own stage or found none.
+It never applies to a write to a server, which keeps the rule above. A
+read-back or source check that dies the same way is read again once. A failure
+without a pause, or a second failure, is the item's result.
+
 Each WebDAV backup name embeds a fresh random UUID recorded for that job
 and item before MOVE. The exact journalled name provides ownership evidence
 across a MOVE that changes the ETag. Recovery checks the original's type

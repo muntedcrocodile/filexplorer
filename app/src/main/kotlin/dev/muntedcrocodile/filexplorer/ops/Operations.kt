@@ -42,6 +42,7 @@ import dev.muntedcrocodile.filexplorer.remote.webDavDeletePrefix
 import dev.muntedcrocodile.filexplorer.remote.webDavIsolationName
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
 import java.security.MessageDigest
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
@@ -1472,9 +1473,9 @@ private class TransferRun(
         if (stage.type == EntryType.SYMLINK) return stage.linkTarget != null && stage.linkTarget == replace.linkTarget
         if (stage.size != null && replace.size != null && stage.size != replace.size) return false
         return try {
-            val actual = fs.openInput(replace.location).use { Transfer.hash(it, "SHA-256", job) }
+            val actual = sha256 { fs.openInput(replace.location) }
             replace.recheck()
-            Transfer.hex(actual) == item.receipt().getString("hash")
+            actual == item.receipt().getString("hash")
         } catch (e: FsException) {
             (e.cause as? CancellationException)?.let { throw it }
             false
@@ -1706,7 +1707,35 @@ private class TransferRun(
         return final
     }
 
+    /** A stream that died while the job was paused is an interruption, so that item starts again, once. */
     private suspend fun publish(item: Item, dir: Location, name: String, replace: Entry?) {
+        val watch = PauseWatch(job)
+        try {
+            return publish(item, dir, name, replace, watch)
+        } catch (failure: FsException) {
+            if (!watch.clean || !watch.interrupted(failure)) throw failure
+        } catch (failure: IOException) {
+            if (!watch.clean || !watch.interrupted(failure)) throw failure
+        }
+        job.checkpoint()
+        publish(item, dir, name, replace, PauseWatch(job))
+    }
+
+    /** Reading again is safe, so a read that died while the job was paused is repeated once. */
+    private suspend fun sha256(open: () -> InputStream): String {
+        val watch = PauseWatch(job)
+        try {
+            return Transfer.hex(open().use { Transfer.hash(it, "SHA-256", watch) })
+        } catch (failure: FsException) {
+            if (!watch.interrupted(failure)) throw failure
+        } catch (failure: IOException) {
+            if (!watch.interrupted(failure)) throw failure
+        }
+        job.checkpoint()
+        return Transfer.hex(open().use { Transfer.hash(it, "SHA-256", job) })
+    }
+
+    private suspend fun publish(item: Item, dir: Location, name: String, replace: Entry?, watch: PauseWatch) {
         val src = item.source
         val receipt = item.receipt()
         val caps = fs.capabilities(dir)
@@ -1785,7 +1814,7 @@ private class TransferRun(
                         fs.writeWithReceipt(path) { output ->
                             // The backend's blocking writer calls us synchronously on the IO worker.
                             copied = runBlocking(worker ?: kotlin.coroutines.EmptyCoroutineContext) {
-                                Transfer.copy(input, output, job, digest) { progress(item, it) }
+                                Transfer.copy(input, output, watch, digest) { progress(item, it) }
                             }
                         }
                     }
@@ -1908,9 +1937,13 @@ private class TransferRun(
                 if (settled != null) return finish(item, settled, recovering = true)
             }
             cleanup()?.let { throw FsException(failure.error, withStage(failure.userMessage, it), failure) }
+            // Not after a rollback either: that original has just been moved away and back.
+            watch.clean = !publishing && rejected == null && dir !is Location.Remote
             throw failure
         } catch (failure: IOException) {
             cleanup()?.let { throw IOException(withStage(failure.message, it), failure) }
+            // A write to a server can still take effect after it was found missing (ADR-0013).
+            watch.clean = !publishing && dir !is Location.Remote
             throw failure
         } finally {
             cleanup()
@@ -1951,8 +1984,8 @@ private class TransferRun(
         job.checkpoint()
         targetParent(item)
         entry.recheck()
-        val actual = fs.openInput(entry.location).use { Transfer.hash(it, "SHA-256", job) }
-        if (Transfer.hex(actual) != item.receipt().getString("hash")) invalid("SHA-256 read-back did not match. Source kept.")
+        val actual = sha256 { fs.openInput(entry.location) }
+        if (actual != item.receipt().getString("hash")) invalid("SHA-256 read-back did not match. Source kept.")
         entry.recheck()
     }
 
@@ -2063,8 +2096,8 @@ private class TransferRun(
                     // Some backends expose only coarse timestamps or no validators at all.
                     item.checkParents()
                     item.recheck()
-                    val current = item.fs.openInput(src.location).use { Transfer.hash(it, "SHA-256", job) }
-                    if (Transfer.hex(current) != receipt.getString("hash")) invalid("Source changed. Original kept.")
+                    val current = sha256 { item.fs.openInput(src.location) }
+                    if (current != receipt.getString("hash")) invalid("Source changed. Original kept.")
                 }
                 job.checkpoint()
                 final.checkDestinationFolder()
@@ -2087,6 +2120,29 @@ private class TransferRun(
             issues.add(item)
             item.record(Outcome.FAILED, "Copied but could not verify removal. ${e.message}")
         }
+    }
+}
+
+/** Notices a pause long enough for a server to close an idle stream. */
+private class PauseWatch(private val job: JobContext) : JobContext by job {
+    var paused = false
+        private set
+    /** The failed attempt left nothing at the destination, so it can start again. */
+    var clean = false
+
+    override suspend fun checkpoint() {
+        // The monotonic clock can stop while the device sleeps, so ask both.
+        val ticks = System.nanoTime()
+        val clock = System.currentTimeMillis()
+        job.checkpoint()
+        if (System.nanoTime() - ticks >= PAUSE_MS * 1_000_000 || System.currentTimeMillis() - clock >= PAUSE_MS) paused = true
+    }
+
+    fun interrupted(failure: Exception) = paused && (failure is IOException ||
+        failure is FsException && failure.error in setOf(FsError.IO, FsError.DISCONNECTED) && failure.cause !is InvalidCheckpoint)
+
+    private companion object {
+        const val PAUSE_MS = 1000L
     }
 }
 
