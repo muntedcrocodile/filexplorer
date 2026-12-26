@@ -1132,7 +1132,8 @@ class RemoteFixtureTest {
                 val left = files.names()
                 return when {
                     job.done && left.isEmpty() -> null
-                    job.cut(dir) && left.none { PRIVATE in it } && tries > 1 -> {
+                    // A job that says it is done but left something is a fault, so it is not run again.
+                    !job.done && job.cut(dir) && left.none { PRIVATE in it } && tries > 1 -> {
                         repeated.incrementAndGet()
                         Thread.sleep(1_000) // Apache needs a moment to stop the process
                         run(depth, n, tries - 1)
@@ -1202,7 +1203,8 @@ class RemoteFixtureTest {
         val repeated = AtomicInteger()
         webDavFolders(programs::getValue) { folder, _ ->
             val numbers = AtomicInteger()
-            fun run(added: Added, tries: Int = 3): String? {
+            // [last] gets the try whose result counts.
+            fun run(added: Added, tries: Int = 3, last: (Added) -> Unit = {}): String? {
                 val id = "added${numbers.incrementAndGet()}".also { programs[it] = added }
                 val dir = folder(id)
                 val root = onServer(dir)
@@ -1219,18 +1221,20 @@ class RemoteFixtureTest {
                     job.done && !added.recreate -> "FALSE SUCCESS"
                     else -> null
                 }
-                // Nothing was added, and the folder is still there under its own name.
-                val untouched = added.method == null && (left == listOf("x") || left == listOf("x", "x/a.txt"))
+                // The job doesn't claim success, nothing was added, and the folder is still there under its own name.
+                val untouched = !job.done && added.method == null && (left == listOf("x") || left == listOf("x", "x/a.txt"))
                 if (job.cut(dir) && (fault == null || (fault == "NOT DELETED" && untouched)) && tries > 1) {
                     repeated.incrementAndGet()
                     Thread.sleep(1_000) // Apache needs a moment to stop the process
-                    return run(added.again(), tries - 1)
+                    return run(added.again(), tries - 1, last)
                 }
+                last(added)
                 return fault?.let { "$it\n  messages: ${job.messages}\n  left: $left" }
             }
             val cases = listOf(false, true).flatMap { hold ->
-                val whole = Added(Int.MAX_VALUE, "", recreate = false, timeBack = false, hold)
-                assertNull(run(whole))
+                var whole = Added(Int.MAX_VALUE, "", recreate = false, timeBack = false, hold)
+                // A try that broke off made fewer requests.
+                assertNull(run(whole) { whole = it })
                 // The number of looks at a weak tag can vary.
                 (1..whole.requests.get() + 3).flatMap { at ->
                     listOf("a file", "a folder", "a folder with a file").flatMap { what ->
