@@ -3,7 +3,7 @@
 One command plays the test steps on a phone, checks the files by SHA-256 at both ends after every
 step, takes named pictures and writes one results page. A second command compares the pictures later.
 
-**It was written for the screens of FileXplorer 0.2.1.** It finds buttons by their exact words, so a later version
+**It was written for the screens of FileXplorer 1.0.0.** Only `update-before` also knows those of 0.2.x (`old_screens.py`). It finds buttons by their exact words, so a later version
 with other words or another layout needs changed steps. This page says what each section does. It holds no results.
 
 It needs `bash`, `python3` (3.10 or later, no packages), `adb`, `ssh` and
@@ -20,8 +20,11 @@ export ANDROID_SERIAL=...          # the phone, from adb devices
 export EVIDENCE_DIR=...            # a new private folder outside the repository
 export FX_FIXTURE_HOST=...         # the machine with the test servers
 export FX_AGENT_DEVICE='...'       # the whole agent-device command line for this phone
-python3 tools/device/runner/run.py --test-app --bundle FOLDER --sections connections,transfers,archives,servers
+python3 tools/device/runner/run.py --test-app --bundle FOLDER --sections connections,transfers,paste,archives,servers
 ```
+
+**Play many sections in one run.** Starting and ending a run costs more than a minute, and so does every start of the app. The runner
+starts the app again only after a failure. Between two sections it deletes its own folders on the phone and the servers.
 
 **Use an installation of FileXplorer that holds nothing you want to keep.** With `--test-app` you confirm that. Without it a run stops
 before it touches the phone. A run changes the app's own data:
@@ -51,6 +54,9 @@ steps, such as `M8` or `C3`, are only labels, and have nothing to do with the nu
 | `--list` | Show the sections. |
 | `--prove` | Show that the checks work. Needs no phone. With `--sections`, only the checks of those sections. |
 | `--test-app` | Needed for every run on a phone, see above. `--list` and `--prove` don't need it. |
+| `--steps LIST` | With `--sections`: play only the parts that have these steps, such as `M9,M8`, and what the section needs first. |
+| `--failed FOLDER` | Play again what did not pass in the run with this evidence folder, and nothing else. |
+| `--resume FOLDER` | Go on with a run that was cut off, see below. |
 | `--apk FILE` | Also compare the installed app with this file. |
 | `--before FOLDER` | For `update-after`: the evidence folder of `update-before`. |
 | `--restored FILE` | For `restore`: what the backup must bring back. See below. |
@@ -60,6 +66,17 @@ steps, such as `M8` or `C3`, are only labels, and have nothing to do with the nu
 
 The exit code is 0 for pass, 1 for fail and 2 for unclear. `results.md` is the page to read,
 `results.json` has the same for scripts.
+
+## Go on after a cut, and play a failed step again
+
+`results.json` and `results.md` are written after every step. If the runner is killed or the machine goes off, start it again
+with a new `EVIDENCE_DIR` and `--resume` with the old folder. It takes over the results of the sections that were done, first
+puts back the route and the phone's settings that the old run had changed, deletes what it left, and plays the section in the middle from
+its start, then the rest. The evidence of both runs belongs together: the new results name the files of the old folder.
+"All other files are as before" then counts from the second start. A run that lost a file is not continued.
+
+`--failed FOLDER --clean` plays the failed steps again, each with the part that it belongs to. A step that prepares a whole section,
+such as `K-start`, brings the whole section back. The new results hold only what was played again, so keep both folders.
 
 ## What the test servers must hold
 
@@ -84,6 +101,19 @@ the sections `tests` and `datacopy` run without extra work. By hand, before the 
 
 `fixtures()` and `archives()` in `prove.py` make small copies of all this, and show the exact names.
 
+## Files that change before Paste, and interrupted copies
+
+Copy and Cut only note the items, and Paste starts the job in another tab. The section `paste` changes the noted files over adb between the two:
+it edits one, deletes one, and puts another file with the same size and time in the place of a third. The app has to name each of them.
+It also closes the app after Cut, changes an option for one paste, and pastes into a document folder and out of it. In `K4-replaced`
+a document is replaced while its move is paused. The new one must stay.
+
+In `folders`, `C7-resume` takes the all-files access away while a move is paused. What Android hides then fails, and must stay on the phone.
+
+The jobs that are paused or force-stopped copy 30 MB to or from a server. If the network is so fast that such a job is over before it
+can be stopped, the step says "not tested". Then make `BIG` in `steps_transfers.py` larger. The archives on the phone itself keep 300 MB, because 30 MB are
+unpacked too fast there. SMB and WebDAV get only the steps in which they can differ from SFTP.
+
 ## An uninstall, and an update
 
 These sections run on their own, because somebody has to install a build before or after them.
@@ -96,7 +126,8 @@ The runner never does.
    Saved passwords and private keys of connections don't survive an uninstall, even with the copy.
    At the end the copy on the phone's shared storage is removed, also after a failure.
 2. Install the older release, then run `--sections update-before`. It gives the app tabs, a bookmark, a preset,
-   connections, a document folder, an unsaved change and a paused copy, and leaves them there.
+   connections, a document folder, an unsaved change and a paused copy, and leaves them there. It sees by the
+   bottom bar whether that release still has the screens of 0.2.x.
 3. Install the newer release over it with `adb install -r`. Then run `--sections update-after --before FOLDER`.
 4. `--sections release --apk FILE` checks the release build itself.
 
@@ -107,7 +138,7 @@ route to the test servers, and not the app's test package. It compares the insta
 is "unclear"), and gives the app its access to all files. On the phone, SFTP, SMB and WebDAV it moves, copies with Replace,
 copies back and deletes small files, compared by SHA-256 at both ends. It moves a file with Replace on the phone and from SFTP,
 and notes the hashes before and after. Then come a ZIP, the editor, the terminal, the grid, and from `idle` and `dav-folders` a new
-folder and a new name after pauses, and all five rounds. After a failure it goes on with the next part, unless a file was lost.
+folder and a new name after pauses, and two of the five rounds. After a failure it goes on with the next part, unless a file was lost.
 
 ## Changes on WebDAV after a pause
 
@@ -167,7 +198,7 @@ Write their results nowhere public.
   when that is the one unfinished job. It reads this from the app's own record, through the app's terminal. Otherwise it stops
   before it taps Resume, and the step is "unclear". It never writes to the backup or deletes it. The file is JSON with these entries: `tabs`, `draft characters`,
   `finished jobs` and `edit limit` (numbers), `bookmarks`, `presets`, `connections` and `host keys` (lists of names;
-  the last are the connections that know their server's key), `view` (labels on the View page, with true or false),
+  the last are the connections that know their server's key), `view` (labels in the group View of Settings, with true or false),
   `time format`, `paused` (`{"done": 400, "total": 3001}`), `home folder` (the plain name of one folder in the terminal's home) and
   `home`: for each path in it `[mode, "file", time, SHA-256]`, `[mode, "link", null, target]` or
   `[mode, "folder", null, null]`.
@@ -177,18 +208,20 @@ Write their results nowhere public.
 
 ## What it touches
 
-- On the phone: only `FileXplorerFixtures/test-work/auto`. In the app: two tabs, and the connections
+- On the phone: only `FileXplorerFixtures/test-work/auto`. In the app: its first tabs, and the connections
   whose names start with `auto-`. It clears finished jobs, and the app's kept thumbnails and copies with the app's own "Clear cache".
   The update sections also add what is named above, and `auto-home.txt` in the terminal's home.
-- On each server: the folder `phone-test/auto`, which it makes and deletes with the app, and for a moment
-  `phone-test/auto-terminal.txt`. On the OpenSSH server it also writes archives in `phone-test/auto` with its own sign-in. All other files are listed before and after, and must be the same.
+- On each server: the folder `phone-test/auto`, and for a moment
+  `phone-test/auto-terminal.txt`. The steps under test make and delete it with the app. To prepare
+  and to clean up, the runner uses its own sign-in: SSH, SFTP, WebDAV through `curl`, and SMB through `smbclient`. Without `smbclient` on this
+  machine the app deletes the folder on SMB, which takes longer. It never deletes anything outside `phone-test/auto`. All other files are listed before and after, and must be the same.
 - Font size and rotation for `dialogs`, `pages` and `terminal`, the display size (`wm density`) for `grid`, and the app's
   all-files access for `folders`. The old values go back after each check, also after a failed one. They are also in
   `settings-before.txt`, for the case that the runner is killed. No other setting can be changed.
 - For a moment, folders in the terminal's home: `auto-search` for the section `find`, `auto-copy` and `auto-home` for `folders`.
 - A private key or the certificate is on shared storage only while the app imports it.
 
-Every part starts the app again. What an earlier failure left then asks or goes on: the runner cancels its own unfinished jobs,
+After a failure the next part starts the app again. What the failure left then asks or goes on: the runner cancels its own unfinished jobs,
 says "Don't connect" about a server whose key nobody accepted in this run, and discards old unsaved changes to its own files.
 The results list all of that under "Done to go on after a failure". Look there first when that line is in the results of a run
 without a failed step. A job of somebody else is never touched.
