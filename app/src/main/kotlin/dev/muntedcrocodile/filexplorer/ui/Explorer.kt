@@ -169,7 +169,7 @@ internal fun ExplorerPane(tabId: String, content: PaneContent, modifier: Modifie
     SideEffect { content.show(tab.location, visible, path.containerParent) }
     val noted by NotedItems.noted.collectAsState()
     val cut = remember(noted?.id) { noted?.takeIf { it.cut }?.items?.mapTo(HashSet()) { it.location }.orEmpty() }
-    fun selectAll() { AppState.selection[tabId] = visible.mapTo(mutableSetOf()) { it.location } }
+    fun selectAll() = AppState.select(tabId, visible.mapTo(mutableSetOf()) { it.location })
 
     Column(modifier.background(Fx.bg)) {
         PathBar(tabId, tab.location, ws.bookmarks.any { it.location == tab.location }, tab.back.isNotEmpty(), tab.forward.isNotEmpty(), path.crumbs,
@@ -238,7 +238,7 @@ internal fun ExplorerPane(tabId: String, content: PaneContent, modifier: Modifie
                     entries = visible, settings = settings, selection = selection, cut = cut,
                     onOpen = { e -> if (e.isDirectory) Workspace.navigate(tabId, e.location) else Integration.open(context, tabId, e) },
                     onToggle = { AppState.toggle(tabId, it) },
-                    onSetSelection = { AppState.selection[tabId] = it },
+                    onSetSelection = { AppState.select(tabId, it) },
                     onDetails = { AppState.dialog = DialogRequest.Details(it, tabId) },
                     thumb = { e, m -> EntryThumb(e, tilePx, m) },
                     modifier = Modifier.fillMaxSize(),

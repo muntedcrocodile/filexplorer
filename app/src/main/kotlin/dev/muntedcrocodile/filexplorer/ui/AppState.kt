@@ -148,7 +148,13 @@ object AppState {
     fun selected(tabId: String): Set<Location> = selection[tabId] ?: emptySet()
     fun toggle(tabId: String, location: Location) {
         val s = selected(tabId)
-        selection[tabId] = if (location in s) s - location else s + location
+        select(tabId, if (location in s) s - location else s + location)
+    }
+    /** What the user selects. A listing that changes the selection sets [selection] itself. */
+    fun select(tabId: String, now: Set<Location>) {
+        val before = selected(tabId)
+        selection[tabId] = now
+        if (activatesPane(Workspace.state.value, tabId, before, now)) Workspace.activate(tabId)
     }
     fun clearSelection(tabId: String) { selection.remove(tabId) }
 }

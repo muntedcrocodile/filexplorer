@@ -8,7 +8,9 @@ import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.ops.Noted
 import dev.muntedcrocodile.filexplorer.ops.PasteCheck
 import dev.muntedcrocodile.filexplorer.ops.Pasted
+import dev.muntedcrocodile.filexplorer.workspace.Tab
 import dev.muntedcrocodile.filexplorer.workspace.TransferDefaults
+import dev.muntedcrocodile.filexplorer.workspace.WorkspaceState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -138,4 +140,16 @@ class BarStateTest {
     }
 
     @Test fun theQuestionNamesTheDestination() = assertEquals("Paste into /to", pasteTarget(to))
+
+    @Test fun onlySelectingSomethingMakesTheOtherFolderActive() {
+        val x = Location.Local("/from/x")
+        val y = Location.Local("/from/y")
+        val ws = WorkspaceState(listOf(Tab("a", from), Tab("b", to), Tab("c", to)), active = "a", split = "b")
+        assertTrue(activatesPane(ws, "b", emptySet(), setOf(x)))
+        assertTrue(activatesPane(ws, "b", setOf(x), setOf(x, y)))
+        // A refresh removed one of the selected items, or one was unticked.
+        assertFalse(activatesPane(ws, "b", setOf(x, y), setOf(x)))
+        assertFalse(activatesPane(ws, "b", setOf(x), setOf(x)))
+        assertFalse(activatesPane(ws, "c", emptySet(), setOf(x)))
+    }
 }

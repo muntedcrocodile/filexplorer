@@ -293,6 +293,6 @@ private fun MoreMenu(open: Boolean, close: () -> Unit, tab: Tab, content: PaneCo
                 item("Create archive…") { act { AppState.dialog = DialogRequest.Compress(it, folder, tab.id) } }
             item(action.label) { run(action) }
         }
-        item("Select all") { AppState.selection[tab.id] = content.at(folder).mapTo(mutableSetOf()) { it.location } }
+        item("Select all") { AppState.select(tab.id, content.at(folder).mapTo(mutableSetOf()) { it.location }) }
     }
 }
