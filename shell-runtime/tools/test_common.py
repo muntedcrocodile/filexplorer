@@ -2,6 +2,7 @@
 import hashlib
 import io
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -10,6 +11,7 @@ import authored_terminfo as authored
 import build_fish
 import build_linux
 import build_terminfo
+import collect_sources
 import common
 
 
@@ -19,6 +21,33 @@ class EnvironmentTest(unittest.TestCase):
         with patch.dict('os.environ', settings), patch('fetch_rust.install', return_value=Path('/rust')):
             env, _ = build_fish.environment(Path('/work'), build_fish.ANDROID)
         self.assertFalse(settings.keys() & env.keys())
+
+
+class SourceArchiveTest(unittest.TestCase):
+    def test_only_files_of_the_commit_are_packed(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+
+            def git(*args):
+                subprocess.run(['git', '-C', temp, '-c', 'user.name=x', '-c', 'user.email=x@example.org', *args], check=True, capture_output=True)
+            git('init')
+            (root / '.gitignore').write_text('secret\n')
+            (root / 'own').mkdir()
+            (root / 'own/a').write_text('a')
+            (root / 'other').write_text('other')
+            git('add', '-A')
+            git('commit', '-m', 'one')
+            (root / 'own/secret').write_text('ignored by git')
+            self.assertEqual({'own/a': (b'a', False)}, collect_sources.committed(root, 'own'))
+            (root / 'own/new').write_text('not committed')
+            with self.assertRaises(SystemExit):
+                collect_sources.committed(root, 'own')
+            (root / 'own/new').unlink()
+            (root / 'own/link').symlink_to('/etc/passwd')
+            git('add', '-A')
+            git('commit', '-m', 'two')
+            with self.assertRaisesRegex(SystemExit, 'own/link'):
+                collect_sources.committed(root, 'own')
 
 
 class FinishedFolderTest(unittest.TestCase):

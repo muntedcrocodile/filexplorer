@@ -5,17 +5,32 @@
   collect_sources.py FILE.tar
 
 The file holds the pinned original archives, Alpine's package recipes, every Rust crate for Android that
-the lock files of fish and atuin name, and shell-runtime with our patches and build scripts. Two runs
-give the same bytes. The Rust compiler is not in it: it is a tool, and its own archives are pinned in
+the lock files of fish and atuin name, and shell-runtime with our patches and build scripts, as it is in
+the commit that is checked out. Two runs give the same bytes. The Rust compiler is not in it: it is a tool, and its own archives are pinned in
 fetch_rust.py.
 """
-import io, os, shutil, sys, tarfile
+import io, os, shutil, subprocess, sys, tarfile
 from pathlib import Path
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import build_fish, build_image, build_linux  # noqa: E401,E402
 import common as base  # noqa: E402
+
+
+def committed(root, folder):
+    """The files of a folder in the commit that is checked out: names, contents and whether they can be run."""
+    def git(*args):
+        return subprocess.check_output(['git', '-C', root, *args])
+    if git('status', '--porcelain', '--', folder):
+        raise SystemExit(f'{folder} is not as in the commit. Commit or remove the changes first.')
+    found = {}
+    for line in git('ls-tree', '-r', '-z', 'HEAD', '--', folder).decode().split('\0')[:-1]:
+        (mode, _, blob), name = line.split('\t')[0].split(), line.split('\t', 1)[1]
+        if mode not in ('100644', '100755'):
+            raise SystemExit(f'{name} is a link or no file')
+        found[name] = git('cat-file', 'blob', blob), mode == '100755'
+    return found
 
 
 def crates(work):
@@ -37,6 +52,7 @@ def crates(work):
 
 
 def main(target):
+    own = committed(base.ROOT, 'shell-runtime')
     build_image.fetch_all()
     files = {}
     for archives in (base.ARCHIVES, build_fish.ARCHIVES, build_image.ARCHIVES, build_linux.ARCHIVES):
@@ -46,26 +62,22 @@ def main(target):
     for name in build_image.RECIPES:
         path = build_image.recipe_path(name)
         files[f'archives/{path.name}'] = path
-    own = base.ROOT / 'shell-runtime'
-    for path in sorted(own.rglob('*')):
-        inside = path.relative_to(base.ROOT)
-        if path.is_file() and inside.parts[1] != 'build' and '__pycache__' not in inside.parts:
-            files[str(inside)] = path
     work = base.BUILD / 'sources-work'
     if work.exists():
         shutil.rmtree(work)
     work.mkdir(parents=True)
     files.update(crates(work))
+    packed = {name: (path, os.access(path, os.X_OK)) for name, path in files.items()} | own
     part = target.with_name(target.name + '.part')
     with tarfile.open(part, 'w', format=tarfile.PAX_FORMAT) as archive:
-        for name, path in sorted(files.items()):
+        for name, (content, runs) in sorted(packed.items()):
+            content = content if isinstance(content, bytes) else content.read_bytes()
             entry = tarfile.TarInfo(name)
-            entry.size, entry.mtime = path.stat().st_size, build_image.DATE
-            entry.mode = 0o755 if os.access(path, os.X_OK) else 0o644
-            archive.addfile(entry, io.BytesIO(path.read_bytes()))
+            entry.size, entry.mtime, entry.mode = len(content), build_image.DATE, 0o755 if runs else 0o644
+            archive.addfile(entry, io.BytesIO(content))
     part.replace(target)
     shutil.rmtree(work)
-    print(f'Packed {len(files)} files, {target.stat().st_size} bytes, sha256 {base.sha(target)}')
+    print(f'Packed {len(packed)} files, {target.stat().st_size} bytes, sha256 {base.sha(target)}')
 
 
 if __name__ == '__main__':
