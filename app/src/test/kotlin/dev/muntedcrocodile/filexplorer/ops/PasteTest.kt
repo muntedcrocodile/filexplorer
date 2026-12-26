@@ -20,6 +20,8 @@ import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.jobs.ConflictChoice
 import dev.muntedcrocodile.filexplorer.jobs.ConflictDecision
 import dev.muntedcrocodile.filexplorer.jobs.ForegroundSession
+import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
+import dev.muntedcrocodile.filexplorer.jobs.ItemResult
 import dev.muntedcrocodile.filexplorer.jobs.JobContext
 import dev.muntedcrocodile.filexplorer.jobs.JobForeground
 import dev.muntedcrocodile.filexplorer.jobs.JobJournal
@@ -139,7 +141,8 @@ class PasteTest {
         val listed = FileSystems.of(folder).list(folder).entries.associateBy { it.location }
         return NotedItems.note(cut, items.map(listed::getValue), folder, "tab")
     }
-    private suspend fun pasteAll(dest: Location = out.loc()) = NotedItems.paste(NotedItems.check(NotedItems.noted.value!!), dest)
+    private suspend fun paste(check: PasteCheck, dest: Location) = NotedItems.paste(check, dest).jobId
+    private suspend fun pasteAll(dest: Location = out.loc()) = paste(NotedItems.check(NotedItems.noted.value!!), dest)
     private suspend fun refusal(block: suspend () -> Unit): String {
         try { block() } catch (e: FsException) { return e.userMessage }
         throw AssertionError("Not refused")
@@ -152,13 +155,20 @@ class PasteTest {
         private val tree = "content://test/tree/${root.fileName}"
         fun at(path: Path) = Location.Document(tree, path.toString())
         private fun local(l: Location) = Location.Local((l as Location.Document).documentId)
-        private fun Entry.document() = copy(location = at(Path.of((location as Location.Local).path)), device = null, inode = null, mode = null)
+        private fun Entry.document() = copy(location = at(Path.of((location as Location.Local).path)), device = null, inode = null, mode = null,
+            synthetic = setOf("deletable"))
         override fun handles(location: Location) = location is Location.Document && location.treeUri == tree
         override fun stat(location: Location) = JavaIoFileSystem.stat(local(location)).document()
         override fun list(dir: Location) = JavaIoFileSystem.list(local(dir)).let { l -> l.copy(entries = l.entries.map { it.document() }) }
-        override fun parent(location: Location): Location? = null
+        override fun parent(location: Location): Location? =
+            Path.of((location as Location.Document).documentId).takeIf { it != root }?.let { at(it.parent) }
+        override fun child(dir: Location, name: String) = at(Path.of((dir as Location.Document).documentId).resolve(name))
+        override fun createFile(dir: Location, name: String) = child(dir, name).also { JavaIoFileSystem.createFile(local(dir), name) }
+        override fun createDirectory(dir: Location, name: String) = child(dir, name).also { JavaIoFileSystem.createDirectory(local(dir), name) }
+        override fun openOutput(location: Location) = JavaIoFileSystem.openOutput(local(location))
+        override fun writeWithReceipt(location: Location, write: (OutputStream) -> Unit) = super<FileSystem>.writeWithReceipt(location, write)
         override fun openInput(location: Location, offset: Long) = JavaIoFileSystem.openInput(local(location), offset)
-        override fun capabilities(location: Location) = Capabilities(write = true, emptyOnlyDelete = false)
+        override fun capabilities(location: Location) = Capabilities(write = true, publishNoReplace = true, publishByCopy = true)
         override fun deleteObserved(expected: Entry) = super<FileSystem>.deleteObserved(expected)
         override fun delete(location: Location) = JavaIoFileSystem.delete(local(location))
     }
@@ -232,7 +242,7 @@ class PasteTest {
         assertEquals(where, emptyList<String>(), names(out))
 
         // The user agrees: the job takes the items as they are now.
-        val job = ended(NotedItems.paste(check, out.loc()))
+        val job = ended(paste(check, out.loc()))
         assertEquals("$where: ${job.results}", "unchanged", Files.readString(out.resolve("b.txt")))
         val copy = out.resolve("a.txt")
         when (what) {
@@ -311,13 +321,12 @@ class PasteTest {
     // --- the same folder, and a folder into itself ---
 
     @Test fun aCopyIntoTheSameFolderGetsANewName() = everyKind { kind, at ->
-        if (kind == Kind.DOCUMENT) return@everyKind // needs Android's provider
         val a = write(home.resolve("a.txt"), old)
         val folder = Files.createDirectory(home.resolve("folder"))
         write(folder.resolve("one"), "1")
         noteAt(false, at(home), listOf(at(a), at(folder)))
         for (n in 1..2) {
-            val job = ended(pasteAll(at(home)))
+            val job = ended(if (kind == Kind.DOCUMENT) pasteDocuments(at(home)) else pasteAll(at(home)))
             assertEquals("$kind: ${job.error} ${job.results}", JobStatus.COMPLETED, job.status)
             assertNull(job.question)
             assertEquals("$kind", old, Files.readString(home.resolve("a ($n).txt")))
@@ -326,6 +335,18 @@ class PasteTest {
         assertEquals("$kind", old, Files.readString(a))
         assertEquals("$kind", listOf("one"), names(folder))
         assertEquals(2, NotedItems.noted.value!!.pastes)
+    }
+
+    /** The job's title needs Android for a document's address, so the spec gets this destination here. */
+    private suspend fun pasteDocuments(dest: Location): String {
+        val submit = Operations.submit
+        Operations.submit = { kind, title, spec, id -> submit(kind, title, spec.put("dest", dest.toJson()), id) }
+        try {
+            Operations.checkDestination(NotedItems.check(NotedItems.noted.value!!).accepted, dest, newNames = true)
+            return pasteAll()
+        } finally {
+            Operations.submit = submit
+        }
     }
 
     @Test fun cutItemsStayWhereTheyAreInTheirOwnFolder() = test {
@@ -418,7 +439,7 @@ class PasteTest {
             queue.submit(kind, title, spec, id)
         }
         val check = NotedItems.check(NotedItems.noted.value!!)
-        val first = async { NotedItems.paste(check, out.loc()) }
+        val first = async { paste(check, out.loc()) }
         saving.await()
         // Still noted, because the queue has not taken the job yet.
         assertNotNull(NotedItems.noted.value)
@@ -438,7 +459,7 @@ class PasteTest {
         val other = Files.createDirectory(root.resolve("other-pane"))
         note(false, write(home.resolve("a.txt"), old))
         val check = NotedItems.check(NotedItems.noted.value!!)
-        val jobs = listOf(out, other).map { async { NotedItems.paste(check, it.loc()) } }.map { it.await() }
+        val jobs = listOf(out, other).map { async { paste(check, it.loc()) } }.map { it.await() }
         for (id in jobs) assertEquals(JobStatus.COMPLETED, ended(id).status)
         for (dir in listOf(out, other)) assertEquals(old, Files.readString(dir.resolve("a.txt")))
         assertEquals(2, NotedItems.noted.value!!.pastes)
@@ -551,6 +572,34 @@ class PasteTest {
         assertEquals(old, Files.readString(a))
     }
 
+    @Test fun everyDoubtfulStepCountsAsAChange() {
+        val stage = ".fx-stage-1"
+        fun unchanged(phase: String, outcome: String?, status: JobStatus, message: String = "Kept") = changedNothing(
+            JobSnapshot("id", "ops.transfer", "Move", status, results = listOf(ItemResult("a.txt", ItemOutcome.FAILED, message))),
+            JSONObject().put("item0", JSONObject().put("phase", phase).put("stageName", stage))
+                .put("outcomes", JSONObject().apply { if (outcome != null) put("0", outcome) }))
+        for (phase in listOf("creating", "moving", "publishing", "restoring", "published", "deleting", "deleted", "retained", "new"))
+            assertFalse(phase, unchanged(phase, "FAILED", JobStatus.COMPLETED_WITH_ISSUES))
+        for (phase in listOf("writing", "copied", "verified")) {
+            assertTrue(phase, unchanged(phase, "FAILED", JobStatus.COMPLETED_WITH_ISSUES))
+            assertTrue(phase, unchanged(phase, null, JobStatus.CANCELLED))
+            assertFalse(phase, unchanged(phase, null, JobStatus.FAILED))
+            assertFalse(phase, unchanged(phase, "FAILED", JobStatus.COMPLETED_WITH_ISSUES, "Check $stage."))
+        }
+        assertTrue(unchanged("", "FAILED", JobStatus.COMPLETED_WITH_ISSUES))
+    }
+
+    @Test fun itemsDroppedDuringPasteAreNotPasted() = test {
+        val a = write(home.resolve("a.txt"), old)
+        note(true, a)
+        FileSystems.register(object : TransferTestFs(root) {
+            override fun capabilities(location: Location) = super.capabilities(location).also { NotedItems.drop() }
+        })
+        assertEquals("These items are no longer waiting to be pasted.", refusal { pasteAll() })
+        assertEquals(old, Files.readString(a))
+        assertTrue(queue.jobs.value.isEmpty())
+    }
+
     // --- the end of the process ---
 
     @Test fun aProcessThatEndsBeforeTheJobIsSavedMovesNothing() = test {
@@ -623,6 +672,32 @@ class PasteTest {
             assertEquals("There is nothing left to paste.", refusal { NotedItems.paste(check, out.loc()) })
             assertNotNull(NotedItems.noted.value)
         }
+    }
+
+    @Test fun aCutTellsWhichItemsItLeftBehind() = test {
+        val a = write(home.resolve("a.txt"), old)
+        val b = write(home.resolve("b.txt"), "second")
+        var silent = false
+        val fs = object : SftpLikeFs() {
+            override fun stat(location: Location) =
+                if (silent && location.name == "b.txt") throw FsException(FsError.ACCESS_DENIED, "refused") else super.stat(location)
+        }.also(FileSystems::register)
+        noteAt(true, fs.at(home), listOf(fs.at(a), fs.at(b)))
+        silent = true
+        val pasted = NotedItems.paste(NotedItems.check(NotedItems.noted.value!!), out.loc())
+        assertEquals(listOf("b.txt" to "refused"), pasted.leftOut.map { it.entry.name to it.reason })
+        ended(pasted.jobId)
+        assertNull(NotedItems.noted.value)
+        assertEquals("second", Files.readString(b))
+        assertFalse(Files.exists(a))
+        // If nothing was changed, the item that could not be read is noted again with the others.
+        silent = false
+        write(a, old)
+        noteAt(true, fs.at(home), listOf(fs.at(a), fs.at(b)))
+        silent = true
+        beforePlan = { throw FsException(FsError.IO, "stopped") }
+        ended(pasteAll())
+        assertEquals(listOf("a.txt", "b.txt"), NotedItems.noted.value?.items?.map { it.name })
     }
 
     @Test fun anUnmountedFolderSaysNothingAboutItsItems() = test {
@@ -729,7 +804,7 @@ class PasteTest {
         repeat(2) { n ->
             val check = NotedItems.check(note)
             assertFalse(check.asks)
-            val job = ended(NotedItems.paste(check, Files.createDirectory(out.resolve("$n")).loc()))
+            val job = ended(paste(check, Files.createDirectory(out.resolve("$n")).loc()))
             assertEquals("${job.error} ${job.results}", JobStatus.COMPLETED, job.status)
             assertEquals(old, Files.readString(out.resolve("$n/a.txt")))
         }
@@ -758,7 +833,7 @@ class PasteTest {
         ArchiveStaging.clear()
         val check = NotedItems.check(note)
         assertFalse("${check.unreadable}", check.asks)
-        assertEquals(JobStatus.COMPLETED, ended(NotedItems.paste(check, out.loc())).status)
+        assertEquals(JobStatus.COMPLETED, ended(paste(check, out.loc())).status)
         assertEquals(old, Files.readString(out.resolve("a.txt")))
         NotedItems.drop()
         until("The copy is still kept") {

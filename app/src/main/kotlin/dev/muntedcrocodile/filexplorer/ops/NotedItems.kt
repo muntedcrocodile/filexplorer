@@ -65,6 +65,9 @@ class PasteCheck internal constructor(
     val asks get() = changed.isNotEmpty() || gone.isNotEmpty() || unreadable.isNotEmpty()
 }
 
+/** The started job, and the items of the note that it did not get. After Cut they are no longer noted, so say so. */
+data class Pasted(val jobId: String, val leftOut: List<PasteCheck.Unreadable>)
+
 /** Exactly the versions a job may copy or move. */
 internal class Accepted(
     val entries: List<Entry>,
@@ -302,10 +305,10 @@ object NotedItems {
     }
 
     /**
-     * Starts one job for the items that [check] found and returns its ID. Cut items are used up when
+     * Starts one job for the items that [check] found. Cut items are used up when
      * the queue has taken the job. Throws with the reason if nothing was started. Then they stay noted.
      */
-    suspend fun paste(check: PasteCheck, dest: Location): String {
+    suspend fun paste(check: PasteCheck, dest: Location): Pasted {
         val note = check.noted
         if (check.accepted.isEmpty()) refuse("There is nothing left to paste.")
         return using(note) {
@@ -314,7 +317,7 @@ object NotedItems {
                 cutting = note.id
             }
             try {
-                start(check, dest)
+                Pasted(start(check, dest), check.unreadable)
             } finally {
                 if (note.cut) synchronized(this) { cutting = null }
             }
