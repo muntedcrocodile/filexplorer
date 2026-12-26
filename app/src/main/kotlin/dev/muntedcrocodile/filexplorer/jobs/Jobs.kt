@@ -751,7 +751,12 @@ internal class JobQueue(
                 val outcome = runCatching { kind.run(JSONObject(task.record.spec.toString()), ctx) }
                 // Cancelled by the user, or because the job could not be saved.
                 val stopped = cancelling.containsKey(ctx.id) || !currentCoroutineContext().isActive
-                if (stopped || outcome.exceptionOrNull() is CancellationException) ctx.reportLeftovers()
+                val failure = outcome.exceptionOrNull()
+                if (stopped || failure is CancellationException) ctx.reportLeftovers()
+                // A resumed job can fail before it looks at what the earlier run left. An invalid
+                // checkpoint only pauses it.
+                else if (failure != null && ctx.recovered && failure.cause !is InvalidCheckpoint)
+                    ctx.reportLeftovers((failure as? FsException)?.userMessage ?: failure.message)
                 outcome.getOrThrow()
             }
             ctx.flushProgress()
@@ -820,13 +825,14 @@ internal class JobQueue(
             action()
         }
 
-        /** Runs last in the worker, while cleanup may still use fresh connections. */
-        fun reportLeftovers() {
+        /** Runs last in the worker, while cleanup may still use fresh connections. [error] is shown with the job. */
+        fun reportLeftovers(error: String? = null) {
             try {
                 // Refused after an interruption, which resumes instead. The worker has stopped, so
                 // nothing needs to stop it any more.
                 val results = onOwner { task.refuseSave = false; task.snapshot.results }
-                val found = Leftovers.find(task.record.spec, state, results, Leftovers.STORAGE)
+                val told = if (error == null) results else results + ItemResult("", ItemOutcome.FAILED, error)
+                val found = Leftovers.find(task.record.spec, state, told, Leftovers.STORAGE)
                 found.forEach(::result)
                 onOwner { task.leftoversReported = true }
             } catch (_: CancellationException) {

@@ -1287,25 +1287,38 @@ private class TransferRun(
      * [message] with the files that an interrupted item may have left and that it doesn't name yet.
      * The lookup that failed can be the only thing that could tell them.
      */
-    private fun Item.withLeftFiles(message: String?): String? {
+    private fun Item.withLeftFiles(message: String?, error: FsError? = null): String? {
         val receipt = state.optJSONObject("item$key") ?: return message
         val phase = receipt.optString("phase")
+        val reason = message?.trimEnd('.')?.ifEmpty { null } ?: "Recovery failed"
+        if (phase == "moving") {
+            // The move may have finished just before the app ended. Then the original is only at the new place.
+            val name = receipt.getString("name")
+            return if (message?.startsWith("Interrupted move") == true || unobservedStage(this, name) == null) message
+            else "$reason. The move is uncertain. Look for $name in both places before you delete anything."
+        }
         val publishing = phase == "publishing" || phase == "restoring"
         val names = listOfNotNull(
-            "name".takeIf { publishing || phase == "creating" || phase == "moving" },
+            "name".takeIf { publishing || phase == "creating" },
             // [record] itself names an unfinished file on a server.
             "stageName".takeIf { publishing || phase in setOf("copied", "verified") || (phase == "writing" && destination.location !is Location.Remote) },
             "backup".takeIf { publishing },
         ).mapNotNull { receipt.opt(it) as? String }
-        val left = names.filter { message?.contains(it) != true && unobservedStage(this, it) != null }
-        if (left.isEmpty()) return message
-        val reason = message?.trimEnd('.')?.ifEmpty { null } ?: "Recovery failed"
-        return "$reason. Check ${left.joinToString()}." + if ("kept" in reason) "" else " Source kept."
+        val kept = if ("kept" in reason) "" else " Source kept."
+        val unnamed = names.filter { message?.contains(it) != true }
+        if (destination.location is Location.Remote) {
+            // A request can still take effect after a lookup found nothing (ADR-0013), so don't look.
+            // A refusal that names some of the files was written after they were looked up.
+            if (unnamed.isEmpty() || (error == FsError.INVALID && unnamed.size < names.size)) return message
+            return "$reason. These files may be left on the server: ${unnamed.joinToString()}.$kept"
+        }
+        val left = unnamed.filter { unobservedStage(this, it) != null }
+        return if (left.isEmpty()) message else "$reason. Check ${left.joinToString()}.$kept"
     }
 
     /** The item that was interrupted earlier, until [publish] looks after its files again. */
     private var interrupted: Item? = null
-    private fun Item.failure(message: String?) = if (interrupted === this) withLeftFiles(message) else message
+    private fun Item.failure(message: String?, error: FsError? = null) = if (interrupted === this) withLeftFiles(message, error) else message
 
     /**
      * Destination-only recovery for an item whose source was deleted outside the app.
@@ -1444,7 +1457,7 @@ private class TransferRun(
                 }
             } catch (e: FsException) {
                 if (e.cause is InvalidCheckpoint) throw e
-                item.record(Outcome.FAILED, item.failure(e.userMessage))
+                item.record(Outcome.FAILED, item.failure(e.userMessage, e.error))
             } catch (e: IOException) {
                 item.record(Outcome.FAILED, item.failure(e.message))
             }
