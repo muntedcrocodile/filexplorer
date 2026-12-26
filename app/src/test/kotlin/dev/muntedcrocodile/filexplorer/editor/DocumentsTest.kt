@@ -648,6 +648,7 @@ class DocumentsTest {
                 saved = runCatching { Documents.save(fs, loc, "mine".toByteArray(), base, writer, draft) }.isSuccess
                 fs.dieAt = null
                 val at = "replacing=$replacing, step ${dieAt++}"
+                assertTrue("$at: the save never finishes", dieAt <= 100)
 
                 val journal = SaveJournal(directory)
                 val file = fs.files[loc.path]?.let(::String)
