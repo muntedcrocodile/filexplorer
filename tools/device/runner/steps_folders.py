@@ -3,17 +3,17 @@
 import re
 from contextlib import contextmanager
 
-from checks import Unclear, quote
+from checks import Unclear, leftovers, quote
 from datacopy import type_command
 from editor import settled_words, words
 from phone import SHOWN_WORK, WORK
+from screen import ScreenError
 from steps_archives import SFTP_HOME, server_write
-from steps_connections import add, connection, ensure
-from steps_transfers import Side, hashes, put
+from steps_connections import ACCESS_SWITCH, add, connection, ensure, server_folder, to_access
+from steps_transfers import BIG, Side, hashes, in_the_middle, moving, only_new, put
 from world import FilesLost, StepFailed
 
 EMPTY = "Empty folder"
-SWITCH = "Allow access to manage all files"
 GRANTED, NOT_GRANTED = "Manage all-files access", "Grant all-files access"
 HOME = "/data/user/0/{}/files/home"
 HIDDEN = {"a.jpg": b"picture a", "b.txt": b"text b", "sub/c.pdf": b"document c", "sub": None}
@@ -25,16 +25,14 @@ def access(run, on):
     """Turn the permission on or off on Android's own page. Android may end the app when it is taken away."""
     app, d = run.app, run.device
     app.restart()
-    app.locations()
-    d.seek(re.compile(f"{GRANTED}|{NOT_GRANTED}"))
-    if d.look().has(GRANTED) != on:
+    if to_access(run) != on:
         d.tap(NOT_GRANTED if on else GRANTED, leaves=True)
-        d.wait(SWITCH)
-        d.tap(SWITCH, leaves=True)
-        d.until(lambda screen: bool(screen.control(screen.find(SWITCH)).checked) == on, "the switch to change", 5)
+        d.wait(ACCESS_SWITCH)
+        d.tap(ACCESS_SWITCH, leaves=True)
+        d.until(lambda screen: bool(screen.control(screen.find(ACCESS_SWITCH)).checked) == on, "the switch to change", 5)
         app.restart()
-        app.locations()
-        d.seek(GRANTED if on else NOT_GRANTED)
+        if to_access(run) != on:
+            raise ScreenError("the app does not see that all-files access was changed")
     app.restart()
 
 
@@ -150,8 +148,7 @@ def error_texts(run):
         app.restart()
         app.connections()
         app.delete_connection(name)
-        d.back()
-        app.file_list()
+        app.to_files()
 
 
 # Files that Android hides
@@ -226,6 +223,53 @@ def one_hidden(run, name, goal, move, home, shown):
     return f"{line} ({'; '.join(app.results())})" if d.look().matching(r"Tap for \d+ item results?") else line
 
 
+def resumed_without_access(run):
+    """A move that was paused before all-files access was taken away. What Android hides now cannot be moved, and must stay."""
+    app, d, world = run.app, run.device, run.world
+    names = ["a-big.bin", "b-small.txt", "c-small.txt"]
+    near, far = Side(run, 1, "phone", SHOWN_WORK), Side(run, 2, "sftp", f"{run.servers['sftp'].address}/auto")
+    with run.step("C7-resume", "Resume a paused move after all-files access was taken away: the rest fails, and every original stays") as notes:
+        server_folder(run, "sftp")
+        run.watch("sftp")
+        world = run.world
+        app.clear_jobs()
+        put(run, "folders/resume", {name: f"{name}\n".encode() for name in names[1:]})
+        run.phone.make_big(f"{WORK}/folders/resume/{names[0]}", BIG)
+        world.expected["phone"].update(only_new(world.expected["phone"], run.phone.tree(), f"folders/resume/{names[0]}"))
+        far.make("resume")
+        world.check("fixtures")
+        far.show("resume")
+        near.show("folders/resume")
+        app.select(names)
+        title = app.transfer(names, far.address("resume"), move=True)
+        app.page("Jobs")
+        moving(run, title, names[0])
+        d.tap("Pause", which=0)
+        if not in_the_middle(app.until_status(title, "Paused")):
+            raise Unclear("not tested: the job was not paused in the middle of the large file")
+        with without_access(run):
+            app.page("Jobs")
+            app.until_status(title, "Paused")
+            d.tap("Resume", which=0)
+            line = app.finish(title, seconds=600)
+            results = app.results()
+            run.picture("folders-resumed", "The results of a move that went on without all-files access",
+                        look="Jobs, a move after all-files access was taken away: do the words say what happened to the files?")
+        notes += [line, *(" ".join(each.split()) for each in results)]
+        now = run.server_tree("sftp")
+        said = " ".join(results)
+        for path in [path for path in leftovers(now) if path.startswith("resume/")]:
+            if path.rpartition("/")[2] not in said:
+                raise StepFailed(f"left over on the server, and not named in the job's result: {path}")
+            run.checker.ssh(f"rm {quote(f'{SFTP_HOME}/auto/{path}')}")
+            notes.append(f"left and named: {path}")
+        world.check("a move without all-files access")          # every original is on the phone, and nothing new on the server
+        if not line.startswith(("Completed with problems", "Failed")):
+            raise StepFailed(f"the job does not say that it failed: {line}")
+        if silent := [name for name in names if not any(re.match(rf"Failed  (.*/)?{re.escape(name)}", each) for each in results)]:
+            raise StepFailed(f"the job does not say that these stayed: {', '.join(silent)}")
+
+
 def folders(run):
     with run.step("C7-start", "Folders on the phone, and a connection"):
         ensure(run, "sftp")
@@ -233,10 +277,11 @@ def folders(run):
         run.watch()
         put(run, "folders/nothing", {})
         run.world.check("fixtures")
-    run.part(lambda: not_listed(run))
-    run.part(lambda: error_texts(run))
-    run.part(lambda: no_access(run))
-    run.part(lambda: hidden_files(run))
+    run.part(lambda: not_listed(run), "C7-empty", "C7-server")
+    run.part(lambda: error_texts(run), "Q3-*")
+    run.part(lambda: no_access(run), "C7-access")
+    run.part(lambda: resumed_without_access(run), "C7-resume")
+    run.part(lambda: hidden_files(run), "F")
 
 
 def no_access(run):

@@ -44,6 +44,7 @@ def wait_for_a_copy(run, grid):
         folder(run, "sftp", "stall-src")
         app.select(["big.bin"])
         title = app.transfer(["big.bin"], f"{SHOWN_WORK}/wait")
+        app.tab(2)
         app.climb(run.servers["sftp"].address)
         app.enter(run.servers["sftp"].address, "pics200")
         grid.show()
@@ -127,12 +128,11 @@ def wrong_password(run, grid, name):
             if d.look().has("Cancel"):          # a question that should not be there
                 d.tap("Cancel", which=0)
             app.edit_connection(connection(name), lambda: password(right))
-            d.back()
+            app.to_files()
         app.edit_connection(connection(name), lambda: password("wrong-on-purpose"))
         try:
             with calm(run):
-                d.back()
-                d.wait("Refresh")
+                app.to_files()
                 clear_kept(run)
                 app.page("Explore")
                 d.wait("Switch to list view")
@@ -153,7 +153,7 @@ def nothing_saved(run, grid):
     with run.step("R2-unsaved", "Without a saved password, after a relaunch: one question from the folder, and none from thumbnails") as notes:
         app.connections()
         add(run, "asks", server)
-        d.back()
+        app.to_files()
         app.tab(2)
         open_first_time(run, "asks", server)
         app.enter(server.address, "pics200")
@@ -173,7 +173,7 @@ def nothing_saved(run, grid):
         app.go_phone(SHOWN_WORK)
         app.connections()
         app.delete_connection(name)
-        d.back()
+        app.to_files()
 
 
 def forgotten_key(run, grid):
@@ -188,7 +188,7 @@ def forgotten_key(run, grid):
             app.trusted.discard(connection("sftp"))
         app.edit_connection(connection("sftp"), forget)
         with calm(run):
-            d.back()
+            app.to_files()
             clear_kept(run)
             app.page("Explore")
             nothing_asked(run, grid, "server key forgotten", "none")
@@ -241,12 +241,12 @@ def gone_with_it(run, grid):
         app.go_phone(SHOWN_WORK)
     with run.step("R3-user", "Another user name for a connection removes its thumbnails"):
         app.edit_connection(connection("sftp"), lambda: d.fill("User name", "another"))
-        d.back()
+        app.to_files()
         check("sftp", "another user name")
     with run.step("R3-delete", "Deleting a connection removes its thumbnails"):
         app.connections()
         app.delete_connection(connection("smb"))
-        d.back()
+        app.to_files()
         check("smb", "a deleted connection")
     with run.step("R3-stop", "Deleting a connection with a force-stop straight after it removes them too"):
         app.connections()
@@ -258,7 +258,7 @@ def gone_with_it(run, grid):
     with run.step("R3-end", "The connection with the changed name is gone too; other sections make their own again"):
         app.connections()
         app.delete_connection(connection("sftp"))
-        d.back()
+        app.to_files()
 
 
 def grid_servers(run):
@@ -268,13 +268,13 @@ def grid_servers(run):
         run.phone.make_folder(WORK)
         run.watch()
         run.app.two_tabs()
-    run.part(lambda: wait_for_a_copy(run, grid))
+    run.part(lambda: wait_for_a_copy(run, grid), "R1", "R1-fast")
     for name in PICTURES:
-        run.part(lambda name=name: wrong_password(run, grid, name))
-    run.part(lambda: nothing_saved(run, grid))
-    run.part(lambda: forgotten_key(run, grid))
+        run.part(lambda name=name: wrong_password(run, grid, name), f"R2-{name}")
+    run.part(lambda: nothing_saved(run, grid), "R2-unsaved")
+    run.part(lambda: forgotten_key(run, grid), "R2-key")
     try:
-        run.part(lambda: gone_with_it(run, grid))
+        run.part(lambda: gone_with_it(run, grid), "R3-*")
     finally:
         run.connected -= {"sftp", "smb", "webdav"}
     with run.step("R-files", "No file changed"):

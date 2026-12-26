@@ -94,7 +94,7 @@ def sizes(run, grid):
         right("after a force-stop")
 
 
-def view_page(run, grid):
+def presets(run, grid):
     app, d = run.app, run.device
 
     def shows(wanted, what):
@@ -108,17 +108,17 @@ def view_page(run, grid):
         d.tap(button, which=0, below=d.look().find(PRESET).box[1] - d.pixels(12))
     with run.step("G1-preset", "A preset changes neither grid nor list"):
         app.tab(1)
-        app.page("View")
+        app.settings("View")
         d.seek("New preset name")
         d.fill("New preset name", PRESET)
         d.tap("Save current")
         beside("Apply")
         shows(TO_LIST, "the preset")
         app.tab(2)
-        app.page("View")
+        app.settings("View")
         beside("Apply")
         shows(TO_GRID, "the preset")
-        app.page("View")
+        app.settings("View")
         beside("Delete")
         d.wait(f'Delete preset "{PRESET}"?')
         d.pause(1)
@@ -127,14 +127,14 @@ def view_page(run, grid):
     with run.step("G1-reset", "\"Reset tab to defaults\" brings the list back, also when the grid is the tab's only change"):
         app.tab(1)
         grid.show_list()
-        app.page("View")
+        app.settings("View")
         d.seek("New preset name")
         if d.look().has("Reset tab to defaults"):
             d.tap("Reset tab to defaults")
             d.gone("Reset tab to defaults")
         app.page("Explore")
         grid.show()
-        app.page("View")
+        app.settings("View")
         d.seek("Reset tab to defaults")
         d.tap("Reset tab to defaults")
         d.pause(1)
@@ -167,7 +167,7 @@ def list_rows(run, grid):
 
 def clear_kept(run):
     d = run.device
-    run.app.page("View")
+    run.app.settings("Cache")
     d.seek("Clear cache")
     d.until(lambda screen: screen.matching(r"Thumbnails: [\d.,]+.*"), "the size of the kept thumbnails", 30)
     d.tap("Clear cache")
@@ -250,7 +250,7 @@ def selecting(run, grid):
         if grid.boxes():
             raise StepFailed("check boxes although nothing is selected")
         grid.hold("n005.png")
-        run.device.wait("1 selected", 5)
+        app.until_chosen(1, 5)
         if not grid.boxes():
             raise StepFailed("no check boxes while selecting")
         run.picture("grid-selecting", "One tile of a grid is selected")
@@ -424,7 +424,7 @@ def places(run, grid):
         d.seek("n097.png")
         d.tap("n097.png", which=0)
         app.at(f"{BASE}/pics")
-        d.wait("1 selected", 10)
+        app.until_chosen(1, 10)
         tile = grid.tiles().get("n097.png")
         if not tile or not tile.selected:
             raise StepFailed("the grid does not show the file, or did not select it")
@@ -488,7 +488,9 @@ def grid(run):
         run.world.expected["phone"]["grid/types/app.apk"] = now["grid/types/app.apk"]
         run.world.check("the fixtures")
         run.app.two_tabs()
-    for part in (sizes, view_page, list_rows, thumbnails, selecting, jobs, places):
-        run.part(lambda part=part: part(run, tiles))
+    parts = {sizes: ["G1-layout", "G1-360", "G1-tab"], presets: ["G1-preset", "G1-reset"], list_rows: ["G1-rows"], thumbnails: ["G2-*"],
+             selecting: ["G3-tap", "G3-details", "G3-drag", "G3-edges"], jobs: ["G3-copy", "G3-during"], places: ["G4-*"]}
+    for part, steps in parts.items():
+        run.part(lambda part=part: part(run, tiles), *steps)
     with run.step("G-files", "No file changed"):
         run.world.check("the grid")

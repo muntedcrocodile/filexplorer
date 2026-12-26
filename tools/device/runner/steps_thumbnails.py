@@ -149,7 +149,7 @@ def many(run):
         count = phone.shell(f"ls {quote(place)} | wc -l", timeout=120).strip()
         if count != str(MANY):
             raise Unclear(f"there are {count} files, not {MANY}")
-        app.page("View")
+        app.settings("Cache")
         d.seek("Clear cache")
         d.until(lambda screen: screen.matching(r"Thumbnails: [\d.,]+.*"), "the size of the kept thumbnails", 30)
         d.tap("Clear cache")
@@ -199,5 +199,5 @@ def thumbnails(run):
         run.phone.make_folder(WORK)
         run.watch()
     for name in PASSWORD_SERVERS:
-        run.part(lambda name=name: broken(run, name))
-    run.part(lambda: many(run))
+        run.part(lambda name=name: broken(run, name), f"C2-{name}*")
+    run.part(lambda: many(run), "C3*")

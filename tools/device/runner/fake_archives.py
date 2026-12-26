@@ -315,7 +315,7 @@ class ArchiveApp(FakeApp):
         self.appeared(job["place"], job["goal"].name)
 
     def appeared(self, folder, name):
-        if self.fault == "a folder does not show what is new" and self.bad(self.fault):
+        if self.fault == "a folder does not show what is new" and self.server_of(folder) and self.bad(self.fault):
             self.stale = (folder, name)
 
     def new_job(self, verb, title, **more):

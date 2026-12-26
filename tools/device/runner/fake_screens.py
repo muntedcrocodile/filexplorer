@@ -80,7 +80,7 @@ class ScreensApp(ReleaseApp):
     def draw_explore(self):
         super().draw_explore()
         here = self.here
-        self.node("Search here", lambda: self.show("search"), x=550, y=100, width=90)
+        self.node("Search here", self.open_search, x=550, y=100, width=90)
         if here.endswith("/types"):
             self.node("Switch to list view" if self.grid else "Switch to grid view", self.turn, x=400, y=100, width=90)
             broken = 1 if self.bad("a broken video is not counted") else 2
@@ -166,6 +166,14 @@ class ScreensApp(ReleaseApp):
         self.text.pop("replace", None)
 
     # The search
+
+    def open_search(self):
+        """The form has what was searched last in this tab. What was only typed is gone."""
+        self.text.pop("Min size", None)
+        if self.search.get("tab") != self.active:
+            for name in ("search name", "mode", "Containing text (optional)"):
+                self.text.pop(name, None)
+        self.show("search")
 
     def draw_search(self):
         state = self.search if self.search.get("tab") == self.active else {}

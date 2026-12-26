@@ -15,6 +15,9 @@ class FoldersApp(PagesApp):
         return ("access" not in self.trusted and not self.fresh and str(path).startswith(str(self.root / "sdcard")) and path.is_file()
                 and path.parent.name != "target" and "auto/" in str(path))
 
+    def hidden_from_app(self, path):
+        return "/folders/resume/" in str(path) and self.blind(path)
+
     def order(self, paths):
         return [path for path in super().order(paths) if not self.blind(path)]
 

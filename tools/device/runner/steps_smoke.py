@@ -215,9 +215,9 @@ def smoke(run):
     installed(run)
     start(run)
     for name in ("phone", *PASSWORD_SERVERS):
-        run.part(lambda name=name: everything(run, name))
-    run.part(lambda: there_and_back(run, Bench(run), "SM-zip"))
-    for part in (editor, terminal, thumbnails):
-        run.part(lambda part=part: part(run))
-    run.part(lambda: idle(run, ("folder", "rename")))
-    run.part(lambda: dav_folders(run))
+        run.part(lambda name=name: everything(run, name), f"SM-*-{name}")
+    run.part(lambda: there_and_back(run, Bench(run), "SM-zip"), "SM-zip")
+    for part, step in ((editor, "SM-edit"), (terminal, "SM-terminal"), (thumbnails, "SM-grid")):
+        run.part(lambda part=part: part(run), step)
+    run.part(lambda: idle(run, ("folder", "rename")), "I-*")
+    run.part(lambda: dav_folders(run, rounds=2), "DF-*")          # five of them are in the section "dav-folders"

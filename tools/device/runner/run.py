@@ -36,6 +36,7 @@ from steps_folders import folders                        # noqa: E402
 from steps_idle import idle                              # noqa: E402
 from steps_idle_dark import idle_dark                    # noqa: E402
 from steps_lan import finish_lan, lan, read_target       # noqa: E402
+from steps_paste import paste                            # noqa: E402
 from steps_pages import pages                            # noqa: E402
 from steps_release import BEFORE_FILES, release, update_after, update_before  # noqa: E402
 from steps_restore import bring_back, read_expected      # noqa: E402
@@ -55,6 +56,7 @@ SECTIONS = {
     "tests": (tests, "the app's own test package", False, False),
     "connections": (connections, "one connection to each server, terminal, restart", True, False),
     "transfers": (transfers, "copy, move, replace, pause, force-stop, resume, delete", True, True),
+    "paste": (paste, "files that change between Copy or Cut and Paste, options for one paste, and document folders", True, True),
     "archives": (archives, "copy out of archives, extract and create, on the phone and three servers", True, True),
     "servers": (other_servers, "SFTPGo, rclone, links, hidden direction character", True, True),
     "dialogs": (dialogs, "every part of the questions with text at twice its size, upright and on its side", True, True),
@@ -64,7 +66,7 @@ SECTIONS = {
     "idle-dark": (idle_dark, "a new folder on WebDAV after the screen was off for a minute", True, True),
     "dav-folders": (dav_folders, "folders inside folders on WebDAV, deleted at the first try, five times", True, True),
     "answers": (answers, "double taps on questions, unsaved text, and a file that changed elsewhere", True, True),
-    "pages": (pages, "Jobs, View, tabs, notifications, shortcuts, licences, and the list with large text", True, True),
+    "pages": (pages, "Jobs, Settings, tabs, notifications, shortcuts, licences, and the list with large text", True, True),
     "folders": (folders, "folders that cannot be listed, error texts, and files that Android hides", True, True),
     "trouble": (trouble, "a dead and a stalled server, the form for a connection, and a copy with the screen off", True, True),
     "terminal": (terminal, "the shells on the phone and over SSH: output, turning, cd, hostile output, exit", True, True),
@@ -75,7 +77,7 @@ SECTIONS = {
     "update-before": (update_before, "fill a fresh installation of the older release with things to keep", True, True),
     "update-after": (update_after, "after the newer release was installed over it: everything is still there", True, False),
     "release": (release, "the release build itself: identity, About, terminal, transfers, archives, grid", True, True),
-    "smoke": (smoke, "a short test of the release build right after a fresh installation, in about 40 minutes", True, False),
+    "smoke": (smoke, "a short test of the release build right after a fresh installation, in about 30 minutes", True, False),
     "restore": (bring_back, "bring the app's data back from a backup, by the written steps, and compare it", False, False),
     "lan": (lan, "one connection to one server in the local network", False, True),
 }

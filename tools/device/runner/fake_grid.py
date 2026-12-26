@@ -43,7 +43,8 @@ class GridApp(TerminalApp):
     def items(self):
         if self.here in ("/", "/storage/emulated/0/Android/data"):
             return []
-        return self.order(self.real(self.here).iterdir())
+        folder = self.real(self.here)
+        return self.order(folder.iterdir()) if folder.is_dir() else []       # the clean-up may have deleted it
 
     @property
     def place(self):

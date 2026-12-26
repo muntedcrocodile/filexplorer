@@ -6,6 +6,7 @@ A fault makes it do one thing wrong, and the runner must notice. It says nothing
 """
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -19,6 +20,7 @@ SUGGESTION = "congratulations"       # a word that the keyboard offers
 CHUNK = 400_000
 # Questions that ignore an answer in the first half second, as the real ones do
 GUARDED = {"trust", "delete", "forget", "saving", "saveas", "changed", "leaving", "leave", "restore", "closing", "revoke", "pasting"}
+KEEP_TIMES = "Keep modification times where supported"
 PLACES = {"Shared storage": LOCAL, "Downloads": f"{LOCAL}/Download", "Filesystem root": "/",
           "App home (shell home)": "/data/user/0/dev.muntedcrocodile.filexplorer/files/home"}
 GROUPS = {"View": "Sizes, time, sorting, listing, presets", "Editor": "Edit limit, recovery drafts",
@@ -118,11 +120,32 @@ class FakeApp(OldLook):
             if verb == "Move" and top.is_dir():
                 job["folders"].append(top)
         job["items"] = len(job["plan"])
+        job["times"] = (self.noted or {}).get("options", {}).get(KEEP_TIMES, True)
+        if not job["times"] and self.bad("an option for one paste has no effect"):
+            job["times"] = True
+        job["looks"] = {str(path): self.identity(path) for path, goal, _ in job["plan"] if goal and path.is_file()}
         job["remote"] = self.server_of(source) is not None
         if target and self.server_of(target) == "rclone" and not self.bad("rclone writes"):
             job.update(status="Failed", plan=[], results=[("Failed", names[0], "This server cannot take files safely.")])
         self.jobs.insert(0, job)
         self.selected = []
+
+    @staticmethod
+    def identity(path):
+        """How a job knows a file again."""
+        now = path.stat()
+        return now.st_size, now.st_mtime_ns, now.st_ino
+
+    def hidden_from_app(self, path):
+        return False
+
+    def other_now(self, job, path):
+        """Whether the file is not the one that the job accepted, so that it must stay."""
+        if self.hidden_from_app(path):
+            if self.bad("a job deletes files that Android hides now"):
+                path.unlink()
+            return True
+        return self.identity(path) != job["looks"].get(str(path), self.identity(path)) and not self.bad("a job takes a document that was replaced")
 
     def tick(self):
         for job in self.jobs if self.running else ():
@@ -149,6 +172,15 @@ class FakeApp(OldLook):
                 goal.mkdir(exist_ok=True)
             job["answer"] = None
             return self.next(job, name)
+        if job.get("looks") and self.other_now(job, source):
+            if job.get("cut"):
+                goal.with_name(job.pop("cut")).unlink(missing_ok=True)
+            silent = "a job is silent about files that Android hides now" if self.hidden_from_app(source) else "a job is silent about a replaced document"
+            if self.bad(silent):
+                return self.next(job, None)
+            job["results"].append(("Failed", name, "Source changed before copying. Source kept."))
+            job["failed"] = job.get("failed", 0) + 1
+            return self.next(job, None)
         if job.get("cut") and self.cut_off(job, name, goal):
             return None
         if self.cuts == 1 and not job.get("recovered") and job["verb"] == "Move" and "big" in name and self.bad("the second move does not arrive"):
@@ -199,6 +231,10 @@ class FakeApp(OldLook):
             data = bytes([data[0] ^ 1]) + data[1:] if data else b"x"
         if not (self.count == 5 and self.bad("a file is missing")):
             goal.write_bytes(data)
+            if job.get("times", True):
+                os.utime(goal, ns=(source.stat().st_atime_ns, source.stat().st_mtime_ns))
+        if job["title"].endswith("paste%2Fdocument") and data and self.bad("a copy into a document folder is cut short"):
+            goal.write_bytes(data[:-1])
         if self.count == 5 and self.bad("an extra file"):
             goal.with_name("extra.txt").write_bytes(b"extra")
         stage.unlink(missing_ok=True)
@@ -211,6 +247,8 @@ class FakeApp(OldLook):
                 if not self.bad("the job is silent about a kept source"):
                     note = "Replaced. Source kept, because it may be the same file under another address"
             elif self.fault == "a moved file stays" and self.bad(self.fault):
+                pass
+            elif "from-document" in job["title"] and name == "single.txt" and self.bad("a move out of a document folder leaves a file"):
                 pass
             else:
                 source.unlink()
@@ -407,7 +445,7 @@ class FakeApp(OldLook):
     def waiting_line(self):
         names = self.noted["names"]
         what = self.visible(names[0]) if len(names) == 1 else f"{len(names)} items"
-        return f"{'Cut' if self.noted['cut'] else 'Copied'} {what} from {self.noted['source'].rpartition('/')[2]}"
+        return f"{'Cut' if self.noted['cut'] else 'Copied'} {what} from {self.noted['source'].removesuffix('!/').rpartition('/')[2]}"
 
     def grey(self):
         """Why the noted items cannot be pasted in the folder on the screen, or None."""
@@ -423,13 +461,17 @@ class FakeApp(OldLook):
         if not path.exists():
             return None
         if not path.is_dir():
-            return path.stat().st_size, path.stat().st_mtime_ns, path.stat().st_ino
+            return self.identity(path)[:2 if self.bad("Paste takes another file of the same size and time") else 3]
         return [(str(each), each.stat().st_mtime_ns) for each in sorted(path.rglob("*")) if each.is_file()] if cut else "folder"
 
     def note(self, verb):
-        cut = verb == "Cut"
+        cut, before = verb == "Cut", self.noted
         self.noted = {"cut": cut, "names": list(self.selected), "source": self.here, "pastes": 0,
                       "looks": {name: self.look_of(name, cut) for name in self.selected}}
+        if before and before.get("options"):
+            self.kept_options = before["options"]
+        if getattr(self, "kept_options", None) and self.bad("an option for one paste stays"):
+            self.noted["options"] = self.kept_options
         self.selected = []
 
     def paste(self):
@@ -444,10 +486,18 @@ class FakeApp(OldLook):
         self.source = None
         gone = [name for name, look in looks.items() if look is None]
         changed = [name for name, look in looks.items() if look and look != noted["looks"][name]]
+        if gone and not changed and len(gone) == len(noted["names"]) and self.bad("Paste says nothing when no file is left"):
+            self.noted = None
+            return
+        if changed and self.bad("Paste is silent about changed files"):
+            changed = []
+        if gone and self.bad("Paste is silent about a deleted file"):
+            noted["names"] = [name for name in noted["names"] if name not in gone]
+            gone = []
         if gone or changed:
             self.show("pasting", target, gone, changed)
         else:
-            self.paste_now(target, noted["names"])
+            self.paste_now(target, [name for name in noted["names"] if looks[name] is not None])
 
     def paste_now(self, target, names):
         noted = self.noted
@@ -480,8 +530,15 @@ class FakeApp(OldLook):
             self.node(self.visible(name))
             if name in gone or name in changed:
                 self.node("No longer exists. It is left out." if name in gone else f"Changed since {word}. The present version is pasted.")
-        self.node("Cancel", self.show, x=200, width=300)
+        self.node("Cancel", lambda: self.not_now(target, left), x=200, width=300)
         self.node(f"Paste {len(left)} item{'s' * (len(left) != 1)}", lambda: self.paste_now(target, left), x=800, y=self.y, width=300)
+
+    def not_now(self, target, left):
+        if self.bad("Cancel at the question pastes"):
+            return self.paste_now(target, left)
+        if self.bad("Cancel at the question forgets the files"):
+            self.noted = None
+        return self.show()
 
     def draw_waiting(self):
         noted = self.noted
@@ -490,7 +547,7 @@ class FakeApp(OldLook):
         self.node(("Nothing has moved yet. " if cut else "") + "Open the folder where these should go and tap Paste.")
         if reason := self.grey():
             self.node(f"In the folder on screen: {reason}")
-        for label in ("Keep modification times where supported", "Keep permissions where possible",
+        for label in (KEEP_TIMES, "Keep permissions where possible",
                       "Verify by SHA-256: a move always verifies what it copies" if cut else "Verify copies by SHA-256 read-back"):
             on = noted.setdefault("options", {}).get(label, True)
             self.choice(label, on, lambda label=label, on=on: noted["options"].update({label: not on}), "checkbox")
@@ -930,7 +987,7 @@ class FakeApp(OldLook):
 
     def stop(self):
         self.running, self.top, self.page, self.selected = False, None, "Explore", []
-        self.noted, self.groups = None, {"View"}
+        self.noted, self.groups = self.noted if self.noted and self.bad("the cut files outlive the app") else None, {"View"}
         for job in self.jobs:
             if job["status"] not in ("Running", "Paused"):
                 continue
