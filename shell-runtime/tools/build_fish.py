@@ -103,20 +103,26 @@ def crate_notices(source, env, spec, target):
     return 'Rust crates in this program\n\n' + '\n'.join(names) + '\n\n' + '\n'.join(blocks)
 
 
+def unpack_source(name, source):
+    """Unpacks and patches the source of a program."""
+    spec = PROGRAMS[name]
+    base.unpack(base.fetch(spec['archives'][0], ARCHIVES), source)
+    for archive in spec['archives'][1:]:
+        base.unpack(base.fetch(archive, ARCHIVES), source / 'vendor' / archive.rsplit('-', 1)[0])
+    for folder, patches in spec['patches'].items():
+        for patch in patches:
+            base.run(['patch', '-p1', '--fuzz=0', '-i', PATCHES / patch], source / folder)
+
+
 def prepare(name, work):
-    """Unpacks and patches the source of a program below work. Returns the folder."""
-    spec, source, prepared = PROGRAMS[name], work / 'source', work / 'prepared'
+    """The source of a program below work, ready to be compiled. Returns the folder."""
+    source, prepared = work / 'source', work / 'prepared'
     # Go on where an interrupted build of the same recipe stopped. Compiling takes long.
     if not prepared.is_file() or prepared.read_text() != recipe(name):
         if work.exists():
             shutil.rmtree(work)
         work.mkdir(parents=True)
-        base.unpack(base.fetch(spec['archives'][0], ARCHIVES), source)
-        for archive in spec['archives'][1:]:
-            base.unpack(base.fetch(archive, ARCHIVES), source / 'vendor' / archive.rsplit('-', 1)[0])
-        for folder, patches in spec['patches'].items():
-            for patch in patches:
-                base.run(['patch', '-p1', '--fuzz=0', '-i', PATCHES / patch], source / folder)
+        unpack_source(name, source)
         prepared.write_text(recipe(name))
     return source
 

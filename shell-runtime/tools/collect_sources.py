@@ -6,8 +6,8 @@
 
 The file holds the pinned original archives, Alpine's package recipes, every Rust crate for Android that
 the lock files of fish and atuin name, and shell-runtime with our patches and build scripts, as it is in
-the commit that is checked out. Two runs give the same bytes. The Rust compiler is not in it: it is a tool, and its own archives are pinned in
-fetch_rust.py.
+the commit that is checked out. Two runs give the same bytes. The Android SDK is not needed. The Rust
+compiler is not in it: it is a tool, and its own archives are pinned in fetch_rust.py.
 """
 import io, os, shutil, subprocess, sys, tarfile
 from pathlib import Path
@@ -37,7 +37,9 @@ def crates(work):
     """Downloads the locked crates into a folder of their own. Returns names and files."""
     found = {}
     for name in build_fish.PROGRAMS:
-        source = build_fish.prepare(name, work / name)
+        source = work / name / 'source'
+        source.parent.mkdir()
+        build_fish.unpack_source(name, source)
         env, _ = build_fish.environment(work / name, build_fish.ANDROID)
         env['CARGO_HOME'] = str(work / 'cargo')
         base.run(['cargo', 'fetch', '--locked', '--target', build_fish.ANDROID], source, env)

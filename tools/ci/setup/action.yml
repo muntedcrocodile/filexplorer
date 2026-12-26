@@ -52,19 +52,25 @@ runs:
           shell-runtime/build/image
           shell-runtime/build/linux
           shell-runtime/build/host
-        key: programs-ubuntu24-${{ runner.arch }}-${{ inputs.programs }}-ndk29.0.14206865-gcc${{ steps.native.outputs.compiler }}-${{ hashFiles('shell-runtime/tools/*.py', 'shell-runtime/patches/**', 'shell-runtime/native/**', 'shell-runtime/terminfo/**') }}
-    - name: Build the programs of the terminal from source
+        key: programs-ubuntu24-${{ runner.arch }}-${{ inputs.programs }}-ndk29.0.14206865-gcc${{ steps.native.outputs.compiler }}-${{ hashFiles('tools/ci/setup/action.yml', 'shell-runtime/tools/*.py', 'shell-runtime/patches/**', 'shell-runtime/native/**', 'shell-runtime/terminfo/**') }}
+    - name: Look for the ncurses source in our own release
+      # A step of its own, so that no build script gets the token.
       if: steps.programs.outputs.cache-hit != 'true'
       shell: bash
       env:
         GH_TOKEN: ${{ github.token }}
+      run: |
+        mkdir -p shell-runtime/build/downloads
+        gh release download build-sources-v1 --repo "$GITHUB_REPOSITORY" --dir shell-runtime/build/downloads \
+          --skip-existing --pattern 'ncurses-6.6.tar.gz' || echo 'Trying pinned upstream mirrors'
+    - name: Build the programs of the terminal from source
+      if: steps.programs.outputs.cache-hit != 'true'
+      shell: bash
+      env:
         PROGRAMS: ${{ inputs.programs }}
       run: |
         sudo apt-get update -qq
         sudo apt-get install -y fakeroot
-        mkdir -p shell-runtime/build/downloads
-        gh release download build-sources-v1 --repo "$GITHUB_REPOSITORY" --dir shell-runtime/build/downloads \
-          --skip-existing --pattern 'ncurses-6.6.tar.gz' || echo 'Trying pinned upstream mirrors'
         tools=shell-runtime/tools
         if [[ "$PROGRAMS" == host ]]; then
           python3 "$tools/build_fish.py" --host shell-runtime/build/host/fish
@@ -97,4 +103,4 @@ runs:
           shell-runtime/build/image
           shell-runtime/build/linux
           shell-runtime/build/host
-        key: programs-ubuntu24-${{ runner.arch }}-${{ inputs.programs }}-ndk29.0.14206865-gcc${{ steps.native.outputs.compiler }}-${{ hashFiles('shell-runtime/tools/*.py', 'shell-runtime/patches/**', 'shell-runtime/native/**', 'shell-runtime/terminfo/**') }}
+        key: programs-ubuntu24-${{ runner.arch }}-${{ inputs.programs }}-ndk29.0.14206865-gcc${{ steps.native.outputs.compiler }}-${{ hashFiles('tools/ci/setup/action.yml', 'shell-runtime/tools/*.py', 'shell-runtime/patches/**', 'shell-runtime/native/**', 'shell-runtime/terminfo/**') }}
