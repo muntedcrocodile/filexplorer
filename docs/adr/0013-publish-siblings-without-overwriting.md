@@ -70,9 +70,10 @@ If that session cannot confirm the result, reconcile both names.
   reservation before rename. Remove only a matching empty reservation on
   failure. Report the ambiguous destination when cleanup cannot be confirmed.
   That rename can hang and still take effect long after the job was cancelled.
-  Until it has returned, no other operation of the app may replace the
-  reservation or create anything under its name. The list of these names is kept
-  in memory only, because the rename ends with the process.
+  Until it has returned, no other job and no new file or folder may replace the
+  reservation or take its name. Two operations don't check this yet: saving in
+  the editor and a rename through Android's document provider. The list of these
+  names is kept in memory only, because the rename ends with the process.
 - SAF creates a distinct document and checks its name, identity and contents
   before consuming the stage. The document can be visible during copying.
   On verification failure keep both names for reconciliation. Even matching
