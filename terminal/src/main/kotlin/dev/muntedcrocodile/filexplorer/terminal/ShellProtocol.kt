@@ -5,15 +5,17 @@ import java.io.ByteArrayOutputStream
 
 /**
  * Framing of the shell-integration side channel (pipes on the shell's fds 3 and 4, see
- * [ZshIntegration]). This channel never carries terminal input or output.
+ * [ZshIntegration] and [FishIntegration]). This channel never carries terminal input or output.
  *
  * A record is a list of non-empty fields, each terminated by NUL, and the record is
  * terminated by an empty field (one extra NUL): `kind\0arg1\0arg2\0\0`. NUL is the only
  * byte that cannot appear in a path, so paths travel verbatim (any bytes, including tabs
- * and newlines); zsh writes records with `print -rN` and reads fields with `read -d ''`.
+ * and newlines); both shells write and read records with builtins.
  *
  * App -> shell:  `cd <id> <absolute path>`
- * Shell -> app:  `ready <protocol version>`   integration active (sent once at startup)
+ * Shell -> app:  `ready <protocol version> [<pid>]`  integration active (sent once at startup).
+ *                                              A shell that names its process wants SIGURG
+ *                                              after a request, see [RequestWaker]
  *                `cwd <path>`                  the shell's directory changed (and at startup)
  *                `cdok <id> <path>`            request applied; path is the resulting $PWD
  *                `cderr <id> <path> <reason>`  request failed: missing, notdir, denied, failed
@@ -24,7 +26,7 @@ object ShellProtocol {
     const val VERSION = "1"
 
     sealed interface Message {
-        data class Ready(val version: String) : Message
+        data class Ready(val version: String, val pid: Int? = null) : Message
         data class Cwd(val path: String) : Message
         data class CdOk(val id: Long, val path: String) : Message
         data class CdError(val id: Long, val path: String, val reason: String) : Message
@@ -56,7 +58,7 @@ object ShellProtocol {
     fun parse(fields: List<String>): Message {
         fun id(i: Int) = fields.getOrNull(i)?.toLongOrNull()
         return when (fields.firstOrNull()) {
-            "ready" -> if (fields.size >= 2) Message.Ready(fields[1]) else null
+            "ready" -> if (fields.size >= 2) Message.Ready(fields[1], fields.getOrNull(2)?.toIntOrNull()) else null
             "cwd" -> if (fields.size >= 2) Message.Cwd(fields[1]) else null
             "cdok" -> id(1)?.let { i -> fields.getOrNull(2)?.let { Message.CdOk(i, it) } }
             "cderr" -> id(1)?.let { i -> fields.getOrNull(2)?.let { Message.CdError(i, it, fields.getOrNull(3) ?: "failed") } }

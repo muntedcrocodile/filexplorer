@@ -4,17 +4,25 @@ package dev.muntedcrocodile.filexplorer.terminal
 import android.os.ParcelFileDescriptor
 import android.system.ErrnoException
 import android.system.Os
+import android.system.OsConstants
+import java.io.File
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
-/** The lifecycle worker owns every fd until its last user has stopped. */
-class LocalPtyTransport(
+/**
+ * The lifecycle worker owns every fd until its last user has stopped.
+ *
+ * With a [requestFile] the shell finds the newest directory request there instead of in the pipe on
+ * its fd 3. The file belongs to this transport, which deletes it at the end.
+ */
+open class LocalPtyTransport(
     private val executable: String,
     private val argv: List<String>,
     private val environment: List<String>,
     private val cwd: String,
     private val withSideChannel: Boolean = false,
+    private val requestFile: File? = null,
     private val onReport: (ShellProtocol.Message) -> Unit = {},
     private val onSyncLost: () -> Unit = {},
     private val onRequestFailed: (Long) -> Unit = {},
@@ -25,6 +33,10 @@ class LocalPtyTransport(
     private val started = AtomicBoolean()
     private var stopped = false
     private var wake: Wakeup? = null
+    private val waker = RequestWaker { pid ->
+        // Ignored by every program without a handler for it, so a late one after "exec" is harmless.
+        try { Os.kill(pid, OsConstants.SIGURG) } catch (_: ErrnoException) { }
+    }
     private var width = 0
     private var height = 0
 
@@ -80,6 +92,7 @@ class LocalPtyTransport(
         var writer: Thread? = null
         var sync: Thread? = null
         var reaper: Thread? = null
+        var waking: Thread? = null
         try {
             try {
                 // No other thread may reap the guardian during the handshake.
@@ -97,13 +110,20 @@ class LocalPtyTransport(
             reader = thread(name = "FXTerminal-pty-read", isDaemon = true) {
                 runIo { readLoop(pty, cancel, output) }
             }
+            if (requests != null) waking = thread(name = "FXTerminal-sync-wake", isDaemon = true) { waker.run() }
             if (reports != null) sync = thread(name = "FXTerminal-sync-read", isDaemon = true) {
                 val decoder = ShellProtocol.Decoder()
                 try {
-                    readLoop(reports, cancel) { data, n -> decoder.feed(data, 0, n).forEach(onReport) }
+                    readLoop(reports, cancel) { data, n ->
+                        for (message in decoder.feed(data, 0, n)) {
+                            waker.handle(message)
+                            onReport(message)
+                        }
+                    }
                 } catch (_: IOException) {
                     // Losing the optional report pipe only disables sync.
                 } finally {
+                    waker.close()
                     if (!cancel.woken) onSyncLost()
                 }
             }
@@ -112,12 +132,18 @@ class LocalPtyTransport(
                     writeLoop { next ->
                         val data = next.data
                         if (next.requestId == null) {
-                            pollWriteFully(pty.fileDescriptor, data, 0, data.size, cancel)
+                            pollWriteFully(pty.fileDescriptor, data, 0, data.size, cancel).also { waker.inputSent() }
                         } else {
+                            // First, because the shell may read it at once if it was already being woken.
+                            waker.requested(next.requestId)
                             val sent = try {
-                                requests != null && Os.write(requests.fileDescriptor, data, 0, data.size) == data.size
-                            } catch (_: ErrnoException) { false }
-                            if (!sent) onRequestFailed(next.requestId)
+                                if (requestFile != null) publish(requestFile, data)
+                                else requests != null && Os.write(requests.fileDescriptor, data, 0, data.size) == data.size
+                            } catch (_: ErrnoException) { false } catch (_: IOException) { false }
+                            if (!sent) {
+                                waker.dropped(next.requestId)
+                                onRequestFailed(next.requestId)
+                            }
                             true
                         }
                     }
@@ -129,12 +155,22 @@ class LocalPtyTransport(
             reader?.join()
             writer?.join()
             sync?.join()
+            waker.close()
+            waking?.join()
             closeQuietly(pty)
             closeQuietly(requests)
             closeQuietly(reports)
+            requestFile?.delete()
             if (reaper == null) Pty.waitFor(fds[1]) else reaper.join()
         }
         return code
+    }
+
+    /** Renames a finished file into place, so that the shell never sees half a request. */
+    private fun publish(file: File, record: ByteArray): Boolean {
+        val next = File(file.path + ".new")
+        next.writeBytes(record)
+        return next.renameTo(file)
     }
 
     internal fun runIo(operation: () -> Unit) {

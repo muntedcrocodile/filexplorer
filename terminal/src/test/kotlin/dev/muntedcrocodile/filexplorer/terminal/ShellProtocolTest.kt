@@ -8,6 +8,13 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ShellProtocolTest {
+    @Test fun readyMayNameTheProcess() {
+        fun ready(vararg more: String) = ShellProtocol.parse(listOf("ready", "1", *more))
+        assertEquals(Message.Ready("1"), ready())
+        assertEquals(Message.Ready("1", 4711), ready("4711"))
+        assertEquals(Message.Ready("1"), ready("x"))
+    }
+
     private fun bytes(s: String) = s.toByteArray(Charsets.UTF_8)
 
     @Test fun encodesCdRequestWithPathVerbatim() {
