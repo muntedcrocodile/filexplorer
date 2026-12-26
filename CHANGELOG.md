@@ -31,6 +31,8 @@ from another storage app.
   in scripts such as Chinese or Japanese no longer fail.
 - When two items in a folder have the same address, the row shows the details of the one that
   rename, delete and other actions reach.
+- A thumbnail damaged by a power loss is made again instead of showing blank rows. Stored
+  thumbnails from 0.2.1 are made again once.
 
 ## [0.2.1]
 
