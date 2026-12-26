@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+name: Environment test
+on: [push, pull_request]
+permissions: {}
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    environment: release
+    steps:
+      - run: echo "The release environment let this run in."
