@@ -250,9 +250,9 @@ class Archives:
         self.app.until_status(title, "Cancelled")
 
     def clear_copies(self):
-        """The button Clear on the View page. Gives the app's answer, which only shows for a moment."""
+        """The button Clear in Settings, under Cache. Gives the app's answer, which only shows for a moment."""
         d = self.device
-        self.app.page("View")
+        self.app.settings("Cache")
         d.seek("Clear")
         d.tap("Clear")
         try:

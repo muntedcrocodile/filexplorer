@@ -112,9 +112,7 @@ def local_terminal(run):
     """The phone's own shell, in a new tab, so that no tab of the user's changes."""
     app, d = run.app, run.device
     app.restart()
-    app.drawer()
-    d.tap("+ New tab")
-    d.gone("+ New tab")
+    app.new_tab()
     app.go_phone("/storage/emulated/0")
     app.page("Terminal")
     d.pause(5)

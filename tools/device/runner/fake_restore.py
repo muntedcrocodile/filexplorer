@@ -42,6 +42,10 @@ class RestoreApp(ScreensApp):
             "home": {"run.sh": ["700", "file", 1_000_000_000, hashlib.sha256(b"echo\n").hexdigest()], "sub": ["700", "folder", None, None],
                      "sub/a b.txt": ["600", "file", 1_000_000_000, hashlib.sha256(b"text\n").hexdigest()], "link": ["777", "link", None, "run.sh"]}}))
 
+    def marks(self):
+        more = {"the restore adds a bookmark that is named like the tabs": "Tabs, to read", "the restore adds a bookmark that is named like a tab": "3. Trip"}
+        return super().marks() + [(f"{LOCAL}/more", name) for fault, name in more.items() if self.bookmarks and self.bad(fault)]
+
     def unpack(self):
         """What the app has when it starts after the restore."""
         self.tabs = [LOCAL] * (11 if self.bad("the restore loses a tab") else 12)
@@ -149,23 +153,20 @@ class RestoreApp(ScreensApp):
         super().draw_explore()
         if self.fresh and "access" not in self.trusted:
             self.node("All-files access is off: shared storage listings may be incomplete.", x=0, y=2550, width=1000)
-            self.node("Grant", lambda: setattr(self, "page", "Settings"), x=1100, y=2550, width=200)
+            self.node("Grant", lambda: setattr(self, "page", "Access"), x=1100, y=2550, width=200)
 
-    def draw_settings(self):
-        super().draw_settings()
-        if self.bad("the switch for all files has no effect"):
+    def draw_access(self):
+        if "access" in self.trusted and self.bad("the switch for all files has no effect"):
             self.trusted.discard("access")
+        super().draw_access()
 
-    def draw_locations(self):
-        super().draw_locations()
-        for _ in self.bookmarks:
-            self.node("Remove", x=1200, width=100)
-
-    def draw_view(self):
-        super().draw_view()
-        self.choice("UTC", self.utc, lambda: None)
-        self.field("strftime format")
-        self.field(LIMIT)
+    def draw_group(self, group):
+        super().draw_group(group)
+        if group == "View":
+            self.choice("UTC", self.utc, lambda: None)
+            self.field("strftime format")
+        elif group == "Editor":
+            self.field(LIMIT)
 
     def draw_connections(self):
         super().draw_connections()

@@ -116,8 +116,7 @@ def forget(run):
         app.delete_connection(NAME)
     if d.look().has(f"Edit {NAME}"):
         raise StepFailed("the connection is still there")
-    d.back()
-    app.file_list()
+    app.to_files()
 
 
 def clean_logs(run):

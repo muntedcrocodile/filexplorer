@@ -14,12 +14,14 @@ from checks import DIR, OTHER, Unclear, losses, quote, without
 from datacopy import type_command
 from phone import FIXTURES, WORK
 from screen import ScreenError
+from steps_release import to_drafts
 from world import FilesLost, StepFailed
 
 # The step as it is written for the user. It names the backup, so it can only be typed in the app, never sent over adb.
 RESTORE = "cd ~/../.. && B=/sdcard/Download/filexplorer-backup.tar && tar -xpf $B ./files && tar -xpf $B ./shared_prefs && tar -xpf $B ./no_backup"
 ACCESS = "Allow access to manage all files"
 SETTINGS_APP = "com.android.settings"
+FAMILY = "dev.muntedcrocodile.filexplorer"
 NEEDED = ("tabs", "bookmarks", "view", "time format", "presets", "edit limit", "connections", "host keys", "draft characters", "finished jobs", "paused", "home folder", "home")
 TIME = "strftime format"
 MINUTE = 60
@@ -67,6 +69,21 @@ def scroll_through(d, rows):
     return found
 
 
+def bookmark_rows(screen):
+    """(name, the whole row) of the bookmarks in the open tabs list, between the headings "Bookmarks" and "Tabs". Every place and
+    bookmark has a button "New tab in" its name, and nothing else there has one, so no name can hide a bookmark."""
+    heading = lambda name: next((node.box[1] for node in screen.nodes if re.fullmatch(rf"{name}(, \d+ tabs?( with the active one)?)?", node.label)), None)
+    first, last = heading("Bookmarks"), heading("Tabs")
+    if first is None and (last is not None or heading("Places") is not None):
+        return []
+    found = []
+    for y, name in sorted((node.middle[1], match[1]) for node in screen.nodes if (match := re.fullmatch(r"New tab in (.+)", node.label))):
+        if (first is None or y > first) and (last is None or y < last):
+            rows = [(abs(node.middle[1] - y), node.label) for node in screen.nodes if node.label.startswith(f"{name}, ")]
+            found.append((name, min(rows)[1] if rows else ""))
+    return found
+
+
 def job_rows(screen):
     """(title, status line) of every job whose title and status are both on the screen, from the top."""
     lines = sorted((node.box[1], node.label) for node in screen.nodes if re.fullmatch(STATUS, node.label))
@@ -91,12 +108,15 @@ def open_first(run):
         d.tap(ACCESS, leaves=True)
         d.until(lambda screen: screen.control(screen.find(ACCESS)).checked, "the switch to be on", 5)
     d.back()
-    d.until(lambda screen: app.tab_count(screen) and not screen.has("Grant"), "the app without the yellow bar")
+    app.page("Explore")
+    d.until(lambda screen: screen.has("Refresh") and not screen.has("Grant"), "the app without the yellow bar")
 
 
 def restore(run):
-    """Step 4: the one line in the terminal, then Force stop in Android's settings."""
+    """Step 4: the one line in the terminal, then Force stop in Android's settings, which list the app by its name."""
     app, d = run.app, run.device
+    if others := set(run.phone.shell(f"pm list packages {FAMILY}").split()) - {f"package:{run.phone.package}"}:
+        raise Unclear(f"another FileXplorer is installed, and Android's settings show the same name for both: {', '.join(sorted(others))}")
     app.page("Terminal")
     d.pause(5)
     app.allow_notifications()
@@ -130,9 +150,7 @@ def restore(run):
 def own_terminal(run):
     """The phone's own shell in a new tab, which is closed again so that the number of tabs is as before."""
     app, d = run.app, run.device
-    app.drawer()
-    d.tap("+ New tab")
-    d.gone("+ New tab")
+    app.new_tab()
     app.go_phone("/storage/emulated/0")
     app.page("Terminal")
     d.pause(5)
@@ -238,9 +256,9 @@ def compared(what, wanted, found, wrong, notes):
 
 
 def view_state(run, wanted, limit):
-    """What the View page says about each of [wanted]: check boxes, radio buttons, presets and the edit limit."""
+    """What Settings says about each of [wanted]: check boxes, radio buttons, presets and the edit limit."""
     d = run.device
-    run.app.page("View")
+    run.app.settings("View")
     found = {}
     for label in wanted["view"]:
         d.seek(label)
@@ -254,6 +272,7 @@ def view_state(run, wanted, limit):
             presets.append(name)
         except ScreenError:
             pass
+    run.app.settings("Editor")
     d.until(lambda screen: scroll_to(d, screen, limit), "the edit limit")
     words = d.last.field(d.last.matching(limit)[0][0]).words
     run.app.page("Explore")
@@ -287,8 +306,7 @@ def connection_state(run):
             pass                  # only SFTP has this part
         d.tap("Close")
         d.wait("Add")
-    d.back()
-    run.app.file_list()
+    run.app.to_files()
     return sorted(found), sorted(known)
 
 
@@ -322,13 +340,12 @@ def everything(run, wanted, paused, notes, home=True):
         compared("tabs", wanted["tabs"], app.tab_count(d.look()), wrong, notes)
 
     def bookmarks():
-        app.locations()
-        names = scroll_through(d, lambda screen: [name for name in wanted["bookmarks"] if screen.has(name)])
-        many = len(scroll_through(d, lambda screen: [node.label for node in screen.all("Remove")]))
-        compared("bookmarks", wanted["bookmarks"], sorted(set(names)), wrong, notes)
-        compared("number of bookmarks", len(wanted["bookmarks"]), many, wrong, notes)
+        app.drawer()
+        d.run("scroll", "top", check=False, timeout=60)
+        d.look()
+        compared("bookmarks", sorted(wanted["bookmarks"]), sorted(name for name, _ in scroll_through(d, bookmark_rows)), wrong, notes)
         d.back()
-        app.file_list()
+        app.closed_drawer()
 
     def view():
         found, time, presets, limit = view_state(run, wanted, r"Edit limit \(MiB.*\)")
@@ -343,14 +360,10 @@ def everything(run, wanted, paused, notes, home=True):
         compared("connections with a server key", sorted(wanted["host keys"]), known, wrong, notes)
 
     def draft():
-        app.locations()
-        d.seek("Recovery drafts…")
-        d.tap("Recovery drafts…")
-        d.wait("Unsaved changes")
+        to_drafts(run)
         sizes = [int(match[1]) for match in d.look().matching(r"Saved .* · (\d+) characters · .*")]
         compared("characters of the drafts", [wanted["draft characters"]], sizes, wrong, notes)
-        d.back()
-        app.file_list()
+        app.to_files()
 
     def jobs():
         finished, waiting = jobs_state(run)

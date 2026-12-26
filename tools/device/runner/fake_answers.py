@@ -14,7 +14,7 @@ class AnswersApp(IdleApp):
     # A real app ignores the second tap, because it comes before anybody can have read what is on the screen
 
     def twice(self, x, y):
-        before = self.top and self.top[0]
+        before, waited = self.top and self.top[0], self.noted and not self.top
         asked = next((job for job in self.jobs if job["question"]), None)
         self.press(x, y)
         if asked and not self.top:
@@ -22,6 +22,9 @@ class AnswersApp(IdleApp):
                 for _ in range(5):
                     self.tick()
                 self.press(x, y)
+        elif waited and self.noted and self.noted["pastes"] and self.bad("a second tap on Paste copies again"):
+            self.busy = 0.0
+            self.paste()
         elif before == "delete" and self.bad("a second tap starts a second job"):
             self.jobs.append(dict(self.jobs[0], plan=[], status="Completed"))
         elif before == "changed" and self.bad("the second tap answers the question whether to save"):
