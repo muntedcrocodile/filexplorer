@@ -54,6 +54,19 @@ from another storage app.
 
 - On storage where a new file has to be copied to its final name, a job that was stopped could
   leave an empty file there without naming it in the result.
+- A cancelled move that was stuck in its last step on shared storage could still replace a file
+  that a later job had put under the same name. While it is stuck, other jobs now refuse that name.
+- A move could remove a file that another app had edited at the last moment, if the storage reports
+  times only to the second and the size stayed the same. Moving files from a server now takes at
+  least 3 seconds. The same goes for files on the phone that were changed just before.
+- A job that was stopped a second time while it put an original back could never go on.
+- The result names the hidden `.fx-stage-` copy in more cases: when a file could not get its final
+  name, also after a lost connection, and when the destination folder was renamed in the meantime.
+- A new folder is named in the result if the app was closed before the job had recorded it.
+- A folder on a WebDAV server that was listed within a second of a change in it can be deleted,
+  copied or moved without **Refresh**.
+- Before a move deletes a document on Android's own storage, it checks once more that no other
+  file has taken its place.
 - Opening unsaved changes from the list first settles a save that was interrupted, so you can
   save to the same file again. If that save did finish, the saved file opens.
 - The unsaved changes you pick from the list are always the ones that open, also after another

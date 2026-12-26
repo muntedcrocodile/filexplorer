@@ -112,20 +112,17 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
   can be lost without an error. Don't let anything else write to those files until the job has
   ended. Where file times are only exact to one or two seconds, such as on many SD cards and
   some servers, there is one more case: another program rewrites a file with the same size, in
-  the same moment in which the file was last saved. If FileXplorer is replacing or moving that
-  file just then, it may not notice, and the new contents are lost.
+  the same moment in which the file was last saved. If you let FileXplorer replace that file
+  just then, it may not notice, and the new contents are lost.
 - If replacing a file is cancelled or interrupted, or storage runs out, the original can be
   left under a hidden name starting with `.fx-backup-`, or a copy under `.fx-stage-` or
-  `.fxpart-`. Once the job has ended, its failed items name these files, with one exception:
-  when a copy or move breaks off just as the new file gets its name, for example because the
-  connection to a server is lost, a spare copy can stay under a `.fx-stage-` name that no
-  message mentions. The file you copied or moved is then still in its place. Check every
-  hidden file before you delete it. One that a failed item names may be the only copy.
+  `.fxpart-`. Once the job has ended, its failed items name these files. Check every
+  hidden file before you delete it. It may be the only copy.
 - An interrupted save in the text editor can leave files starting with `.fx-backup-` and
   `.fx-edit-`. To recover it, open the file again, or open **Recovery drafts** under
   **Settings → Editor**.
-- If a job that replaces a file is interrupted twice, for example because Android closes the
-  app, and another program deletes the new file in between, the job stays paused with
+- A job that version 0.2.1 left interrupted twice while it replaced a file, for example because
+  Android closed the app, can stay paused after the update with
   "Recovery uncertain. Check completed work before choosing Resume.", and resuming it does not
   help. Cancel it. Its failed items then name the hidden files and their folder. The original
   can be under a name starting with `.fx-backup-`, or already back under its own name, so some
@@ -184,11 +181,6 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
 - If the password of an SFTP connection is not saved, and a tab opens its folder and its
   terminal at the same time, the app can ask for the password twice. The terminal then says
   "Credentials changed. Sign in again." and "Could not connect". Tap **Reconnect**.
-- On a WebDAV server such as Apache, the app can refuse to delete a folder that it listed
-  within about a second of a change in it, for example a folder you just made or copied a file
-  into. The message starts with "Nothing was deleted. Item changed." Nothing is lost.
-  **Retry** doesn't help: close the message, tap **Refresh** and delete the folder again. A
-  copy or move of a folder can also fail if you start it that soon. Start it again.
 - If an SFTP server stops answering on an open connection, the app says "The server refused to
   do this" after a while. Check the server and the network, then try again.
 - To make thumbnails, the app reads the images, videos and PDFs you scroll past in a

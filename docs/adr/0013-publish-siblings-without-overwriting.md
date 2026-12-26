@@ -69,6 +69,10 @@ If that session cannot confirm the result, reconcile both names.
   or a directory with mkdir. Record device and inode and recheck the empty
   reservation before rename. Remove only a matching empty reservation on
   failure. Report the ambiguous destination when cleanup cannot be confirmed.
+  That rename can hang and still take effect long after the job was cancelled.
+  Until it has returned, no other operation of the app may replace the
+  reservation or create anything under its name. The list of these names is kept
+  in memory only, because the rename ends with the process.
 - SAF creates a distinct document and checks its name, identity and contents
   before consuming the stage. The document can be visible during copying.
   On verification failure keep both names for reconciliation. Even matching
@@ -93,9 +97,9 @@ If that session cannot confirm the result, reconcile both names.
   the `W/` prefix; anything else is a change and the operation stops. A strong
   ETag is still required afterwards, so weak-only servers remain unsupported.
   A caller's weak validator matches the strong form only with the same known
-  size and modification time. Folders have no size. For a collection DELETE the
-  same modification time is enough, because the two listings and not the tag
-  show that the folder is empty. The publisher's own version checks (expected
+  size and modification time. Folders have no size, so for a folder the same
+  modification time is enough. Before a collection DELETE the two listings and not
+  the tag show that the folder is empty. The publisher's own version checks (expected
   original and staged file) and the editor's save checks use the same rule.
   Remaining limit: server modification times are coarse (one second, or two
   on FAT), so a same-size rewrite made between the first weak look and the
@@ -249,7 +253,13 @@ the move removes the source only if it is on local storage. For any other source
 the worker keeps it and its source folders, and says why. After a restart the
 guarantee is no longer known, so an interrupted publication keeps such a
 source too. Just before removal the worker checks the source against the plan and compares
-its SHA-256 with the copy. One limit is accepted here: if a server or provider
+its SHA-256 with the copy. Storage can report times in steps of up to two
+seconds, so an edit after that comparison could go unseen if the file was also
+changed just before the job. The comparison therefore waits until 3 seconds after
+the job started. A file on this device needs that only if it was changed within the
+3 seconds before the comparison. The clock of a server can differ, so there every move waits,
+once for the whole job. The same wait comes before the contents check that lets a
+job replace one of its own sources. One limit is accepted here: if a server or provider
 returns an old version of the source, the worker can delete a newer one that it
 never saw.
 
