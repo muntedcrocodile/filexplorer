@@ -62,6 +62,13 @@ def run(args, cwd, env=None):
         subprocess.run([str(a) for a in args], cwd=cwd, env=env, stdout=log, stderr=subprocess.STDOUT, check=True)
 
 
+def environment(**settings):
+    """The environment for a compiler. Settings of this machine, such as RUSTFLAGS or CC, must not change a program."""
+    kept = ('PATH', 'HOME', 'TMPDIR', 'http_proxy', 'https_proxy', 'HTTP_PROXY', 'HTTPS_PROXY', 'no_proxy', 'NO_PROXY',
+            'SSL_CERT_FILE', 'SSL_CERT_DIR')
+    return {**{name: os.environ[name] for name in kept if name in os.environ}, 'LC_ALL': 'C.UTF-8', 'TZ': 'UTC', **settings}
+
+
 def inventory(folder):
     """The checksum of every file. A link is an error: the app and Gradle would follow it."""
     found = {}

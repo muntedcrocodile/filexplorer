@@ -63,13 +63,11 @@ def output(args, **options):
 def environment(work, target):
     # Only the pinned Rust, and nothing from the cargo settings of this machine.
     sysroot, cargo_home = fetch_rust.install(), base.BUILD / 'cargo'
-    env = dict(os.environ, PATH=f'{sysroot}/bin:{os.environ["PATH"]}', CARGO_HOME=str(cargo_home),
-               CARGO_NET_GIT_FETCH_WITH_CLI='true', CARGO_TARGET_DIR=str(work / 'target'),
-               PREFIX=PREFIX, SYSCONFDIR=f'{PREFIX}/etc',
-               # Else atuin contains the commit of the repository around it and changes with every commit.
-               GIT_CEILING_DIRECTORIES=str(base.BUILD))
-    for name in ('RUSTFLAGS', 'RUSTC_WRAPPER', 'RUSTUP_TOOLCHAIN'):
-        env.pop(name, None)
+    env = base.environment(
+        PATH=f'{sysroot}/bin:{os.environ["PATH"]}', CARGO_HOME=str(cargo_home), CARGO_NET_GIT_FETCH_WITH_CLI='true',
+        CARGO_TARGET_DIR=str(work / 'target'), PREFIX=PREFIX, SYSCONFDIR=f'{PREFIX}/etc',
+        # Else atuin contains the commit of the repository around it and changes with every commit.
+        GIT_CEILING_DIRECTORIES=str(base.BUILD))
     paths = {work: '/build', cargo_home: '/cargo', sysroot: '/rust'}
     flags = [f'--remap-path-prefix={old}={new}' for old, new in paths.items()]
     cflags = ' '.join(f'-ffile-prefix-map={old}={new}' for old, new in paths.items())

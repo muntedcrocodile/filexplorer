@@ -122,8 +122,8 @@ def compile_proot(work, target):
     base.run([*cc.split(), '-O2', '-fPIC', *prefix.split(), f'-I{NATIVE}', f'-I{talloc}', '-c', talloc / 'talloc.c',
               '-o', work / 'talloc.o'], work)
     base.run([tool('ar'), 'rcs', work / 'libtalloc.a', work / 'talloc.o'], work)
-    env = dict(os.environ, CPPFLAGS=f'-I{talloc} -DVERSION=\\"{PROOT_VERSION}\\" -DARG_MAX=131072',
-               CFLAGS=f'-O2 {prefix} -Wno-error=implicit-function-declaration', LDFLAGS=f'-L{work} {link}')
+    env = base.environment(CPPFLAGS=f'-I{talloc} -DVERSION=\\"{PROOT_VERSION}\\" -DARG_MAX=131072',
+                           CFLAGS=f'-O2 {prefix} -Wno-error=implicit-function-declaration', LDFLAGS=f'-L{work} {link}')
     # GIT=false: the makefile would otherwise put the version of the surrounding repository into PRoot.
     base.run(['make', '-C', work / 'proot/src', f'CC={cc}', f'LD={cc}', f'STRIP={tool("strip")}', 'GIT=false',
               f'OBJCOPY={tool("objcopy")}', f'OBJDUMP={tool("objdump")}', 'PROOT_UNBUNDLE_LOADER=/nonexistent',

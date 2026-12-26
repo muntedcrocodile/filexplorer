@@ -13,6 +13,14 @@ import build_terminfo
 import common
 
 
+class EnvironmentTest(unittest.TestCase):
+    def test_settings_of_the_machine_do_not_reach_a_compiler(self):
+        settings = {'CARGO_PROFILE_RELEASE_LTO': 'off', 'CARGO_BUILD_RUSTC_WRAPPER': '/bin/false', 'RUSTFLAGS': '-g', 'CC': 'cc'}
+        with patch.dict('os.environ', settings), patch('fetch_rust.install', return_value=Path('/rust')):
+            env, _ = build_fish.environment(Path('/work'), build_fish.ANDROID)
+        self.assertFalse(settings.keys() & env.keys())
+
+
 class FinishedFolderTest(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
