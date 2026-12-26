@@ -66,7 +66,7 @@ class FakeApp(OldLook):
         self.selected, self.jobs, self.connections, self.trusted = [], [], {}, set()
         self.running, self.log, self.typed, self.text, self.count = False, [], "", {}, 0
         self.used, self.tidied = set(), set()
-        self.broken = {}         # a helper's command about an earlier run: what it says when it fails
+        self.cannot_undo = {}         # a helper's command about an earlier run: what it says when it fails
         self.came, self.accepted = {}, False          # tab: the connection it uses; whether the editor may replace its file
         self.stages, self.cuts = 0, 0
         self.asking, self.since = None, 0.0           # the question on the screen, and when it came there

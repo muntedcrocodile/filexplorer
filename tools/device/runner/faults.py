@@ -96,6 +96,7 @@ FAULTS = {
     "a temporary file stays after an extraction": ("archives", "B7", False),
     "an extraction takes too long": ("archives", "B5", False),
     "a button is out of reach": ("dialogs", "C1-delete", False),
+    "the button Rename is out of reach": ("dialogs", "C1-rename", False),
     "an answer is out of reach": ("dialogs", "C1-conflict", False),
     "a note about a changed file is out of reach": ("dialogs", "C1-different", False),
     "Paste with very large text is silent about changed files": ("dialogs", "C1-different", False, "Paste is silent about changed files"),

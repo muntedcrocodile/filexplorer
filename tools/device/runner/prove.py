@@ -136,7 +136,7 @@ class FakeRun(Run):
     def helper(self, script, *args, timeout=180, folder=None):
         if folder:
             self.phone.app.tidied.add((script, *args))      # what an earlier run had left
-            if problem := self.phone.app.broken.get((script, *args)):
+            if problem := self.phone.app.cannot_undo.get((script, *args)):
                 raise Unclear(problem)
         if script == "logcat.sh":
             words = {"a crash line in the log": f"AndroidRuntime: Process: {PACKAGE}, PID: 1",
@@ -390,15 +390,15 @@ def again_problems():
         stuck, _, _ = run("stuck", "folders", cut=NO_ACCESS)
         (stuck / "remote-route").mkdir()
         (stuck / "logcat-folders.pid").write_text("1 1\n")
-        app.broken = {("remote-route-down.sh",): "some reverse entries may still be on the phone", ("logcat.sh", "stop", "folders"): "STOP: process 1 did not stop"}
+        app.cannot_undo = {("remote-route-down.sh",): "some reverse entries may still be on the phone", ("logcat.sh", "stop", "folders"): "STOP: process 1 did not stop"}
         _, report, _ = run("stuck-again", "folders", resume=stuck)
         said = next(step["note"] for step in report.steps if step["step"] == "start-again")
         expect("the access must come back although the route stays", "access" in app.trusted)
         expect(f"both failures must be told: {said}", report.verdict != PASS and "did not stop" in said and "reverse entries" in said)
-        app.broken = {("logcat.sh", "stop", "folders"): "STOP: the capture had already ended, so the log may have a gap"}
+        app.cannot_undo = {("logcat.sh", "stop", "folders"): "STOP: the capture had already ended, so the log may have a gap"}
         _, report, _ = run("stuck-well", "folders", resume=stuck)
         expect(f"a capture that ended by itself is no failure: {[step for step in report.steps if step['result'] != PASS]}", report.verdict == PASS)
-        app.broken = {}
+        app.cannot_undo = {}
         # Cut off while the results are written
         wrong.extend(half_written(first))
         # A run that lost a file is not to be continued by itself

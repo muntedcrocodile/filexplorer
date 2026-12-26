@@ -44,6 +44,8 @@ class ScreensApp(ReleaseApp):
         lines = sorted({node["rect"]["y"] for node in nodes if node["rect"]["y"] >= 100})
         if self.wide:
             lines = [y for y in lines if not any(node["rect"]["y"] == y and self.out_of_reach(node["label"]) for node in nodes)]
+            if self.top and self.top[0] == "rename" and self.bad("the button Rename is out of reach"):
+                lines.remove(max(node["rect"]["y"] for node in nodes if node["label"] == "Rename"))
         # On its side, a text can be taller than its room. Then only every third scroll changes what is seen.
         slow = 3 if self.wide else 1
         window = 4 if self.wide else 6

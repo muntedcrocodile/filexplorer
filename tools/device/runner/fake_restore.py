@@ -24,7 +24,7 @@ class RestoreApp(ScreensApp):
         super().__init__(*args)
         self.fresh, self.brought, self.level, self.keys, self.utc, self.starts = False, False, 0, set(), False, 0
         self.text[LIMIT] = "10"
-        self.lan, self.lan_answer, self.shown = None, "text", None
+        self.lan, self.lan_answer, self.page_of = None, "text", None
 
     # The backup
 
@@ -144,7 +144,7 @@ class RestoreApp(ScreensApp):
 
     def forced(self):
         self.level = 0
-        if self.shown == PACKAGE and not self.bad("Force stop does nothing"):
+        if self.page_of == PACKAGE and not self.bad("Force stop does nothing"):
             self.stop()
             self.page = "Android"
 
@@ -228,7 +228,7 @@ class RestoreApp(ScreensApp):
             net = "198.51.100" if self.bad("the phone is on another network") else "192.0.2"
             return 0, f"30: wlan0    inet {net}.20/24 brd {net}.255 scope global wlan0\n"
         if command.startswith("am start -a android.settings.APPLICATION_DETAILS_SETTINGS "):
-            self.page, self.level, self.shown = "Android", 0, command.rpartition(" -d package:")[2]
+            self.page, self.level, self.page_of = "Android", 0, command.rpartition(" -d package:")[2]
             return 0, ""
         if command == "uname -r":
             return 0, "6.1\n"
