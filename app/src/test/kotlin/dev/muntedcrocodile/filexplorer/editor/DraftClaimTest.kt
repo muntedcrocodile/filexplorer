@@ -240,6 +240,22 @@ class DraftClaimTest {
         assertTrue("$notices", notices.single().orEmpty().contains("offline"))
     }
 
+    @Test fun selectedDraftIsNeverSwappedForANewerOne() {
+        val location = Location.Local(temp.newFolder().resolve("note").path)
+        val journal = SaveJournal(temp.newFolder())
+        val editor = DraftClaim(journal.drafts, location)
+        val picked = editor.write("picked")
+        // Another editor writes its own draft, which takes the picked one's place and sets it aside.
+        DraftClaim(journal.drafts, location).write("other")
+        val opened = (open(journal, location, picked, mutableListOf()) as Loading.Ready).opened as Opened.Text
+        assertEquals("picked", opened.text)
+        // The picked draft's own editor replaces it with a newer one, so it no longer exists.
+        editor.write("newer")
+        assertEquals(Loading.Failed("The unsaved changes are missing, damaged or too large to edit safely.", null),
+            open(journal, location, picked, mutableListOf()))
+        assertEquals(listOf("newer", "other"), journal.drafts.list().map { journal.drafts.text(it) }.sortedBy { it })
+    }
+
     @Test fun failureToSetAsideLeavesTheDraftAndRefusesTheWrite() {
         val location = Location.Local("/note")
         for (old in listOf(false, true)) {

@@ -135,7 +135,7 @@ internal suspend fun openOrRecover(
     // A save that did finish retires its own draft. The file already holds that text.
     if (selected == null || saved) return openFile()
     return withContext(Dispatchers.IO) {
-        journal.drafts.recover(selected.key)?.let { Loading.Ready(it) }
+        journal.drafts.recover(selected.location, selected.id)?.let { Loading.Ready(it) }
             ?: Loading.Failed("The unsaved changes are missing, damaged or too large to edit safely.", null)
     }
 }

@@ -23,6 +23,8 @@ from another storage app.
   leave an empty file there without naming it in the result.
 - Opening unsaved changes from the list first settles a save that was interrupted, so you can
   save to the same file again. If that save did finish, the saved file opens.
+- The unsaved changes you pick from the list are always the ones that open, also after another
+  editor kept newer ones for the same file.
 - When unsaved changes to a file change while it is being saved, the message says to save again
   instead of telling you to look for an interrupted save.
 - Large files in encodings such as ISO-2022-JP can be saved in place. They were reported as
