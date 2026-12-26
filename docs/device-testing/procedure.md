@@ -86,6 +86,10 @@ own folder.
    file changed while the copy was made, delete both files and start again at step 1.
 5. Delete both files from the phone. Any app with file access can read them there.
 
+**Saved server passwords and private keys don't survive an uninstall or a "clear data", even with a
+complete copy.** The copy holds them only encrypted, and Android deletes their key in its Keystore
+together with the app's data. Before you go on, make sure that whoever needs them has them elsewhere.
+
 **If the copy stays incomplete, or the terminal doesn't work, stop. Don't uninstall. Ask whoever
 runs the session. Nobody can accept a gap outside the two cache folders.**
 

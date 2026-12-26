@@ -37,8 +37,8 @@ before it touches the phone. A run changes the app's own data:
 The captured log covers the whole phone, not only this app. Look at every picture before you share it, and don't share the log.
 
 `--bundle` is the folder with `password`, `key-passphrase`, `client_key`, `client_key_encrypted`,
-`ca.crt` and `known_hosts`. Its secrets are read when needed, and never written to a file, a picture
-or a command line. If this folder does not lie in `tools/device/`, name the folder with the helper
+`ca.crt` and `known_hosts`. Its secrets are read when needed, and never written to the evidence folder
+or a command line. The certificate and the private keys are on the phone's shared storage for a moment, while the app imports them. If this folder does not lie in `tools/device/`, name the folder with the helper
 scripts with `--helpers FOLDER`, also for `--prove`.
 In `test-fixtures/protocols/.state` the first four are in `secrets/`, and the last two in `trust/`.
 
@@ -93,6 +93,7 @@ The runner never does.
    compares it with a list of all files. The copy is in a folder beside the evidence, with `-appdata`
    at the end of its name. It is private, so keep it out of the evidence. The results say either
    "The data copy is complete" or "Do NOT uninstall". Before you uninstall, store the copy on another machine.
+   Saved passwords and private keys of connections don't survive an uninstall, even with the copy.
    At the end the copy on the phone's shared storage is removed, also after a failure.
 2. Install the older release, then run `--sections update-before`. It gives the app tabs, a bookmark, a preset,
    connections, a document folder, an unsaved change and a paused copy, and leaves them there.
@@ -185,7 +186,7 @@ Write their results nowhere public.
   all-files access for `folders`. The old values go back after each check, also after a failed one. They are also in
   `settings-before.txt`, for the case that the runner is killed. No other setting can be changed.
 - For a moment, folders in the terminal's home: `auto-search` for the section `find`, `auto-copy` and `auto-home` for `folders`.
-- A key is on shared storage only while the app imports it.
+- A private key or the certificate is on shared storage only while the app imports it.
 
 Every part starts the app again. What an earlier failure left then asks or goes on: the runner cancels its own unfinished jobs,
 says "Don't connect" about a server whose key nobody accepted in this run, and discards old unsaved changes to its own files.

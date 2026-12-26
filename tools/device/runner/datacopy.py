@@ -18,7 +18,8 @@ LINE = re.compile(r"([-dlpscb])\S+ +\d+ +\S+ +\S+ +(\d+(?:, *\d+)?) +\d{4}-\d\d-
 KINDS = {"-": "file", "d": "folder", "l": "link"}
 CACHES = ("cache", "code_cache")
 TEMPORARY = re.compile(r"(^|/)[^/]*(\.tmp|\.temp|~|-journal|-wal|-shm|\.lock)$|(^|/)\.fx-[^/]*$")
-SAFE = "The data copy is complete. Uninstall only after the files below, with their SHA-256, are stored on another machine."
+SAFE = "The data copy is complete. Uninstall only after the files below, with their SHA-256, are stored on another machine. "\
+       "Saved passwords and private keys of connections will not come back: Android deletes the key that encrypts them together with the app."
 UNSAFE = "The data copy is NOT complete. Do NOT uninstall the app. Stop and ask."
 
 
