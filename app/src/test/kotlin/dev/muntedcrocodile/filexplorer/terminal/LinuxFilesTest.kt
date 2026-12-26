@@ -229,7 +229,7 @@ class LinuxFilesTest {
     @Test fun programsStayOnTheListUntilTheyAreBack() {
         val base = File(temp.root, "linux")
         LinuxFiles(base, ONE, lost, { system().inputStream() }).prepare()
-        File(base, "$ONE/etc/apk/world").writeText("busybox\ngit\npython3\n\$(reboot)\n")
+        File(base, "$ONE/etc/apk/world").writeText("busybox\ngit\npython3\n.bun-needs=20261227.1\n\$(reboot)\n")
         val two = LinuxFiles(base, TWO, lost, { system().inputStream() }).apply { prepare() }
         repeat(2) { assertEquals(listOf("git", "python3"), two.missingPrograms()) }
 

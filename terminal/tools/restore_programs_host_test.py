@@ -78,6 +78,7 @@ def main():
         code, text, calls = run('y\ny\n')
         assert code == 0 and not names.exists() and all(map(back, ('git', 'jq', '+bun'))), text
         assert 'no longer has gone' in text, text
+        assert 'To install again: git gone jq and Bun\n' in text.split('[y/N]')[0], text
         tried = 0
         for how in ('fail', 'kill'):
             for trouble in range(1, len(calls) + 1):

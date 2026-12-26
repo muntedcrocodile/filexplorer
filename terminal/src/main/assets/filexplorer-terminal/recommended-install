@@ -58,14 +58,24 @@ END
 packages=
 bun=
 [ "$only" != bun ] && ask 'Install git and Python?' && packages='git python3 py3-pip'
-ask 'Install Bun?' && bun=1 && packages="$packages libstdc++"
-if [ -z "$packages" ]; then
+ask 'Install Bun?' && bun=1
+if [ -z "$packages$bun" ]; then
     echo 'Nothing was downloaded.'
     exit 0
 fi
 
-# shellcheck disable=SC2086
-apk add --no-cache $packages || { echo 'apk could not install everything. You can run this script again.' >&2; exit 1; }
+failed() {
+    echo 'apk could not install everything. You can run this script again.' >&2
+    exit 1
+}
+if [ -n "$packages" ]; then
+    # shellcheck disable=SC2086
+    apk add --no-cache $packages || failed
+fi
+if [ -n "$bun" ]; then
+    # The library gets a group of its own, so that it does not count as something you asked for.
+    apk add --no-cache --virtual .bun-needs libstdc++ || failed
+fi
 
 if [ -n "$bun" ]; then
     work=$(mktemp -d /tmp/bun.XXXXXX) || exit 1

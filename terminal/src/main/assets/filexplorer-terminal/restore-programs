@@ -50,8 +50,9 @@ while read -r name; do
 done <"$list"
 
 if [ -n "$names" ]; then
-    echo "Programs from Alpine Linux:$names"
-    echo "From: $(sed -n 's|^\(https*://[^/]*\)/.*|\1|p' /etc/apk/repositories | sort -u | tr '\n' ' ')"
+    echo "To install again:$names${bun:+ and Bun}"
+    echo "From Alpine Linux: $(sed -n 's|^\(https*://[^/]*\)/.*|\1|p' /etc/apk/repositories | sort -u | tr '\n' ' ')"
+    [ -z "$bun" ] || echo 'Bun comes from its releases on GitHub, about 70 MB. There is another question before it.'
     echo 'To see their size, the list of programs is needed first, about 3 MB.'
     ask 'Download the list?' || later 'Nothing was downloaded.' 0
     trap 'rm -f /var/cache/apk/APKINDEX.*' EXIT
