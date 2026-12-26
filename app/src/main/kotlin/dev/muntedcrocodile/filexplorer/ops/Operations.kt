@@ -503,6 +503,7 @@ private fun Item.reconcileDelete(isolation: JSONObject?): ItemResult {
         dav.restoreCollection(original, name)
         return ItemResult(rel, ItemOutcome.FAILED, "Deletion interrupted. Restored ${original.path} from ${hidden.path}")
     } catch (e: FsException) {
+        if (e.cause is InvalidCheckpoint) throw e // The job pauses and keeps the hidden name.
         return ItemResult(rel, ItemOutcome.FAILED, "${e.userMessage}. Check ${original.path} and ${hidden.path}")
     }
 }
@@ -856,7 +857,10 @@ private const val NAME_UNSURE = "Copied. Source kept, because FileXplorer could 
 private const val SOURCE_GONE = "Source no longer exists"
 
 private fun Entry.checkSavedFolder(fs: FileSystem) {
-    val actual = try { fs.stat(location) } catch (_: FsException) { damaged() }
+    val actual = try { fs.stat(location) } catch (e: FsException) {
+        if (e.cause is InvalidCheckpoint) throw e
+        damaged()
+    }
     valid(matches(actual, childrenChanged = true))
 }
 
