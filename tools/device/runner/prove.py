@@ -495,6 +495,15 @@ def kept_problems():
         _, report, steps = run("replace-lost", "cut-off", fault="both files of a Replace are lost at the stop", stop="M11-sftp-lost", only=one)
         expect(f"when neither file is there, the run says so and keeps everything: {steps}, {report.facts}",
                steps.get("end-clean") == FAIL and runner.LOST in report.facts and any("/cut-sftp-lost/" in path for path in ours()))
+    with one_world() as (run, app, ours):
+        app.old = True                # filled in version 0.2.x
+        first, report, _ = run("before", "update-before")
+        expect(f"update-before must pass: {report.verdict}", report.verdict == PASS)
+        app.update()
+        there = [path for path in ours() if "/update/" in path]
+        _, report, steps = run("after", "update-after", before=first, stop="update-after-log")
+        expect(f"update-after was stopped, and all that update-before made stays: {steps}, {len(there)}",
+               "stopped" in steps and "end-clean" not in steps and there and [path for path in ours() if "/update/" in path] == there)
     return wrong
 
 

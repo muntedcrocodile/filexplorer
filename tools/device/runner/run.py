@@ -367,8 +367,8 @@ def play(run, parsed, chosen):
         print("Stopped. Everything on the phone and the servers stays as it is.", file=sys.stderr)
     except (SectionOver, Stopped, KeyboardInterrupt) as reason:
         report.add("stopped", "The run ended early", UNCLEAR, reason if isinstance(reason, Stopped) else "")
-        # A step that failed keeps its files, so that somebody can look at them. update-after needs those of update-before.
-        stopped = not isinstance(reason, SectionOver) and before is not None and not parsed.keep and "update-before" not in covers \
+        # A step that failed keeps its files, so that somebody can look at them. update-after needs those of update-before, also a second time.
+        stopped = not isinstance(reason, SectionOver) and before is not None and not parsed.keep and not {"update-before", "update-after"} & {*covers} \
             and not any(each["result"] == FAIL for each in report.steps)
     except Exception as problem:                # a mistake in the runner itself; the teardown must still run
         report.add("runner", "The runner itself failed", UNCLEAR, repr(problem))
