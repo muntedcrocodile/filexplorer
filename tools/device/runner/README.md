@@ -45,7 +45,8 @@ or a command line. The certificate and the private keys are on the phone's share
 scripts with `--helpers FOLDER`, also for `--prove`.
 In `test-fixtures/protocols/.state` the first four are in `secrets/`, and the last two in `trust/`.
 
-Environment variables with a default: `FX_PACKAGE`, the ports `FX_PORT_SSH`, `FX_PORT_SFTP`, `FX_PORT_SMB`, `FX_PORT_WEBDAV`,
+Environment variables with a default: `FX_PACKAGE`, the ID of the app under test. A test build with an ID of its own can be tested beside
+an installed FileXplorer, which is never opened or stopped. `FX_ROUTE_MB`, the most MB in a second that go over the route (no limit). The ports `FX_PORT_SSH`, `FX_PORT_SFTP`, `FX_PORT_SMB`, `FX_PORT_WEBDAV`,
 `FX_PORT_SFTPGO` and `FX_PORT_RCLONE`, and `FX_STATUS_BAR`, the height of the phone's status bar in dp (24). The names of the
 steps, such as `M8` or `C3`, are only labels, and have nothing to do with the numbers in `docs/device-testing/`.
 
@@ -146,7 +147,7 @@ a document is replaced while its move is paused. The new one must stay.
 In `folders`, `C7-resume` takes the all-files access away while a move is paused. What Android hides then fails, and must stay on the phone.
 
 The jobs that are paused or force-stopped copy 30 MB to or from a server. If the network is so fast that such a job is over before it
-can be stopped, the step says "not tested". Then make `BIG` in `steps_transfers.py` larger. The archives on the phone itself keep 300 MB, because 30 MB are
+can be stopped, the step says "not tested". Then set `FX_ROUTE_MB=3`. This is needed when the servers run on the machine that has the phone. The archives on the phone itself keep 300 MB, because 30 MB are
 unpacked too fast there. SMB and WebDAV get only the steps in which they can differ from SFTP.
 
 ## An uninstall, and an update
