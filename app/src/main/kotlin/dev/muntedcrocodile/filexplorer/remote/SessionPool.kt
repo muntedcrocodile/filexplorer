@@ -183,7 +183,7 @@ class SessionPool(
                 lease.check()
                 if (!mayRetry || !disconnected || !reconnect()) {
                     // WebDAV also connects in the middle of a session.
-                    throw (if (disconnected) LocalNetwork.blocked(lease.slot.connection, e) else null) ?: e
+                    throw (e as? FsException)?.let { LocalNetwork.blocked(lease.slot.connection, it) } ?: e
                 }
                 mayRetry = false
             }

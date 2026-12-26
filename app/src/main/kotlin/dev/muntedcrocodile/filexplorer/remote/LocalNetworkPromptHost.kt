@@ -36,6 +36,8 @@ fun LocalNetworkPromptHost() {
     val question by LocalNetwork.question.collectAsState()
     // The question for which Android showed nothing, so only its settings can help.
     var silent by remember { mutableStateOf<LocalNetwork.Question?>(null) }
+    // The question that Android is asking about now.
+    var launched by remember { mutableStateOf<LocalNetwork.Question?>(null) }
     var couldAsk by remember { mutableStateOf(false) }
     fun canAsk() = activity?.shouldShowRequestPermissionRationale(LocalNetwork.PERMISSION) == true
 
@@ -51,13 +53,15 @@ fun LocalNetworkPromptHost() {
             LocalNetwork.hosts.decrementAndGet()
         }
     }
-    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        val current = LocalNetwork.question.value
-        when {
-            granted -> current?.answer?.complete(true)
-            // A refusal changes this from false to true, and the last one back to false.
-            couldAsk || canAsk() -> current?.answer?.complete(false)
-            else -> silent = current
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
+        val asked = launched
+        launched = null
+        when (LocalNetwork.reply(result, couldAsk, canAsk())) {
+            // Good for every connection, also one that began to wait meanwhile.
+            LocalNetwork.Reply.ALLOWED -> { asked?.answer?.complete(true); LocalNetwork.question.value?.answer?.complete(true) }
+            LocalNetwork.Reply.REFUSED -> asked?.answer?.complete(false)
+            LocalNetwork.Reply.SILENT -> silent = asked
+            LocalNetwork.Reply.INTERRUPTED -> Unit // The dialog is still there to try again.
         }
     }
 
@@ -92,9 +96,10 @@ fun LocalNetworkPromptHost() {
                         owner.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
                             Uri.fromParts("package", owner.packageName, null)))
                     }.onFailure { current.answer.complete(false) }
-                } else {
+                } else if (launched == null) {
+                    launched = current
                     couldAsk = canAsk()
-                    runCatching { launcher.launch(LocalNetwork.PERMISSION) }.onFailure { silent = current }
+                    runCatching { launcher.launch(arrayOf(LocalNetwork.PERMISSION)) }.onFailure { launched = null; silent = current }
                 }
             } }) { Text(if (settings) "Open settings" else "Continue") }
         },

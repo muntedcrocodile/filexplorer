@@ -3,18 +3,22 @@ package dev.muntedcrocodile.filexplorer.remote
 
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
+import dev.muntedcrocodile.filexplorer.jobs.ConfirmableCheckpoint
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.Closeable
 import java.io.InputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketAddress
 import java.net.SocketTimeoutException
 import java.util.Collections
+import javax.net.SocketFactory
 import kotlin.concurrent.thread
 
 /** WebDAV connections that the server closes while the app does nothing. */
@@ -151,5 +155,43 @@ class WebDavIdleTest {
             assertEquals(FsError.DISCONNECTED, assertThrows(FsException::class.java) { s.mkdir("/b") }.error)
         }
         assertEquals(listOf("1 MKCOL", "1 MKCOL"), server.requests)
+    }
+
+    /** The next connections are blocked like a server on the local network. */
+    private class BlockedSockets : SocketFactory() {
+        override fun createSocket(): Socket = object : Socket() {
+            override fun connect(endpoint: SocketAddress?, timeout: Int) = throw LocalNetworkBlocked(null)
+        }
+        override fun createSocket(host: String, port: Int): Socket = error("Not used")
+        override fun createSocket(host: InetAddress, port: Int): Socket = error("Not used")
+        override fun createSocket(host: String, port: Int, local: InetAddress, localPort: Int): Socket = error("Not used")
+        override fun createSocket(host: InetAddress, port: Int, local: InetAddress, localPort: Int): Socket = error("Not used")
+    }
+
+    @Test fun anUploadThatWasBlockedBeforeItBeganPausesTheJob() = ClosingServer(idleMillis = 30_000).use { server ->
+        val conn = Connection("blocked", Protocol.WEBDAV, "label", "127.0.0.1")
+        val client = OkHttpClient.Builder().socketFactory(BlockedSockets()).build()
+        val url = "http://127.0.0.1:${server.port}/".toHttpUrl()
+        WebDavSession(conn, client, url, HttpAuth("", "", conn.host, server.port)).use { s ->
+            for (upload in listOf<() -> Unit>(
+                { s.writeWithReceipt("/file") { error("The contents were asked for") } },
+                { s.openOutput("/file", append = false).use { it.write(1) } },
+            )) {
+                val e = assertThrows(FsException::class.java) { upload() }
+                assertEquals(FsError.DISCONNECTED, e.error)
+                assertTrue("${e.cause}", e.cause is ConfirmableCheckpoint)
+            }
+        }
+        assertEquals(emptyList<String>(), server.requests)
+    }
+
+    @Test fun anUploadThatBeganStaysUnconfirmedAndIsNotRepeated() = ClosingServer(idleMillis = 30_000).use { server ->
+        server.answers = false
+        session(server) { s ->
+            val e = assertThrows(FsException::class.java) { s.writeWithReceipt("/file") { it.write(1) } }
+            assertEquals(FsError.IO, e.error)
+            assertTrue(e.userMessage, e.userMessage.startsWith("Upload not confirmed"))
+        }
+        assertEquals(listOf("1 PUT"), server.requests)
     }
 }

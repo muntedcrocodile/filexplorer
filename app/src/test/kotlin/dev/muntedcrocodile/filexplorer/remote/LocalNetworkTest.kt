@@ -4,6 +4,7 @@ package dev.muntedcrocodile.filexplorer.remote
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.jobs.ConfirmableCheckpoint
 import dev.muntedcrocodile.filexplorer.jobs.ForegroundSession
 import dev.muntedcrocodile.filexplorer.jobs.JobContext
 import dev.muntedcrocodile.filexplorer.jobs.JobForeground
@@ -192,6 +193,33 @@ class LocalNetworkTest {
         first.addSuppressed(ConnectException("second route").apply { initCause(LocalNetworkBlocked(null)) })
         assertEquals(LocalNetwork.refusedText(conn.host),
             LocalNetwork.blocked(conn, FsException(FsError.DISCONNECTED, "failed", first))?.userMessage)
+    }
+
+    @Test fun aCertificateErrorIsKeptWhenAnotherAddressWasBlocked() {
+        val refused = IOException("certificate")
+        refused.addSuppressed(LocalNetworkBlocked(null))
+        assertNull(LocalNetwork.blocked(conn, FsException(FsError.AUTH, "The certificate is not trusted.", refused)))
+    }
+
+    @Test fun aTimeoutThatMayHaveAnotherReasonIsNotBlamedOnThePermission() {
+        val remote = conn.copy(host = "10.8.0.5")
+        val off = LocalNetwork.failure(ip(remote.host), SocketTimeoutException("connect timed out"))
+        val e = LocalNetwork.blocked(remote, Ssh.networkError(remote, off))!!
+        assertTrue(e.userMessage, e.userMessage.startsWith("Cannot reach 10.8.0.5 on port 22. The server may be off or blocked."))
+        assertTrue(e.userMessage, "may also need your permission" in e.userMessage)
+        val pause = e.cause as ConfirmableCheckpoint
+        assertTrue(pause.prompt, "The server may be off or blocked." in pause.prompt)
+        assertSame("Explained once", e, LocalNetwork.blocked(remote, e))
+    }
+
+    @Test fun androidsAnswerIsReadWithItsContext() {
+        fun reply(granted: Boolean?, before: Boolean, after: Boolean) =
+            LocalNetwork.reply(if (granted == null) emptyMap() else mapOf(LocalNetwork.PERMISSION to granted), before, after)
+        assertEquals(LocalNetwork.Reply.ALLOWED, reply(true, before = false, after = false))
+        assertEquals("First refusal", LocalNetwork.Reply.REFUSED, reply(false, before = false, after = true))
+        assertEquals("Last refusal", LocalNetwork.Reply.REFUSED, reply(false, before = true, after = false))
+        assertEquals("Android showed nothing", LocalNetwork.Reply.SILENT, reply(false, before = false, after = false))
+        assertEquals(LocalNetwork.Reply.INTERRUPTED, reply(null, before = false, after = false))
     }
 
     @Test fun allowingItConnectsAgainAndRefusingItExplains() = runBlocking<Unit> {

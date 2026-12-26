@@ -25,8 +25,8 @@ import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicInteger
 import javax.net.SocketFactory
 
-/** Android keeps this connection from a server on the local network, or probably did. */
-internal class LocalNetworkBlocked(cause: IOException?) : ConnectException("Local network access is not allowed") {
+/** Android keeps this connection from a server on the local network. If not [certain], the server may also be off. */
+internal class LocalNetworkBlocked(cause: IOException?, val certain: Boolean = true) : ConnectException("Local network access is not allowed") {
     init { if (cause != null) initCause(cause) }
 }
 
@@ -96,14 +96,17 @@ internal object LocalNetwork {
     fun needed(device: Int, target: Int, granted: () -> Boolean): Boolean =
         device >= ANDROID_17 && target >= ANDROID_17 && !granted()
 
-    fun refusedText(host: String) =
-        "FileXplorer could not reach $host. It is not allowed to connect to devices on your local network. " +
-            "To allow it, open the server from Connections, or open Android's settings for FileXplorer, " +
-            "choose Permissions and allow Nearby devices."
+    /** [maybe] is what happened, when the missing permission is only one possible reason for it. */
+    fun refusedText(host: String, maybe: String? = null) = reason(host, maybe) + " " +
+        "To allow it, open the server from Connections, or open Android's settings for FileXplorer, " +
+        "choose Permissions and allow Nearby devices."
 
-    fun pausedText(host: String) =
-        "Paused. FileXplorer could not reach $host because it is not allowed to connect to devices on your local network. " +
-            "Open the server from Connections to allow it, then choose Resume."
+    fun pausedText(host: String, maybe: String? = null) = "Paused. " + reason(host, maybe) + " " +
+        "Open the server from Connections to allow it, then choose Resume."
+
+    private fun reason(host: String, maybe: String?) =
+        if (maybe == null) "FileXplorer could not reach $host. It is not allowed to connect to devices on your local network."
+        else "$maybe FileXplorer may also need your permission: it is not allowed to connect to devices on your local network."
 
     fun reach(address: InetAddress): Reach {
         if (address.isLoopbackAddress || address.isAnyLocalAddress) return Reach.ELSEWHERE
@@ -145,22 +148,45 @@ internal object LocalNetwork {
             val text = it.message.orEmpty()
             "EPERM" in text || "ECONNABORTED" in text
         }
-        return if (typical && missing() && reach(address) != Reach.ELSEWHERE) LocalNetworkBlocked(e) else e
+        if (!typical || !missing()) return e
+        return when (reach(address)) {
+            Reach.LOCAL -> LocalNetworkBlocked(e)
+            Reach.PERHAPS -> LocalNetworkBlocked(e, certain = false)
+            Reach.ELSEWHERE -> e
+        }
     }
 
     private fun causes(e: Throwable): Sequence<Throwable> = generateSequence(e) { it.cause }.take(16)
 
     /** The message for [e] when the block caused it, or null. Its cause makes a job pause. */
-    fun blocked(conn: Connection, e: Throwable): FsException? {
+    fun blocked(conn: Connection, e: FsException): FsException? {
+        if (e.cause is ConfirmableCheckpoint) return e // explained already
+        // A certificate error, for example, came from an address that could be reached.
+        if (e.error != FsError.DISCONNECTED) return null
         // Android needs the permission to find a .local name as well.
         val unresolved = conn.host.trimEnd('.').endsWith(".local", ignoreCase = true) && missing()
         // OkHttp attaches the failures of further addresses as suppressed.
         val found = causes(e).flatMap { t -> sequenceOf(t) + t.suppressedExceptions.asSequence().flatMap { causes(it) } }
-            .any { it is LocalNetworkBlocked || (unresolved && it is UnknownHostException) }
-        if (!found) return null
-        val pause = ConfirmableCheckpoint(pausedText(conn.host), emptyList())
+            .filter { it is LocalNetworkBlocked || (unresolved && it is UnknownHostException) }.toList()
+        if (found.isEmpty()) return null
+        val maybe = if (found.any { it !is LocalNetworkBlocked || it.certain }) null else e.userMessage
+        val pause = ConfirmableCheckpoint(pausedText(conn.host, maybe), emptyList())
         pause.initCause(e)
-        return FsException(FsError.DISCONNECTED, refusedText(conn.host), pause)
+        return FsException(FsError.DISCONNECTED, refusedText(conn.host, maybe), pause)
+    }
+
+    enum class Reply { ALLOWED, REFUSED, SILENT, INTERRUPTED }
+
+    /**
+     * What Android's answer means. An empty [result] is a request that was interrupted. Whether a
+     * reason should be shown ([before] and [after] the request) tells a refusal from no question at all:
+     * a refusal changes it from false to true, and the last one back to false.
+     */
+    fun reply(result: Map<String, Boolean>, before: Boolean, after: Boolean): Reply = when {
+        result[PERMISSION] == true -> Reply.ALLOWED
+        result.isEmpty() -> Reply.INTERRUPTED
+        before || after -> Reply.REFUSED
+        else -> Reply.SILENT
     }
 
     /** Runs [block] for a user who tapped something and is waiting: only here may Android's question appear. */
