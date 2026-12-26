@@ -1,0 +1,88 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Installs git, Python and Bun in the Linux terminal of FileXplorer. It asks before it downloads
+# anything. FileXplorer put this file here once and never changes it again. Edit it as you like.
+
+BUN=1.5.0
+case $(uname -m) in
+    aarch64) BUN_FILE=bun-linux-aarch64-musl BUN_SHA=b5f0ded586b0df8b01e6ed6747c7e34fe3deed2f3e2a5600c5c43172b2af2d43 ;;
+    x86_64) BUN_FILE=bun-linux-x64-musl BUN_SHA=f8fbc2b0bdb495733e70306a627e4ea86d82ae6d4193b7f0a1c941a7c33f7d71 ;;
+    *) echo "This script does not know the processor $(uname -m)." >&2; exit 1 ;;
+esac
+BUN_URL=https://github.com/oven-sh/bun/releases/download/bun-v$BUN/$BUN_FILE.zip
+
+if [ ! -f /etc/alpine-release ]; then
+    echo 'This script works only in the Linux terminal. Choose "Linux" above the terminal, then run it again.' >&2
+    exit 1
+fi
+
+ask() {
+    printf '%s [y/N] ' "$1"
+    read -r answer || return 1
+    case $answer in y | Y | yes | Yes) return 0 ;; esac
+    return 1
+}
+
+cat <<END
+This can download and install programs into the Linux system of this app.
+Nothing is downloaded before you agree.
+
+1. git and Python with pip
+   From:     Alpine Linux, the servers in /etc/apk/repositories
+             $(sed -n 's|^\(https*://[^/]*\)/.*|\1|p' /etc/apk/repositories | sort -u | tr '\n' ' ')
+   Download: about 20 MB, plus about 3 MB for the list of programs
+   Storage:  about 50 MB
+   Checked:  by apk, with the keys of Alpine Linux
+
+2. Bun $BUN
+   From:     $BUN_URL
+             and a small library (1 MB) from Alpine Linux
+   Download: about 70 MB
+   Storage:  about 150 MB, and 70 MB more during the installation
+   Checked:  with a fixed SHA-256 checksum in this script
+
+The servers see your network address, as with any download. An update of the Linux system in
+FileXplorer removes these programs. Then run this script again. Your home folder stays.
+
+END
+
+packages=
+bun=
+ask 'Install git and Python?' && packages='git python3 py3-pip'
+ask 'Install Bun?' && bun=1 && packages="$packages libstdc++"
+if [ -z "$packages" ]; then
+    echo 'Nothing was downloaded.'
+    exit 0
+fi
+
+# shellcheck disable=SC2086
+apk add --no-cache $packages || { echo 'apk could not install everything. You can run this script again.' >&2; exit 1; }
+
+if [ -n "$bun" ]; then
+    work=$(mktemp -d /tmp/bun.XXXXXX) || exit 1
+    trap 'rm -rf "$work"' EXIT
+    trap 'exit 1' INT TERM HUP
+    echo "Downloading Bun $BUN"
+    if ! wget -O "$work/bun.zip" "$BUN_URL"; then
+        echo 'The download of Bun failed. You can run this script again.' >&2
+        exit 1
+    fi
+    if ! echo "$BUN_SHA  $work/bun.zip" | sha256sum -c - >/dev/null 2>&1; then
+        echo 'The download of Bun has a wrong checksum. It was deleted and not installed.' >&2
+        exit 1
+    fi
+    # Moved into place at the end, so that an interruption leaves no broken program.
+    unzip -q "$work/bun.zip" -d "$work" && chmod 755 "$work/$BUN_FILE/bun" &&
+        mkdir -p /usr/local/bin && mv "$work/$BUN_FILE/bun" /usr/local/bin/bun.new &&
+        mv /usr/local/bin/bun.new /usr/local/bin/bun && ln -sf bun /usr/local/bin/bunx || {
+        echo 'Bun could not be installed. Is there enough free storage?' >&2
+        exit 1
+    }
+fi
+
+echo
+echo 'Installed:'
+for program in git python3 bun; do
+    command -v $program >/dev/null && echo "  $program $($program --version | sed 's/^[A-Za-z ]*//')"
+done
+exit 0
