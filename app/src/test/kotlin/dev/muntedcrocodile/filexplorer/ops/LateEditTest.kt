@@ -10,6 +10,8 @@ import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
 import dev.muntedcrocodile.filexplorer.jobs.JobContext
+import dev.muntedcrocodile.filexplorer.remote.ConnectionStore
+import dev.muntedcrocodile.filexplorer.remote.Remote
 import java.io.FilterInputStream
 import java.io.InputStream
 import java.nio.file.Files
@@ -36,6 +38,8 @@ class LateEditTest {
     private val from = Files.createDirectory(root.resolve("from"))
     private val to = Files.createDirectory(root.resolve("to"))
     private val edited = "EDITED"
+
+    init { Remote.init(ConnectionStore(root.resolve("profiles").toFile(), root.resolve("secrets").toFile(), null)) }
 
     @After fun cleanup() { root.toFile().deleteRecursively() }
 
@@ -82,6 +86,15 @@ class LateEditTest {
     /** Really waits, unlike [FakeJobContext] alone. */
     private fun patient(job: FakeJobContext) = object : JobContext by job {
         override suspend fun waitFor(millis: Long) { job.waitFor(millis); delay(millis) }
+    }
+
+    /** Only [waitFor] moves its clocks, so a slow machine changes nothing. */
+    private class Clocked(private val job: FakeJobContext) : JobContext by job {
+        private var passed = 0L
+        override fun nanoTime() = passed * 1_000_000
+        override fun currentTimeMillis() = START + passed
+        override suspend fun waitFor(millis: Long) { job.waitFor(millis); passed += millis }
+        companion object { const val START = 1_700_000_000_000L } // at the beginning of a STEP
     }
 
     /** Begins just after a new step, so that a job without a wait ends within it. */
@@ -132,11 +145,11 @@ class LateEditTest {
         fun waits(remote: Boolean, age: Long, move: Boolean = true, files: Int = 1): List<Long> {
             val names = (1..files).map { "$remote-$age-$move-$files-$it" }
             val sources = names.map { Files.writeString(from.resolve(it), "source") }
-            sources.forEach { Files.setLastModifiedTime(it, FileTime.fromMillis(System.currentTimeMillis() - age)) }
+            sources.forEach { Files.setLastModifiedTime(it, FileTime.fromMillis(Clocked.START - age)) }
             FileSystems.register(Card(null))
             val server = Server(null).also(FileSystems::register)
             val job = FakeJobContext()
-            runBlocking { TransferJob.run(spec(sources.map { if (remote) server.at(it) else it.loc() }, to.loc(), move), patient(job)) }
+            runBlocking { TransferJob.run(spec(sources.map { if (remote) server.at(it) else it.loc() }, to.loc(), move), Clocked(job)) }
             assertTrue("${job.results}", job.results.all { it.outcome == ItemOutcome.DONE })
             assertEquals(!move, sources.all { Files.exists(it) })
             return job.waits
@@ -146,7 +159,7 @@ class LateEditTest {
         assertEquals(emptyList<Long>(), waits(remote = true, age = 0, move = false))
         // The clock of a server can differ, so the age of its files says nothing. One wait serves the whole job.
         for (waited in listOf(waits(remote = false, age = 0, files = 3), waits(remote = true, age = 60_000, files = 3)))
-            assertTrue("$waited", waited.single() in 1..3_000)
+            assertEquals(listOf(3_000L), waited)
     }
 
     @Test fun aMoveStoppedWhileItWaitsKeepsTheSourceAndGoesOnLater() {
@@ -157,7 +170,7 @@ class LateEditTest {
         val spec = spec(listOf(server.at(file)), to.loc())
         assertThrows(CancellationException::class.java) {
             runBlocking {
-                TransferJob.run(spec, object : JobContext by job {
+                TransferJob.run(spec, object : JobContext by Clocked(job) {
                     override suspend fun waitFor(millis: Long) = throw CancellationException("Stopped")
                 })
             }
@@ -165,8 +178,8 @@ class LateEditTest {
         assertEquals("source", Files.readString(file))
         assertEquals("source", Files.readString(to.resolve("file")))
         val next = FakeJobContext(recovered = true, state = JSONObject(job.state.toString())).also { it.results.addAll(job.results) }
-        runBlocking { TransferJob.run(spec, next) }
-        assertEquals(1, next.waits.size)
+        runBlocking { TransferJob.run(spec, Clocked(next)) }
+        assertEquals(listOf(3_000L), next.waits)
         assertFalse(Files.exists(file))
         assertEquals("source", Files.readString(to.resolve("file")))
     }

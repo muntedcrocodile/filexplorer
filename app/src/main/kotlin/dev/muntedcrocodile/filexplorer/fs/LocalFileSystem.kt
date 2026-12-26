@@ -468,9 +468,9 @@ private fun LocalMoveOps.tryRename(from: String, to: String): Boolean = when (va
 internal object ReservedNames {
     private val names = HashSet<String>()
 
-    // Shared storage ignores case, and one folder can have several paths.
+    // Shared storage ignores case, in folders too, and one folder can have several paths.
     private fun key(path: String) = File(path).absoluteFile.let { file ->
-        joinPath(file.parentFile?.let { try { it.canonicalPath } catch (_: IOException) { it.path } } ?: "/", ArchivePaths.folded(file.name))
+        ArchivePaths.folded(joinPath(file.parentFile?.let { try { it.canonicalPath } catch (_: IOException) { it.path } } ?: "/", file.name))
     }
 
     private fun refuse(): Nothing = throw FsException(FsError.INVALID,

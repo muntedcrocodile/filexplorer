@@ -266,9 +266,7 @@ def unreadable(run):
         app.tab(1)
         app.go_phone(SHOWN_WORK)
         shell(run, f"mkdir -p ~/{HOME}/open ~/{HOME}/locked; for f in open/here last locked/inside; do echo x > ~/{HOME}/$f.txt; done; chmod 000 ~/{HOME}/locked")
-        app.locations()
-        d.seek("App home (shell home)")
-        d.tap("App home (shell home)")
+        app.place("App home (shell home)")
         home = f"/data/user/0/{run.phone.package}/files/home"
         app.at(home)
         base = f"{home}/{HOME}"
@@ -330,7 +328,7 @@ def find(run):
     with run.step("C5-start", "The files of the test"):
         run.phone.make_folder(WORK)
         run.watch()
-    run.part(lambda: editor(run))
-    run.part(lambda: names(run))
-    run.part(lambda: unreadable(run))
-    run.part(lambda: remove_home(run))
+    run.part(lambda: editor(run), "C5", "C5-[!s]*")
+    run.part(lambda: names(run), "C6-names", "C6-limit", "C6-size")
+    run.part(lambda: unreadable(run), "C6-locked", "C6-back", "C6-clean")
+    run.part(lambda: remove_home(run), "C6-locked", "C6-back", "C6-clean")

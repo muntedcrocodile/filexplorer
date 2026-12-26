@@ -79,6 +79,7 @@ class PasteTest {
     /** Runs once, after the job has saved that it removes the source, and before it does. */
     private var beforeRemoval: () -> Unit = {}
     private var promote = true
+    @Volatile private var queues = 0
     private var failSave = false
     private var choice: ConflictChoice? = null
 
@@ -100,7 +101,8 @@ class PasteTest {
         root.toFile().deleteRecursively()
     }
 
-    private fun queue(): JobQueue {
+    /** With [starts], jobs may start from now on, but only in this queue. */
+    private fun queue(starts: Boolean = promote): JobQueue {
         val owner = ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS, LinkedBlockingQueue(), ThreadPoolExecutor.DiscardPolicy())
         owners.add(owner)
         val kind = object : JobKind by TransferJob {
@@ -131,8 +133,11 @@ class PasteTest {
         val journal = object : JobJournal(root.resolve("jobs").toFile()) {
             override fun write(record: JobRecord) = if (failSave) throw IOException("full") else super.write(record)
         }
+        val number = ++queues
+        promote = starts
         val foreground = object : JobForeground {
-            override fun start(session: ForegroundSession) { if (promote) session.promoted() }
+            // An earlier queue stands for a process that has ended.
+            override fun start(session: ForegroundSession) { if (promote && number == queues) session.promoted() }
             override fun stop(session: ForegroundSession) = Unit
         }
         return JobQueue({ journal }, mapOf(kind.kind to kind), foreground, { error("No Android context") }, owner) { true }.also {
@@ -855,8 +860,7 @@ class PasteTest {
             assertTrue(Files.exists(a))
             NotedItems.drop() // the memory of the first process is gone
             if (changed) change(Change.REPLACED, a, Kind.PHONE)
-            promote = true
-            val job = ended(id, queue())
+            val job = ended(id, queue(starts = true))
             if (changed) {
                 assertEquals("Item changed. Kept a.txt", job.error)
                 assertEquals(new, Files.readString(a))

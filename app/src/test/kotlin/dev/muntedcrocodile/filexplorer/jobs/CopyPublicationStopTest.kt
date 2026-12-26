@@ -13,6 +13,7 @@ import dev.muntedcrocodile.filexplorer.fs.LocalMoveOps
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.fs.PublicationVerifier
 import dev.muntedcrocodile.filexplorer.fs.Reservation
+import dev.muntedcrocodile.filexplorer.fs.ReservedNames
 import dev.muntedcrocodile.filexplorer.fs.RollbackMetadata
 import dev.muntedcrocodile.filexplorer.fs.installExclusive
 import dev.muntedcrocodile.filexplorer.fs.movePublic
@@ -34,6 +35,7 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
@@ -47,6 +49,7 @@ import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -407,36 +410,40 @@ class CopyPublicationStopTest {
             val place = Place()
             var holding = true
             val gate = Gate { _, step -> holding && step == "before rename to a.txt" }
-            FileSystems.register(Storage(place.root, true, gate))
-            val both = object : JobKind {
-                override val kind = "either"
-                private fun of(spec: JSONObject) = if (spec.has("dest") && spec.has("sources")) TransferJob else ExtractJob
-                override suspend fun run(spec: JSONObject, ctx: JobContext) = of(spec).run(spec, ctx)
-                override fun onEnded(id: String) { TransferJob.onEnded(id); ExtractJob.onEnded(id) }
+            try {
+                FileSystems.register(Storage(place.root, true, gate))
+                val both = object : JobKind {
+                    override val kind = "either"
+                    private fun of(spec: JSONObject) = if (spec.has("dest") && spec.has("sources")) TransferJob else ExtractJob
+                    override suspend fun run(spec: JSONObject, ctx: JobContext) = of(spec).run(spec, ctx)
+                    override fun onEnded(id: String) { TransferJob.onEnded(id); ExtractJob.onEnded(id) }
+                }
+                val queue = queue(place.journal, both, patience = 0)
+                val first = queue.submit(both.kind, "First", transfer(place, move = true))
+                while (gate.held == null) delay(1)
+                holding = false
+                val cancel = queue.cancel(first)
+                queue.await(first) { it.current == "Waiting for storage to answer. Other jobs can start." }
+                if (emptied) Files.delete(place.out.resolve("a.txt"))
+
+                val source = Files.write(Files.createDirectory(place.root.resolve("two")).resolve(spelling), other)
+                val answers = launch { queue.jobs.collect { all -> all.forEach { it.question?.answer?.complete(ConflictDecision(ConflictChoice.REPLACE)) } } }
+                val second = queue.submit(both.kind, "Second",
+                    if (secondKind == "transfer") transfer(place, move).put("sources", JSONArray().put(source.loc().toJson()))
+                    else ExtractJob.spec(place.zip("second.zip", other).loc(), null, place.out.loc(), null, null))
+                val next = queue.await(second) { it.status.finished }
+                answers.cancel()
+                gate.open()
+                assertEquals(CancelStatus.CANCELLED, cancel.first { it != CancelStatus.CANCELLING })
+
+                val where = "$secondKind, move: $move, emptied: $emptied, $spelling: ${next.results}"
+                assertArrayEquals(where, content, Files.readAllBytes(place.out.resolve("a.txt")))
+                assertTrue(where, Files.exists(source))
+                assertTrue(where, next.results.any { it.outcome == ItemOutcome.FAILED && "Another job is still moving an item to this name" in it.message.orEmpty() })
+                for (file in place.unfinished()) assertTrue("$where: $file is not named", listOf(next).names(file))
+            } finally {
+                gate.open() // or a failed check would leave the first job waiting
             }
-            val queue = queue(place.journal, both, patience = 0)
-            val first = queue.submit(both.kind, "First", transfer(place, move = true))
-            while (gate.held == null) delay(1)
-            holding = false
-            val cancel = queue.cancel(first)
-            queue.await(first) { it.current == "Waiting for storage to answer. Other jobs can start." }
-            if (emptied) Files.delete(place.out.resolve("a.txt"))
-
-            val source = Files.write(Files.createDirectory(place.root.resolve("two")).resolve(spelling), other)
-            val answers = launch { queue.jobs.collect { all -> all.forEach { it.question?.answer?.complete(ConflictDecision(ConflictChoice.REPLACE)) } } }
-            val second = queue.submit(both.kind, "Second",
-                if (secondKind == "transfer") transfer(place, move).put("sources", JSONArray().put(source.loc().toJson()))
-                else ExtractJob.spec(place.zip("second.zip", other).loc(), null, place.out.loc(), null, null))
-            val next = queue.await(second) { it.status.finished }
-            answers.cancel()
-            gate.open()
-            assertEquals(CancelStatus.CANCELLED, cancel.first { it != CancelStatus.CANCELLING })
-
-            val where = "$secondKind, move: $move, emptied: $emptied, $spelling: ${next.results}"
-            assertArrayEquals(where, content, Files.readAllBytes(place.out.resolve("a.txt")))
-            assertTrue(where, Files.exists(source))
-            assertTrue(where, next.results.any { it.outcome == ItemOutcome.FAILED && "Another job is still moving an item to this name" in it.message.orEmpty() })
-            for (file in place.unfinished()) assertTrue("$where: $file is not named", listOf(next).names(file))
         }
     }
 
@@ -535,6 +542,270 @@ class CopyPublicationStopTest {
 
     @Test fun aReplaceKilledTwiceWhileItRollsBackPutsTheOriginalBack() = killReplaceEverywhere(exclusive = true)
     @Test fun aReplaceKilledTwiceNeverLosesTheOriginalWhereFilesAreCopied() = killReplaceEverywhere(exclusive = false)
+
+    /**
+     * The app ends at step [killAt] of a Replace. After the restart, look number [look] at a file in the
+     * destination fails, and with [onwards] every later one too. Returns whether the app was ended and
+     * whether there were that many looks.
+     */
+    private fun resumedOffline(exclusive: Boolean, killAt: Int, look: Int, onwards: Boolean, phases: MutableSet<String>, direct: Boolean = false): Pair<Boolean, Boolean> = runBlocking {
+        withTimeout(60_000) {
+            val place = Place()
+            if (!direct) Files.write(place.out.resolve("a.txt"), other)
+            val gate = Gate { count, _ -> count == killAt }
+            FileSystems.register(if (direct) Storage(place.root, true, gate, exclusive) else rollbackStorage(place, gate, exclusive))
+            val exited = CountDownLatch(1)
+            val kind = object : JobKind by TransferJob {
+                override suspend fun run(spec: JSONObject, ctx: JobContext) = try { TransferJob.run(spec, ctx) } finally { exited.countDown() }
+            }
+            val queue = queue(place.journal, kind)
+            val answers = launch {
+                queue.jobs.collect { all -> all.forEach { it.question?.answer?.complete(ConflictDecision(ConflictChoice.REPLACE)) } }
+            }
+            val id = queue.submit(kind.kind, "Job", transfer(place, move = direct))
+            while (gate.held == null && exited.count > 0) delay(1)
+            answers.cancel()
+            if (gate.held == null) return@withTimeout false to false
+            val saved = place.savedJobs()
+            gate.killed = true
+            gate.open()
+            assertTrue(exited.await(30, TimeUnit.SECONDS))
+
+            val looks = AtomicInteger()
+            FileSystems.register(object : Storage(place.root, direct, Gate { _, _ -> false }, exclusive) {
+                override fun stat(location: Location): Entry {
+                    if (File((location as Location.Local).path).parentFile == place.out.toFile()) {
+                        val n = looks.incrementAndGet()
+                        if (n == look || (onwards && n > look)) throw FsException(FsError.DISCONNECTED, "Connection lost")
+                    }
+                    return super.stat(location)
+                }
+            })
+            val spy = object : JobKind by TransferJob {
+                override suspend fun run(spec: JSONObject, ctx: JobContext) {
+                    ctx.state.optJSONObject("item0")?.optString("phase")?.let(phases::add)
+                    TransferJob.run(spec, ctx)
+                }
+            }
+            val resumed = queue(saved, spy)
+            val again = launch {
+                resumed.jobs.collect { all -> all.forEach { it.question?.answer?.complete(ConflictDecision(ConflictChoice.REPLACE)) } }
+            }
+            val done = resumed.await(id) { it.status.finished }
+            again.cancel()
+            val where = "exclusive $exclusive, killed ${gate.held}, look $look failed, onwards: $onwards"
+            for (file in place.unfinished()) assertTrue("$where: $file is not named in ${done.results}", listOf(done).names(file))
+            if (!Files.exists(place.source)) for (result in done.results.filter { it.outcome == ItemOutcome.FAILED }) {
+                val message = result.message.orEmpty()
+                assertTrue("$where: $message", "Source kept" !in message && "a.txt" in message && "before you delete" in message)
+            }
+            true to (looks.get() >= look)
+        }
+    }
+
+    /** The rename may have happened. Then the file at the new place is the only one. */
+    @Test fun aDirectMoveResumedWithoutAConnectionDoesNotCallTheSourceKept() {
+        for (exclusive in listOf(true, false)) for (onwards in listOf(true, false)) {
+            val phases = HashSet<String>()
+            var killAt = 0
+            do {
+                killAt++
+                var look = 1
+                var ran: Pair<Boolean, Boolean>
+                do ran = resumedOffline(exclusive, killAt, look++, onwards, phases, direct = true) while (ran.second)
+            } while (ran.first)
+            assertTrue("$phases", "moving" in phases && killAt > 2)
+        }
+    }
+
+    /** The resumed job fails before it looks at its items, with an error that names the files or doesn't. */
+    @Test fun aResumedJobThatFailsAtOnceNamesWhatItLeft() {
+        for (case in cases) for (named in listOf(false, true)) {
+            var killAt = 0
+            do {
+                killAt++
+                val ran = runBlocking {
+                    withTimeout(60_000) {
+                        val place = Place()
+                        val gate = Gate { count, _ -> count == killAt }
+                        FileSystems.register(Storage(place.root, case.direct, gate))
+                        val exited = CountDownLatch(1)
+                        val kind = object : JobKind by case.kind {
+                            override suspend fun run(spec: JSONObject, ctx: JobContext) = try { case.kind.run(spec, ctx) } finally { exited.countDown() }
+                        }
+                        val id = queue(place.journal, kind).let { queue ->
+                            queue.submit(kind.kind, "Job", case.spec(place)).also { while (gate.held == null && exited.count > 0) delay(1) }
+                        }
+                        if (gate.held == null) return@withTimeout false
+                        val saved = place.savedJobs()
+                        gate.killed = true
+                        gate.open()
+                        assertTrue(exited.await(30, TimeUnit.SECONDS))
+                        FileSystems.register(Storage(place.root, case.direct, Gate { _, _ -> false }))
+                        val left = place.unfinished()
+                        val error = "Provider failed" + if (named) ". Check ${left.joinToString()}" else ""
+                        val done = queue(saved, object : JobKind by case.kind {
+                            override suspend fun run(spec: JSONObject, ctx: JobContext) = throw FsException(FsError.IO, error)
+                        }).await(id) { it.status.finished }
+                        val where = "${case.name}, killed ${gate.held}, named: $named"
+                        val told = done.error.orEmpty()
+                        assertEquals(where, JobStatus.FAILED, done.status)
+                        assertTrue("$where: $told", told.startsWith(error))
+                        // Never as a result, which the job's checkpoint would not match.
+                        assertTrue("$where: ${done.results}", done.results.none { it.outcome == ItemOutcome.FAILED })
+                        for (file in left) assertTrue("$where: $file is not named in $told", file in told)
+                        for (file in left.filter { it.startsWith(".fx-") })
+                            assertEquals("$where: $told", 2, told.split(file).size)
+                        true
+                    }
+                }
+            } while (ran)
+            assertTrue("${case.name} $killAt", killAt > 2)
+        }
+    }
+
+    /** Ends the queues that [round] made. Their threads would otherwise stay until the end of the test. */
+    private fun <T> withQueues(round: suspend () -> T): T {
+        val before = owners.size
+        try {
+            return runBlocking { withTimeout(60_000) { round() } }
+        } finally {
+            val ended = owners.drop(before)
+            ended.forEach { it.shutdown() }
+            ended.forEach { assertTrue(it.awaitTermination(30, TimeUnit.SECONDS)) }
+            owners.removeAll(ended)
+        }
+    }
+
+    /** The app ended at a step of a job. [saved] is its journal, and [left] the unfinished files. */
+    private class Interrupted(val id: String, val place: Place, val saved: File, val left: List<String>, val where: String)
+
+    /** Null when the job has fewer than [killAt] steps. */
+    private suspend fun interrupted(case: Case, killAt: Int): Interrupted? {
+        val place = Place()
+        val gate = Gate { count, _ -> count == killAt }
+        FileSystems.register(Storage(place.root, case.direct, gate))
+        val exited = CountDownLatch(1)
+        val kind = object : JobKind by case.kind {
+            override suspend fun run(spec: JSONObject, ctx: JobContext) = try { case.kind.run(spec, ctx) } finally { exited.countDown() }
+        }
+        val id = queue(place.journal, kind).submit(kind.kind, "Job", case.spec(place))
+        while (gate.held == null && exited.count > 0) delay(1)
+        if (gate.held == null) return null
+        val saved = place.savedJobs()
+        gate.killed = true
+        gate.open()
+        assertTrue(exited.await(30, TimeUnit.SECONDS))
+        FileSystems.register(Storage(place.root, case.direct, Gate { _, _ -> false }))
+        return Interrupted(id, place, saved, place.unfinished(), "${case.name}, killed ${gate.held}")
+    }
+
+    /** Resumes [job] with a worker that fails at once. [write] stands between the queue and its journal. */
+    private suspend fun failResumed(case: Case, job: Interrupted, write: (JobRecord, save: () -> Unit) -> Unit): JobSnapshot {
+        val owner = ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS, LinkedBlockingQueue(), ThreadPoolExecutor.DiscardPolicy())
+        owners.add(owner)
+        return JobQueue({
+            object : JobJournal(job.saved) {
+                override fun write(record: JobRecord) = write(record) { super.write(record) }
+            }
+        }, mapOf(case.kind.kind to object : JobKind by case.kind {
+            override suspend fun run(spec: JSONObject, ctx: JobContext) = throw FsException(FsError.IO, "Provider failed")
+        }), foreground, { error("No Android context") }, owner).also { it.start() }.await(job.id) { it.status.finished }
+    }
+
+    /**
+     * The app ends at step [killAt] of a job, the resumed job fails at once, and the app ends again after
+     * that queue's journal write number [write]. The next start must be able to go on, or show the names.
+     * Returns whether there were that many steps, and that many writes.
+     */
+    private fun endedWhileFailing(case: Case, killAt: Int, write: Int): Pair<Boolean, Boolean> = withQueues {
+        val old = interrupted(case, killAt) ?: return@withQueues false to false
+        val ended = File(old.place.root.toFile(), "ended")
+        val writes = AtomicInteger()
+        failResumed(case, old) { _, save ->
+            save()
+            if (writes.incrementAndGet() == write) old.saved.copyRecursively(ended)
+        }
+        if (!ended.exists()) return@withQueues true to false
+
+        val job = queue(ended, case.kind).await(old.id) { it.status.finished || it.status == JobStatus.PAUSED }
+        val where = "${old.where}, ended after write $write: ${job.status}, ${job.current}, ${job.error}, ${job.results}"
+        assertTrue(where, job.status.finished)
+        if (job.status == JobStatus.FAILED) for (file in old.left) assertTrue(where, file in job.error.orEmpty())
+        else for (file in old.place.unfinished()) assertTrue("$where: $file is not named", listOf(job).names(file))
+        true to true
+    }
+
+    /** The storage for the job's record is full when it ends, for one write or for good. */
+    @Test fun namesStayInTheErrorWhenTheLastSaveFails() {
+        for (case in cases.filter { it.kind === TransferJob }) for (forGood in listOf(false, true)) {
+            var killAt = 0
+            do {
+                killAt++
+                val ran = withQueues {
+                    val old = interrupted(case, killAt) ?: return@withQueues false
+                    var failures = 0
+                    val job = failResumed(case, old) { record, save ->
+                        if (record.snapshot.status == JobStatus.FAILED && (forGood || failures == 0)) {
+                            failures++
+                            throw java.io.IOException("No space left")
+                        }
+                        save()
+                    }
+                    assertTrue(old.where, failures > 0)
+                    val shown = if (forGood) listOf(job) else listOf(job, queue(old.saved, case.kind).await(old.id) { it.status.finished })
+                    for (one in shown) for (file in old.left) {
+                        assertEquals(old.where, JobStatus.FAILED, one.status)
+                        assertTrue("${old.where}, for good: $forGood: $file is not named in ${one.error}", file in one.error.orEmpty())
+                    }
+                    true
+                }
+            } while (ran)
+            assertTrue("${case.name} $killAt", killAt > 2)
+        }
+    }
+
+    @Test fun aFailingResumedJobCanEndAtEveryWrite() {
+        for (case in cases.filter { it.kind === TransferJob }) {
+            var killAt = 0
+            var most = 0
+            do {
+                killAt++
+                var write = 1
+                var ran: Pair<Boolean, Boolean>
+                do ran = endedWhileFailing(case, killAt, write++) while (ran.second)
+                most = maxOf(most, write - 2)
+            } while (ran.first)
+            assertTrue("${case.name}: $killAt steps, $most writes", killAt > 2 && most >= 2)
+        }
+    }
+
+    @Test fun aReplaceResumedWithoutAConnectionNamesTheHiddenOriginal() {
+        for (exclusive in listOf(true, false)) {
+            val phases = HashSet<String>()
+            for (onwards in listOf(true, false)) {
+                var killAt = 0
+                do {
+                    killAt++
+                    var look = 1
+                    var ran: Pair<Boolean, Boolean>
+                    do ran = resumedOffline(exclusive, killAt, look++, onwards, phases) while (ran.second)
+                } while (ran.first)
+            }
+            for (phase in listOf("writing", "publishing", "restoring")) assertTrue("$phases", phase in phases)
+        }
+    }
+
+    /** Not only the last part of a path can be spelled differently on shared storage. */
+    @Test fun aReservedNameIsKnownInEverySpellingOfItsPath() {
+        val path = temp.newFolder("Reserved").path
+        ReservedNames.hold("$path/Sub/a.txt") {
+            for (other in listOf("Sub/a.txt", "Sub/A.TXT", "sub/a.txt"))
+                assertThrows(other, FsException::class.java) { ReservedNames.check("$path/$other") }
+            ReservedNames.check("$path/Sub/b.txt")
+        }
+        ReservedNames.check("$path/Sub/a.txt")
+    }
 
     /**
      * The app ends after the new file is checked and recorded, but before the backup is removed. Then

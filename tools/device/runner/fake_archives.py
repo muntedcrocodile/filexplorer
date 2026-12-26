@@ -89,7 +89,12 @@ class ArchiveApp(FakeApp):
         return address.rsplit("!/", 1)[0] if "!/" in address else None
 
     def locked(self, container):
-        return self.secret_of(container) is not None and (self.active, container) not in self.passwords
+        given = self.noted["passwords"] if self.source and self.noted else self.passwords       # Copy notes the password of its tab
+        return self.secret_of(container) is not None and (self.active, container) not in given and container not in given
+
+    def note(self, verb):
+        super().note(verb)
+        self.noted["passwords"] = {container for tab, container in self.passwords if tab == self.active}
 
     def needs_copy(self, container):
         far = self.server_of(container) or "!/" in container
@@ -310,7 +315,7 @@ class ArchiveApp(FakeApp):
         self.appeared(job["place"], job["goal"].name)
 
     def appeared(self, folder, name):
-        if self.fault == "a folder does not show what is new" and self.bad(self.fault):
+        if self.fault == "a folder does not show what is new" and self.server_of(folder) and self.bad(self.fault):
             self.stale = (folder, name)
 
     def new_job(self, verb, title, **more):
@@ -387,7 +392,6 @@ class ArchiveApp(FakeApp):
 
     def draw_selection(self):
         super().draw_selection()
-        self.node("Select all", self.all_selected)
         if "!/" not in self.here:
             self.node("Create archive…", lambda: (self.text.update({"File name": "archive.zip", "protect": False, "new password": "", "again": ""}), self.show("create")))
 
@@ -409,7 +413,7 @@ class ArchiveApp(FakeApp):
                      sources=[self.real(self.under(each)) for each in self.selected], password=self.text["new password"])
         self.show()
 
-    # Jobs page, View page, places
+    # Jobs page, Settings, places
 
     def draw_jobs(self):
         super().draw_jobs()
@@ -417,9 +421,15 @@ class ArchiveApp(FakeApp):
             if job.get("error"):
                 self.node(job["error"])
 
-    def draw_view(self):
-        super().draw_view()
-        self.node("Clear", self.clear)
+    def draw_group(self, group):
+        super().draw_group(group)
+        if group == "Cache":
+            self.node("Clear", self.clear)
+        elif group == "Storage access":
+            self.node("Add document folder…", lambda: setattr(self, "picking", ("tree", None)) or setattr(self, "page", "DocumentsUI"))
+            for path in self.grants:
+                self.node(f"primary:{path}", width=600)
+                self.node("Revoke", lambda path=path: self.show("revoke", path), x=1200, y=self.y, width=100)
 
     def clear(self):
         unfinished = {job.get("container") for job in self.jobs if job["status"] in ("Paused", "Running")}
@@ -433,25 +443,14 @@ class ArchiveApp(FakeApp):
                 job["broken"] = True
         self.toast = "Cleared 200 MB. 48 MB is still needed." if gone else "Nothing to clear yet."
 
-    def draw_drawer(self):
-        super().draw_drawer()
-        rows = [node for node in self.nodes if re.match(r"\d+\. ", node["label"])]
-        for number, node in enumerate(rows):
-            if self.tabs[number].endswith("!/"):
-                node["label"] = node["label"].replace(". ", f". {self.tabs[number][:-2].rpartition('/')[2]}", 1)
-            self.node("Close tab x", lambda number=number: self.close_tab(number), x=1250, y=node["rect"]["y"], width=100)
-
-    def draw_locations(self):
-        super().draw_locations()
-        self.node("Add document folder…", lambda: setattr(self, "picking", ("tree", None)) or setattr(self, "page", "DocumentsUI"))
-        for path in self.grants:
-            self.node(f"primary:{path}", width=600)
-            self.node("Revoke", lambda path=path: self.show("revoke", path), x=1200, y=self.y, width=100)
+    def tab_name(self, number):
+        address = self.tabs[number]
+        return address[:-2].rpartition("/")[2] if address.endswith("!/") else super().tab_name(number)
 
     def draw_revoke(self, path):
         self.node(f'Revoke access to "primary:{path}"?')
         self.node("Cancel", self.show)
-        self.node("Revoke", lambda: (None if self.bad("a folder stays with the app") else self.grants.remove(path), self.show("locations")))
+        self.node("Revoke", lambda: (None if self.bad("a folder stays with the app") else self.grants.remove(path), self.show(*(["locations"] if self.old else []))))
 
     def draw_picker(self):
         what, folder = self.picking

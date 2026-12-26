@@ -47,7 +47,8 @@ from another storage app.
   app is closed completely or Android ends it.
 - Paste first checks every item. If some were changed or deleted, or can't be read, it names them
   and asks before it starts.
-  If the destination folder is replaced after that check, nothing is pasted.
+  If the destination folder is replaced after that check, nothing is pasted. SFTP and WebDAV
+  servers don't tell such a folder from the old one, so there the paste goes on.
 - Pasting copied items into the folder they are in makes a second copy under a new name.
 - Tap **Selection** to see everything that is selected, untick items, or deselect all.
 
@@ -63,6 +64,8 @@ from another storage app.
 - A job that was stopped a second time while it put an original back could never go on.
 - The result names the hidden `.fx-stage-` copy in more cases: when a file could not get its final
   name, also after a lost connection, and when the destination folder was renamed in the meantime.
+- If the connection is lost just after a job was resumed, the result still names the hidden
+  original of a file that was being replaced.
 - A new folder is named in the result if the app was closed before the job had recorded it.
 - A folder on a WebDAV server that was listed within a second of a change in it can be deleted,
   copied or moved without **Refresh**.

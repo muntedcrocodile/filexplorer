@@ -199,7 +199,9 @@ jobs:
           target: google_apis
           disk-size: 3072M
           disable-animations: true
-          script: ./gradlew --no-daemon --dependency-verification strict -Porg.gradle.dependency.verification.console=verbose -PfilexplorerSmoke=true :app:connectedSmokeAndroidTest
+          script: |
+            adb shell settings put global hide_error_dialogs 1
+            ./gradlew --no-daemon --dependency-verification strict -Porg.gradle.dependency.verification.console=verbose -PfilexplorerSmoke=true :app:connectedSmokeAndroidTest
       - name: Prepare emulator retry
         # Retry only when no test result exists, so real test failures are never retried.
         if: steps.emulator.outcome == 'failure' && hashFiles('app/build/outputs/androidTest-results/connected/**/*.xml') == ''
@@ -218,7 +220,9 @@ jobs:
           target: google_apis
           disk-size: 3072M
           disable-animations: true
-          script: ./gradlew --no-daemon --dependency-verification strict -Porg.gradle.dependency.verification.console=verbose -PfilexplorerSmoke=true :app:connectedSmokeAndroidTest
+          script: |
+            adb shell settings put global hide_error_dialogs 1
+            ./gradlew --no-daemon --dependency-verification strict -Porg.gradle.dependency.verification.console=verbose -PfilexplorerSmoke=true :app:connectedSmokeAndroidTest
       - name: Require a passing emulator attempt
         env:
           FIRST: ${{ steps.emulator.outcome }}

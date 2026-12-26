@@ -131,7 +131,7 @@ def one_round(run, far, number):
         delete_once(run, far, name, notes)
 
 
-def dav_folders(run):
+def dav_folders(run, rounds=ROUNDS):
     far = Side(run, 2, "webdav", f"{run.servers['webdav'].address}/auto")
     with run.step("DF-start", "The trees on the phone, and on WebDAV one that stays") as notes:
         ensure(run, "webdav")
@@ -140,10 +140,10 @@ def dav_folders(run):
         run.watch("webdav")
         far.make("dav")
         put(run, "dav-here", {})
-        for name in (STAYS, *(f"round-{number}" for number in range(1, ROUNDS + 1))):
+        for name in (STAYS, *(f"round-{number}" for number in range(1, rounds + 1))):
             put(run, f"dav-here/{name}", tree(name))
         copy(run, far, STAYS, notes)
-    for number in range(1, ROUNDS + 1):
+    for number in range(1, rounds + 1):
         try:
             one_round(run, far, number)
         except SectionOver:
@@ -152,4 +152,4 @@ def dav_folders(run):
             except SectionOver:
                 far.now = None
     results = [step["result"] for step in run.report.steps if step["step"].startswith("DF-delete-")]
-    run.report.fact(GONE, f"{results.count(PASS)} of {ROUNDS}; failed: {results.count(FAIL)}; not judged: {ROUNDS - results.count(PASS) - results.count(FAIL)}")
+    run.report.fact(GONE, f"{results.count(PASS)} of {rounds}; failed: {results.count(FAIL)}; not judged: {rounds - results.count(PASS) - results.count(FAIL)}")
