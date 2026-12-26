@@ -87,13 +87,13 @@ The package name is `dev.muntedcrocodile.filexplorer`.
 
 | Permission | Why, and when | Without it |
 |---|---|---|
-| All files access | To list and change shared storage. You grant it in Android's settings, which open only when you tap **Grant** in a shared folder or in **Locations & access**. | Shared storage may look empty or incomplete. Folders from the folder picker, servers and the app's own folder still work. |
+| All files access | To list and change shared storage. You grant it in Android's settings, which open only when you tap **Grant** in a shared folder, or the button for it under **Settings → Storage access**. | Shared storage may look empty or incomplete. Folders from the folder picker, servers and the app's own folder still work. |
 | Notifications | To show running jobs and terminals, and jobs that need your choice or had problems. Android asks once, the first time you open **Jobs** or a local terminal. | Jobs and terminals still run. Follow jobs in the app instead. |
 | Network | To reach the servers you add. Granted at install. Some systems, such as GrapheneOS, let you turn it off. | Servers, and terminal commands that use the network, do not work. Everything on the phone does. |
 | Foreground service, keep awake | To keep jobs and local terminals running while you use other apps, and to keep the processor awake while a job is working. Granted at install. | You cannot turn these off. |
 
 The folder picker gives access to the folder you choose and nothing else. You can revoke it
-in **Locations & access**.
+under **Settings → Storage access**.
 
 ## Privacy
 
@@ -121,7 +121,7 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
   hidden file before you delete it. One that a failed item names may be the only copy.
 - An interrupted save in the text editor can leave files starting with `.fx-backup-` and
   `.fx-edit-`. To recover it, open the file again, or open **Recovery drafts** under
-  **Locations & access**.
+  **Settings → Editor**.
 - If a job that replaces a file is interrupted twice, for example because Android closes the
   app, and another program deletes the new file in between, the job stays paused with
   "Recovery uncertain. Check completed work before choosing Resume.", and resuming it does not

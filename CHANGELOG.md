@@ -6,6 +6,24 @@ Changes that a user of FileXplorer would notice. The format follows
 "Document folder" below means a folder you add through Android's folder picker, for example
 from another storage app.
 
+## [Unreleased]
+
+### Changed
+
+- The page **View** is now **Settings** and holds all settings, in groups that open and close:
+  View, Editor, Copy and move, Cache, Remote, About and Storage access. Only View is open at the
+  start.
+- All-files access and document folders moved from **Locations & access** to **Settings → Storage
+  access**, connections to **Settings → Remote**, and recovery drafts to **Settings → Editor**.
+  **Locations & access** still has the places and bookmarks.
+- Adding a document folder, or opening one or a server from Settings, shows it in Explore.
+
+### Added
+
+- **Settings → Copy and move** sets what a copy or move starts with: keeping modification times,
+  keeping permissions, and verifying copies by SHA-256. You can still change them for each copy
+  or move.
+
 ## [0.2.1]
 
 First public release: a file manager and terminal for Android 15 and later on 64-bit ARM
