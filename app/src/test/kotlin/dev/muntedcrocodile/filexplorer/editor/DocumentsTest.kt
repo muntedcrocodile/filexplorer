@@ -275,6 +275,35 @@ class DocumentsTest {
         }
     }
 
+    /** A stuck move will still replace whatever has its name, so the text must not go there. */
+    @Test fun aNameThatAHangingMoveHasReservedIsRefusedBeforeAnythingIsWritten() {
+        val parent = tmp.newFolder()
+        val file = parent.resolve("note.txt").apply { writeText("old") }
+        val location = Location.Local(file.path)
+        val journal = SaveJournal(tmp.newFolder())
+        val fs = object : FileSystem by JavaIoFileSystem {
+            override fun capabilities(location: Location) = JavaIoFileSystem.capabilities(location)
+                .copy(publishNoReplace = true, recoverableReplace = true)
+        }
+        val base = Documents.observe(fs, location)!!
+        val draft = journal.drafts.save(location, base, TextEncoding.UTF8, NewlineStyle.LF, "mine")
+        val copy = parent.resolve("copy.txt")
+        dev.muntedcrocodile.filexplorer.fs.ReservedNames.hold(file.path) {
+            val save = assertThrows(FsException::class.java) { Documents.save(fs, location, "mine".toByteArray(), base, journal, draft) }
+            assertEquals("Another job is still moving an item to this name. Try again when that job has ended", save.userMessage)
+        }
+        dev.muntedcrocodile.filexplorer.fs.ReservedNames.hold(copy.path) {
+            val save = assertThrows(FsException::class.java) {
+                Documents.saveCopy(fs, Location.Local(parent.path), copy.name, "mine".toByteArray(), journal.drafts, draft)
+            }
+            assertEquals("Another job is still moving an item to this name. Try again when that job has ended", save.userMessage)
+        }
+        assertEquals("old", file.readText())
+        assertEquals(listOf("note.txt"), parent.list()!!.toList())
+        assertFalse(journal.pending(location))
+        assertEquals("mine", journal.drafts.text(journal.drafts.find(location)!!))
+    }
+
     @Test fun unresolvedSaveKeepsItsDraftAccessibleAndDiscardIsBoundToConfirmation() {
         val fs = fsWith("old".toByteArray()).apply { crashAfterBackup = true }
         val base = Documents.observe(fs, loc)!!

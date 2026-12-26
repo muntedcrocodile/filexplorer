@@ -57,7 +57,8 @@ from another storage app.
 - On storage where a new file has to be copied to its final name, a job that was stopped could
   leave an empty file there without naming it in the result.
 - A cancelled move that was stuck in its last step on shared storage could still replace a file
-  that a later job had put under the same name. While it is stuck, other jobs now refuse that name.
+  that a later job had put under the same name. While it is stuck, other jobs now refuse that name,
+  and so do saving in the editor and renaming.
 - A move could remove a file that another app had edited at the last moment, if the storage reports
   times only to the second and the size stayed the same. Moving files from a server now takes at
   least 3 seconds. The same goes for files on the phone that were changed just before.
