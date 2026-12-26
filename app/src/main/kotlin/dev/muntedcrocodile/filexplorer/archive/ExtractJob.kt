@@ -18,6 +18,8 @@ import dev.muntedcrocodile.filexplorer.jobs.SignOfLife
 import dev.muntedcrocodile.filexplorer.jobs.Transfer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -42,6 +44,13 @@ object ExtractJob : JobKind {
 
     const val DEFAULT_MAX_BYTES = 8L shl 30
     const val DEFAULT_MAX_ENTRIES = 200_000
+
+    /** Smaller pieces of a file are collected up to this size before they are written. */
+    private const val WRITE_BYTES = 64 * 1024
+
+    /** How often a file's copy looks for Cancel and Pause and reports progress. */
+    private const val CHECK_NANOS = 200_000_000L
+
     /**
      * Members reported by name; further ones are only counted. Chosen skips have their own limit, so
      * they cannot hide a failure. The Jobs page shows a job's last 500 results, and everything
@@ -525,9 +534,16 @@ object ExtractJob : JobKind {
             extracted++
         }
 
-        private suspend fun copyBounded(input: InputStream, out: java.io.OutputStream, rel: String) {
+        /**
+         * A decoder can return as little as 512 bytes at a time. On shared storage every write is a separate
+         * call to the system, and SFTP sends a request for each, so small pieces are collected first. Cancel,
+         * Pause and progress go by time, because slow storage can take minutes for a few megabytes.
+         */
+        private suspend fun copyBounded(input: InputStream, target: java.io.OutputStream, rel: String) {
+            val out = target.buffered(WRITE_BYTES)
             val buf = ByteArray(Transfer.BUFFER)
             var sinceCheck = 0L
+            var checked = System.nanoTime()
             while (true) {
                 val n = input.read(buf)
                 if (n < 0) break
@@ -537,8 +553,18 @@ object ExtractJob : JobKind {
                 out.write(buf, 0, n)
                 bytes += n
                 sinceCheck += n
-                if (sinceCheck >= 4L shl 20) { sinceCheck = 0; ctx.checkpoint(); progress(rel) }
+                val due = System.nanoTime() - checked >= CHECK_NANOS
+                if (sinceCheck >= 4L shl 20 || (due && destination !is Location.Remote)) {
+                    sinceCheck = 0
+                    ctx.checkpoint()
+                } else if (due) {
+                    // A server can drop an upload that stands still, so there Pause still waits for 4 MB. Cancel doesn't.
+                    currentCoroutineContext().ensureActive()
+                } else continue
+                progress(rel)
+                checked = System.nanoTime()
             }
+            // Not in a finally: the file is complete only if this last write succeeds too.
             out.flush()
             progress(rel)
         }

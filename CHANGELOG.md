@@ -6,6 +6,15 @@ Changes that a user of FileXplorer would notice. The format follows
 "Document folder" below means a folder you add through Android's folder picker, for example
 from another storage app.
 
+## [Unreleased]
+
+### Changed
+
+- Extracting an archive writes in larger pieces. When Android's shared storage was slow, a
+  small ZIP could take minutes.
+- **Pause** and **Cancel** take effect inside a file while you extract. On a server, Pause can
+  still wait for up to 4 MB.
+
 ## [0.2.1]
 
 First public release: a file manager and terminal for Android 15 and later on 64-bit ARM
