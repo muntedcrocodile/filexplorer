@@ -33,6 +33,7 @@ from another storage app.
   rename, delete and other actions reach.
 - A thumbnail damaged by a power loss is made again instead of showing blank rows. Stored
   thumbnails from 0.2.1 are made again once.
+- An APK no longer shows the icon of another APK with the same modification time.
 
 ## [0.2.1]
 
