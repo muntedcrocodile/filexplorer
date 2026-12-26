@@ -802,14 +802,17 @@ class PasteTest {
         val end = CompletableDeferred<String>()
         Operations.submit = { _, _, _, _ -> reached.complete(Unit); end.await() }
         val paste = launch { runCatching { pasteAll() } }
-        reached.await()
-        // The next start of the app has an empty note and finds no job.
-        val next = queue()
-        next.loaded.first { it }
-        assertTrue(next.jobs.value.isEmpty())
-        assertEquals(old, Files.readString(a))
-        assertEquals(emptyList<String>(), names(out))
-        end.completeExceptionally(IOException("ended"))
+        try {
+            reached.await()
+            // The next start of the app has an empty note and finds no job.
+            val next = queue()
+            next.loaded.first { it }
+            assertTrue(next.jobs.value.isEmpty())
+            assertEquals(old, Files.readString(a))
+            assertEquals(emptyList<String>(), names(out))
+        } finally {
+            end.completeExceptionally(IOException("ended")) // or a failed check would hang here
+        }
         paste.join()
     }
 
