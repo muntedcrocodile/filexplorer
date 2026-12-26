@@ -152,6 +152,8 @@ object NotedItems {
     /** Counts the notes and drops, so that a failed move can tell whether something newer came. */
     private var turn = 0
     private var taps = 0
+    /** Copies and Cuts that are still being noted. */
+    private var noting = 0
 
     private val cleanup = CoroutineScope(Dispatchers.IO)
 
@@ -168,6 +170,7 @@ object NotedItems {
         val id = ArchiveAccess.NOTE + UUID.randomUUID()
         val tap = synchronized(this) {
             holds[id] = Hold()
+            noting++
             ++taps
         }
         var done = false
@@ -185,7 +188,12 @@ object NotedItems {
             }
             return next
         } finally {
-            if (!done) synchronized(this) { letGo(id) }
+            synchronized(this) {
+                if (!done) letGo(id)
+                noting--
+                // A cut that failed meanwhile comes back only if nothing newer was noted.
+                for ((job, flight) in flights.toList()) settle(job, flight)
+            }
         }
     }
 
@@ -378,6 +386,7 @@ object NotedItems {
     private fun settle(id: String, flight: Flight) {
         val since = flight.turn ?: return
         val changedNothing = flight.changedNothing ?: return
+        if (noting > 0) return // decided when that has ended
         flights.remove(id)
         if (!changedNothing || since != turn || state.value != null) return
         // A new ID, so that an old check can't paste it.

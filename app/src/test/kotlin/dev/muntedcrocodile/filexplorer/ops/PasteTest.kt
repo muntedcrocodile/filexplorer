@@ -607,6 +607,47 @@ class PasteTest {
         }
     }
 
+    /** Reading the archive takes a while. Until then nobody knows whether something newer will be noted. */
+    @Test fun aFailedCutWaitsForANewerCopyThatIsStillBeingNoted() {
+        for (fails in listOf(false, true)) test {
+            val a = write(home.resolve("a.txt"), old)
+            val archive = zip(home.resolve("in.zip"), "a member").loc()
+            val member = ArchiveFileSystem.list(Location.Archive(archive, "")).entries
+            val reached = CompletableDeferred<Unit>()
+            val go = java.util.concurrent.CountDownLatch(1)
+            note(true, a)
+            FileSystems.register(object : TransferTestFs(root) {
+                override fun stat(location: Location): Entry {
+                    if (location == archive) {
+                        reached.complete(Unit)
+                        assertTrue(go.await(30, TimeUnit.SECONDS))
+                        if (fails) throw FsException(FsError.IO, "unreadable")
+                    }
+                    return super.stat(location)
+                }
+            })
+            lateinit var newer: kotlinx.coroutines.Deferred<Result<Noted>>
+            beforePlan = {
+                newer = async(kotlinx.coroutines.Dispatchers.IO) {
+                    runCatching { NotedItems.note(false, member, Location.Archive(archive, ""), "tab") }
+                }
+                reached.await()
+                throw FsException(FsError.IO, "stopped")
+            }
+            try {
+                assertEquals(JobStatus.FAILED, ended(pasteAll()).status)
+                assertNull("$fails", NotedItems.noted.value)
+            } finally {
+                go.countDown()
+            }
+            assertEquals(fails, newer.await().isFailure)
+            assertEquals("$fails", fails, NotedItems.noted.value!!.cut)
+            assertEquals("$fails", a.loc() == NotedItems.noted.value!!.items.single().location, fails)
+            NotedItems.drop()
+            FileSystems.register(TransferTestFs(root))
+        }
+    }
+
     @Test fun aCutThatMovedSomethingDoesNotComeBack() = test {
         val a = write(home.resolve("a.txt"), old)
         val b = write(home.resolve("b.txt"), "second")
