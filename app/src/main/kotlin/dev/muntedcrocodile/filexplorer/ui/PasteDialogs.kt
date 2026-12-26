@@ -140,6 +140,7 @@ internal fun PasteQuestionDialog(req: DialogRequest.PasteQuestion, close: () -> 
                         Text(if (gone) "Nothing was pasted, and nothing is waiting any more." else "Nothing was pasted. The items are still waiting.",
                             fontSize = 11.sp, lineHeight = 15.sp)
                     }
+                    else item { Text(pasteTarget(req.dest), fontSize = 11.sp, lineHeight = 15.sp, modifier = Modifier.padding(bottom = 4.dp)) }
                     items(found) { (e, note) ->
                         NameAndNote(e, note?.let(::visibleText), Modifier.fillMaxWidth().padding(vertical = 4.dp).semantics(mergeDescendants = true) {}, warn = true)
                     }

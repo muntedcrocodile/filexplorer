@@ -136,4 +136,6 @@ class BarStateTest {
         assertEquals(listOf("a", "c"), paneOrder(listOf("a", "b"), "c", "a"))
         assertEquals(listOf("c", "d"), paneOrder(listOf("a", "b"), "c", "d"))
     }
+
+    @Test fun theQuestionNamesTheDestination() = assertEquals("Paste into /to", pasteTarget(to))
 }

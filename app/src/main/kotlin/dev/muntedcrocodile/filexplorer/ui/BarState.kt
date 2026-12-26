@@ -103,6 +103,9 @@ internal fun checkedItems(check: PasteCheck, cut: Boolean): List<CheckedItem> =
 internal fun leftOutText(item: PasteCheck.Unreadable, cut: Boolean): String =
     "${item.reason.trimEnd('.')}. It is left out" + if (cut) " and stays where it is." else "."
 
+/** The folder on screen can change while the question is open, so it names the one that Paste was tapped in. */
+internal fun pasteTarget(dest: Location) = "Paste into ${visibleName(dest.display)}"
+
 /** How many items Paste would get. */
 internal fun pasteCount(check: PasteCheck) = check.unchanged.size + check.changed.size
 
