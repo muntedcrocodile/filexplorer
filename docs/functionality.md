@@ -143,7 +143,7 @@ and encrypted history/transcripts remain outstanding.
 - SMB username/password/domain with signing and encryption where supported.
 - HTTPS WebDAV credentials using normal TLS validation and explicitly trusted private CAs.
 - Opening or testing a connection can be cancelled at any time: its sockets are closed, a late result is dropped, and nothing is saved after the cancel. Leaving the connection editor with unsaved changes asks first.
-- On Android 17 and later, ask for local network access only when the user opens or tests a saved connection that needs it. Jobs, thumbnails, open tabs and terminals never ask: they explain what is missing, and a job pauses.
+- On Android 17 and later, ask for local network access only when the user opens or tests a connection that needs it. Jobs, open tabs and terminals never ask: they explain what is missing, and a job pauses. Thumbnails never ask either, and show only the mark for a failed thumbnail.
 - Optional encrypted credential saving. No secrets in exported location addresses or logs.
 - No telemetry or unrelated background networking. Other authentication mechanisms are outside v1.
 
