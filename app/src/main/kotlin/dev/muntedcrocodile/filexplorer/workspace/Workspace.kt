@@ -56,6 +56,7 @@ data class WorkspaceState(
     val bookmarks: List<Bookmark> = emptyList(),
     val defaults: ViewSettings = ViewSettings(),
     val presets: Map<String, ViewSettings> = emptyMap(),
+    val transfer: TransferDefaults = TransferDefaults(),
 ) {
     val activeTab get() = tabs.firstOrNull { it.id == active } ?: tabs.firstOrNull()
     fun tab(id: String?) = tabs.firstOrNull { it.id == id }
@@ -216,11 +217,13 @@ open class WorkspaceStore internal constructor(
         val active = field("active", String::class.java)
         val split = field("split", String::class.java)
         val defaults = field("defaults", JSONObject::class.java)?.let { d -> each { ViewSettings.fromJson(d) } } ?: ViewSettings()
+        // Files saved up to 0.2.1 have none.
+        val transfer = field("transfer", JSONObject::class.java)?.let(TransferDefaults::fromJson) ?: TransferDefaults()
         return WorkspaceState(
             tabs = tabs, active = active.takeIf { id -> tabs.any { it.id == id } } ?: tabs.firstOrNull()?.id,
             split = split.takeIf { id -> tabs.any { it.id == id } },
             bookmarks = bookmarks, defaults = defaults,
-            presets = presets,
+            presets = presets, transfer = transfer,
         )
     }
 
@@ -481,6 +484,7 @@ open class WorkspaceStore internal constructor(
     }
     fun removeBookmark(location: Location) = mutate { s -> s.copy(bookmarks = s.bookmarks.filter { it.location != location }) }
 
+    fun setTransfer(transfer: TransferDefaults) = mutate { it.copy(transfer = transfer) }
     fun setDefaults(settings: ViewSettings) = mutate { it.copy(defaults = settings) }
     fun setOverrides(tabId: String, overrides: ViewOverrides) = updateTab(tabId) { it.copy(overrides = overrides) }
     fun resetOverrides(tabId: String) = updateTab(tabId) { it.copy(overrides = ViewOverrides()) }
