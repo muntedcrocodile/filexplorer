@@ -129,7 +129,7 @@ internal fun TabsDrawer(opening: () -> Boolean, onDone: () -> Unit) {
                 val tabId = folder.tabs.firstOrNull()?.tab?.id ?: ws.activeTab?.id ?: return
                 AppState.dialog = DialogRequest.FolderInfo(folder.name, folder.location, tabId)
             }
-            FolderAction.CONNECTION -> { AppState.push(Overlay.Connections); onDone() }
+            FolderAction.CONNECTION -> { AppState.push(Overlay.Connections(folder.location.remoteOrigin()?.connectionId)); onDone() }
             FolderAction.REBIND -> if (folder.bookmark != null && profile != null) rebinding = folder.bookmark to profile
             FolderAction.REMOVE -> folder.bookmark?.let(Workspace::removeBookmark)
         }

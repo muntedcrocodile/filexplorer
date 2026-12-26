@@ -177,7 +177,7 @@ internal fun SettingsScreen(pickTree: (String) -> Unit) {
                                         SettingsGroup.COPY_AND_MOVE -> CopyAndMoveGroup()
                                         SettingsGroup.CACHE -> CacheGroup(cache)
                                         SettingsGroup.REMOTE -> LocationRow("Connections (SFTP, SMB, WebDAV)…", "Manage saved servers") {
-                                            AppState.push(Overlay.Connections)
+                                            AppState.push(Overlay.Connections())
                                         }
                                         SettingsGroup.ABOUT -> BarButton("About & licences") { AppState.push(Overlay.About) }
                                         SettingsGroup.ACCESS -> AccessGroup(access, pickTree) { revoking = it }
