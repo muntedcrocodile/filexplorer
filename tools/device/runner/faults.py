@@ -148,6 +148,7 @@ FAULTS = {
     "the restore forgets how far the job was": ("restore", "W3", False),
     "the restore changes a mode": ("restore", "W3", False),
     "the restore loses a link": ("restore", "W3", False),
+    "the list of the home is one of an earlier run": ("restore", "W3", False),
     "the paused job is a move": ("restore", "W4-resume", False),
     "the paused job copies from another folder": ("restore", "W4-resume", False),
     "the paused job copies to another folder": ("restore", "W4-resume", False),

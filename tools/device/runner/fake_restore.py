@@ -9,12 +9,13 @@ import shutil
 from fake_app import LOCAL
 from fake_screens import ScreensApp
 from steps_lan import NAME
-from steps_restore import RESTORE
+from steps_restore import RESTORE, home_command
 
 LIMIT = "Edit limit (MiB, up to 100)"
 SEED = "FileXplorerFixtures/test-work"
 FILES, COPIED = 400, 50
 FOLDER = "test-home"
+OLD_LIST = "the list of the home is one of an earlier run"
 
 
 class RestoreApp(ScreensApp):
@@ -73,6 +74,11 @@ class RestoreApp(ScreensApp):
         else:
             (home / "link").symlink_to("run.sh")
 
+        if self.bad(OLD_LIST):
+            work = "/sdcard/FileXplorerFixtures/test-work/auto"
+            self.typed = f"mkdir -p {work}; {home_command(FOLDER)} > {work}/home.txt; echo 0 > {work}/home-done.txt"
+            super().run_typed()
+
     def write_records(self, paused):
         """The app's own record of each job. What the page Jobs shows is the same for a job on other files."""
         tests = f"{LOCAL}/{SEED}"
@@ -93,6 +99,8 @@ class RestoreApp(ScreensApp):
             (folder / f"{number}.json").write_text("\n".join(lines) + "\n")
 
     def run_typed(self):
+        if "home-done.txt" in self.typed and self.bad(OLD_LIST):
+            return None                       # the new command does not finish
         if self.typed != RESTORE:
             return super().run_typed()
         self.brought = not self.bad("the restore does nothing")

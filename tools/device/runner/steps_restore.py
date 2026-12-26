@@ -149,6 +149,8 @@ def terminal_text(run, command, name):
     """What [command] prints in the app's own terminal. It is private, so it is on shared storage only for a moment."""
     place, done = f"{WORK}/{name}.txt", f"{WORK}/{name}-done.txt"
     run.made += [place, done] if run.phone.exists(WORK) else [WORK, place, done]
+    for old in (place, done):                 # of a run that was cut off; it would count as the answer to this command
+        run.phone.remove(old)
     run.phone.make_folder(WORK)
     with own_terminal(run):
         type_command(run, f"{command} > {place}; echo $? > {done}", done, 60)
@@ -157,11 +159,15 @@ def terminal_text(run, command, name):
     return text
 
 
+def home_command(folder):
+    return (f"cd ~/{quote(folder)} && {{ find . -exec stat -c '%a|%F|%Y|%n' {{}} \\; ; "
+            f"find . -type l | while read -r l; do echo \"link|$(readlink \"$l\")|$l\"; done; "
+            f"find . -type f -exec sha256sum {{}} \\; ; }}")
+
+
 def home_state(run, folder):
     """Every file, folder and link below ~/[folder], read by the app's own terminal."""
-    return parse_home(terminal_text(run, f"cd ~/{quote(folder)} && {{ find . -exec stat -c '%a|%F|%Y|%n' {{}} \\; ; "
-                                         f"find . -type l | while read -r l; do echo \"link|$(readlink \"$l\")|$l\"; done; "
-                                         f"find . -type f -exec sha256sum {{}} \\; ; }}", "home"))
+    return parse_home(terminal_text(run, home_command(folder), "home"))
 
 
 def check_only_test_files(run, title):
