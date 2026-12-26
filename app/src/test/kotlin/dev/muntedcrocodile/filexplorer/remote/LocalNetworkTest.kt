@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.remote
 
+import dev.muntedcrocodile.filexplorer.fs.Entry
+import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
-import dev.muntedcrocodile.filexplorer.jobs.ConfirmableCheckpoint
 import dev.muntedcrocodile.filexplorer.jobs.ForegroundSession
 import dev.muntedcrocodile.filexplorer.jobs.JobContext
 import dev.muntedcrocodile.filexplorer.jobs.JobForeground
@@ -12,6 +13,9 @@ import dev.muntedcrocodile.filexplorer.jobs.JobJournal
 import dev.muntedcrocodile.filexplorer.jobs.JobKind
 import dev.muntedcrocodile.filexplorer.jobs.JobQueue
 import dev.muntedcrocodile.filexplorer.jobs.JobStatus
+import dev.muntedcrocodile.filexplorer.ops.Noted
+import dev.muntedcrocodile.filexplorer.ops.pasteProblem
+import dev.muntedcrocodile.filexplorer.workspace.TransferDefaults
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
@@ -195,6 +199,26 @@ class LocalNetworkTest {
             LocalNetwork.blocked(conn, FsException(FsError.DISCONNECTED, "failed", first))?.userMessage)
     }
 
+    @Test fun oneCertainBlockKeepsTheReasonOfAnotherAddress() {
+        val first = LocalNetworkBlocked(null, certain = false)
+        first.addSuppressed(LocalNetworkBlocked(null))
+        val e = LocalNetwork.blocked(conn, FsException(FsError.DISCONNECTED, "The server may be off.", first))!!
+        assertEquals(LocalNetwork.refusedText(conn.host, "The server may be off."), e.userMessage)
+    }
+
+    @Test fun pasteSaysThatTheServerIsBlockedAndNotThatItIsReadOnly() {
+        val pool = SessionPool({ conn }, FixedLogin(), scheduleReaper = false)
+        try {
+            val item = Entry(Location.Local("/folder/a.txt"), "a.txt", EntryType.FILE)
+            val note = Noted("id", cut = false, listOf(item), Location.Local("/folder"), "tab", TransferDefaults())
+            val capabilities = RemoteFileSystem(pool).capabilities(root)
+            assertFalse(capabilities.write)
+            assertEquals(LocalNetwork.refusedText(conn.host), pasteProblem(note, root, capabilities) { true })
+        } finally {
+            pool.shutdown()
+        }
+    }
+
     @Test fun aCertificateErrorIsKeptWhenAnotherAddressWasBlocked() {
         val refused = IOException("certificate")
         refused.addSuppressed(LocalNetworkBlocked(null))
@@ -207,7 +231,7 @@ class LocalNetworkTest {
         val e = LocalNetwork.blocked(remote, Ssh.networkError(remote, off))!!
         assertTrue(e.userMessage, e.userMessage.startsWith("Cannot reach 10.8.0.5 on port 22. The server may be off or blocked."))
         assertTrue(e.userMessage, "may also need your permission" in e.userMessage)
-        val pause = e.cause as ConfirmableCheckpoint
+        val pause = e.cause as LocalNetworkPause
         assertTrue(pause.prompt, "The server may be off or blocked." in pause.prompt)
         assertSame("Explained once", e, LocalNetwork.blocked(remote, e))
     }
@@ -220,6 +244,21 @@ class LocalNetworkTest {
         assertEquals("Last refusal", LocalNetwork.Reply.REFUSED, reply(false, before = true, after = false))
         assertEquals("Android showed nothing", LocalNetwork.Reply.SILENT, reply(false, before = false, after = false))
         assertEquals(LocalNetwork.Reply.INTERRUPTED, reply(null, before = false, after = false))
+    }
+
+    @Test fun aLateAnswerNeverRefusesTheNextQuestion() {
+        val first = LocalNetwork.Question("first")
+        val second = LocalNetwork.Question("second")
+        val requests = AndroidRequests()
+        assertTrue(requests.launch(first))
+        assertFalse("Android is asking already", requests.launch(first))
+        assertTrue("The first one was cancelled", requests.launch(second))
+        // Android interrupts the second request while the first is still open.
+        requests.answered(LocalNetwork.Reply.INTERRUPTED)
+        assertTrue(requests.launch(second))
+        assertNull(requests.answered(LocalNetwork.Reply.REFUSED))
+        assertTrue(requests.launch(second))
+        assertSame(second, requests.answered(LocalNetwork.Reply.REFUSED))
     }
 
     @Test fun allowingItConnectsAgainAndRefusingItExplains() = runBlocking<Unit> {

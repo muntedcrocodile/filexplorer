@@ -25,6 +25,7 @@ import dev.muntedcrocodile.filexplorer.jobs.JobRecord
 import dev.muntedcrocodile.filexplorer.jobs.JobSnapshot
 import dev.muntedcrocodile.filexplorer.jobs.JobStatus
 import dev.muntedcrocodile.filexplorer.jobs.RESUME_CONFIRMATION
+import dev.muntedcrocodile.filexplorer.remote.LocalNetworkPause
 import dev.muntedcrocodile.filexplorer.remote.WebDavCollections
 import dev.muntedcrocodile.filexplorer.remote.webDavDeletePrefix
 import dev.muntedcrocodile.filexplorer.remote.webDavIsolationName
@@ -197,12 +198,12 @@ class OperationJournalTest {
 
     /** What a connection reports while Android does not allow access to the local network. */
     private fun blocked() = FsException(FsError.DISCONNECTED, "Not allowed",
-        dev.muntedcrocodile.filexplorer.jobs.ConfirmableCheckpoint("Allow it, then choose Resume.", emptyList()))
+        LocalNetworkPause("Allow it, then choose Resume."))
 
     private fun assertPausesForPermission(run: suspend () -> Unit) {
         val failure = assertThrows(FsException::class.java) { runBlocking { run() } }
         assertEquals("Allow it, then choose Resume.",
-            (failure.cause as dev.muntedcrocodile.filexplorer.jobs.ConfirmableCheckpoint).prompt)
+            (failure.cause as LocalNetworkPause).prompt)
     }
 
     @Test fun anInterruptedDeleteWaitsForThePermissionAndThenRestoresTheFolder() {

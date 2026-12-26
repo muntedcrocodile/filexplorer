@@ -6,7 +6,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
-import dev.muntedcrocodile.filexplorer.jobs.ConfirmableCheckpoint
+import dev.muntedcrocodile.filexplorer.jobs.InvalidCheckpoint
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import java.io.IOException
@@ -29,6 +29,9 @@ import javax.net.SocketFactory
 internal class LocalNetworkBlocked(cause: IOException?, val certain: Boolean = true) : ConnectException("Local network access is not allowed") {
     init { if (cause != null) initCause(cause) }
 }
+
+/** Pauses a job until the user allows access. There is nothing to confirm, so the queue adds nothing to its saved state. */
+internal class LocalNetworkPause(prompt: String) : InvalidCheckpoint(prompt)
 
 /** Every connection to a server starts here, so the check sees the address that is really used. */
 internal open class LocalNetworkSocket : Socket() {
@@ -160,7 +163,7 @@ internal object LocalNetwork {
 
     /** The message for [e] when the block caused it, or null. Its cause makes a job pause. */
     fun blocked(conn: Connection, e: FsException): FsException? {
-        if (e.cause is ConfirmableCheckpoint) return e // explained already
+        if (e.cause is LocalNetworkPause) return e // explained already
         // A certificate error, for example, came from an address that could be reached.
         if (e.error != FsError.DISCONNECTED) return null
         // Android needs the permission to find a .local name as well.
@@ -169,8 +172,9 @@ internal object LocalNetwork {
         val found = causes(e).flatMap { t -> sequenceOf(t) + t.suppressedExceptions.asSequence().flatMap { causes(it) } }
             .filter { it is LocalNetworkBlocked || (unresolved && it is UnknownHostException) }.toList()
         if (found.isEmpty()) return null
-        val maybe = if (found.any { it !is LocalNetworkBlocked || it.certain }) null else e.userMessage
-        val pause = ConfirmableCheckpoint(pausedText(conn.host, maybe), emptyList())
+        // One address may be blocked for certain while another failed for its own reason.
+        val maybe = if (found.all { it !is LocalNetworkBlocked || it.certain }) null else e.userMessage
+        val pause = LocalNetworkPause(pausedText(conn.host, maybe))
         pause.initCause(e)
         return FsException(FsError.DISCONNECTED, refusedText(conn.host, maybe), pause)
     }
