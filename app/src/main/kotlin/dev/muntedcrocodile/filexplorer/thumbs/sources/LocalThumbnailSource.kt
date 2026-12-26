@@ -27,12 +27,19 @@ internal fun regularFilePlan(entry: Entry): SourcePlan.Skip? = when (entry.type)
     else -> SourcePlan.Skip(SkipReasons.NOT_REGULAR)
 }
 
+/**
+ * Part of the key of text thumbnails. Change it when they are drawn in another way, so that saved ones are not used
+ * again. "2": a binary file has none.
+ */
+private const val TEXT_VERSION = "2"
+
 internal fun keyFor(scope: String, entry: Entry, px: Int) = ThumbKey(
     scope = scope,
     identity = entry.location.toJson().toString(),
     size = entry.size,
     modified = entry.modified,
-    version = null,
+    // Not without a time: a key with a version counts as one that shows changes, and its thumbnail is saved.
+    version = TEXT_VERSION.takeIf { entry.modified != null && ThumbKinds.classify(entry.name, entry.mimeType) == ThumbKind.TEXT },
     px = px,
 )
 

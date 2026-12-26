@@ -29,6 +29,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
@@ -98,6 +99,14 @@ class SourcesTest {
         val dk = DocumentThumbnailSource(FakeAccess(), FakeDecoders()).keyOf(entry(doc), 256)
         assertEquals(ThumbKey(ThumbKey.SCOPE_DOCUMENT, doc.toJson().toString(), 1234, 5678, null, 256), dk)
         assertEquals(doc, Location.fromJson(JSONObject(dk.identity)))
+    }
+
+    @Test fun textThumbnailsOfOlderVersionsAreNotUsedAgain() {
+        val old = ThumbKey(ThumbKey.SCOPE_LOCAL, local.toJson().toString(), 1234, 5678, null, 96)
+        assertNotEquals(old, keyFor(ThumbKey.SCOPE_LOCAL, entry(local, "a.txt"), 96))
+        assertEquals(old, keyFor(ThumbKey.SCOPE_LOCAL, entry(local, "a.jpg"), 96))
+        // Without a time, a change of the file would not show in the key, so it must not look like one to save.
+        assertNull(keyFor(ThumbKey.SCOPE_LOCAL, entry(local, "a.txt").copy(modified = null), 96).version)
     }
 
     // ---------------------------------------------------------------- local load
