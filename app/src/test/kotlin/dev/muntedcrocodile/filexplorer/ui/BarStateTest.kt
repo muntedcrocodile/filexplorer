@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.ui
 
+import androidx.compose.ui.unit.dp
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FsError
@@ -130,6 +131,14 @@ class BarStateTest {
         assertEquals("Copy started (see Jobs). 1 item was left out.", pastedText(Pasted("j", listOf(silent)), false))
         assertEquals("Move started (see Jobs). 1 item was left out and stays where it is.", pastedText(Pasted("j", listOf(silent)), true))
         assertEquals("Move started (see Jobs). 2 items were left out and stay where they are.", pastedText(Pasted("j", listOf(silent, silent)), true))
+    }
+
+    @Test fun theHeaderScrollsOnlyInALowPaneWithLargeText() {
+        for (height in listOf(100.dp, 300.dp, 800.dp)) for (scale in listOf(0.85f, 1f, 1.15f)) assertFalse(headerScrolls(height, scale))
+        assertTrue("on its side", headerScrolls(220.dp, 2f))
+        assertTrue("upright", headerScrolls(700.dp, 2f))
+        assertTrue("one of two", headerScrolls(320.dp, 1.3f))
+        assertFalse("upright", headerScrolls(700.dp, 1.5f))
     }
 
     @Test fun makingTheOtherPaneActiveDoesNotSwapThem() {

@@ -76,6 +76,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.muntedcrocodile.filexplorer.fs.DocumentFileSystem
@@ -171,98 +172,116 @@ internal fun ExplorerPane(tabId: String, content: PaneContent, modifier: Modifie
     val cut = remember(noted?.id) { noted?.takeIf { it.cut }?.items?.mapTo(HashSet()) { it.location }.orEmpty() }
     fun selectAll() = AppState.select(tabId, visible.mapTo(mutableSetOf()) { it.location })
 
-    Column(modifier.background(Fx.bg)) {
-        PathBar(tabId, tab.location, ws.bookmarks.any { it.location == tab.location }, tab.back.isNotEmpty(), tab.forward.isNotEmpty(), path.crumbs,
-            tab.overrides.effectiveViewMode, ws.split != null, ::selectAll)
-        val waiting = pendingTargets[tabId]
-        if (waiting != null) Banner("Waiting for the shell prompt to open ${visibleName(waiting.name.ifEmpty { waiting.display })}", "Cancel") {
-            Workspace.cancelPending(tabId)
-        }
-        val accessOff = accessOff(tab.location)
-        if (accessOff) {
-            Banner("All-files access is off: shared storage listings may be incomplete.", "Grant") { Permissions.requestAllFiles(context) }
-        }
-        StatusLine(dir, visible.size, settings)
-        Box {
-            SortHeader(tabId, settings)
-            // Over the header's lower edge, so that the list does not move when loading starts and ends.
-            if (dir?.loading == true || sorted == null) LinearProgressIndicator(Modifier.align(Alignment.BottomCenter).fillMaxWidth(),
-                color = Fx.accent, trackColor = Fx.panel2)
-        }
-        if (sorted == null) return@Column
-        val listState = remember(tabId, tab.location) { AppState.restoreScroll(tabId, tab.location) }
-        val gridState = remember(tabId, tab.location) { AppState.restoreGridScroll(tabId, tab.location) }
-        DisposableEffect(listState, gridState) {
-            onDispose {
-                AppState.saveScroll(tabId, tab.location, listState)
-                AppState.saveGridScroll(tabId, tab.location, gridState)
+    val accessOff = accessOff(tab.location)
+    val header = @Composable {
+        Column(Modifier.fillMaxWidth()) {
+            PathBar(tabId, tab.location, ws.bookmarks.any { it.location == tab.location }, tab.back.isNotEmpty(), tab.forward.isNotEmpty(), path.crumbs,
+                tab.overrides.effectiveViewMode, ws.split != null, ::selectAll)
+            val waiting = pendingTargets[tabId]
+            if (waiting != null) Banner("Waiting for the shell prompt to open ${visibleName(waiting.name.ifEmpty { waiting.display })}", "Cancel") {
+                Workspace.cancelPending(tabId)
+            }
+            if (accessOff) {
+                Banner("All-files access is off: shared storage listings may be incomplete.", "Grant") { Permissions.requestAllFiles(context) }
+            }
+            StatusLine(dir, visible.size, settings)
+            Box {
+                SortHeader(tabId, settings)
+                // Over the header's lower edge, so that the list does not move when loading starts and ends.
+                if (dir?.loading == true || sorted == null) LinearProgressIndicator(Modifier.align(Alignment.BottomCenter).fillMaxWidth(),
+                    color = Fx.accent, trackColor = Fx.panel2)
             }
         }
-        LaunchedEffect(tabId, tab.location, reveal, current) {
-            if (reveal == null) return@LaunchedEffect
-            when (val decision = revealDecision(dir, sortedListing, sortKey, reveal.target)) {
-                RevealDecision.Wait -> return@LaunchedEffect
-                RevealDecision.Drop -> Unit // The listing failed; do not reveal it later.
-                is RevealDecision.Show -> {
-                    if (tab.overrides.effectiveViewMode == ViewMode.GRID) gridState.scrollToItem(decision.index + 1) // parent row
-                    else listState.scrollToItem(decision.index + 1) // parent row
-                    AppState.selection[tabId] = setOf(reveal.target)
-                }
-                RevealDecision.Hidden -> AppState.show("This match is hidden. Enable Show hidden entries in Settings.")
-                RevealDecision.Missing -> AppState.show("Match no longer listed")
-            }
-            Workspace.consumedReveal(tabId, reveal)
-        }
-        val error = dir?.error
-        // Judged on the current listing only: until its sort lands, the list on screen is the previous one.
-        val nothing = if (current && dir != null) nothingShown(dir, visible.size, accessOff) else null
-        val parent = path.parent ?: path.containerParent
-        fun help(way: ListingHelp) {
-            when (way) {
-                ListingHelp.RETRY -> Workspace.refresh(tabId)
-                ListingHelp.ACCESS -> {
-                    Workspace.activate(tabId) // Settings opens a granted folder in the active tab.
-                    way.settings?.let(AppState::openSettings)
-                }
-                ListingHelp.CONNECTION -> AppState.push(Overlay.Connections)
-                ListingHelp.PARENT -> parent?.let { Workspace.navigate(tabId, it) }
-                ListingHelp.GRANT -> Permissions.requestAllFiles(context)
-            }
-        }
-        if (tab.overrides.effectiveViewMode == ViewMode.GRID) {
-            BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
-                val density = LocalDensity.current
-                val tilePx = with(density) { ((maxWidth - GridSpec.outerPadding * 2 - GridSpec.gap * (GridSpec.COLUMNS - 1)) / GridSpec.COLUMNS).roundToPx() }
-                    .coerceAtLeast(1)
-                FileGrid(
-                    entries = visible, settings = settings, selection = selection, cut = cut,
-                    onOpen = { e -> if (e.isDirectory) Workspace.navigate(tabId, e.location) else Integration.open(context, tabId, e) },
-                    onToggle = { AppState.toggle(tabId, it) },
-                    onSetSelection = { AppState.select(tabId, it) },
-                    onDetails = { AppState.dialog = DialogRequest.Details(it, tabId) },
-                    thumb = { e, m -> EntryThumb(e, tilePx, m) },
-                    modifier = Modifier.fillMaxSize(),
-                    state = gridState,
-                ) {
-                    val full: LazyGridItemSpanScope.() -> GridItemSpan = { GridItemSpan(maxLineSpan) }
-                    item(key = "..", span = full) { ParentRow(tabId, tab.location, path) }
-                    if (error != null) item(key = "error", span = full) { ListingError(tabId, tab.location, error, parent != null, ::help) }
-                    else if (nothing != null) item(key = "empty", span = full) { EmptyListing(nothing, ::help) }
+    }
+    BoxWithConstraints(modifier.background(Fx.bg)) {
+        // A list that isn't there yet has nothing to scroll with.
+        val scrolls = sorted != null && headerScrolls(maxHeight, LocalDensity.current.fontScale)
+        val above = if (scrolls) 2 else 1 // The parent row, and the header.
+        Column(Modifier.fillMaxSize()) {
+            if (!scrolls) header()
+            if (sorted == null) return@Column
+            val listState = remember(tabId, tab.location) { AppState.restoreScroll(tabId, tab.location) }
+            val gridState = remember(tabId, tab.location) { AppState.restoreGridScroll(tabId, tab.location) }
+            DisposableEffect(listState, gridState) {
+                onDispose {
+                    AppState.saveScroll(tabId, tab.location, listState)
+                    AppState.saveGridScroll(tabId, tab.location, gridState)
                 }
             }
-        } else {
-            val listThumbPx = with(LocalDensity.current) { ListThumbSize.roundToPx() }
-            LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = listState) {
-                item(key = "..") { ParentRow(tabId, tab.location, path) }
-                if (error != null) item(key = "error") { ListingError(tabId, tab.location, error, parent != null, ::help) }
-                else if (nothing != null) item(key = "empty") { EmptyListing(nothing, ::help) }
-                items(visible, key = { stableKey(it.location) }) { e ->
-                    EntryRow(tabId, e, settings, e.location in selection, selection.isNotEmpty(), e.location in cut, listThumbPx)
+            LaunchedEffect(tabId, tab.location, reveal, current) {
+                if (reveal == null) return@LaunchedEffect
+                when (val decision = revealDecision(dir, sortedListing, sortKey, reveal.target)) {
+                    RevealDecision.Wait -> return@LaunchedEffect
+                    RevealDecision.Drop -> Unit // The listing failed; do not reveal it later.
+                    is RevealDecision.Show -> {
+                        if (tab.overrides.effectiveViewMode == ViewMode.GRID) gridState.scrollToItem(above + decision.index)
+                        else listState.scrollToItem(above + decision.index)
+                        AppState.selection[tabId] = setOf(reveal.target)
+                    }
+                    RevealDecision.Hidden -> AppState.show("This match is hidden. Enable Show hidden entries in Settings.")
+                    RevealDecision.Missing -> AppState.show("Match no longer listed")
+                }
+                Workspace.consumedReveal(tabId, reveal)
+            }
+            val error = dir?.error
+            // Judged on the current listing only: until its sort lands, the list on screen is the previous one.
+            val nothing = if (current && dir != null) nothingShown(dir, visible.size, accessOff) else null
+            val parent = path.parent ?: path.containerParent
+            fun help(way: ListingHelp) {
+                when (way) {
+                    ListingHelp.RETRY -> Workspace.refresh(tabId)
+                    ListingHelp.ACCESS -> {
+                        Workspace.activate(tabId) // Settings opens a granted folder in the active tab.
+                        way.settings?.let(AppState::openSettings)
+                    }
+                    ListingHelp.CONNECTION -> AppState.push(Overlay.Connections)
+                    ListingHelp.PARENT -> parent?.let { Workspace.navigate(tabId, it) }
+                    ListingHelp.GRANT -> Permissions.requestAllFiles(context)
+                }
+            }
+            if (tab.overrides.effectiveViewMode == ViewMode.GRID) {
+                BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+                    val density = LocalDensity.current
+                    val tilePx = with(density) { ((maxWidth - GridSpec.outerPadding * 2 - GridSpec.gap * (GridSpec.COLUMNS - 1)) / GridSpec.COLUMNS).roundToPx() }
+                        .coerceAtLeast(1)
+                    FileGrid(
+                        entries = visible, settings = settings, selection = selection, cut = cut,
+                        onOpen = { e -> if (e.isDirectory) Workspace.navigate(tabId, e.location) else Integration.open(context, tabId, e) },
+                        onToggle = { AppState.toggle(tabId, it) },
+                        onSetSelection = { AppState.select(tabId, it) },
+                        onDetails = { AppState.dialog = DialogRequest.Details(it, tabId) },
+                        thumb = { e, m -> EntryThumb(e, tilePx, m) },
+                        modifier = Modifier.fillMaxSize(),
+                        state = gridState,
+                    ) {
+                        val full: LazyGridItemSpanScope.() -> GridItemSpan = { GridItemSpan(maxLineSpan) }
+                        if (scrolls) item(key = "header", span = full) { header() }
+                        item(key = "..", span = full) { ParentRow(tabId, tab.location, path) }
+                        if (error != null) item(key = "error", span = full) { ListingError(tabId, tab.location, error, parent != null, ::help) }
+                        else if (nothing != null) item(key = "empty", span = full) { EmptyListing(nothing, ::help) }
+                    }
+                }
+            } else {
+                val listThumbPx = with(LocalDensity.current) { ListThumbSize.roundToPx() }
+                LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = listState) {
+                    if (scrolls) item(key = "header") { header() }
+                    item(key = "..") { ParentRow(tabId, tab.location, path) }
+                    if (error != null) item(key = "error") { ListingError(tabId, tab.location, error, parent != null, ::help) }
+                    else if (nothing != null) item(key = "empty") { EmptyListing(nothing, ::help) }
+                    items(visible, key = { stableKey(it.location) }) { e ->
+                        EntryRow(tabId, e, settings, e.location in selection, selection.isNotEmpty(), e.location in cut, listThumbPx)
+                    }
                 }
             }
         }
     }
 }
+
+/**
+ * Whether the header scrolls away with the files, because at the user's enlarged text it would leave
+ * too little of a pane this high for them. Normal text sizes always keep it in place.
+ */
+internal fun headerScrolls(paneHeight: Dp, fontScale: Float) = fontScale > 1.15f && paneHeight < 450.dp * fontScale
 
 /** A sorted copy of one published listing ([contentId]) under one set of sort settings ([key]). [failed] when it was an error. */
 internal class SortedListing(val owner: Any, val contentId: Any?, val key: Any, val entries: List<Entry>, val failed: Boolean = false)
