@@ -54,6 +54,13 @@ internal class ArchivePublication(
     private val state = ctx.state
     val pending get() = state.optJSONObject("pending")
 
+    /**
+     * The last failed file's stage was not found on the server. An aborted upload can still become
+     * visible later (ADR-0013), so another attempt could leave a second partial file.
+     */
+    var stageMayAppear = false
+        private set
+
     // One full output read plus three checks per hard link (target before staging,
     // target before publication, published bytes). Leave a second pass for recovery.
     // Creation has a single output and cannot amplify work via archive hard links.
@@ -78,6 +85,7 @@ internal class ArchivePublication(
 
     private fun begin(parent: String, name: String, approved: Entry?, ordinal: Int, link: Boolean = false): JSONObject {
         check(pending == null)
+        stageMayAppear = false
         val caps = fs.capabilities(dest.at(parent))
         if (!caps.publishNoReplace || (approved != null && !caps.recoverableReplace)) {
             throw FsException(FsError.UNSUPPORTED, "Safe publication unavailable. Choose Keep both or another destination.")
@@ -499,6 +507,7 @@ internal class ArchivePublication(
             if (!proven) conflict("Cannot verify ownership of " + temp + ". Check the partial file.")
             deleteStage(parent, stage)
         }
+        stageMayAppear = stage == null && directory is Location.Remote
         state.remove("pending")
         ctx.saveState()
     }
