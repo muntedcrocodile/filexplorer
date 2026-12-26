@@ -1316,6 +1316,9 @@ private class TransferRun(
             val left = if (error == FsError.INVALID && unnamed.size < names.size)
                 unnamed.filter { publishing && it == receipt.opt("backup") } else unnamed
             if (left.isEmpty()) return message
+            val backup = receipt.optString("backup")
+            val stage = receipt.optString("stageName")
+            if (backup in left && stage in left) return "$reason. ${Leftovers.aside(receipt.getString("name"), backup, stage)}$kept"
             return "$reason. These files may be left on the server: ${left.joinToString()}.$kept"
         }
         val left = unnamed.filter { unobservedStage(this, it) != null }
@@ -1369,7 +1372,7 @@ private class TransferRun(
                 val source = listOfNotNull(SOURCE_GONE, stage?.let { "Check $it" }).joinToString(". ")
                 if (replace != null && backup != null && final == null) {
                     beforeRestore()
-                    restoreBackup(item, replace, backup, source)
+                    restoreBackup(item, replace, backup, source, stage)
                 }
                 if (replace != null && backup == null && final != null) return item.record(Outcome.FAILED,
                     if (phase == "restoring") movedBackMessage(name, source) else item.goneMessage(without = receipt.getString("backup")))
@@ -1409,6 +1412,11 @@ private class TransferRun(
             val dir = if (parent == null) destination else directories[parent]
             val place = if (backup.isEmpty() || message?.contains(backup) != true) "" else Leftovers.place(dir?.location, dir?.name)
             if (place.isEmpty()) message else "${message?.trimEnd('.')}. Look$place."
+        }?.let {
+            val waiting = saved != null && saved.has("replace") && saved.optString("phase") in setOf("writing", "copied", "verified")
+            val stage = saved?.optString("stageName").orEmpty()
+            if (!waiting || stage.isEmpty() || stage !in it) it
+            else "${it.trimEnd('.')}. ${Leftovers.unpublished(saved!!.getString("name"))}"
         }
         outcomes.put(key, outcome.name)
         val told = if (notes.isEmpty()) note
@@ -1786,7 +1794,7 @@ private class TransferRun(
             val backup = child(fs, dir, receipt.getString("backup"))
             val final = child(fs, dir, name)
             val stage = child(fs, dir, receipt.getString("stageName"))
-            if (replace != null && backup != null && final == null) restoreBackup(item, replace, backup, sourceKept(stage))
+            if (replace != null && backup != null && final == null) restoreBackup(item, replace, backup, sourceKept(stage), stage?.name)
             if (replace != null && backup == null && final != null && replace.etag == null && final.isOriginal(replace))
                 restored(name, sourceKept(stage))
             if (movedBack(item, name, receipt.getString("backup"))) invalid(movedBackMessage(name, sourceKept(stage)))
@@ -1797,7 +1805,7 @@ private class TransferRun(
             val stage = child(fs, dir, receipt.getString("stageName"))
             val backup = receipt.optString("backup").takeIf { it.isNotEmpty() }?.let { child(fs, dir, it) }
             if (backup != null && final == null && replace != null) {
-                restoreBackup(item, replace, backup, sourceKept(stage))
+                restoreBackup(item, replace, backup, sourceKept(stage), stage?.name)
             }
             val before = receipt.getJSONObject("stage").entry()
             if (replace == null) settleLink(item, dir, before)?.let { return finish(item, it, recovering = true) }
@@ -1816,7 +1824,8 @@ private class TransferRun(
             val unchanged = if (replace == null) final == null else final != null && replace.matches(final)
             if (backup != null || !unchanged || stage == null || !before.matches(stage)) {
                 val names = listOfNotNull(name, receipt.getString("stageName"), receipt.opt("backup") as? String)
-                invalid("Interrupted publication. Check ${names.joinToString()}. Source kept.")
+                val aside = if (backup == null) "" else " ${Leftovers.aside(name, backup.name, stage?.name)}"
+                invalid("Interrupted publication. Check ${names.joinToString()}.$aside Source kept.")
             }
         }
         if (phase == "published") {
@@ -1910,7 +1919,7 @@ private class TransferRun(
     private fun movedBackMessage(name: String, source: String) =
         "The original should be back under its own name. Check $name. $source."
 
-    private suspend fun restoreBackup(item: Item, expected: Entry, backup: Entry, source: String): Nothing {
+    private suspend fun restoreBackup(item: Item, expected: Entry, backup: Entry, source: String, stage: String?): Nothing {
         val savedName = item.receipt().getString("backup")
         if (backup.name != savedName || !backup.isOriginal(expected))
             invalid("Cannot confirm the original. Check ${expected.name} and $savedName. $source.")
@@ -1925,7 +1934,8 @@ private class TransferRun(
         } catch (e: FsException) {
             if (e.cause is InvalidCheckpoint) throw e
             if (movedBack(item, expected.name, savedName)) invalid(movedBackMessage(expected.name, source))
-            invalid("Restore unconfirmed. Check ${expected.name} and $savedName. ${e.userMessage.trimEnd('.')}. $source.")
+            invalid("Restore unconfirmed. Check ${expected.name}. ${e.userMessage.trimEnd('.')}. " +
+                "${Leftovers.aside(expected.name, savedName, stage)} ${source.removeSuffix(". Check $stage")}.")
         }
         restored(expected.name, source)
     }
@@ -2182,8 +2192,16 @@ private class TransferRun(
                 // The publisher may have a rollback MOVE in flight. A lookup
                 // cannot determine its outcome. Never issue a second rollback.
                 val backup = receipt.getString("backup")
-                val names = leftStage(failure.userMessage)?.let { "$name, $backup and $it" } ?: "$name and $backup"
-                invalid("${failure.userMessage}. Check $names. Source kept.")
+                val left = leftStage(failure.userMessage)
+                // Every failure after which the original may still be aside names the backup.
+                if (backup !in failure.userMessage)
+                    invalid("${failure.userMessage}. Check ${left?.let { "$name, $backup and $it" } ?: "$name and $backup"}. Source kept.")
+                val reason = listOf(" Check $name and backup $backup", " Check backup $backup", " Check $name and $backup")
+                    .fold(failure.userMessage) { text, names -> text.removeSuffix(names) }.trimEnd('.')
+                // Once "created" is saved, the new file is in place and checked. Only the old one is left over.
+                val placed = receipt.has("created")
+                val also = if (placed && left != null) " Check $left too." else ""
+                invalid("$reason. ${Leftovers.aside(name.takeIf { !placed }, backup, left.takeIf { !placed })}$also Source kept.")
             }
             if (publishing && replace == null && receipt.optString("phase") == "publishing") {
                 val settled = try { settleLink(item, dir, receipt.getJSONObject("stage").entry()) }

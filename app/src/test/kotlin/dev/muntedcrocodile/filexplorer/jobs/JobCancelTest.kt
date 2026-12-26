@@ -536,7 +536,11 @@ class JobCancelTest {
             val job = restarted(saved, status = JobStatus.CANCELLED)
             val backup = server.names.hidden(".fx-backup-").single()
             assertEquals("original", server.text(backup))
-            job.assertNames("a.txt", backup, server.names.hidden(".fx-stage-").single())
+            val stage = server.names.hidden(".fx-stage-").single()
+            job.assertNames("a.txt", backup, stage)
+            assertEquals("Stopped before it finished. Check a.txt, stage $stage, backup $backup in ${server.dir.display}. " +
+                "The old file may be the backup, the new one the stage. Both are hidden. To see them, turn on " +
+                "Show hidden entries in Settings. If a.txt is missing, rename one of them to a.txt.", job.results.single().message)
             assertTrue(rollback.wasReached)
             assertEquals("The worker is still blocked", 1L, exited.count)
         }

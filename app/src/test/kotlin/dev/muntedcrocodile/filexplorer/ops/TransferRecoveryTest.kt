@@ -156,9 +156,113 @@ class TransferRecoveryTest {
         val next = FakeJobContext(recovered = true, state = JSONObject(first.state.toString()))
         runBlocking { TransferJob.run(spec, next) }
         val message = next.results.single().message.orEmpty()
-        for (key in listOf("stageName", "backup")) assertTrue(message, receipt.getString(key) in message)
-        assertTrue(message, "may be left on the server" in message)
+        assertEquals("Connection lost. The old file may be ${receipt.getString("backup")}, " +
+            "the new one ${receipt.getString("stageName")}. Both are hidden. To see them, $show " +
+            "If file is missing, rename one of them to file. Source kept. Look in ${server.at(dest).display}.", message)
         assertEquals("looked again", 0, looksAfter)
+    }
+
+    private val show = "turn on Show hidden entries in Settings."
+
+    /** Replaces "file" on a server that behaves as [server] says. Returns the job. */
+    private fun replaced(server: SftpLikeFs): FakeJobContext {
+        Remote.init(ConnectionStore(root.resolve("profiles").toFile(), root.resolve("secrets").toFile(), null))
+        FileSystems.register(server)
+        Files.writeString(source.resolve("file"), "payload")
+        Files.writeString(dest.resolve("file"), "original")
+        val job = FakeJobContext()
+        val spec = move("file").put("dest", server.at(dest).toJson()).put("move", false)
+        runBlocking { TransferJob.run(spec, job) }
+        assertEquals(ItemOutcome.FAILED, job.results.single().outcome)
+        assertEquals("payload", Files.readString(source.resolve("file")))
+        return job
+    }
+
+    private fun FakeJobContext.hidden(key: String) = state.getJSONObject("item0").getString(key)
+
+    private fun lost(): Nothing = throw FsException(FsError.DISCONNECTED, "Connection lost")
+
+    /** The connection is lost after the old file was moved aside. No file has the normal name then. */
+    @Test fun aReplacementThatStopsHalfwayTellsWhichFileIsWhich() {
+        var gone = false
+        val server = object : SftpLikeFs() {
+            override fun rename(location: Location, newName: String): Location.Remote {
+                if (gone) lost()
+                return super.rename(location, newName).also { gone = true }
+            }
+            override fun stat(location: Location) = if (gone) lost() else super.stat(location)
+        }
+        val job = replaced(server)
+        val old = job.hidden("backup")
+        val new = job.hidden("stageName")
+        assertEquals(setOf(old, new), dest.toFile().list()!!.toSet())
+        assertEquals("original", Files.readString(dest.resolve(old)))
+        assertEquals("payload", Files.readString(dest.resolve(new)))
+        assertEquals("Restoration incomplete. The old file may be $old, the new one $new. Both are hidden. " +
+            "To see them, $show If file is missing, rename one of them to file. Source kept. " +
+            "Look in ${server.at(dest).display}.", job.results.single().message)
+    }
+
+    /** The app ended halfway, and after the restart the original can't be put back either. */
+    @Test fun aRestoreThatFailsAfterARestartTellsWhichFileIsWhich() {
+        class Killed : Error()
+        Remote.init(ConnectionStore(root.resolve("profiles").toFile(), root.resolve("secrets").toFile(), null))
+        val server = object : SftpLikeFs() {
+            override fun replaceRecoverably(
+                staged: Location, expected: Entry, backupName: String, expectedStage: Entry?,
+                verifyOriginal: PublicationVerifier?, verifyPublished: PublicationVerifier?,
+                beforeRollback: (() -> Unit)?, onCommitted: ((Entry) -> Unit)?,
+            ): Location {
+                rename(expected.location, backupName)
+                throw Killed()
+            }
+            override fun restoreBackupExclusive(backup: Entry, name: String) = lost()
+        }
+        FileSystems.register(server)
+        Files.writeString(source.resolve("file"), "payload")
+        Files.writeString(dest.resolve("file"), "original")
+        val spec = move("file").put("dest", server.at(dest).toJson()).put("move", false)
+        val first = FakeJobContext()
+        assertThrows(Killed::class.java) { runBlocking { TransferJob.run(spec, first) } }
+        val next = FakeJobContext(recovered = true, state = JSONObject(first.state.toString()))
+        runBlocking { TransferJob.run(spec, next) }
+        assertEquals("Restore unconfirmed. Check file. Connection lost. The old file may be ${next.hidden("backup")}, " +
+            "the new one ${next.hidden("stageName")}. Both are hidden. To see them, $show " +
+            "If file is missing, rename one of them to file. Source kept. Look in ${server.at(dest).display}.",
+            next.results.single().message)
+    }
+
+    /** The connection is lost while the new file is written. The old one was not touched. */
+    @Test fun anUnfinishedReplacementSaysThatTheOldFileWasNotReplaced() {
+        var gone = false
+        val server = object : SftpLikeFs() {
+            override fun writeWithReceipt(location: Location, write: (java.io.OutputStream) -> Unit): String? {
+                Files.writeString(dest.resolve(location.name), "pay")
+                gone = true
+                lost()
+            }
+            override fun stat(location: Location) = if (gone) lost() else super.stat(location)
+        }
+        val job = replaced(server)
+        val new = job.hidden("stageName")
+        assertEquals("original", Files.readString(dest.resolve("file")))
+        assertEquals("pay", Files.readString(dest.resolve(new)))
+        assertEquals("Remote write unresolved. Check $new. Source kept. Connection lost. Check $new. " +
+            "It may be unfinished and is hidden. To see it, $show file was not replaced.", job.results.single().message)
+    }
+
+    /** The new file is in place and checked, but the old one can't be removed. */
+    @Test fun anOldFileThatRemainsIsCalledTheOldOne() {
+        val server = object : SftpLikeFs() {
+            override fun delete(location: Location) =
+                if (location.name.startsWith(".fx-backup-")) lost() else super.delete(location)
+        }
+        val job = replaced(server)
+        val old = job.hidden("backup")
+        assertEquals("payload", Files.readString(dest.resolve("file")))
+        assertEquals("original", Files.readString(dest.resolve(old)))
+        assertEquals("Verified file, but cleanup failed. The old file may still be $old. It is hidden. " +
+            "To see it, $show Source kept. Look in ${server.at(dest).display}.", job.results.single().message)
     }
 
     /** The app ends before the backup is removed, and another program changes the new file. */

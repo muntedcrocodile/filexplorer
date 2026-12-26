@@ -77,6 +77,24 @@ internal object Leftovers {
         ""
     }
 
+    private const val SHOW = "turn on Show hidden entries in Settings"
+
+    /**
+     * What to do when a replacement stopped with the [old] file moved aside. The [new] one is null
+     * when it is no longer under its hidden name. [name] is null when the new file is in place.
+     * A request to a server may still take effect, so this says "may" and doesn't claim that a
+     * file is there or complete.
+     */
+    fun aside(name: String?, old: String, new: String?): String =
+        if (new == null) "The old file may still be $old. It is hidden. To see it, $SHOW." +
+            if (name == null) "" else " If $name is missing, rename it to $name."
+        else "The old file may be $old, the new one $new. Both are hidden. To see them, $SHOW. " +
+            "If $name is missing, rename one of them to $name."
+
+    /** For a new file that was never published, so the old one still has its own name. */
+    fun unpublished(name: String): String =
+        "It may be unfinished and is hidden. To see it, $SHOW. $name was not replaced."
+
     fun find(spec: JSONObject, state: JSONObject, results: List<ItemResult>, lookup: Lookup): List<ItemResult> {
         val told = results.filter { it.outcome == ItemOutcome.FAILED }
         fun reported(name: String) = told.any { it.name == name || it.message?.contains(name) == true }
@@ -149,7 +167,7 @@ internal object Leftovers {
             if (saved != false) names.add("backup $backup")
             if (names.isEmpty()) return null
             val original = when {
-                saved != false -> " The original may be in the backup."
+                saved != false -> " " + aside(name, "the backup", if (staged != false) "the stage" else null)
                 restoring && final == true -> " The original is back in place."
                 else -> ""
             }
