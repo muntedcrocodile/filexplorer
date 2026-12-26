@@ -79,6 +79,7 @@ class PasteTest {
     /** Runs once, after the job has saved that it removes the source, and before it does. */
     private var beforeRemoval: () -> Unit = {}
     private var promote = true
+    @Volatile private var queues = 0
     private var failSave = false
     private var choice: ConflictChoice? = null
 
@@ -131,8 +132,10 @@ class PasteTest {
         val journal = object : JobJournal(root.resolve("jobs").toFile()) {
             override fun write(record: JobRecord) = if (failSave) throw IOException("full") else super.write(record)
         }
+        val number = ++queues
         val foreground = object : JobForeground {
-            override fun start(session: ForegroundSession) { if (promote) session.promoted() }
+            // An earlier queue stands for a process that has ended.
+            override fun start(session: ForegroundSession) { if (promote && number == queues) session.promoted() }
             override fun stop(session: ForegroundSession) = Unit
         }
         return JobQueue({ journal }, mapOf(kind.kind to kind), foreground, { error("No Android context") }, owner) { true }.also {
