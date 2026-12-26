@@ -252,7 +252,7 @@ private fun NavItem(item: BarItem, modifier: Modifier) {
     }.padding(vertical = 4.dp), horizontalAlignment = Alignment.CenterHorizontally) {
         Text(item.glyph, color = color, fontSize = 15.sp, fontWeight = FontWeight.Bold)
         Text(item.label, color = color, fontSize = 9.sp, autoSize = navLabelAutoSize(LocalDensity.current.fontScale),
-            textAlign = TextAlign.Center, softWrap = false, maxLines = 1)
+            textAlign = TextAlign.Center, softWrap = false, maxLines = 1, modifier = Modifier.padding(horizontal = 3.dp))
     }
 }
 
