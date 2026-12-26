@@ -38,7 +38,8 @@ from another storage app.
 - An APK no longer shows the icon of another APK with the same modification time.
 - If a server drops the connection while an archive job is paused, the job goes on after you resume
   it: it extracts that file again, or starts the new archive again. It doesn't do this where the broken
-  upload could still appear on the server, as on some WebDAV servers.
+  upload could still appear on the server, as on some WebDAV servers. The result then names the file
+  to look for.
 - If a source file changes in a pause while it is being added to an archive, the job stops and says
   so. Before, the archive could hold a mix of the old and the new file.
 - If Android closed the app while a file that could not be replaced was being put back, the

@@ -466,6 +466,8 @@ nothing was published and that the worker removed its own stage or found none.
 It never applies to a write to a server, which keeps the rule above. A
 read-back or source check that dies the same way is read again once. A failure
 without a pause, or a second failure, is the item's result.
+Creating an archive checks a source for changes only after a pause of a second
+or more while it was being read, and before a second attempt.
 
 Each WebDAV backup name embeds a fresh random UUID recorded for that job
 and item before MOVE. The exact journalled name provides ownership evidence
