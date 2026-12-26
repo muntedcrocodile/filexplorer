@@ -190,6 +190,9 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
         super.onDetachedFromWindow()
     }
 
+    /** Height of one line of text in pixels, at the current text size. */
+    val lineHeight: Int get() = renderer.fontLineSpacing
+
     private val emulator: TerminalEmulator? get() = session?.emulator
 
     // ------------------------------------------------------------------ size and drawing

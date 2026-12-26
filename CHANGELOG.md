@@ -100,6 +100,28 @@ from another storage app.
 - A copy or move from a server to the phone starts a file again if the server closed the
   connection during a pause. Before, that file failed.
 - Deleting or moving a folder that holds two hard links to one file removes both.
+- **Search** uses what is in the form when you tap it. A letter typed just before could be missed.
+- **Connection settings…** in a folder on a server opens that server instead of the list.
+- When an SFTP or SMB server stops answering, the message says so. Before, it said that the server
+  had refused or the connection was lost.
+- **Reset tab to defaults** also shows when the grid is all that differs.
+- A binary file named `.txt` shows its icon instead of a thumbnail full of symbols.
+- The files no longer move down and up again while thumbnails load.
+- If all-files access is still off after **Grant**, the yellow bar says where to find it in Android's
+  settings.
+- Changing the certificate of a WebDAV connection no longer clears the password you typed.
+- **Go to local path…** on a server says that it opens a folder on the phone.
+- With the phone on its side and the keyboard open, the terminal keeps a few lines. The bottom bar, the
+  folder line and, if needed, a row of keys are left out until the keyboard closes. What you type
+  always goes to the terminal. Before, it could press the app's buttons.
+- After the phone is turned, old lines in the terminal are no longer joined with lines they don't
+  belong to.
+- With the phone on its side and large text, dialogs scroll as a whole, so that you can read every
+  question and reach its buttons. Before, the text between title and buttons could be out of reach.
+- A second tap on a bookmark of a place closes the list of its tabs.
+- A copy setting that was damaged in storage is reported instead of silently turned off.
+- The labels of the bottom bar no longer touch each other with large text.
+- TalkBack reads each choice in the archive dialogs once, together with its name.
 
 ## [0.2.1]
 

@@ -70,8 +70,9 @@ object FeatureScreens {
         return if (s.exitCode.value != null) "Shell exited" else "Shell in " + (s.cwd.value ?: "?")
     }
 
+    /** [low]: the terminal needs what little height there is. */
     @Composable
-    fun Terminal(tabId: String, location: Location) {
+    fun Terminal(tabId: String, location: Location, low: Boolean) {
         if (unavailable(location)) {
             RebindLocation(location) { Workspace.rebind(tabId, location, it); AppState.page = Page.EXPLORE }
             return
@@ -83,7 +84,7 @@ object FeatureScreens {
             if (asking) ReplaceSshShellDialog(location, onCancel = { AppState.page = Page.EXPLORE }) {
                 SshSessions.close(tabId)
                 asking = false
-            } else dev.muntedcrocodile.filexplorer.terminal.SshTerminalPane(tabId, location, Modifier.fillMaxSize())
+            } else dev.muntedcrocodile.filexplorer.terminal.SshTerminalPane(tabId, location, Modifier.fillMaxSize(), low)
             return
         }
         val (dir, reason) = Integration.shellDirectory(location)
@@ -97,7 +98,7 @@ object FeatureScreens {
             }
             return
         }
-        TerminalPane(tabId, dir, onCwdChanged = {}, modifier = Modifier.fillMaxSize())
+        TerminalPane(tabId, dir, onCwdChanged = {}, modifier = Modifier.fillMaxSize(), low = low)
         SideEffect { TerminalRegistry.get(tabId)?.let { observe(it, tabId) } }
     }
 

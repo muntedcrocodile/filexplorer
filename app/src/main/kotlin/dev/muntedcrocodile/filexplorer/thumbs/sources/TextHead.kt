@@ -13,6 +13,7 @@ object TextHead {
     const val MAX_LINES = 12
     const val MAX_COLUMNS = 48
     private const val TAB_WIDTH = 4
+    private const val MAX_ODD = 8
 
     /**
      * Reads at most [max] bytes. [read] fills `buf[off, off+len)` and returns the count,
@@ -28,11 +29,12 @@ object TextHead {
      * Up to [maxLines] display lines from the head bytes: lenient UTF-8 (malformed input becomes
      * U+FFFD; a multi-byte character cut by the read cap is dropped), LF / CRLF / CR line ends,
      * tabs expanded, other control characters shown as "·", each line cut at [maxColumns].
-     * An empty input gives an empty list.
+     * An empty input gives an empty list, and so does one that is [binary].
      */
     fun lines(bytes: ByteArray, maxLines: Int = MAX_LINES, maxColumns: Int = MAX_COLUMNS): List<String> {
         if (bytes.isEmpty()) return emptyList()
         val text = decodeLenient(bytes)
+        if (binary(text)) return emptyList()
         val out = ArrayList<String>(maxLines)
         val line = StringBuilder()
         var i = 0
@@ -52,6 +54,13 @@ object TextHead {
         }
         if (line.isNotEmpty() && out.size < maxLines) flush()
         return out
+    }
+
+    /** Text has no NUL. Without one, a file is binary when over a third of it cannot be shown. A few odd bytes are no proof. */
+    private fun binary(text: String): Boolean {
+        if ('\u0000' in text) return true
+        val odd = text.count { it == '\uFFFD' || (it.isISOControl() && it !in "\t\n\r") }
+        return odd > MAX_ODD && odd * 3 > text.length
     }
 
     private fun decodeLenient(bytes: ByteArray): String {

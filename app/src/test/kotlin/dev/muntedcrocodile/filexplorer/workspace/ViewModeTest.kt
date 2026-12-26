@@ -51,9 +51,6 @@ class ViewModeTest {
         val grid = ViewOverrides(viewMode = ViewMode.GRID)
         assertEquals(ViewSettings(), grid.resolve(ViewSettings()))
         assertNull(ViewOverrides.diff(ViewSettings(), ViewSettings(sortKey = SortKey.SIZE)).viewMode)
-        // A grid-only tab has no metadata overrides for the View screen.
-        assertTrue(grid.isEmpty)
-        assertFalse(grid.copy(sortKey = SortKey.SIZE).isEmpty)
     }
 
     @Test fun setViewModeChangesOnlyTheTargetTab() = withStore { store ->
@@ -79,6 +76,13 @@ class ViewModeTest {
         // Global default changes never touch it.
         store.setDefaults(ViewSettings(utc = true))
         assertEquals(ViewMode.GRID, store.mode(id))
+    }
+
+    @Test fun aGridAloneOverridesTheDefaults() {
+        assertFalse(ViewOverrides(viewMode = ViewMode.GRID).isEmpty)
+        assertFalse(ViewOverrides(sortKey = SortKey.SIZE).isEmpty)
+        assertTrue(ViewOverrides(viewMode = ViewMode.LIST).isEmpty)
+        assertTrue(ViewOverrides().isEmpty)
     }
 
     @Test fun resetOverridesReturnsToList() = withStore { store ->

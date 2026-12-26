@@ -82,6 +82,15 @@ class TransferDefaultsTest {
         assertNotNull(store.notice.value)
     }
 
+    @Test fun aDamagedSwitchIsReportedAndTheOthersAreKept() {
+        for (damaged in listOf("\"yes\"", "1", "null", "{}")) {
+            file.writeText("""{"tabs":[],"transfer":{"keepTimes":false,"verify":$damaged}}""")
+            val store = open()
+            assertEquals(damaged, TransferDefaults(keepTimes = false), store.state.value.transfer)
+            assertNotNull(damaged, store.notice.value)
+        }
+    }
+
     @Test fun twoChangesAtOnceBothCount() {
         val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
         try {

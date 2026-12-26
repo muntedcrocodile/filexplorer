@@ -1192,7 +1192,7 @@ public final class TerminalEmulator {
                     if (resized) resizeScreen();
                     // Clear new screen if alt buffer:
                     if (newScreen == mAltBuffer)
-                        newScreen.blockSet(0, 0, mColumns, mRows, ' ', getStyle());
+                        blockClear(0, 0, mColumns, mRows);
                 }
                 break;
             }
@@ -2061,6 +2061,10 @@ public final class TerminalEmulator {
 
     private void blockClear(int sx, int sy, int w, int h) {
         mScreen.blockSet(sx, sy, w, h, ' ', getStyle());
+        // FileXplorer: erased up to its end, a row no longer continues on the next one. Scrolling between left and
+        // right margins does not come here: it moves parts of rows and leaves the marks alone.
+        if (w > 0 && sx + w == mColumns)
+            for (int y = 0; y < h; y++) mScreen.clearLineWrap(sy + y);
     }
 
     private long getStyle() {

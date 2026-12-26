@@ -9,10 +9,17 @@ import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.workspace.DirState
 import dev.muntedcrocodile.filexplorer.workspace.ViewSettings
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ListingTextTest {
+    @Test fun afterGrantDidNotHelpTheBannerShowsTheWay() {
+        assertFalse("Special app access" in accessOffText(asked = false))
+        assertTrue("Apps → Special app access → All files access" in accessOffText(asked = true))
+    }
+
     private val here = Location.Local("/dir")
     private val hidden = Entry(Location.Local("/dir/.h"), ".h", EntryType.FILE)
     private val file = Entry(Location.Local("/dir/a"), "a", EntryType.FILE)

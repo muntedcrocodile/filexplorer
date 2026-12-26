@@ -11,6 +11,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -64,9 +65,10 @@ private val Danger = Color(TerminalTheme.DANGER)
  * [startDir] is only used when the tab has no shell yet. To follow explorer navigation
  * call `TerminalRegistry.get(tabId)?.requestCd(dir)`; [onCwdChanged] reports every
  * directory the shell confirms (including the current one when the pane is shown).
+ * [low]: there is little height, so the line with the folder is left out.
  */
 @Composable
-fun TerminalPane(tabId: String, startDir: String, onCwdChanged: (String) -> Unit, modifier: Modifier = Modifier) {
+fun TerminalPane(tabId: String, startDir: String, onCwdChanged: (String) -> Unit, modifier: Modifier = Modifier, low: Boolean = false) {
     val context = LocalContext.current
     var session by remember(tabId) { mutableStateOf(TerminalRegistry.getOrStart(context, tabId, startDir)) }
     val cwd by session.cwd.collectAsState()
@@ -78,7 +80,7 @@ fun TerminalPane(tabId: String, startDir: String, onCwdChanged: (String) -> Unit
     RequestNotificationPermissionOnce()
 
     Column(modifier.background(Bg).imePadding()) {
-        Row(
+        if (!low) Row(
             Modifier.fillMaxWidth().background(Panel2).padding(horizontal = 8.dp, vertical = 3.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -103,18 +105,28 @@ fun TerminalPane(tabId: String, startDir: String, onCwdChanged: (String) -> Unit
                 },
             )
         }
-        AndroidView(
-            factory = { ctx -> TerminalWorkspace(ctx) },
-            update = { workspace ->
-                val bound = session
-                workspace.bind(bound.terminal)
-                workspace.terminal.doOnLayout {
-                    if (workspace.terminal.session === bound.terminal) bound.startIfNeeded()
-                }
-            },
-            modifier = Modifier.weight(1f).fillMaxWidth(),
-        )
+        val bound = session
+        TerminalArea(Modifier.weight(1f).fillMaxWidth()) { workspace ->
+            workspace.bind(bound.terminal)
+            workspace.terminal.doOnLayout {
+                if (workspace.terminal.session === bound.terminal) bound.startIfNeeded()
+            }
+        }
     }
+}
+
+/** The terminal and its keys, with as many rows of keys as the height allows. */
+@Composable
+internal fun TerminalArea(modifier: Modifier, update: (TerminalWorkspace) -> Unit) = BoxWithConstraints(modifier) {
+    val height = constraints.maxHeight
+    AndroidView(factory = { TerminalWorkspace(it) }, update = { it.fit(height); update(it) }, modifier = Modifier.fillMaxSize())
+}
+
+/** Rows of keys that fit into [height] beside lines of text that are [line] high. Reading the terminal comes first. */
+internal fun keyRows(height: Int, line: Int, keysHeight: (rows: Int) -> Int): Int = when {
+    height - keysHeight(2) >= 5 * line -> 2
+    height - keysHeight(1) >= 3 * line -> 1
+    else -> 0
 }
 
 @Composable
@@ -167,6 +179,19 @@ internal class TerminalWorkspace(context: Context) : LinearLayout(context) {
 
     fun bind(session: TerminalSession) {
         terminal.attach(session)
+    }
+
+    fun fit(height: Int) { keys.rows = keyRows(height, terminal.lineHeight, keys::heightOf) }
+
+    /**
+     * The terminal always gets some height, if need be outside the visible part. Android takes the focus away
+     * from a view without any, and what is typed would then press the app's buttons.
+     */
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val height = MeasureSpec.getSize(heightMeasureSpec)
+        val least = keys.heightOf(keys.rows) + terminal.lineHeight
+        super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(maxOf(height, least), MeasureSpec.EXACTLY))
+        setMeasuredDimension(measuredWidth, height)
     }
 
     override fun onAttachedToWindow() {

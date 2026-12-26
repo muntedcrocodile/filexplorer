@@ -26,15 +26,27 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+private const val ALL_FILES_PATH = "Android's settings → Apps → Special app access → All files access → FileXplorer"
+
+/** [asked] when the user has already tapped Grant and the access is still off. */
+internal fun accessOffText(asked: Boolean) =
+    if (asked) "All-files access is still off. If Grant doesn't help, open $ALL_FILES_PATH."
+    else "All-files access is off: shared storage listings may be incomplete."
+
 object Permissions {
     fun hasAllFiles() = Environment.isExternalStorageManager()
 
+    /** Set once the user asked for all-files access, so that a page of Android's that did nothing does not end the way there. */
+    internal var askedForAllFiles by mutableStateOf(false)
+        private set
+
     fun requestAllFiles(context: Context) {
+        askedForAllFiles = true
         val intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:" + context.packageName))
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         runCatching { context.startActivity(intent) }.onFailure {
             runCatching { context.startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
-                .onFailure { AppState.show("Open Android's settings → Apps → Special app access → All files access → FileXplorer") }
+                .onFailure { AppState.show("Open $ALL_FILES_PATH") }
         }
     }
 

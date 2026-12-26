@@ -41,7 +41,8 @@ Screenshots: remove this comment's markers once the files exist.
 - **Servers and other storage.** SFTP, SMB 3 and WebDAV over HTTPS, and folders from other
   apps through Android's folder picker.
 - **Copy, cut and paste.** Copy or cut files in one folder and paste them in another, also
-  between the phone, servers and archives. Paste first checks whether the files have changed.
+  between the phone and servers. You can also copy files out of an archive. Paste first checks
+  whether the files have changed.
 - **File operations.** Copy, move, delete, checksum, extract and compress run as jobs that
   you can pause, resume or cancel, with a result for each item. If a name is taken, you
   choose replace, skip or keep both. When a move has to copy a file, the copy is compared

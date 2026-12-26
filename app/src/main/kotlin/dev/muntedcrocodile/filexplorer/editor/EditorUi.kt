@@ -6,17 +6,17 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -35,6 +35,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import dev.muntedcrocodile.filexplorer.ui.AppDialog
+import dev.muntedcrocodile.filexplorer.ui.dialogList
 import dev.muntedcrocodile.filexplorer.fs.visibleName
 import dev.muntedcrocodile.filexplorer.fs.visibleText
 import dev.muntedcrocodile.filexplorer.ui.Fx
@@ -76,7 +78,7 @@ internal fun MessageDialog(title: String, text: String, onDismiss: () -> Unit) {
     val shown = remember(title, text) { Any() }
     val answers = remember { PromptGuard<Any>() }
     val dismiss: () -> Unit = { answers.answer(shown, onDismiss) }
-    AlertDialog(
+    AppDialog(
         onDismissRequest = dismiss,
         title = { ReadInFront(answers, shown); Text(title) },
         text = { Text(visibleText(text)) },
@@ -89,6 +91,7 @@ internal fun MessageDialog(title: String, text: String, onDismiss: () -> Unit) {
  * Ignores an answer until the user can have read the question. [question] must differ from the one
  * asked just before in the same place.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun ChoiceDialog(
     question: Any,
@@ -102,12 +105,12 @@ internal fun ChoiceDialog(
     // An equal question may be passed as another object, but the guard goes by identity.
     val asked = remember(question) { Any() }
     val answers = remember { PromptGuard<Any>() }
-    AlertDialog(
+    AppDialog(
         onDismissRequest = { answers.answer(asked, onDismiss) },
         title = { ReadInFront(answers, asked); Text(title) },
         text = { Text(text) },
         confirmButton = {
-            Row(horizontalArrangement = Arrangement.End) {
+            FlowRow(horizontalArrangement = Arrangement.End) { // Wraps only with large text.
                 choices.forEachIndexed { i, label ->
                     TextButton(onClick = { answers.answer(asked) { onChoice(i) } }) { Text(label, color = if (i in destructive) Fx.danger else Fx.focus) }
                 }
@@ -123,14 +126,14 @@ internal fun EncodingPicker(title: String, note: String?, current: TextEncoding?
     val all = remember { TextEncoding.unicodeChoices + TextEncoding.legacyChoices() }
     var filter by remember { mutableStateOf("") }
     val shown = remember(filter) { if (filter.isBlank()) all else all.filter { it.label.contains(filter.trim(), ignoreCase = true) } }
-    AlertDialog(
+    AppDialog(
         onDismissRequest = onDismiss,
         title = { Text(title) },
         text = {
             Column {
                 if (note != null) Text(note, style = MaterialTheme.typography.bodyMedium, color = Fx.muted, modifier = Modifier.padding(bottom = 8.dp))
                 OutlinedTextField(filter, { filter = it }, singleLine = true, placeholder = { Text("Filter") }, modifier = Modifier.fillMaxWidth())
-                LazyColumn(Modifier.heightIn(max = 360.dp).padding(top = 8.dp)) {
+                LazyColumn(Modifier.dialogList(360.dp).padding(top = 8.dp)) {
                     items(shown, key = { it.charset + it.bom }) { enc ->
                         Text(
                             enc.label + if (enc == current) "  (current)" else "",
@@ -155,7 +158,7 @@ internal fun NumberDialog(
 ) {
     var value by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
-    AlertDialog(
+    AppDialog(
         onDismissRequest = onDismiss,
         title = { inWindow(); Text(title) },
         text = {

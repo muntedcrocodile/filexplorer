@@ -13,7 +13,9 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
@@ -68,6 +70,13 @@ internal fun AppRoot(shortcuts: PageShortcuts, onExit: () -> Unit) {
     val leftPages = rememberSaveableStateHolder()
     var bottomBarHeight by remember { mutableIntStateOf(0) }
     var folderBarHeight by remember { mutableIntStateOf(0) }
+    var height by remember { mutableIntStateOf(0) }
+    val keyboard = WindowInsets.ime
+    val density = LocalDensity.current
+    // Derived, because the keyboard's height changes in every frame while it opens.
+    val low by remember(keyboard, density) {
+        derivedStateOf { lowTerminal(AppState.page, keyboard.getBottom(density) > 0, height.takeIf { it > 0 }?.let { with(density) { it.toDp() } }) }
+    }
     val scope = rememberCoroutineScope()
     val overlay = AppState.overlays.lastOrNull()
     val active = ws.activeTab
@@ -96,7 +105,7 @@ internal fun AppRoot(shortcuts: PageShortcuts, onExit: () -> Unit) {
     }
 
     Box(Modifier.fillMaxSize().background(Fx.bg).safeDrawingPadding()) {
-        Column(Modifier.fillMaxSize()) {
+        Column(Modifier.fillMaxSize().onSizeChanged { height = it.height }) {
             // Warnings push the content down. Banner is translucent, so it gets a solid base.
             Column(Modifier.fillMaxWidth().background(Fx.bg)) {
                 workspaceNotice?.let { Banner(it, "Dismiss", Workspace::dismissNotice) }
@@ -117,7 +126,7 @@ internal fun AppRoot(shortcuts: PageShortcuts, onExit: () -> Unit) {
                         Box(Modifier.weight(1f).fillMaxWidth().then(named)) {
                             when (page) {
                                 Page.EXPLORE -> Workspace { folderBarHeight = it }
-                                Page.TERMINAL -> TerminalPage(active.id)
+                                Page.TERMINAL -> TerminalPage(active.id, low)
                                 Page.JOBS -> JobsScreen()
                                 // Text typed there must outlive a visit to another page.
                                 Page.SETTINGS -> leftPages.SaveableStateProvider(page.name) { SettingsScreen(pickTree) }
@@ -125,7 +134,7 @@ internal fun AppRoot(shortcuts: PageShortcuts, onExit: () -> Unit) {
                         }
                         Box(Modifier.onSizeChanged { bottomBarHeight = it.height }) {
                             // An open drawer covers the bar: a tap there only closes the drawer.
-                            BottomBar(shortcuts, reachable = { AppState.overlays.isEmpty() && AppState.dialog == null && !drawer.isOpen },
+                            BottomBar(shortcuts, visible = !low, reachable = { AppState.overlays.isEmpty() && AppState.dialog == null && !drawer.isOpen },
                                 onTabs = { scope.launch { drawer.open() } })
                         }
                     }
@@ -211,7 +220,7 @@ private fun PaneFrame(tab: Tab, isActive: Boolean, content: PaneContent, modifie
 }
 
 @Composable
-private fun BottomBar(shortcuts: PageShortcuts, reachable: () -> Boolean, onTabs: () -> Unit) {
+private fun BottomBar(shortcuts: PageShortcuts, visible: Boolean, reachable: () -> Boolean, onTabs: () -> Unit) {
     val ws by Workspace.state.collectAsState()
     val jobs by JobManager.jobs.collectAsState()
     val activeJobs = jobs.count { !it.status.finished }
@@ -231,6 +240,7 @@ private fun BottomBar(shortcuts: PageShortcuts, reachable: () -> Boolean, onTabs
     )
     SideEffect { shortcuts.bar = ShownBar(items, reachable) }
     DisposableEffect(shortcuts) { onDispose { shortcuts.bar = null } }
+    if (!visible) return // The shortcuts still work.
     Row(Modifier.fillMaxWidth().background(Fx.panel).selectableGroup().padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
         items.forEach { NavItem(it, Modifier.weight(1f)) }
     }
@@ -252,15 +262,15 @@ private fun NavItem(item: BarItem, modifier: Modifier) {
     }.padding(vertical = 4.dp), horizontalAlignment = Alignment.CenterHorizontally) {
         Text(item.glyph, color = color, fontSize = 15.sp, fontWeight = FontWeight.Bold)
         Text(item.label, color = color, fontSize = 9.sp, autoSize = navLabelAutoSize(LocalDensity.current.fontScale),
-            textAlign = TextAlign.Center, softWrap = false, maxLines = 1)
+            textAlign = TextAlign.Center, softWrap = false, maxLines = 1, modifier = Modifier.padding(horizontal = 3.dp))
     }
 }
 
 /** Terminal page for the active tab. */
 @Composable
-private fun TerminalPage(tabId: String?) {
+private fun TerminalPage(tabId: String?, low: Boolean) {
     val ws by Workspace.state.collectAsState()
     val tab = ws.tab(tabId)
     if (tab == null) { Text("No tab open", color = Fx.muted, modifier = Modifier.padding(12.dp)); return }
-    FeatureScreens.Terminal(tab.id, tab.location)
+    FeatureScreens.Terminal(tab.id, tab.location, low)
 }
