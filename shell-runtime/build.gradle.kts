@@ -24,7 +24,9 @@ fun program(name: String, about: String, script: String, folders: List<String>, 
     environment("FX_SHELL_BUILD", layout.buildDirectory.get().asFile.absolutePath)
     // Gradle must look at these folders again after the script replaced them.
     outputs.dirs(folders.map { layout.buildDirectory.dir(it) })
-    outputs.upToDateWhen { false }
+    // Without this, Gradle deletes programs that are ready, from the cache of CI or a run of the script by
+    // hand, where it has not run before.
+    doNotTrackState("The script checks its output itself")
 }
 val packaged = if (emulatorSmoke) listOf("terminfo", "fish") else listOf("terminfo", "fish", "atuin", "linux")
 val buildTerminfo = program("buildTerminfo", "Compiles the description of the terminal", "build_terminfo.py", listOf("terminfo"))
