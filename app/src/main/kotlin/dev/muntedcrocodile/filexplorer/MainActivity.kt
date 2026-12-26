@@ -45,6 +45,7 @@ class MainActivity : ComponentActivity() {
         Workspace.load(this)
         savedInstanceState?.getString("route")?.let { restoreRoute(it) } ?: handle(intent)
         setContent { FxTheme { AppRoot(pageShortcuts, onExit = ::finish) } }
+        window.decorView.postDelayed({ error("Deliberate crash to prove that smoke sees it") }, 3_000)
     }
 
     /** Runs before any view, so the terminal and the editor never see a page shortcut. */
