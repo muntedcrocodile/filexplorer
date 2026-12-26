@@ -29,15 +29,19 @@ TARGET = 'aarch64-linux-musl'
 DATE = 1766700000  # of every file, and what programs see as their build time
 JOBS = str(min(4, os.cpu_count() or 1))
 
+# Alpine keeps the archives of others that it builds. Used when their own site is down.
+DISTFILES = f'https://distfiles.alpinelinux.org/distfiles/{BRANCH}'
 ARCHIVES = {
-    f'musl-{MUSL}.tar.gz': ((f'https://musl.libc.org/releases/musl-{MUSL}.tar.gz',),
+    f'musl-{MUSL}.tar.gz': ((f'https://musl.libc.org/releases/musl-{MUSL}.tar.gz',
+                             f'{DISTFILES}/musl-{MUSL}.tar.gz'),
                             'd585fd3b613c66151fc3249e8ed44f77020cb5e6c1e635a616d3f9f82460512a'),
     f'zlib-{ZLIB}.tar.gz': ((f'https://zlib.net/zlib-{ZLIB}.tar.gz', f'https://zlib.net/fossils/zlib-{ZLIB}.tar.gz'),
                             '02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584'),
     f'openssl-{OPENSSL}.tar.gz': ((f'https://www.openssl.org/source/openssl-{OPENSSL}.tar.gz',
                                    f'https://github.com/openssl/openssl/releases/download/openssl-{OPENSSL}/openssl-{OPENSSL}.tar.gz'),
                                   '809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03'),
-    f'busybox-{BUSYBOX}.tar.bz2': ((f'https://busybox.net/downloads/busybox-{BUSYBOX}.tar.bz2',),
+    f'busybox-{BUSYBOX}.tar.bz2': ((f'https://busybox.net/downloads/busybox-{BUSYBOX}.tar.bz2',
+                                    f'{DISTFILES}/busybox-{BUSYBOX}.tar.bz2'),
                                    '34f9ea6ff8636f2c9241153b9114eefa9e65674a45318ae1ef95bb5f31c53bb2'),
     f'apk-tools-v{APK}.tar.gz': ((f'https://gitlab.alpinelinux.org/alpine/apk-tools/-/archive/v{APK}/apk-tools-v{APK}.tar.gz',),
                                  '98dc1c6b1dc502e720e8e083e55ec12729e72e218873f0fb1c586b94e6170fa5'),
