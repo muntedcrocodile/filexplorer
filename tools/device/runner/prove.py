@@ -471,6 +471,14 @@ def kept_problems():
         expect(f"nothing counts as lost: {report.facts}", runner.LOST not in report.facts)
         expect(f"the files of the part that failed stay, and only those: {ours()}", any("/cut-sftp-lost/aside/.fx-backup-" in path for path in ours())
                and not any(path.startswith("check/") and "cut-sftp-stop" in path for path in ours()))
+    one = {"cut-off": {"M11-sftp-lost"}}
+    with one_world() as (run, app, ours):
+        _, report, steps = run("replace", "cut-off", stop="M11-sftp-lost", only=one)
+        expect(f"a run that is stopped in the middle of a Replace cleans up: {steps}, {ours()[:3]}", report.verdict == UNCLEAR and steps.get("end-clean") == PASS and not ours())
+        expect("the route must not stand still", not app.stalled)
+        _, report, steps = run("replace-lost", "cut-off", fault="both files of a Replace are lost at the stop", stop="M11-sftp-lost", only=one)
+        expect(f"when neither file is there, the run says so and keeps everything: {steps}, {report.facts}",
+               steps.get("end-clean") == FAIL and runner.LOST in report.facts and any("/cut-sftp-lost/" in path for path in ours()))
     return wrong
 
 
@@ -573,8 +581,12 @@ def cut_at(fake, step):
 
 
 def stop_at(fake, step):
-    """The runner gets SIGTERM while the first job of [step] still copies."""
-    real = fake.step
+    """The runner gets SIGTERM while the first job of [step] still copies, or, when it cuts off a Replace, in the middle of that."""
+    real, stall_at = fake.step, fake.stall_at
+
+    def stop_stalled(*args):
+        stall_at(*args)
+        raise runner.Stopped("the runner was asked to stop")
 
     def stop(title, *_, **__):
         fake.app.page("Jobs")
@@ -584,7 +596,9 @@ def stop_at(fake, step):
     def watched(name, *args, **more):
         if name == step and name.endswith("-log"):
             raise runner.Stopped("the runner was asked to stop")       # between two sections
-        if name == step:
+        if name == step and name.startswith("M11"):
+            fake.stall_at = stop_stalled
+        elif name == step:
             fake.app.finish = stop
         return real(name, *args, **more)
     fake.step = watched

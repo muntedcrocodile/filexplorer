@@ -102,6 +102,9 @@ class ReplaceApp(SmokeApp):
         if files and self.bad("another file is lost at the stop"):
             for path in files:
                 path.unlink()
+        if cut and self.bad("both files of a Replace are lost at the stop"):
+            for path in self.files(cut[0])[1:4]:
+                path.unlink(missing_ok=True)
         for job in cut:
             job["stopped"] = True
 

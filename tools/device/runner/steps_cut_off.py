@@ -90,7 +90,8 @@ def cut_off_replace(run, name, how, far, folder, aim, notes):
     title = app.transfer(["big.bin"], far.address(folder))
     d.until(lambda screen: screen.matching(r'"(.+)" already exists'), "the question about the older file", 60)
     replace = lambda: app.answer_conflict(d.last, lambda path: ("Replace", False))
-    still = down = False
+    run.replacing = lambda: still_there(settled(run, name, folder), old, new)
+    down, still = False, True                       # a signal can come before stall_at gives its answer
     try:
         still = run.stall_at(run.checker.moment(run.servers[name], f"auto/{folder}", aim, size), replace)
         # Now no byte moves. The runner's own look at the server has to wait too.
@@ -125,6 +126,7 @@ def cut_off_replace(run, name, how, far, folder, aim, notes):
     said = " / ".join(" ".join(each.split()) for each in results)
     notes.append(f"{SHOWN[hit] if hit else 'not cut off in time'}: {line}; {said}; on the server: {left}")
     told_right(line, results, end, old, new)
+    run.replacing = None
     # The files that the job named may stay for now.
     world.drop(name, folder)
     world.put(name, folder, end)

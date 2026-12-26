@@ -36,6 +36,7 @@ class Run:
         self.section = None       # the name of the one that runs now, which its log has too
         self.connected = set()
         self.made = []            # what this run made on the phone and must not stay there: a key, or a copy of the app's data
+        self.replacing = None     # while a Replace is cut off: a look at the server that fails when neither file is complete there
         self.unsettled = False    # a step failed, so a job may still have changed files after the look
         self.short = False        # --short: some steps are not repeated on every server
         self.no_access = False    # all-files access was taken from the app, and did not come back yet
@@ -71,12 +72,20 @@ class Run:
             self.settle()
         except FilesLost as lost:
             return FilesLost(f"{problem}; {lost}")
-        except (Unclear, OSError, subprocess.SubprocessError) as unread:
+        except (StepFailed, Unclear, OSError, subprocess.SubprocessError) as unread:
             return StepFailed(f"{problem}; and the files could not be compared: {unread}")
         return problem
 
     def settle(self):
         """Look for lost files, and go on from the files that are there."""
+        # The answer "Replace" allows that the older file is gone, so only this look tells when the new one is not there either.
+        look, self.replacing = self.replacing, None
+        try:
+            if look:
+                look()
+        except Unclear:
+            self.replacing = look        # the server could not be read, so the next look still has to answer this
+            raise
         base = {name: f"{server.address}/auto" for name, server in self.servers.items()} | {"phone": SHOWN_WORK}
         known = self.world.known
         self.world.after_failure(lambda place, path: self.app.may_go(f"{base[place]}/{path}"))
