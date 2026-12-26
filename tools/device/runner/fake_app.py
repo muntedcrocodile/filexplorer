@@ -12,11 +12,18 @@ import subprocess
 import uuid
 from pathlib import Path
 
+from fake_old import OldLook
+
 LOCAL = "/storage/emulated/0"
 SUGGESTION = "congratulations"       # a word that the keyboard offers
 CHUNK = 400_000
 # Questions that ignore an answer in the first half second, as the real ones do
-GUARDED = {"trust", "delete", "forget", "saving", "saveas", "changed", "leaving", "leave", "restore", "closing", "revoke"}
+GUARDED = {"trust", "delete", "forget", "saving", "saveas", "changed", "leaving", "leave", "restore", "closing", "revoke", "pasting"}
+PLACES = {"Shared storage": LOCAL, "Downloads": f"{LOCAL}/Download", "Filesystem root": "/",
+          "App home (shell home)": "/data/user/0/dev.muntedcrocodile.filexplorer/files/home"}
+GROUPS = {"View": "Sizes, time, sorting, listing, presets", "Editor": "Edit limit, recovery drafts",
+          "Copy and move": "Modification times, permissions, verifying copies", "Cache": "Copies for other apps, thumbnails, archives",
+          "Remote": "Servers: SFTP, SMB, WebDAV", "About": "Version and licences", "Storage access": "All-files access granted · 0 document folders"}
 
 
 def quick_tree(command):
@@ -50,7 +57,7 @@ class Clock:
             self.app.tick()
 
 
-class FakeApp:
+class FakeApp(OldLook):
     def __init__(self, root, servers, fingerprints, fault=None):
         self.root, self.servers, self.fingerprints, self.fault = Path(root), servers, fingerprints, fault
         self.tabs, self.active, self.page, self.top = [LOCAL], 0, "Explore", None
@@ -60,6 +67,8 @@ class FakeApp:
         self.came, self.accepted = {}, False          # tab: the connection it uses; whether the editor may replace its file
         self.stages, self.cuts = 0, 0
         self.asking, self.since = None, 0.0           # the question on the screen, and when it came there
+        self.noted, self.source, self.busy = None, None, 0.0      # what Copy or Cut noted; where a job starts from; Paste is grey until then
+        self.groups, self.old = {"View"}, False       # the open groups of Settings; whether this is version 0.2.x
 
     def bad(self, name):
         if self.fault == name:
@@ -83,7 +92,7 @@ class FakeApp:
 
     @property
     def here(self):
-        return self.tabs[self.active]
+        return self.source or self.tabs[self.active]
 
     def under(self, name):
         """The address of an item in the active tab's folder."""
@@ -277,7 +286,7 @@ class FakeApp:
 
     def draw(self):
         self.nodes, self.y = [], 100
-        {"DocumentsUI": self.draw_picker, "Settings": self.draw_settings}.get(self.page, self.draw_app)()
+        {"DocumentsUI": self.draw_picker, "Access": self.draw_access}.get(self.page, self.draw_app)()
         return self.nodes
 
     def node(self, label, act=None, x=200, y=None, kind="text", width=900, hidden=False, **more):
@@ -311,7 +320,7 @@ class FakeApp:
         if waiting:
             return self.draw_question(waiting)
         self.draw_removed() if self.page == "Explore" and self.removed() else getattr(self, f"draw_{self.page.lower()}")()
-        names = [f"Tabs ({len(self.tabs)})", "Explore", "Terminal", "Jobs", "View"]
+        names = [f"Tabs ({len(self.tabs)})", "Explore", "Terminal", "Jobs", "View" if self.old else "Settings"]
         for i, name in enumerate(names):
             no_shell = name == "Terminal" and self.server_of(self.here) in ("smb", "webdav")
             button = self.node(name + ", unavailable: only SFTP servers have one" * no_shell, lambda name=name: self.go(name), x=i * 280, y=2800, width=270, kind="group")
@@ -325,8 +334,7 @@ class FakeApp:
         self.node(self.here)
         self.node("Remote location unavailable")
         self.node("The saved connection was removed.")
-        self.node("Back", lambda: None)
-        self.node("Locations & access…", lambda: self.show("locations"))
+        self.node("Connection settings…", lambda: self.show("connections"))
 
     def status(self, number, more=""):
         """The line above the list."""
@@ -375,12 +383,129 @@ class FakeApp:
         self.draw_selected()
 
     def draw_selected(self):
-        if self.selected:
-            self.node(f"{len(self.selected)} selected", x=0, y=2650, width=300)
-            for i, (name, act) in enumerate((("Copy", lambda: self.ask_transfer("Copy")), ("Move", lambda: self.ask_transfer("Move")),
-                                             ("Delete", lambda: self.show("delete")), ("More", lambda: self.show("selection")),
-                                             ("Clear selection", self.selected.clear))):
-                self.node(name, act, x=400 + 200 * i, y=2650, width=180)
+        """The bar below the files, and above it the line about the items that wait."""
+        if self.old:
+            return self.draw_old_selected()
+        number, noted = len(self.selected), self.noted
+        reason = self.grey() if noted else None
+        paste = "Paste" + (f", {len(noted['names'])} waiting" if noted and noted["pastes"] else "") + (", unavailable" if reason else "")
+        for i, (label, act, on) in enumerate((
+                (f"Selection {number}", lambda: self.show("chosen"), number), ("Copy", lambda: self.note("Copy"), number), ("Cut", lambda: self.note("Cut"), number),
+                (paste, None if reason else self.paste, noted), ("Delete", lambda: self.show("delete"), number),
+                ("More", lambda: self.show("selection"), True), ("Info", lambda: self.show("details", self.selected[0]), number == 1))):
+            self.node(label, act, x=200 * i, y=2650, width=190)
+            self.nodes[-1]["enabled"] = bool(on)
+        if noted and not noted["pastes"]:
+            self.node(self.waiting_line(), lambda: self.show("waiting"), x=0, y=2540, width=1200)
+            if reason:
+                self.node(reason, x=0, y=2590, width=1200)
+            self.node("Cancel cut" if noted["cut"] else "Cancel copy", lambda: setattr(self, "noted", None), x=1250, y=2540, width=100)
+        return None
+
+    # Copy, Cut and Paste
+
+    def waiting_line(self):
+        names = self.noted["names"]
+        what = self.visible(names[0]) if len(names) == 1 else f"{len(names)} items"
+        return f"{'Cut' if self.noted['cut'] else 'Copied'} {what} from {self.noted['source'].rpartition('/')[2]}"
+
+    def grey(self):
+        """Why the noted items cannot be pasted in the folder on the screen, or None."""
+        if "!/" in self.here:
+            return "The inside of an archive can't be changed."
+        if self.noted["cut"] and self.noted["source"] == self.here:
+            return "The cut items are already in this folder."
+        return None
+
+    def look_of(self, name, cut):
+        """How Paste knows an item again. A copied folder may get other contents, a cut one may not."""
+        path = self.real(self.under(name))
+        if not path.exists():
+            return None
+        if not path.is_dir():
+            return path.stat().st_size, path.stat().st_mtime_ns, path.stat().st_ino
+        return [(str(each), each.stat().st_mtime_ns) for each in sorted(path.rglob("*")) if each.is_file()] if cut else "folder"
+
+    def note(self, verb):
+        cut = verb == "Cut"
+        self.noted = {"cut": cut, "names": list(self.selected), "source": self.here, "pastes": 0,
+                      "looks": {name: self.look_of(name, cut) for name in self.selected}}
+        self.selected = []
+
+    def paste(self):
+        if self.clock() < self.busy:
+            return
+        self.busy, target, noted = self.clock() + 0.5, self.here, self.noted
+        if self.server_of(target) == "rclone" and not self.bad("rclone writes"):
+            self.show("message", "Nothing was pasted", "This server cannot take files safely.")
+            return
+        self.source = noted["source"]
+        looks = {name: self.look_of(name, noted["cut"]) for name in noted["names"]}
+        self.source = None
+        gone = [name for name, look in looks.items() if look is None]
+        changed = [name for name, look in looks.items() if look and look != noted["looks"][name]]
+        if gone or changed:
+            self.show("pasting", target, gone, changed)
+        else:
+            self.paste_now(target, noted["names"])
+
+    def paste_now(self, target, names):
+        noted = self.noted
+        self.source = noted["source"]
+        try:
+            self.start_job("Move" if noted["cut"] else "Copy", names, target)
+        finally:
+            self.source = None
+        noted["pastes"] += 1
+        self.show()
+        if noted["cut"]:
+            self.noted = None
+
+    def draw_message(self, title, text):
+        self.node(title)
+        self.node(text)
+        self.node("OK", self.show)
+
+    def draw_pasting(self, target, gone, changed):
+        noted = self.noted
+        word, left = "Cut" if noted["cut"] else "Copy", [name for name in noted["names"] if name not in gone]
+        if not left:
+            self.node("The items no longer exist")
+            self.node("Nothing was pasted, and nothing is waiting any more.")
+            self.node("Close", lambda: (setattr(self, "noted", None), self.show()))
+            return
+        self.node(f"Some items are different since {word}")
+        self.node(f"Paste into {target}")
+        for name in noted["names"]:
+            self.node(self.visible(name))
+            if name in gone or name in changed:
+                self.node("No longer exists. It is left out." if name in gone else f"Changed since {word}. The present version is pasted.")
+        self.node("Cancel", self.show, x=200, width=300)
+        self.node(f"Paste {len(left)} item{'s' * (len(left) != 1)}", lambda: self.paste_now(target, left), x=800, y=self.y, width=300)
+
+    def draw_waiting(self):
+        noted = self.noted
+        cut, number = noted["cut"], len(noted["names"])
+        self.node(f"{'Cut' if cut else 'Copied'}: {number} item{'s' * (number != 1)} waiting")
+        self.node(("Nothing has moved yet. " if cut else "") + "Open the folder where these should go and tap Paste.")
+        if reason := self.grey():
+            self.node(f"In the folder on screen: {reason}")
+        for label in ("Keep modification times where supported", "Keep permissions where possible",
+                      "Verify by SHA-256: a move always verifies what it copies" if cut else "Verify copies by SHA-256 read-back"):
+            on = noted.setdefault("options", {}).get(label, True)
+            self.choice(label, on, lambda label=label, on=on: noted["options"].update({label: not on}), "checkbox")
+        self.node("For these items only. Settings has the defaults.")
+        for name in noted["names"]:
+            self.node(self.visible(name))
+        self.node("Cancel cut" if cut else "Cancel copy", lambda: (setattr(self, "noted", None), self.show()), x=200, width=300)
+        self.node("Close", self.show, x=800, y=self.y, width=300)
+
+    def draw_chosen(self):
+        self.node(f"Selection {len(self.selected)}")
+        for name in self.selected:
+            self.node(self.visible(name))
+        self.node("Deselect all", lambda: (self.selected.clear(), self.show()), x=200, width=300)
+        self.node("Close", self.show, x=800, y=self.y, width=300)
 
     def order(self, paths):
         return sorted(paths, key=lambda path: (not path.is_dir() or path.is_symlink(), path.name))
@@ -425,10 +550,45 @@ class FakeApp:
         self.node("Create", lambda: (self.real(self.under(self.text["Name"])).mkdir(), self.show()))
 
     def draw_drawer(self):
+        """Every tab is listed once: below the place or bookmark with exactly its address, or under Tabs."""
+        if self.old:
+            return self.draw_old_drawer()
+        left = dict(enumerate(self.tabs))
+        for heading, folders in (("Places", PLACES), ("Bookmarks", {name: address for address, name in self.marks()})):
+            self.node(heading)
+            for name, address in folders.items():
+                inside = [number for number, at in left.items() if at == address]
+                self.node(f"{name}, {address}" + (f", {len(inside)} tab{'s' * (len(inside) != 1)}" if inside else ""), lambda address=address: self.go_place(address))
+                for number in inside:
+                    left.pop(number)
+                    self.draw_tab(number)
+        self.node("Tabs")
+        for number in left:
+            self.draw_tab(number)
         self.node("+ New tab", self.new_tab)
-        self.node("Locations & access…", lambda: self.show("locations"))
-        for i, address in enumerate(self.tabs):
-            self.node(f"{i + 1}. {address.rpartition('/')[2]}" + ("  ●" if i == self.active else ""), lambda i=i: self.switch(i))
+        return None
+
+    def marks(self):
+        """(address, name) of every bookmark."""
+        return []
+
+    def tab_name(self, number):
+        return self.tabs[number].rpartition("/")[2]
+
+    def draw_tab(self, number):
+        self.node(f"{number + 1}. {self.tab_name(number)}, {self.tabs[number]}", lambda: self.switch(number))
+        self.node(f"Close tab {number + 1}, {self.tab_name(number)}", lambda: self.ask_close(number), x=1250, y=self.y, width=100)
+
+    def ask_close(self, number):
+        self.close_tab(number)
+
+    def go_place(self, address):
+        there = [number for number, at in enumerate(self.tabs) if at == address]
+        if len(there) > 1:
+            return
+        if not there:
+            self.tabs.append(address)
+        self.switch(there[0] if there else len(self.tabs) - 1)
 
     def new_tab(self):
         self.tabs.append(self.here)
@@ -441,15 +601,31 @@ class FakeApp:
         self.active, self.page, self.selected = number, "Explore", []
         self.show()
 
-    def draw_locations(self):
-        if "access" in self.trusted:
-            self.node("Manage all-files access")
-        else:
-            self.node("Grant all-files access", lambda: setattr(self, "page", "Settings"))
-        self.node("Shared storage", lambda: (setattr(self, "page", "Explore"), self.move_to(LOCAL), self.show()))
-        self.node("Connections (SFTP, SMB, WebDAV)…", lambda: self.show("connections"))
+    # The page Settings. Every group has a heading, and what is in it only shows while it is open
 
     def draw_settings(self):
+        self.node("Settings")
+        for group, about in GROUPS.items():
+            self.node(group, lambda group=group: self.groups.symmetric_difference_update({group}))
+            if group in self.groups:
+                self.draw_group(group)
+                if group == "Editor":
+                    self.draw_group("Drafts")
+            else:
+                self.node(about)
+
+    def draw_group(self, group):
+        if group == "Storage access" and "access" in self.trusted:
+            self.node("Manage all-files access", self.to_access)
+        elif group == "Storage access":
+            self.node("Grant all-files access", self.to_access)
+        elif group == "Remote":
+            self.node("Connections (SFTP, SMB, WebDAV)…", lambda: self.show("connections"))
+
+    def to_access(self):
+        self.page = "Access"
+
+    def draw_access(self):
         on = "access" in self.trusted
         self.node("Allow access to manage all files", lambda: self.trusted.add("access"), kind="switch", checked=on)
 
@@ -547,18 +723,6 @@ class FakeApp:
         self.node("Trust and connect", lambda: self.arrive(name))
         self.node("Don't connect", self.show)
 
-    def ask_transfer(self, verb):
-        self.goal = next((address for address in self.tabs if address != self.here), None)
-        self.show("transfer", verb)
-
-    def draw_transfer(self, verb):
-        what = f'"{self.selected[0]}"' if len(self.selected) == 1 else f"{len(self.selected)} items"
-        self.node(f"{verb} {what}")
-        for address in dict.fromkeys(address for address in self.tabs if address != self.here):
-            self.choice(address, address == self.goal, lambda address=address: setattr(self, "goal", address))
-        self.node("Cancel", self.show, x=200, width=300)
-        self.node(verb, lambda: (self.show(), self.start_job(verb, list(self.selected), self.goal)), x=800, y=self.y, width=300)
-
     def draw_delete(self):
         what = f'"{self.visible(self.selected[0])}"' if len(self.selected) == 1 else f"{len(self.selected)} items"
         self.node(f"Permanently delete {what}?")
@@ -608,14 +772,12 @@ class FakeApp:
     def draw_terminal(self):
         self.node("Terminal view")
 
-    def draw_view(self):
-        self.node("Settings")
-
     def draw_details(self, name):
         self.node(self.visible(name))
         self.node("Rename…")
 
     def draw_selection(self):
+        self.node("Select all", self.all_selected)
         self.node("Rename…", lambda: (self.text.update({"New name": self.selected[0]}), self.show("rename", None)))
         self.node("Permissions (chmod)…", lambda: self.show("chmod", None))
 
@@ -721,10 +883,14 @@ class FakeApp:
                 self.stop()
             self.reopen()
         elif name == "back":
-            if self.page == "Settings":
-                self.page = "Explore"
+            if self.page == "Access":
+                self.page = "Settings" if not self.old else "Explore"
+            elif self.top:
+                self.show()
+            elif self.page == "Explore":
+                self.selected = []
             else:
-                self.top = None
+                self.page = "Explore"
         elif name == "type":
             self.typed = args[1]
         elif name == "keyboard":
@@ -764,6 +930,7 @@ class FakeApp:
 
     def stop(self):
         self.running, self.top, self.page, self.selected = False, None, "Explore", []
+        self.noted, self.groups = None, {"View"}
         for job in self.jobs:
             if job["status"] not in ("Running", "Paused"):
                 continue

@@ -2,6 +2,7 @@
 """FileXplorer's own screens, as steps that the sections share."""
 import re
 
+import old_screens
 from screen import ScreenError
 
 STATUS = (r"(Queued|Running|Paused|Waiting for your choice|Completed with problems|Completed|Failed|Cancelled|Cancelling…)"
@@ -16,10 +17,20 @@ UNAVAILABLE = "Remote location unavailable"       # a tab whose connection was d
 REMOVED = "The saved connection was removed."
 NOT_LISTED = "Could not list this folder"
 WAITS = 20                # seconds after which a paused job surely waits for somebody
+DRAWER = r"(Places|Bookmarks)(, .*)?|\+ New tab|\d+\. .+"       # one of these is always there while the tabs list is open
+PASTE = r"Paste(, \d+ waiting)?"        # the button while it can be used
+WAITING = r"(Copied|Cut) (.+) from (.+)"             # the line above the bar, until the first Paste
+CHECKED = ("Some items are different since Copy", "Some items are different since Cut", "The items no longer exist", "The items can't be read now")
+NOT_PASTED = "Nothing was pasted"
+# The groups of the page Settings, with the words below the heading of a closed one
+GROUPS = {"View": r"Sizes, time, sorting, listing, presets", "Editor": r"Edit limit, recovery drafts",
+          "Copy and move": r"Modification times, permissions, verifying copies", "Cache": r"Copies for other apps, thumbnails, archives",
+          "Remote": r"Servers: SFTP, SMB, WebDAV", "About": r"Version and licences",
+          "Storage access": r"All-files access (not )?granted · .*"}
 
 
 class Refusal(ScreenError):
-    """The copy or move question says that the destination cannot be used."""
+    """The app says that nothing can be pasted here."""
 
 
 def quoted(names):
@@ -36,6 +47,7 @@ class App:
         self.fingerprints = set() # what the current server may show
         self.trusted = set()      # the connections whose server key is known to be accepted
         self.tidied = []          # what the runner did to go on after an earlier failure: for the results
+        self.old = False          # the installed version is 0.2.x, whose screens are in old_screens.py
 
     def tidy(self, what):
         if what not in self.tidied:
@@ -142,33 +154,82 @@ class App:
 
     def page(self, name):
         """Tap a button of the bottom bar."""
+        name = "View" if self.old and name == "Settings" else name
         pattern = {"Tabs": r"Tabs \(\d+\)", "Jobs": r"Jobs( \d+)?"}.get(name, re.escape(name))
         found = self.device.until(lambda screen: screen.matching(pattern), f"{name} in the bottom bar")
         self.device.tap(found[-1][0], which=-1)
 
     def drawer(self):
+        """Open the tabs list. It scrolls to the active tab by itself."""
         self.page("Tabs")
-        self.device.wait("+ New tab")
+        self.device.until(lambda screen: screen.matching(DRAWER), "the tabs list")
+
+    def closed_drawer(self):
+        self.device.until(lambda screen: not screen.has("Places") and not screen.has("+ New tab"), "the tabs list to close")
+
+    def new_tab(self):
+        """One more tab, at the folder of the active one."""
+        self.drawer()
+        self.device.seek("+ New tab")
+        self.device.tap("+ New tab")
+        self.closed_drawer()
 
     def two_tabs(self):
         for _ in range(3):
             if self.tab_count(self.device.look()) >= 2:
                 return
-            self.drawer()
-            self.device.tap("+ New tab")
-            self.device.gone("+ New tab")
+            self.new_tab()
         raise ScreenError("no second tab")
 
     def tab(self, number):
-        self.drawer()
-        found = self.device.until(lambda screen: screen.matching(rf"{number}\. [^,]*"), f"tab {number}")
-        self.device.tap(found[0][0], which=0)
-        self.device.gone("+ New tab")
+        """Go to a tab by its number. A tab that is exactly at a place or a bookmark is listed below that."""
+        self.to_tab(rf"{number}\. .+", f"tab {number}")
 
-    def locations(self):
+    def to_tab(self, pattern, what):
+        d = self.device
         self.drawer()
-        self.device.tap("Locations & access…")
-        self.device.wait("Connections (SFTP, SMB, WebDAV)…")
+        if not d.last.matching(pattern):
+            try:
+                d.seek(re.compile(pattern))
+            except ScreenError:
+                raise ScreenError(f"{what} is not in the tabs list") from None
+        d.tap(d.until(lambda screen: screen.matching(pattern), what)[0][0], which=0)
+        self.closed_drawer()
+
+    def tab_at(self, address):
+        """Go to the open tab that shows the folder [address]."""
+        self.to_tab(rf"\d+\. .+, {re.escape(address)}(, .*)?", f"the tab of {address}")
+        self.at(address)
+
+    def place(self, name):
+        """Tap a place or a bookmark in the tabs list. That opens a tab there, or goes to the one that is there already."""
+        d, pattern = self.device, rf"{re.escape(name)}, .+"
+        self.drawer()
+        d.seek(re.compile(pattern))
+        d.tap(d.last.matching(pattern)[0][0], which=0)
+        self.closed_drawer()
+
+    def settings(self, group):
+        """The page Settings, with [group] open. The app remembers which groups are open until it ends."""
+        d = self.device
+        if self.old:
+            return old_screens.settings(self, group)
+        self.page("Settings")
+        d.wait("Settings")
+        d.seek(group)
+        if d.last.matching(GROUPS[group]):
+            d.tap(group, which=0)
+            d.until(lambda screen: not screen.matching(GROUPS[group]), f"the group {group} to open")
+        return None
+
+    def to_files(self):
+        """Back to the file list, from Settings or from a page that Settings opened."""
+        d = self.device
+        if self.tab_count(d.look()) is None:
+            d.back()
+            d.until(lambda screen: self.tab_count(screen) is not None, "the bottom bar")
+        self.page("Explore")
+        self.file_list()
 
     def at(self, address, seconds=30):
         """Wait until the active tab shows the folder [address]."""
@@ -199,10 +260,13 @@ class App:
         """Show a folder on the phone. With [listed] False, one that cannot be listed."""
         d = self.device
         d.until(lambda screen: screen.has("More") or screen.has(UNAVAILABLE), "the file list")
-        if not d.last.has("More"):            # the tab's connection is gone, and the menu with it
-            self.locations()
-            d.tap("Shared storage")
-            self.at("/storage/emulated/0")
+        while not d.last.has("More"):         # the tab's connection is gone, and the menu with it
+            if not d.last.has("Back"):
+                self.leave_gone()
+                break
+            d.tap("Back")
+            d.pause(1)
+            d.until(lambda screen: screen.has("More") or screen.has(UNAVAILABLE), "the file list")
         d.tap("More", which=0)
         d.tap(d.until(lambda screen: screen.matching(r"Go to (local )?path…"), "the menu")[0][0])   # version 0.2.0 has no "local"
         d.fill("Absolute path", path)
@@ -210,6 +274,15 @@ class App:
         if listed:
             return self.at(path)
         d.until(lambda screen: self.names(screen, path) and screen.has(NOT_LISTED), f"{path} and that it cannot be listed", 30)
+
+    def leave_gone(self):
+        """A tab whose connection is gone, and that was nowhere before, cannot go anywhere else. So use another one."""
+        if self.old:
+            old_screens.settings(self, "Storage access")
+            self.device.tap("Shared storage")
+        else:
+            self.place("Shared storage")
+        self.at("/storage/emulated/0")
 
     def climb(self, address):
         """Go up to [address], a folder above the present one, by its name in the address line."""
@@ -239,7 +312,8 @@ class App:
     def connections(self):
         if self.on_connections(self.device.look()):
             return
-        self.locations()
+        self.settings("Remote")
+        self.device.seek("Connections (SFTP, SMB, WebDAV)…")
         self.device.tap("Connections (SFTP, SMB, WebDAV)…")
         self.device.wait("Add")
 
@@ -339,6 +413,14 @@ class App:
 
     # Selecting and jobs
 
+    def chosen(self, screen):
+        """How many items the bar below the files says are selected."""
+        found = screen.matching(r"(\d+) selected" if self.old else r"Selection (\d+)")
+        return int(found[-1][1]) if found else 0
+
+    def until_chosen(self, count, seconds=15):
+        self.device.until(lambda screen: self.chosen(screen) == count, f"{count} selected items", seconds)
+
     def select(self, names):
         d = self.device
         for count, name in enumerate(names, 1):
@@ -346,13 +428,19 @@ class App:
             node = d.steady(lambda screen: screen.find(name, which=-1), repr(name))
             # The check box has no label of its own. It is at the left edge, beside the name.
             d.press_at(d.pixels(16), node.middle[1])
-            d.wait(f"{count} selected", 5)
+            self.until_chosen(count, 5)
 
     def select_all(self, count):
         d = self.device
         d.tap("More", which=0)
         d.tap("Select all")
-        d.wait(f"{count} selected")
+        self.until_chosen(count)
+
+    def clear_selection(self):
+        """Back ends a selection. Without one it would leave the folder."""
+        if self.chosen(self.device.look()):
+            self.device.back()
+            self.until_chosen(0)
 
     def clear_jobs(self):
         d = self.device
@@ -395,30 +483,103 @@ class App:
                 self.tidy(f"the job took {d.clock() - began:.0f} s to be cancelled")
         self.page("Explore")
 
-    def transfer(self, names, destination, move=False, picture=None, final=None):
-        """Start a copy or move of the selected items. Gives the job's title. [final] makes the last tap instead of `tap`."""
-        d, verb = self.device, "Move" if move else "Copy"
-        title = f"{verb} {quoted(names)}"
+    # Copy, Cut and Paste
+
+    def note(self, names, move=False):
+        """Tap Copy or Cut for the selected items [names]. Nothing is copied before Paste."""
+        d = self.device
+        d.tap("Cut" if move else "Copy", which=-1)
+        what = names[0].rstrip("/") if len(names) == 1 else f"{len(names)} items"
+        line = d.until(lambda screen: screen.matching(WAITING) or screen.has("Nothing was " + ("cut" if move else "copied")), "the line about the waiting items", 60)
+        if line is True or (line[-1][1], line[-1][2]) != ("Cut" if move else "Copied", what):
+            raise ScreenError(f"{what} should wait to be pasted, but the app says: {line[-1][0] if line is not True else 'nothing'}")
+
+    @staticmethod
+    def paste_button(screen):
+        found = screen.matching(PASTE)
+        node = found and screen.find(found[-1][0], which=-1)
+        return node if node and node.enabled else None
+
+    def refused(self):
+        """Why Paste cannot be used in this folder. The line above the bar says it, and so does the list of the waiting items."""
+        d = self.device
+        line = d.last.matching(WAITING)
+        if not line:
+            return "no reason"
+        near = d.last.find(line[-1][0], which=-1).middle[1]
+        below = [node.label for node in d.last.nodes if node.kind == "text" and 0 < node.middle[1] - near < d.pixels(40) and node.label != line[-1][0]]
+        return below[0] if below else "no reason"
+
+    def paste(self, tap=None, checked=None, seconds=180):
+        """Tap Paste in the folder on the screen, with [tap] instead of an ordinary tap. The app looks at the items first, and
+        asks when some are not as they were. [checked] gets the screen with this question, and answers it.
+        Without it the question is an error. Gives whether the app asked."""
+        d = self.device
+        try:
+            button = d.steady(self.paste_button, "Paste, ready to be used", 30)
+        except ScreenError as problem:
+            if d.look().containing("unavailable") and d.last.matching(r"Paste.*, unavailable"):
+                raise Refusal(self.refused()) from problem
+            raise
+        if tap:
+            tap(button)
+        else:
+            d.press_at(*button.middle)
+        asked = False
+
+        def over(screen):
+            nonlocal asked
+            if screen.has(NOT_PASTED):
+                raise Refusal(self.say_no(screen))
+            if found := [each for each in CHECKED if screen.has(each)]:
+                if not checked:
+                    raise ScreenError(f"Paste asks although nothing changed: {found[0]}")
+                asked = True
+                d.pause(1)                # the question ignores taps at first
+                checked(screen)
+                d.gone(found[0])
+                return None
+            return not screen.matching(WAITING)
+        d.until(over, "the job to start", seconds)
+        self.allow_notifications()
+        return asked
+
+    def say_no(self, screen):
+        """Close the message that nothing was pasted. Gives its words."""
+        top = screen.find(NOT_PASTED, which=0).box[1]
+        reason = " / ".join(node.label for node in screen.nodes if node.kind == "text" and node.box[1] > top and node.label not in ("Close", "OK"))
+        self.device.pause(1)
+        self.device.tap("Close" if screen.has("Close") else "OK")
+        self.device.gone(NOT_PASTED)
+        return reason
+
+    def drop_waiting(self):
+        """Tap the button that forgets the waiting items, if some wait."""
+        d = self.device
+        for label in ("Cancel copy", "Cancel cut"):
+            if d.look().has(label):
+                d.tap(label)
+                d.gone(label)
+
+    def transfer(self, names, destination, move=False, picture=None, final=None, go=None, checked=None):
+        """Copy or move the selected items: Copy or Cut, go to the folder [destination], Paste. Gives the job's title.
+        [go] goes there; without it a tab must show the folder already. That tab stays on the screen.
+        [final] makes the tap on Paste, and gets the button."""
+        title = self.title(names, destination, move)
         self.asked, self.destination, self.deleting = [], destination, []
-        d.tap(verb, which=-1)
-        top = d.wait(title)[0].box[1]
-        choice = lambda screen: screen.find(destination, which=0, below=top)
-        node = d.steady(choice, "the destination")
-        if not d.last.control(node).checked:
-            d.press_at(*node.middle)
-        # Not the first tab's folder, which the dialog offers by itself.
-        d.until(lambda screen: (node := choice(screen)) and screen.control(node).checked
-                and not screen.has("Checking destination…"), "the right destination", 30)
-        if d.last.has("Retry"):
-            reason = " / ".join(node.label for node in d.last.nodes if node.kind == "text" and node.box[1] > top)
-            d.tap("Cancel", which=0, below=top)
-            raise Refusal(reason)
+        if self.old:
+            old_screens.transfer(self, names, destination, move)
+            return self.start_of(title)
+        self.note(names, move)
+        (go or (lambda: self.tab_at(destination)))()
         if picture:
             picture()
-        (final or d.tap)(verb, which=0, below=top + 1)
-        d.gone(title)
-        self.allow_notifications()
-        return self.start_of(f"{title} → {destination}")
+        self.paste(final, checked)
+        return self.start_of(title)
+
+    @staticmethod
+    def title(names, destination, move=False):
+        return f"{'Move' if move else 'Copy'} {quoted(names)} → {destination}"
 
     def start_of(self, title):
         """Remember that the runner started the job [title]."""

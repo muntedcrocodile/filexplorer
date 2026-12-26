@@ -149,23 +149,20 @@ class RestoreApp(ScreensApp):
         super().draw_explore()
         if self.fresh and "access" not in self.trusted:
             self.node("All-files access is off: shared storage listings may be incomplete.", x=0, y=2550, width=1000)
-            self.node("Grant", lambda: setattr(self, "page", "Settings"), x=1100, y=2550, width=200)
+            self.node("Grant", lambda: setattr(self, "page", "Access"), x=1100, y=2550, width=200)
 
-    def draw_settings(self):
-        super().draw_settings()
+    def draw_access(self):
+        super().draw_access()
         if self.bad("the switch for all files has no effect"):
             self.trusted.discard("access")
 
-    def draw_locations(self):
-        super().draw_locations()
-        for _ in self.bookmarks:
-            self.node("Remove", x=1200, width=100)
-
-    def draw_view(self):
-        super().draw_view()
-        self.choice("UTC", self.utc, lambda: None)
-        self.field("strftime format")
-        self.field(LIMIT)
+    def draw_group(self, group):
+        super().draw_group(group)
+        if group == "View":
+            self.choice("UTC", self.utc, lambda: None)
+            self.field("strftime format")
+        elif group == "Editor":
+            self.field(LIMIT)
 
     def draw_connections(self):
         super().draw_connections()

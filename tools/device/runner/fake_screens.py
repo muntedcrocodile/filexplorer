@@ -8,7 +8,7 @@ from pathlib import Path
 
 from fake_release import ReleaseApp
 
-QUESTIONS = ("new", "rename", "transfer", "chmod", "delete")
+QUESTIONS = ("new", "rename", "waiting", "pasting", "chmod", "delete")
 HOME = "/data/user/0/dev.muntedcrocodile.filexplorer/files/home"
 LARGE = 8 * 1024 * 1024
 
@@ -38,7 +38,7 @@ class ScreensApp(ReleaseApp):
     def draw(self):
         nodes = super().draw()
         asking = self.top and self.top[0] in QUESTIONS or not self.top and any(job["question"] for job in self.jobs)
-        if not self.big or not asking or self.page in ("DocumentsUI", "Settings", "Grant"):
+        if not self.big or not asking or self.page in ("DocumentsUI", "Access", "Grant"):
             self.slide = 0
             return nodes
         lines = sorted({node["rect"]["y"] for node in nodes if node["rect"]["y"] >= 100})
@@ -59,12 +59,6 @@ class ScreensApp(ReleaseApp):
     def draw_new(self):
         super().draw_new()
         self.node("Cancel", self.show)
-
-    def draw_transfer(self, verb):
-        super().draw_transfer(verb)
-        for label in ("Destination", "Keep permissions where possible", "Verify copies by SHA-256 read-back",
-                      "Existing items are never silently replaced: you'll be asked."):
-            self.node(label)
 
     def draw_chmod(self, message):
         super().draw_chmod(message)
@@ -98,11 +92,12 @@ class ScreensApp(ReleaseApp):
         above = self.here.rpartition("/")[0]
         self.node(above.rpartition("/")[2], lambda: self.move_to(above), x=100, y=50, width=60)
 
-    def draw_view(self):
-        super().draw_view()
-        self.node("Copies made for other apps: 0 B. Copies less than an hour old are kept.")
-        self.node("Thumbnails: 1.6 MB" if self.kept else "Thumbnails: 0 B")
-        self.node("Clear cache", lambda: setattr(self, "kept", False))
+    def draw_group(self, group):
+        super().draw_group(group)
+        if group == "Cache":
+            self.node("Copies made for other apps: 0 B. Copies less than an hour old are kept.")
+            self.node("Thumbnails: 1.6 MB" if self.kept else "Thumbnails: 0 B")
+            self.node("Clear cache", lambda: setattr(self, "kept", False))
 
     def tick(self):
         super().tick()
@@ -241,10 +236,6 @@ class ScreensApp(ReleaseApp):
             status += " · 1 place could not be searched"
         self.search = {"tab": self.active, "status": status, "results": found}
 
-    def draw_locations(self):
-        super().draw_locations()
-        self.node("App home (shell home)", lambda: (self.move_to(HOME), self.show()))
-
     # agent-device and adb
 
     def command(self, *args, stdin=None):
@@ -255,7 +246,7 @@ class ScreensApp(ReleaseApp):
             self.offset = 0
         elif name == "swipe":
             self.fling(int(args[2]) > int(args[4]))
-        elif name == "back" and self.page == "Explore" and not self.top and self.back:
+        elif name == "back" and self.page == "Explore" and not self.top and not self.selected and self.back:
             self.move_to(self.back)
             self.back = None
         return super().command(*args, stdin=stdin)
