@@ -1139,8 +1139,8 @@ private class TransferRun(
         job.progress(bytes + copied, if (itemOnly) null else total, count, plan.size, item?.rel)
 
     /** Names an earlier attempt may have left, so the user can reconcile them. */
-    private fun Item.goneMessage(): String {
-        val names = recordedNames()
+    private fun Item.goneMessage(without: String? = null): String {
+        val names = recordedNames().filter { it != without }
         return if (names.isEmpty()) SOURCE_GONE else "$SOURCE_GONE. Check ${names.joinToString()}"
     }
 
@@ -1192,13 +1192,18 @@ private class TransferRun(
         when (phase) {
             "publishing", "restoring" -> {
                 val replace = receipt.optJSONObject("replace")?.entry()
+                // The backup first, see [movedBack].
                 val backup = receipt.optString("backup").takeIf { it.isNotEmpty() }?.let { child(fs, dir, it) }
-                if (replace != null && backup != null && child(fs, dir, name) == null) {
-                    // The stage may hold the only copy of the deleted source, so it is kept and named.
-                    val stage = receipt.optString("stageName").takeIf { it.isNotEmpty() }
+                val final = child(fs, dir, name)
+                // The stage may hold the only copy of the deleted source, so it is kept and named.
+                val stage = receipt.optString("stageName").takeIf { it.isNotEmpty() }
+                val source = listOfNotNull(SOURCE_GONE, stage?.let { "Check $it" }).joinToString(". ")
+                if (replace != null && backup != null && final == null) {
                     beforeRestore()
-                    restoreBackup(item, replace, backup, listOfNotNull(SOURCE_GONE, stage?.let { "Check $it" }).joinToString(". "))
+                    restoreBackup(item, replace, backup, source)
                 }
+                if (replace != null && backup == null && final != null) return item.record(Outcome.FAILED,
+                    if (phase == "restoring") movedBackMessage(name, source) else item.goneMessage(without = receipt.getString("backup")))
             }
             "published" -> {
                 if (item.source.type != EntryType.DIRECTORY) return item.record(Outcome.FAILED, "Copied. $SOURCE_GONE")
@@ -1582,12 +1587,13 @@ private class TransferRun(
         if (phase == "restoring") {
             // The app stopped while it put the original back. The backup name is unique and a restore
             // never overwrites, so sending it again is harmless even if the first one still arrives.
+            val backup = child(fs, dir, receipt.getString("backup"))
             val final = child(fs, dir, name)
             val stage = child(fs, dir, receipt.getString("stageName"))
-            val backup = child(fs, dir, receipt.getString("backup"))
             if (replace != null && backup != null && final == null) restoreBackup(item, replace, backup, sourceKept(stage))
-            if (replace != null && backup == null && final != null && final.isOriginal(replace))
+            if (replace != null && backup == null && final != null && replace.etag == null && final.isOriginal(replace))
                 invalid(restored(name, sourceKept(stage)))
+            if (movedBack(item, name, receipt.getString("backup"))) invalid(movedBackMessage(name, sourceKept(stage)))
             invalid("Restoration uncertain. Check $name and ${receipt.getString("backup")}. ${sourceKept(stage)}.")
         }
         if (phase == "publishing") {
@@ -1689,6 +1695,21 @@ private class TransferRun(
 
     private fun restored(name: String, source: String) = "Restored $name after interrupted publication. $source."
 
+    /**
+     * Whether only the original's own name is left. An earlier request may have arrived after all.
+     * Looks for the backup first, so that a rename between the two looks is never read as a loss.
+     */
+    private fun movedBack(item: Item, name: String, backup: String): Boolean = try {
+        val dir = targetParent(item).location
+        child(fs, dir, backup) == null && child(fs, dir, name) != null
+    } catch (_: Exception) {
+        false
+    }
+
+    /** Another program can have made the file at that name, so this doesn't call it the original. */
+    private fun movedBackMessage(name: String, source: String) =
+        "The original should be back under its own name. Check $name. $source."
+
     private suspend fun restoreBackup(item: Item, expected: Entry, backup: Entry, source: String): Nothing {
         val savedName = item.receipt().getString("backup")
         if (backup.name != savedName || !backup.isOriginal(expected))
@@ -1701,6 +1722,7 @@ private class TransferRun(
             fs.restoreBackupExclusive(backup, expected.name)
         } catch (e: FsException) {
             if (e.cause is InvalidCheckpoint) throw e
+            if (movedBack(item, expected.name, savedName)) invalid(movedBackMessage(expected.name, source))
             invalid("Restore unconfirmed. Check ${expected.name} and $savedName. ${e.userMessage.trimEnd('.')}. $source.")
         }
         invalid(restored(expected.name, source))

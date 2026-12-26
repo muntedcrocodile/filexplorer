@@ -602,6 +602,10 @@ class OperationJournalTest {
                 throw CancellationException()
             }
             override fun restoreBackupExclusive(backup: Entry, name: String) = onRestore(fs, backup, name)
+            override fun stat(location: Location): Entry {
+                if (unreachable) throw FsException(FsError.IO, "No answer")
+                return super.stat(location)
+            }
         })
         val recovered = interrupt(TransferJob.kind, spec) { TransferJob.run(spec, it) }
         val receipt = recovered.state.getJSONObject("item0")
@@ -614,6 +618,38 @@ class OperationJournalTest {
         return recovered to backup
     }
     private var beforeResume: (String) -> Unit = {}
+    private var unreachable = false
+
+    @Test fun aRestoreThatArrivedAfterAllDoesNotNameTheBackup() {
+        val (job, backup) = deathDuringRollback { fs, entry, name ->
+            fs.restoreBackupExclusive(entry, name)
+            throw FsException(FsError.NOT_FOUND, "Not found: ${entry.name}")
+        }
+        assertEquals("old", Files.readString(dest.resolve("file")))
+        val message = job.results.single().message!!
+        assertTrue(message, message.startsWith("The original should be back under its own name. Check file. Source kept."))
+        assertFalse(message, message.contains(backup))
+    }
+
+    @Test fun aRestoreThatHasCopiedButNotDeletedNamesBothFiles() {
+        val (job, backup) = deathDuringRollback { _, entry, name ->
+            Files.copy(dest.resolve(entry.name), dest.resolve(name))
+            throw FsException(FsError.EXISTS, "Already exists: $name")
+        }
+        val message = job.results.single().message!!
+        assertTrue(message, message.contains("Check file and $backup"))
+    }
+
+    @Test fun aRestoreWhoseNamesCannotBeLookedUpNamesBothFiles() {
+        val (job, backup) = deathDuringRollback { fs, entry, name ->
+            fs.restoreBackupExclusive(entry, name)
+            unreachable = true
+            throw FsException(FsError.IO, "Timed out")
+        }
+        val message = job.results.single().message!!
+        assertTrue(message, message.contains("Check file and $backup"))
+    }
+
 
     @Test fun resumePutsBackAnOriginalWhoseRollbackWasInterrupted() {
         var restores = 0

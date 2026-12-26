@@ -663,6 +663,32 @@ class BackendTransferTest {
             job.results.single { it.name == "folder/sub/c" }.message)
     }
 
+    /** The first restore arrives while the job sends it again, or the server has copied but not deleted yet. */
+    private fun lateRestoreForAMissingSource(copies: Boolean): Pair<String, String> {
+        val (job, target, spec) = pausedBeforeRestoringAMissingSource()
+        val backup = hidden(target.parent, ".fx-backup-").single()
+        FileSystems.register(object : TransferTestFs(root) {
+            override fun restoreBackupExclusive(backup: Entry, name: String) {
+                if (copies) Files.copy(target.resolveSibling(backup.name), target) else super.restoreBackupExclusive(backup, name)
+                throw FsException(FsError.NOT_FOUND, "Not found: ${backup.name}")
+            }
+        })
+        runBlocking { TransferJob.run(spec, job) }
+        assertEquals("old", Files.readString(target))
+        return job.results.single { it.name == "folder/sub/c" }.message!! to backup
+    }
+
+    @Test fun aLateRestoreForAMissingSourceDoesNotNameTheBackup() {
+        val (message, backup) = lateRestoreForAMissingSource(copies = false)
+        assertTrue(message, message.startsWith("The original should be back under its own name. Check c. Source no longer exists."))
+        assertFalse(message, message.contains(backup))
+    }
+
+    @Test fun aHalfDoneRestoreForAMissingSourceNamesBothFiles() {
+        val (message, backup) = lateRestoreForAMissingSource(copies = true)
+        assertTrue(message, message.contains("Check c and $backup"))
+    }
+
     @Test fun retriedRestoreStillRefusesAReplacedBackup() {
         val (job, target, spec) = pausedBeforeRestoringAMissingSource()
         val backup = target.resolveSibling(hidden(target.parent, ".fx-backup-").single())
@@ -683,7 +709,9 @@ class BackendTransferTest {
         assertEquals("old", Files.readString(target))
         assertEquals(inode, Files.getAttribute(target, "unix:ino"))
         assertEquals("new", Files.readString(target.resolveSibling(hidden(target.parent, ".fx-stage-").single())))
-        assertEquals(ItemOutcome.FAILED, job.results.single { it.name == "folder/sub/c" }.outcome)
+        val result = job.results.single { it.name == "folder/sub/c" }
+        assertEquals(ItemOutcome.FAILED, result.outcome)
+        assertFalse(result.message, result.message!!.contains(backup))
     }
 
     @Test fun safSourceStillResolvingOutsideItsParentStillPauses() {

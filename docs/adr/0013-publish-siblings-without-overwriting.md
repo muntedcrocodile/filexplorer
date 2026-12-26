@@ -474,8 +474,12 @@ A rollback that fails or times out is the item's result and names both files.
 It is never sent again. If the app stops during a rollback, or the job pauses
 before sending it, Resume sends it if the backup still passes the checks above
 and the original name is free. A first request that still arrives is harmless,
-because the backup name is unique and neither request overwrites. If the retry
-fails, the result names the backup.
+because the backup name is unique and neither request overwrites. One gap remains
+on an SFTP server whose RENAME replaces files: another program that replaces the
+placeholder at that moment can lose its file (see
+[SFTP servers and occupied names](#sftp-servers-and-occupied-names)). If the retry
+fails, the worker looks up both names again. The result names the backup unless
+it is gone and a file has the original name.
 If confirmation fails the job reports both names. A writer that knows and
 reuses the private name can still interfere with recovery.
 When the original is confirmed at its backup name and the destination is
