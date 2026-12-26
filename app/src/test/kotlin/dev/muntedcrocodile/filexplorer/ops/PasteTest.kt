@@ -52,6 +52,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import net.lingala.zip4j.model.ZipParameters
 import net.lingala.zip4j.model.enums.EncryptionMethod
 import org.json.JSONObject
@@ -435,7 +436,8 @@ class PasteTest {
         Operations.submit = { kind, title, spec, id ->
             submitted++
             saving.complete(Unit)
-            go.await()
+            // Pasting can't be cancelled here, so a second paste that gets this far must not wait for ever.
+            withTimeoutOrNull(5000) { go.await() }
             queue.submit(kind, title, spec, id)
         }
         val check = NotedItems.check(NotedItems.noted.value!!)
