@@ -740,7 +740,7 @@ private enum class Outcome(val result: ItemOutcome) {
 /** Reject JSON coercions (e.g. "0" as an index), extra fields, and inconsistent
  * receipts before the first call which could change either filesystem. */
 private fun damaged(): Nothing = throw FsException(FsError.INVALID,
-    "Damaged job checkpoint. Nothing was copied or deleted.", InvalidCheckpoint())
+    "Damaged job checkpoint. Check what the job has already done.", InvalidCheckpoint())
 private fun valid(ok: Boolean) { if (!ok) damaged() }
 
 private inline fun <T> decode(block: () -> T): T = try {
@@ -1855,6 +1855,8 @@ private class TransferRun(
         if (dir !is Location.Remote) return null
         val receipt = item.receipt()
         val final = child(fs, dir, receipt.getString("name")) ?: return null
+            // The new file they describe is gone, and "restoring" with them would count as damaged.
+            for (key in listOf("created", "distinct")) item.receipt().remove(key)
         val left = child(fs, dir, stage.name) ?: return null
         if (!stage.matches(left) || !stage.matches(final.copy(location = stage.location, name = stage.name))) return null
         if (final.type == EntryType.FILE) {
