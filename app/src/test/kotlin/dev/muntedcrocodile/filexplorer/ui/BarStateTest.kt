@@ -85,6 +85,7 @@ class BarStateTest {
         assertEquals("Selection 0", barDescription(BarAction.SELECTION, 0, 0))
         assertEquals("Paste", barDescription(BarAction.PASTE, 1, 0))
         assertEquals("Paste, 3 waiting", barDescription(BarAction.PASTE, 1, 3))
+        assertEquals("Paste, 3 waiting, unavailable", barDescription(BarAction.PASTE, 1, 3, unavailable = true))
         assertEquals("Copy", barDescription(BarAction.COPY, 1, 3))
     }
 

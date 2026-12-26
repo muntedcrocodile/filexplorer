@@ -61,12 +61,15 @@ internal fun showsLine(noted: Noted?) = noted != null && noted.pastes == 0
 /** After the first paste a number on Paste takes the place of the line. 0 means none. */
 internal fun pasteNumber(noted: Noted?) = if (noted == null || showsLine(noted)) 0 else noted.items.size
 
-/** What TalkBack says for a button. */
-internal fun barDescription(action: BarAction, selected: Int, waiting: Int) = when {
+/**
+ * What TalkBack says for a button. [unavailable] is for a grey Paste that can still be held: marked as
+ * disabled, it would refuse its accessibility actions too.
+ */
+internal fun barDescription(action: BarAction, selected: Int, waiting: Int, unavailable: Boolean = false) = when {
     action == BarAction.SELECTION -> "Selection $selected"
     action == BarAction.PASTE && waiting > 0 -> "Paste, $waiting waiting"
     else -> action.label
-}
+} + if (unavailable) ", unavailable" else ""
 
 private fun verb(cut: Boolean) = if (cut) "Cut" else "Copy"
 

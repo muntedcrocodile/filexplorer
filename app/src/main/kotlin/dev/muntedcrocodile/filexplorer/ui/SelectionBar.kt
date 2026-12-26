@@ -2,6 +2,7 @@
 package dev.muntedcrocodile.filexplorer.ui
 
 import android.os.Environment
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -230,10 +231,12 @@ private fun SelectionBar(tab: Tab, content: PaneContent, noted: Noted?, selected
             val width = if (action == BarAction.SELECTION) Modifier else Modifier.weight(1f).widthIn(min = iconSize() + 4.dp)
             val waiting = noted.takeIf { action == BarAction.PASTE }
             Box(width.heightIn(min = rowHeight())
-                .combinedClickable(enabled = enabled, role = Role.Button,
-                    onLongClickLabel = waiting?.let { "Show the waiting items" }, onLongClick = waiting?.let { ::showWaiting }) { press(action) }
+                // The list and Cancel have to be reachable where Paste can't be used. The tap then does nothing.
+                .combinedClickable(interactionSource = null, indication = LocalIndication.current.takeIf { enabled },
+                    enabled = enabled || waiting != null, role = Role.Button,
+                    onLongClickLabel = waiting?.let { "Show the waiting items" }, onLongClick = waiting?.let { ::showWaiting }) { if (enabled) press(action) }
                 .semantics {
-                    contentDescription = barDescription(action, selected, number)
+                    contentDescription = barDescription(action, selected, number, unavailable = !enabled && waiting != null)
                     if (waiting != null) customActions = listOf(
                         CustomAccessibilityAction("Show the waiting items") { showWaiting(); true },
                         CustomAccessibilityAction(cancelWaitingLabel(waiting.cut)) { NotedItems.drop(waiting.id); true },
