@@ -22,6 +22,11 @@ class ListingTextTest {
     private fun help(error: FsError, at: Location = here, parent: Boolean = true, needsAnswer: Boolean = false) =
         listingHelp(error, at, parent, needsAnswer)
 
+    @Test fun onlyTheAccessHelpLeadsToSettings() {
+        assertEquals(mapOf(ListingHelp.ACCESS to SettingsGroup.ACCESS),
+            ListingHelp.entries.mapNotNull { h -> h.settings?.let { h to it } }.toMap())
+    }
+
     @Test fun everyFailureOffersRetryAndTheScreenThatCanFixIt() {
         val remote = Location.Remote("id", "/x")
         for (error in FsError.entries) for (at in listOf(here, remote)) assertEquals(ListingHelp.RETRY, help(error, at).first())
