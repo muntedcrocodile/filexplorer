@@ -22,5 +22,8 @@ A superseded record is kept to show what changed.
 | [0017](0017-distribute-sora-editor-with-corresponding-source.md) | Distribute Sora Editor with corresponding source | Accepted |
 | [0018](0018-bind-identity-where-available-and-recheck-the-chosen-address.md) | Bind identity where available and re-check the chosen address | Accepted |
 | [0020](0020-private-thumbnail-cache-and-prompt-free-remote-thumbnails.md) | Keep thumbnails private, bounded and prompt-free | Accepted |
+| [0024](0024-commit-the-release-version.md) | Commit the release version | Proposed |
+| [0025](0025-let-a-cancelled-worker-roll-back.md) | Let a cancelled worker roll back before the job ends | Accepted |
+| [0028](0028-note-items-and-paste-instead-of-choosing-a-destination.md) | Note items and paste them, instead of choosing a destination in a dialog | Accepted; not implemented |
 
 Numbers 0015, 0016 and 0019 were never used. No records are missing.

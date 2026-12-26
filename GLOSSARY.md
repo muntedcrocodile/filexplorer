@@ -68,6 +68,18 @@ _Avoid_: Icon when referring to a content preview
 A saved description of a remote server: its protocol, address, account and trust settings, with passwords or keys saved only if the user chooses. It exists whether or not the app is signed in.
 _Avoid_: Session, tab
 
+**Place**:
+A fixed starting location that the app itself offers, such as shared storage or the app home.
+_Avoid_: Bookmark, tab
+
+**Bookmark**:
+A location the user has saved under a name. It exists whether or not a tab is open there.
+_Avoid_: Place, tab
+
+**Tabs list**:
+The list in the left drawer that holds the places, the bookmarks and every open tab exactly once: under the place or bookmark with the same location, otherwise under Tabs.
+_Avoid_: Folder list, locations page
+
 **Document location**:
 A provider-backed location identified by a document URI, which may have no corresponding filesystem path.
 _Avoid_: Filesystem path when referring to a document URI
@@ -92,6 +104,14 @@ _Avoid_: Apparent prompt, reusable idle permission
 A still-owned shell context kept available while navigation, uncertain outcomes or unfinished work require it. Retention does not mean that the shell is idle or terminated.
 _Avoid_: Closed session, replacement shell
 
+**Noted items**:
+The entries that Copy or Cut has remembered for Paste, with the facts observed at that moment. Nothing has been copied or moved yet.
+_Avoid_: Selection, clipboard
+
+**Paste**:
+Starting one job that copies or moves the noted items into the folder on screen, after comparing each item with what was noted.
+_Avoid_: Copy to, move to
+
 **Job**:
 A queued or running file operation with inspectable progress and a recorded outcome, including completed items and failures.
 _Avoid_: Transaction when completion cannot be rolled back as a whole
@@ -107,6 +127,10 @@ _Avoid_: Blanket recursive permission, trash operation
 **View settings**:
 The selected listing fields and the rules used to format sizes and timestamps and to group and sort entries.
 _Avoid_: Theme when referring to listing behavior
+
+**Settings**:
+The page that holds all of the app's settings in groups. View is its first group.
+_Avoid_: View page, locations page
 
 **View preset**:
 A named, saved collection of view settings that can be applied to a tab.
