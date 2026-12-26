@@ -8,6 +8,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.io.UncheckedIOException
 import java.nio.channels.FileChannel
 import java.nio.file.FileVisitResult
 import java.nio.file.Files
@@ -65,10 +66,14 @@ internal class LinuxFiles(
         users.decrementAndGet()
     }
 
-    /** Like [prepare], but false if the user removed the system. Only opening a Linux terminal brings it back. */
+    /** Like [prepare], but only finishes the removal if the user removed the system. Only opening a Linux terminal brings it back. */
     @Throws(IOException::class)
     fun prepareUnlessRemoved(): Boolean = synchronized(LOCK) {
-        if (wasRemoved) return false
+        if (wasRemoved) {
+            if (Files.isSymbolicLink(base.toPath())) throw IOException("the Linux folder is a link")
+            discard()
+            return false
+        }
         prepare()
         true
     }
@@ -93,8 +98,8 @@ internal class LinuxFiles(
                 sync(fresh)
                 step("rename")
                 Files.move(fresh, root.toPath(), StandardCopyOption.ATOMIC_MOVE)
-            } catch (e: IOException) {
-                TarFiles.deleteTree(fresh)
+            } catch (e: Exception) {
+                try { TarFiles.deleteTree(fresh) } catch (again: IOException) { e.addSuppressed(again) }
                 throw e
             }
             sync(base.toPath())
@@ -126,7 +131,7 @@ internal class LinuxFiles(
             step("rename")
             Files.move(root.toPath(), File(base, OLD + UUID.randomUUID()).toPath(), StandardCopyOption.ATOMIC_MOVE)
         }
-        programs.delete()
+        Files.deleteIfExists(programs.toPath())
         for (old in leftovers()) {
             step("delete")
             TarFiles.deleteTree(old.toPath())
@@ -280,8 +285,10 @@ internal object TarFiles {
     }
 
     /** Second check on the finished tree: chains of links must not add up to a way out. */
-    private fun checkLinks(root: Path) = Files.walk(root).use { all ->
-        for (path in all) if (Files.isSymbolicLink(path)) follow(root, path)
+    private fun checkLinks(root: Path) = try {
+        Files.walk(root).use { all -> for (path in all) if (Files.isSymbolicLink(path)) follow(root, path) }
+    } catch (e: UncheckedIOException) {
+        throw checkNotNull(e.cause)
     }
 
     private fun follow(root: Path, link: Path) {

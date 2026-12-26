@@ -44,8 +44,8 @@ class LinuxFilesTest {
     /** Where the names of lost programs are kept. */
     private val lost by lazy { File(temp.root, "lost") }
 
-    /** Like the end of the app: nothing is cleaned up. */
-    private class Stopped : RuntimeException()
+    /** Like the end of the app: nothing is cleaned up, because only an [Exception] leads to that. */
+    private class Stopped : Error()
 
     private companion object {
         const val ONE = "1.0.0-00000000000a"
@@ -128,6 +128,9 @@ class LinuxFilesTest {
             if (it == "rename" && full) throw IOException("No space left on device")
         }
         repeat(2) { try { files.prepare(); fail() } catch (_: IOException) { assertEquals(0, halves()) } }
+        val closed = tar(Entry("closed", '5', mode = 0))
+        val unreadable = LinuxFiles(base, ONE, lost, { closed.inputStream() })
+        try { unreadable.prepare(); fail() } catch (_: IOException) { assertEquals(0, halves()) }
         var stopped = true
         val interrupted = LinuxFiles(base, ONE, lost, { system().inputStream() }) { if (it == "rename" && stopped) throw Stopped() }
         try { interrupted.prepare(); fail() } catch (_: Stopped) { assertEquals(1, halves()) }
@@ -149,6 +152,8 @@ class LinuxFilesTest {
             stop = false
             assertFalse(stopAt, files.ready)
             assertFalse("not behind the user's back", files.prepareUnlessRemoved())
+            assertEquals("the rest needs its space no longer", setOf("removed"), base.list()!!.toSet())
+            assertFalse(files.ready)
             files.prepare()
             complete(files.root)
             assertTrue(files.ready)
