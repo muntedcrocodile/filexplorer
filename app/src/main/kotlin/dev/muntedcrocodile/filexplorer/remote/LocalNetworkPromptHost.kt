@@ -28,6 +28,35 @@ import dev.muntedcrocodile.filexplorer.ui.Fx
 import dev.muntedcrocodile.filexplorer.ui.PromptGuard
 import dev.muntedcrocodile.filexplorer.ui.ReadInFront
 
+/**
+ * Which question an answer from Android belongs to. An answer does not say so itself, and one can
+ * come late, after its question was cancelled and the next one was put to Android.
+ */
+internal class AndroidRequests {
+    private var launched: LocalNetwork.Question? = null
+    private var late = false
+
+    /** False while Android is already asking for [question]. */
+    fun launch(question: LocalNetwork.Question): Boolean {
+        if (launched === question) return false
+        if (launched != null) late = true
+        launched = question
+        return true
+    }
+
+    fun failed() { launched = null }
+
+    /** Null when [reply] may be meant for an earlier question. The dialog then stays, to try again. */
+    fun answered(reply: LocalNetwork.Reply): LocalNetwork.Question? {
+        val asked = launched
+        launched = null
+        // Android interrupts a second request at once while the first one is still open.
+        if (reply == LocalNetwork.Reply.INTERRUPTED || !late) return asked
+        late = false
+        return null
+    }
+}
+
 /** Asks for access to the local network while a connection waits. Place once at the app root. */
 @Composable
 fun LocalNetworkPromptHost() {
@@ -36,8 +65,7 @@ fun LocalNetworkPromptHost() {
     val question by LocalNetwork.question.collectAsState()
     // The question for which Android showed nothing, so only its settings can help.
     var silent by remember { mutableStateOf<LocalNetwork.Question?>(null) }
-    // The question that Android is asking about now.
-    var launched by remember { mutableStateOf<LocalNetwork.Question?>(null) }
+    val requests = remember { AndroidRequests() }
     var couldAsk by remember { mutableStateOf(false) }
     fun canAsk() = activity?.shouldShowRequestPermissionRationale(LocalNetwork.PERMISSION) == true
 
@@ -54,13 +82,13 @@ fun LocalNetworkPromptHost() {
         }
     }
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
-        val asked = launched
-        launched = null
-        when (LocalNetwork.reply(result, couldAsk, canAsk())) {
+        val reply = LocalNetwork.reply(result, couldAsk, canAsk())
+        val asked = requests.answered(reply)
+        when (reply) {
             // Good for every connection, also one that began to wait meanwhile.
             LocalNetwork.Reply.ALLOWED -> { asked?.answer?.complete(true); LocalNetwork.question.value?.answer?.complete(true) }
             LocalNetwork.Reply.REFUSED -> asked?.answer?.complete(false)
-            LocalNetwork.Reply.SILENT -> silent = asked
+            LocalNetwork.Reply.SILENT -> if (asked != null) silent = asked
             LocalNetwork.Reply.INTERRUPTED -> Unit // The dialog is still there to try again.
         }
     }
@@ -96,10 +124,9 @@ fun LocalNetworkPromptHost() {
                         owner.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
                             Uri.fromParts("package", owner.packageName, null)))
                     }.onFailure { current.answer.complete(false) }
-                } else if (launched == null) {
-                    launched = current
+                } else if (requests.launch(current)) {
                     couldAsk = canAsk()
-                    runCatching { launcher.launch(arrayOf(LocalNetwork.PERMISSION)) }.onFailure { launched = null; silent = current }
+                    runCatching { launcher.launch(arrayOf(LocalNetwork.PERMISSION)) }.onFailure { requests.failed(); silent = current }
                 }
             } }) { Text(if (settings) "Open settings" else "Continue") }
         },
