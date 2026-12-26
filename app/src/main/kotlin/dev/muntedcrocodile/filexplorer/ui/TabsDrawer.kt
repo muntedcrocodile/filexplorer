@@ -55,6 +55,7 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -152,7 +153,7 @@ internal fun TabsDrawer(opening: () -> Boolean, onDone: () -> Unit) {
                     val location = ws.activeTab?.location ?: Workspace.home
                     Column(Modifier.fillMaxWidth().clickable(role = Role.Button) { newTab(location) }.padding(horizontal = 10.dp, vertical = 6.dp)) {
                         Text("+ New tab", color = Fx.muted, fontSize = 12.sp)
-                        Text(visibleName(location.display), color = Fx.muted, fontSize = 9.sp, maxLines = 2)
+                        Text(visibleName(location.display), color = Fx.muted, fontSize = 9.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }
@@ -234,7 +235,7 @@ private fun FolderRow(row: TabsRow.Folder, onTap: () -> Unit, onAdd: () -> Unit,
                 .padding(horizontal = 10.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     Text(visibleName(folder.name), color = if (folder.tabs.isEmpty()) Fx.muted else Fx.accentText, fontSize = 12.sp)
-                    Text(visibleName(folder.location.display), color = Fx.muted, fontSize = 9.sp, maxLines = 2)
+                    Text(visibleName(folder.location.display), color = Fx.muted, fontSize = 9.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     if (missing) Text("Unavailable", color = Fx.warn, fontSize = 10.sp)
                     listedElsewhere(folder)?.let { Text(it, color = Fx.muted, fontSize = 9.sp) }
                 }
@@ -276,7 +277,7 @@ private fun TabRow(row: TabsRow.OpenTab, active: String?, split: String?, openin
         Column(Modifier.weight(1f).padding(vertical = 6.dp)) {
             Text((if (row.inFolder) "Tab $number" else "$number. ${visibleName(t.location.name)}") + if (isActive) "  ●" else if (isSplit) "  ◐" else "",
                 color = if (isActive || isSplit) Fx.accentText else Fx.muted, fontSize = 12.sp, fontWeight = if (isActive) FontWeight.Bold else FontWeight.Normal)
-            if (!row.inFolder) Text(visibleName(t.location.display), color = Fx.muted, fontSize = 9.sp, maxLines = 2)
+            if (!row.inFolder) Text(visibleName(t.location.display), color = Fx.muted, fontSize = 9.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
             if (missing) Text("Unavailable", color = Fx.warn, fontSize = 10.sp)
             shells.forEach { Text(visibleName(it), color = Fx.muted, fontSize = 9.sp) }
         }
