@@ -19,8 +19,8 @@ internal data class Confirmation(val title: String, val text: String?, val actio
 
 /** [size] is what the removal frees, as shown. */
 internal fun removeLinuxQuestion(size: String) = Confirmation("Remove the Linux system?",
-    "This deletes the system of the Linux terminal and every program you installed in it, and frees $size. " +
-        "Your home folder with your settings and the command history stays. The next Linux terminal sets up a new system.", "Remove")
+    "Files in your home folder stay, also your settings and the command history. Everything else in Linux is deleted, " +
+        "including programs you added. This frees $size. The next Linux terminal sets up a new system.", "Remove")
 
 /** Null when saving [settings] as [name] loses nothing. */
 internal fun replacePresetQuestion(presets: Map<String, ViewSettings>, name: String, settings: ViewSettings): Confirmation? =

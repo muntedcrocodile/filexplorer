@@ -69,6 +69,10 @@ manager. This record allows them, within the limits below.
 - We must follow security fixes for OpenSSL, BusyBox, musl, apk-tools, fish, atuin and PRoot, and
   release a new version of the app for them. `apk upgrade` brings Alpine's fixes earlier, and
   replaces our copies with Alpine's.
+- Everything the user changes in Linux outside the home folder is lost when a new version of the app
+  replaces the system: programs from `apk`, pip or npm, and files in `/etc` or `/usr/local`. Version 1.0.0
+  brings the first system, so there is nothing to replace yet. The first version with another system
+  has to ask before it deletes the old one.
 - Programs that the user installs with `apk` are removed when a new version of the app replaces the
   system. The app keeps their names. Each new Linux shell says what is missing, and `restore-programs`
   installs them again after it has asked. A name leaves the list when the program is back, when Alpine

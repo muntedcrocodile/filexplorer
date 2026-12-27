@@ -50,8 +50,8 @@ from another storage app.
 
 - A small Linux in the terminal, without root access. Choose **Linux** at the top of a local terminal.
   It has the same home folder, history and shell. Install programs with `apk add`, or run
-  `sh ~/recommended-install` for git, Python and Bun. After an update of Linux, `restore-programs`
-  installs your programs again.
+  `sh ~/recommended-install` for git, Python and Bun. An update of Linux keeps your home folder and
+  replaces everything else in it. `restore-programs` then installs your programs from `apk` again.
 - The app can now see which name servers the current network uses. Linux needs them.
 - **Settings → Copy and move** sets what a copy or move starts with: keeping modification times,
   keeping permissions, and verifying copies by SHA-256.

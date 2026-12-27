@@ -196,9 +196,10 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
   installed only in the Linux terminal.
 - Working with many files is slower in Linux than in the Android terminal. Folders that only
   Android can show are refused there.
-- When an update of the app brings a new Linux system, the programs you installed in it are
-  removed. The Linux terminal tells you which, and `restore-programs` installs them again. Your home
-  folder stays.
+- When an update of the app brings a new Linux system, files in your home folder stay. Everything else
+  in Linux is replaced, including programs you added and changes in folders such as `/etc` and
+  `/usr/local`. The Linux terminal tells you which programs are missing, and `restore-programs` installs
+  those from `apk` again, and Bun. Keep your own scripts and programs from pip or npm in your home folder.
 - git in Linux trusts repositories on shared storage, `/storage` and `/sdcard`, although Android and not
   you owns their files. Other apps with access to your files can change these repositories, and a
   repository can make git run programs. To check the owner again, delete the lines in `/etc/gitconfig`.
