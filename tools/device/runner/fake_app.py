@@ -685,7 +685,7 @@ class FakeApp(OldLook):
                 if group == "Editor":
                     self.draw_group("Drafts")
             else:
-                self.node(about)
+                self.node(f"{about}, and more")          # a later version can have more in a group, and then says so here
 
     def draw_group(self, group):
         if group == "Storage access" and "access" in self.trusted:

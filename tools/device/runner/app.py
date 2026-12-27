@@ -24,9 +24,9 @@ CHECKED = ("Some items are different since Copy", "Some items are different sinc
 LICENCES = "OPEN-SOURCE LICENCES"          # the app shows the headings in its pages in capitals
 NOT_PASTED = "Nothing was pasted"
 # The groups of the page Settings, with the words below the heading of a closed one
-GROUPS = {"View": r"Sizes, time, sorting, listing, presets", "Editor": r"Edit limit, recovery drafts",
-          "Copy and move": r"Modification times, permissions, verifying copies", "Cache": r"Copies for other apps, thumbnails, archives",
-          "Remote": r"Servers: SFTP, SMB, WebDAV", "About": r"Version and licences",
+# How the line under the heading of a closed group begins. An open group doesn't have it. The rest of the line names what is in the group, and grows with it.
+GROUPS = {"View": r"Sizes, .*", "Editor": r"Edit limit, .*", "Copy and move": r"Modification times, .*", "Cache": r"Copies for other apps, .*",
+          "Remote": r"Servers: .*", "About": r"Version and .*",
           "Storage access": r"All-files access (not )?granted · .*"}
 
 
