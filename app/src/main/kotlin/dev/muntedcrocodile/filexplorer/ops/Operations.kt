@@ -2199,9 +2199,12 @@ private class TransferRun(
                 val reason = listOf(" Check $name and backup $backup", " Check backup $backup", " Check $name and $backup")
                     .fold(failure.userMessage) { text, names -> text.removeSuffix(names) }.trimEnd('.')
                 // Once "created" is saved, the new file is in place and checked. Only the old one is left over.
+                // But a failure that names the file too comes from a last look that didn't find it unchanged.
                 val placed = receipt.has("created")
+                val unsure = placed && failure.userMessage.endsWith(" Check $name and backup $backup")
+                val check = if (unsure) " Check $name." else ""
                 val also = if (placed && left != null) " Check $left too." else ""
-                invalid("$reason. ${Leftovers.aside(name.takeIf { !placed }, backup, left.takeIf { !placed })}$also Source kept.")
+                invalid("$reason.$check ${Leftovers.aside(name.takeIf { !placed || unsure }, backup, left.takeIf { !placed })}$also Source kept.")
             }
             if (publishing && replace == null && receipt.optString("phase") == "publishing") {
                 val settled = try { settleLink(item, dir, receipt.getJSONObject("stage").entry()) }

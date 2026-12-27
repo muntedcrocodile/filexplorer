@@ -131,6 +131,8 @@ internal object Leftovers {
         val creating: Boolean = false,
         /** The job's snapshot of [dir]. */
         val folder: JSONObject? = null,
+        /** There was a file with the final name, to be replaced. */
+        val replacing: Boolean = false,
     ) {
         /** Random job-owned names. The final name alone could match any message. */
         fun ownNames() = listOfNotNull(stage, backup)
@@ -154,7 +156,7 @@ internal object Leftovers {
             if (!publishing) {
                 // An aborted remote write can still become visible after a lookup misses it (ADR-0013).
                 if (stage == null || (exists(stage, lookup) == false && dir !is Location.Remote)) return null
-                return result("Check stage $stage$place.")
+                return result("Check stage $stage$place." + if (replacing) " ${unpublished(name)}" else "")
             }
             val staged = exists(stage, lookup)
             val saved = exists(backup, lookup)
@@ -220,7 +222,8 @@ internal object Leftovers {
         return Remains(label(plan, index), dir, folder?.string("name"), receipt.getString("name"), receipt.string("stageName"),
             receipt.string("backup").takeIf { publishing }, publishing,
             partial = !receipt.has("replace") && receipt.createdIn(dir), restoring = phase == "restoring",
-            moving = moving, decided = outcome != null, creating = creating, folder = folder)
+            moving = moving, decided = outcome != null, creating = creating, folder = folder,
+            replacing = receipt.has("replace"))
     }
 
     private fun archive(state: JSONObject): Remains? {
@@ -231,7 +234,7 @@ internal object Leftovers {
         val dir = pending.location("directory")
         val backup = pending.string("backup")
         return Remains(name, dir, null, name, stage, backup.takeIf { publishing }, publishing,
-            partial = backup == null && pending.createdIn(dir), restoring = false)
+            partial = backup == null && pending.createdIn(dir), restoring = false, replacing = backup != null)
     }
 
     private fun isolation(spec: JSONObject, state: JSONObject, lookup: Lookup): ItemResult? {

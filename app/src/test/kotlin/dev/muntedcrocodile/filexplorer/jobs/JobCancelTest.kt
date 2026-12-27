@@ -606,7 +606,8 @@ class JobCancelTest {
         fun find(results: List<ItemResult> = emptyList(), lookup: Leftovers.Lookup = Leftovers.UNKNOWN) =
             Leftovers.find(JSONObject(), state, results, lookup)
         // Before publication only the partial file can exist.
-        assertEquals("Stopped before it finished. Check stage .fxpart-1 in /folder.", find().single().message)
+        assertEquals("Stopped before it finished. Check stage .fxpart-1 in /folder. It may be unfinished and is hidden. " +
+            "To see it, turn on Show hidden entries in Settings. photos.zip was not replaced.", find().single().message)
         assertEquals(emptyList<ItemResult>(), find(lookup = { _, _ -> false }))
         pending.put("sealed", JSONObject())
         val named = find().single()

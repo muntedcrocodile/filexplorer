@@ -16,6 +16,7 @@ import dev.muntedcrocodile.filexplorer.jobs.ConflictDecision
 import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
 import dev.muntedcrocodile.filexplorer.jobs.ItemResult
 import dev.muntedcrocodile.filexplorer.jobs.JobContext
+import dev.muntedcrocodile.filexplorer.jobs.Leftovers
 import dev.muntedcrocodile.filexplorer.remote.ConnectionStore
 import dev.muntedcrocodile.filexplorer.remote.Remote
 import kotlinx.coroutines.CancellationException
@@ -263,6 +264,49 @@ class TransferRecoveryTest {
         assertEquals("original", Files.readString(dest.resolve(old)))
         assertEquals("Verified file, but cleanup failed. The old file may still be $old. It is hidden. " +
             "To see it, $show Source kept. Look in ${server.at(dest).display}.", job.results.single().message)
+    }
+
+    /** The new file was checked, but it is gone or can't be seen when the job looks at it once more. */
+    @Test fun aNewFileThatIsGoneAtTheLastLookIsNamed() {
+        for (connection in listOf(true, false)) {
+            var looks = -1
+            val server = object : SftpLikeFs() {
+                override fun replaceRecoverably(
+                    staged: Location, expected: Entry, backupName: String, expectedStage: Entry?,
+                    verifyOriginal: PublicationVerifier?, verifyPublished: PublicationVerifier?,
+                    beforeRollback: (() -> Unit)?, onCommitted: ((Entry) -> Unit)?,
+                ) = super.replaceRecoverably(staged, expected, backupName, expectedStage, verifyOriginal, verifyPublished, beforeRollback) {
+                    onCommitted!!(it)
+                    looks = 0
+                    if (!connection) Files.delete(dest.resolve("file"))
+                }
+                override fun stat(location: Location) =
+                    if (connection && looks >= 0 && location.name == "file" && looks++ == 0) lost() else super.stat(location)
+            }
+            val job = replaced(server)
+            val old = job.hidden("backup")
+            assertEquals(!connection, !Files.exists(dest.resolve("file")))
+            assertEquals("original", Files.readString(dest.resolve(old)))
+            assertEquals("Ambiguous replacement. Check file. The old file may still be $old. It is hidden. " +
+                "To see it, $show If file is missing, rename it to file. Source kept. Look in ${server.at(dest).display}.",
+                job.results.single().message)
+            dest.toFile().listFiles()!!.forEach { it.delete() }
+        }
+    }
+
+    /** Cancel names the unfinished copy, and only a replacement also says what happened to the old file. */
+    @Test fun aCancelledReplacementSaysThatTheOldFileWasNotReplaced() {
+        fun left(replace: Boolean): String {
+            val receipt = JSONObject().put("name", "a.txt").put("stageName", ".fx-stage-1").put("phase", "writing")
+            if (replace) receipt.put("backup", ".fx-backup-1").put("replace", JSONObject())
+            val state = JSONObject().put("item0", receipt)
+                .put("plan", JSONArray().put(JSONObject().put("name", "a.txt").put("parent", -1)))
+                .put("destination", JSONObject().put("location", Location.Local("/folder").toJson()).put("name", "folder"))
+            return Leftovers.find(JSONObject(), state, emptyList(), Leftovers.UNKNOWN).single().message!!
+        }
+        val stopped = "Stopped before it finished. Check stage .fx-stage-1 in /folder."
+        assertEquals("$stopped It may be unfinished and is hidden. To see it, $show a.txt was not replaced.", left(replace = true))
+        assertEquals(stopped, left(replace = false))
     }
 
     /** The app ends before the backup is removed, and another program changes the new file. */
