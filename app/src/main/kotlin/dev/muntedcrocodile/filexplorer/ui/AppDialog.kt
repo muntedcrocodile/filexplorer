@@ -8,12 +8,15 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.exclude
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AlertDialogDefaults
 import androidx.compose.material3.BasicAlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -45,17 +48,20 @@ internal val LocalScrollingDialog = compositionLocalOf<ScrollingDialog?> { null 
 
 /**
  * Whether a title and two rows of buttons would leave the text between them too little room to read
- * or scroll it, as in landscape at a large font size.
+ * or scroll it, as in landscape at a large font size or with the [keyboard] open.
  */
-internal fun lowForText(windowHeight: Dp, fontScale: Float): Boolean = windowHeight < 300.dp * fontScale
+internal fun lowForText(windowHeight: Dp, fontScale: Float, keyboard: Dp = 0.dp): Boolean = windowHeight - keyboard < 300.dp * fontScale
 
 /** Under half of what a low window shows, so that there is always something beside the list to drag the dialog by. */
 internal fun listHeight(windowHeight: Dp): Dp = windowHeight * 0.35f
 
 /**
- * The frame of every dialog. It is Material's [AlertDialog], but in a window that is too low for the text
+ * The frame of every dialog. It looks like Material's AlertDialog, but in a window that is too low for the text
  * size, the title, the text and the buttons scroll together. The buttons then come after everything they are
  * about. Inside [text], use [dialogScroll] and [dialogList] instead of a scroll or a list height of your own.
+ *
+ * The keyboard can change the layout while a field in [text] has the focus. So both layouts are the same
+ * composables with other modifiers: a second frame would start with an empty field and close the keyboard.
  */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -71,22 +77,26 @@ internal fun AppDialog(
 ) {
     val density = LocalDensity.current
     val height = with(density) { LocalWindowInfo.current.containerSize.height.toDp() }
-    if (!lowForText(height, density.fontScale)) {
-        CompositionLocalProvider(LocalScrollingDialog provides null) {
-            AlertDialog(onDismissRequest, confirmButton, dismissButton = dismissButton, title = title, text = text, shape = shape,
-                containerColor = containerColor, properties = properties)
-        }
-        return
-    }
-    BasicAlertDialog(onDismissRequest, properties = properties) {
-        val scroll = rememberScrollState()
-        CompositionLocalProvider(LocalScrollingDialog provides ScrollingDialog(scroll, listHeight(height))) {
+    val keyboard = with(density) { WindowInsets.ime.getBottom(density).toDp() }
+    // Android does not make a dialog's window smaller for the keyboard. The window ends above the navigation bar.
+    val covered = with(density) { WindowInsets.ime.exclude(WindowInsets.navigationBars).getBottom(density).toDp() }
+    val low = lowForText(height, density.fontScale, keyboard)
+    val scroll = rememberScrollState()
+    BasicAlertDialog(onDismissRequest, if (low) Modifier.padding(bottom = covered) else Modifier, properties) {
+        CompositionLocalProvider(LocalScrollingDialog provides if (low) ScrollingDialog(scroll, listHeight(height - keyboard)) else null) {
             Surface(shape = shape, color = containerColor, tonalElevation = AlertDialogDefaults.TonalElevation) {
-                Column(Modifier.verticalScroll(scroll).padding(horizontal = 24.dp, vertical = 16.dp)) {
-                    title?.let { Part(AlertDialogDefaults.titleContentColor, MaterialTheme.typography.headlineSmall, 8.dp, it) }
-                    text?.let { Part(AlertDialogDefaults.textContentColor, MaterialTheme.typography.bodyMedium, 12.dp, it) }
-                    Part(MaterialTheme.colorScheme.primary, MaterialTheme.typography.labelLarge, 0.dp) {
-                        FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
+                Column(if (low) Modifier.verticalScroll(scroll).padding(horizontal = 24.dp, vertical = 16.dp) else Modifier.padding(24.dp)) {
+                    title?.let {
+                        Part(AlertDialogDefaults.titleContentColor, MaterialTheme.typography.headlineSmall,
+                            Modifier.padding(bottom = if (low) 8.dp else 16.dp), it)
+                    }
+                    text?.let {
+                        Part(AlertDialogDefaults.textContentColor, MaterialTheme.typography.bodyMedium,
+                            if (low) Modifier.padding(bottom = 12.dp) else Modifier.weight(1f, fill = false).padding(bottom = 24.dp), it)
+                    }
+                    Part(MaterialTheme.colorScheme.primary, MaterialTheme.typography.labelLarge, Modifier.align(Alignment.End)) {
+                        FlowRow(if (low) Modifier.fillMaxWidth() else Modifier, horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                            verticalArrangement = Arrangement.spacedBy(if (low) 0.dp else 12.dp)) {
                             dismissButton?.invoke()
                             confirmButton()
                         }
@@ -98,9 +108,9 @@ internal fun AppDialog(
 }
 
 @Composable
-private fun Part(color: Color, style: TextStyle, below: Dp, content: @Composable () -> Unit) =
+private fun Part(color: Color, style: TextStyle, modifier: Modifier, content: @Composable () -> Unit) =
     CompositionLocalProvider(LocalContentColor provides color) {
-        ProvideTextStyle(style) { Box(Modifier.padding(bottom = below)) { content() } }
+        ProvideTextStyle(style) { Box(modifier) { content() } }
     }
 
 /** Lets the text of an [AppDialog] scroll, unless the whole dialog does. */
