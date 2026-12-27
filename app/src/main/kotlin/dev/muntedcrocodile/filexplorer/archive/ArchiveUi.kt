@@ -3,13 +3,14 @@ package dev.muntedcrocodile.filexplorer.archive
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.LinearProgressIndicator
@@ -27,6 +28,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -117,7 +119,7 @@ private fun Chip(label: String, selected: Boolean, onClick: () -> Unit) {
         modifier = Modifier
             .background(if (selected) Fx.selection else Color.Transparent, RoundedCornerShape(4.dp))
             .border(1.dp, if (selected) Fx.focus else Fx.border, RoundedCornerShape(4.dp))
-            .clickable(onClick = onClick)
+            .selectable(selected, role = Role.RadioButton, onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 6.dp),
     )
 }
@@ -533,7 +535,7 @@ fun CreateArchiveDialog(
         Line(if (sources.size == 1) visibleName(sources[0].name) else "${sources.size} items")
         Muted("In: ${visibleName(destinationDir.display)}")
         Field(name, { name = it }, "File name")
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(Modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             ArchiveFormat.creatable.forEach { f -> Chip(f.label, f == format) { choose(f) } }
         }
         if (format == ArchiveFormat.ZIP) {
