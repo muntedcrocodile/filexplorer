@@ -69,6 +69,10 @@ from another storage app.
   name, also after a lost connection, and when the destination folder was renamed in the meantime.
 - If the connection is lost just after a job was resumed, the result still names the hidden
   original of a file that was being replaced.
+- When replacing a file stops halfway, for example because the connection is lost, the result now
+  says which hidden file is the old one and which is the new one, how to show them, and that you
+  can rename one of them if the file is missing. If the new file was never finished, it says that
+  the old one was not replaced.
 - In an open job, tap the error to copy it, as with a result.
 - A new folder is named in the result if the app was closed before the job had recorded it.
 - A folder on a WebDAV server that was listed within a second of a change in it can be deleted,
