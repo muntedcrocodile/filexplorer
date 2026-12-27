@@ -66,6 +66,7 @@ class FakeApp(OldLook):
         self.selected, self.jobs, self.connections, self.trusted = [], [], {}, set()
         self.running, self.log, self.typed, self.text, self.count = False, [], "", {}, 0
         self.used, self.tidied = set(), set()
+        self.no_helper = set()       # the scripts that fail
         self.cannot_undo = {}         # a helper's command about an earlier run: what it says when it fails
         self.came, self.accepted = {}, False          # tab: the connection it uses; whether the editor may replace its file
         self.stages, self.cuts = 0, 0
@@ -685,7 +686,7 @@ class FakeApp(OldLook):
                 if group == "Editor":
                     self.draw_group("Drafts")
             else:
-                self.node(about)
+                self.node(f"{about}, and more")          # a later version can have more in a group, and then says so here
 
     def draw_group(self, group):
         if group == "Storage access" and "access" in self.trusted:

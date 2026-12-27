@@ -113,7 +113,7 @@ the sections `tests` and `datacopy` run without extra work. By hand, before the 
 
 ## How long a full round takes
 
-About ten hours of phone time for a release, without repeats. Split it: `--resume` and `--failed` make that cheap.
+About ten hours of phone time for a release, without repeats, and eleven over a slow link to the test servers. Split it: `--resume` and `--failed` make that cheap.
 "Measured now" is a run of the present steps on a phone. "Measured" is an earlier run, with the older and longer steps. "Counted" was never measured: it is
 the number of looks and taps that the section makes in `--prove`, at 0.87 seconds each, and the fixed waits. `transfers` took 0.84 seconds for each on a phone, and
 `connections` 0.93, with everything they wait for. Correct the numbers after the next round.
@@ -123,11 +123,11 @@ the number of looks and taps that the section makes in `--prove`, at 0.87 second
 | `tests` | 5 | Guess |
 | `connections` | 14 | Measured now |
 | `transfers` | 62 | Measured now: 65, before the steps read all places at once |
-| `cut-off` | 54 | Counted; one of its six steps was measured at 10 before it was shortened, and is about 9 now |
+| `cut-off` | 57 | Measured now |
 | `paste` | 15 | Measured now: 13, without `K4-replaced` |
-| `archives` | 57 | Counted; the 200 MB archive is read from three servers |
+| `archives` | 57, or 100 over a slow link | Counted, and measured now with answers after 55 to 145 ms; see below |
 | `servers` | 15 | Counted; measured 12 |
-| `dialogs` | 10 | Measured now: 10, but five of its questions failed |
+| `dialogs` | 11 | Measured now |
 | `find` | 22 | Measured 25 |
 | `thumbnails` | 21 | Counted; most of it is the scrolling through 10,000 files |
 | `idle`, `idle-dark` | 21, 4 | Counted; `idle` has 5 minutes of fixed waits |
@@ -139,11 +139,16 @@ the number of looks and taps that the section makes in `--prove`, at 0.87 second
 | `terminal` | 7 | Counted |
 | `grid`, `grid-servers` | 29, 27 | Counted |
 | `look` | 4 | Counted |
-| **All of these in one run** | **about 460** | |
+| **All of these in one run** | **about 465, or 510 over a slow link** | Only `archives` is known for both links |
 | `smoke` | 51 | Counted; measured 55 |
 | `release` | 55 | Counted |
 | `update-before`, `update-after` | 11, 23 | Counted; without the time to install |
 | `datacopy`, `restore`, `lan` | 10 each | Guess; only when they are needed |
+
+`archives` depends on the link more than the others. In the run of 100 minutes, with `FX_ROUTE_MB=3`, the steps on the phone alone took 25, as in a run before. The other 75 went to the servers:
+about 23 to download the archive of 200 MB five times (3 to 9 minutes each), and 19 to extract 124 small files there (7 to 12 seconds for each). The runner itself waited for
+nothing else, apart from two minutes in which the servers did not answer. So give a run a time limit of 150 minutes for `archives`, 90 for `cut-off` and 30 for
+`dialogs`. For another section take twice its minutes.
 
 `--short` saves about 24 minutes: 5 in `transfers`, 7 in `archives`, 6 in `smoke` and 6 in `release`. The results name what it leaves out. On SMB and WebDAV these
 are copying a folder back (`M2`), the questions about files on the phone (`M4`), and deleting on the phone (a part of `M10`). `A2` reads a small archive there,
@@ -230,8 +235,14 @@ aside, and with the new one in place and the older one still there. A command on
 phase, and `remote-route-stall.sh start --when-told` then stops all traffic at once. After that the route is taken down until the job has
 ended, or the app is stopped and opened again.
 
-The files on the server decide, compared by SHA-256, and not what the app shows. The original or the new file must be complete, under
-`big.bin` or a name that the job's result gives. `big.bin` must never be incomplete. Every `.fx-stage-…` and `.fx-backup-…` file that is left must
+The files on the server decide, compared by SHA-256, and not what the app shows. The original or the new file must be complete under its own
+name, `big.bin`, and `big.bin` must never be incomplete. After a force-stop the app is opened again and goes on by itself first. The name may be missing in one case only:
+the connection was lost after the older file moved aside and before the new one got its name. Then both files must be complete under their hidden
+names. A step of its own, such as `M11-sftp-lost-text`, checks the app's words about the hidden files that are left: which is the old and which the new
+file, that they are hidden, how to see them, and what to rename when `big.bin` is missing. Which file is which is decided by the checksums on the
+server, not by the hidden names. When it fails, it names what the result does not say, or says wrongly.
+After a force-stop it checks only an unfinished new file and an old file that is still hidden. When the app put the old file back, the result names the
+new file that is left, but the step doesn't ask whether it says that this file is hidden. Every `.fx-stage-…` and `.fx-backup-…` file that is left must
 be named in the result, and the file on the phone must be as before. A job that says "Completed" must have left the new file and nothing else.
 
 The notes tell which phase was hit, what the job said, and what the server had. The third phase can last only milliseconds. A phase that was missed is tried a
@@ -298,6 +309,10 @@ without a failed step. A job of somebody else is never touched.
 
 After a failed step the rest of that part is skipped, and the next part starts. If a file is lost or
 changed that should not be, the run stops and deletes nothing. Look at the files before you use `--clean`.
+
+When the test servers don't answer for five minutes, the run stops too, because no later step could compare a file. The step that ran then
+is "unclear" and gives the reason, and "Not compared" in the results tells what nobody looked at. The other files on the phone are still
+compared (`end-phone-files`). Nothing is deleted. When the servers come back sooner, the files are compared and the run goes on.
 
 ## Pictures
 

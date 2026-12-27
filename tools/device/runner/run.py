@@ -20,7 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from app import App                                      # noqa: E402
 from checks import Unclear                               # noqa: E402
-from frame import Run, SectionOver                       # noqa: E402
+from frame import Run, SectionOver, ServersGone          # noqa: E402
 from phone import SETTINGS, WORK, Phone, Refused         # noqa: E402
 from report import FAIL, PASS, SKIPPED, UNCLEAR, Report, write_whole  # noqa: E402
 from screen import Device, ScreenError                   # noqa: E402
@@ -105,6 +105,7 @@ NOT_TESTED = {
 }
 
 
+NOT_COMPARED = "Not compared"
 LOST = "Files lost or changed"
 CAPTURE_ENDED = "the capture had already ended"          # what logcat.sh says then
 CUT_OFF = " (cut off)"
@@ -286,7 +287,7 @@ def play(run, parsed, chosen):
     """Everything between the first look at the phone and the teardown."""
     report, undo = run.report, []
     before = None
-    lost = stopped = False
+    lost = stopped = gone = False
     old, failed, asked = getattr(parsed, "resume", None), getattr(parsed, "failed", None), getattr(parsed, "only", {})
     covers, baseline, first = list(chosen), None, None
     if old:
@@ -351,6 +352,7 @@ def play(run, parsed, chosen):
                     write_whole(run.folder / OUTSIDE, json.dumps(before))
                 elif wrong := run.outside_problems(before, now):
                     raise FilesLost("changed since the start of the run before: " + "; ".join(wrong[:40]))
+                run.needs_servers = True
                 notes.append(f"{sum(map(len, before.values()))} files and folders that must stay as they are")
             if (left or on_phone) and not follows:
                 with run.step("start-app", "The app opens"):
@@ -365,6 +367,9 @@ def play(run, parsed, chosen):
     except (FilesLost, Refused):
         lost = True
         print("Stopped. Everything on the phone and the servers stays as it is.", file=sys.stderr)
+    except ServersGone as reason:
+        gone = True
+        report.add("stopped", "The run ended early", UNCLEAR, reason)
     except (SectionOver, Stopped, KeyboardInterrupt) as reason:
         report.add("stopped", "The run ended early", UNCLEAR, reason if isinstance(reason, Stopped) else "")
         # A step that failed keeps its files, so that somebody can look at them. update-after needs those of update-before, also a second time.
@@ -375,7 +380,7 @@ def play(run, parsed, chosen):
     finally:
         for each in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             signal.signal(each, signal.SIG_IGN)      # the teardown is short, and must finish
-        teardown(run, undo, before, lost, stopped)
+        teardown(run, undo, before, lost or run.lost, stopped, gone)
 
 
 def write_state(run, apk, asked):
@@ -486,37 +491,64 @@ def route_down(run):
 def clean_stopped(run):
     """After somebody or a time limit stopped the run: no file may be lost, and then the runner's own folders go. The app is not used:
     it would go on with the job that was cut off."""
-    with run.step("end-clean", "No file was lost when the run was stopped, and the runner's own folders are gone", alone=True):
-        if run.world:
-            run.settle()
-        if left := between(run):
-            raise Unclear(f"phone-test/auto is still on {', '.join(left)}; the next run needs --clean")
+    if run.world:
+        run.settle()
+    if left := between(run):
+        raise Unclear(f"phone-test/auto is still on {', '.join(left)}; the next run needs --clean")
 
 
-def teardown(run, undo, before, lost, stopped=False):
+def compare_outside(run, before):
+    """[before] has the phone alone when the servers are gone."""
+    if wrong := run.outside_problems(before, run.outside(servers=len(before) > 1)):
+        raise StepFailed("; ".join(wrong[:40]))
+
+
+# What is true of the runner's own folders when the servers are gone, by Run.folders
+FOLDERS = {"there": "Nothing was deleted: phone-test/auto on the servers and test-work/auto on the phone stay. Look at them when the servers are back. "
+                    "The next run needs --clean, or --resume to go on with this one",
+           "partly": "The runner was deleting its own folders: phone-test/auto can be gone from some servers and still be on others, and test-work/auto can still be on "
+                     "the phone. Look at what is left when the servers are back. The next run needs --clean",
+           "deleted": "The runner had already deleted its own folders"}
+
+
+def teardown(run, undo, before, lost, stopped=False, gone=False):
+    """Every step is played, whatever the ones before it found."""
+    def end(name, what, act, *args):
+        nonlocal lost, gone
+        try:
+            with run.step(name, what, alone=True):
+                act(*args)
+        except FilesLost:
+            lost = True               # then every file stays as it is
+        except ServersGone:
+            gone = True
+        except Refused:
+            pass                      # the step says what the runner must not do
+
+    def stop_app():
+        run.phone.force_stop()
+        run.helper("app-processes.sh", "end", "none")
+
     if run.no_access and lost:    # the app must not start again now, because it goes on with its jobs
         run.report.fact("All-files access", "it is still off for the app. Switch it on by hand")
     elif run.no_access:
-        with run.step("end-access", "The app may read all files again", alone=True):
-            give_access(run)
-    with run.step("end-app", "The app is stopped and nothing of it runs", alone=True):
-        run.phone.force_stop()
-        run.helper("app-processes.sh", "end", "none")
-    if stopped:
-        try:
-            clean_stopped(run)
-        except FilesLost:
-            lost = True               # then every file stays as it is
+        end("end-access", "The app may read all files again", give_access, run)
+    end("end-app", "The app is stopped and nothing of it runs", stop_app)
+    if stopped and not lost and not gone:
+        end("end-clean", "No file was lost when the run was stopped, and the runner's own folders are gone", clean_stopped, run)
     if run.made:                  # after the app, whose terminal may still be writing there
-        with run.step("end-private", "No key and no copy of the app's data is left on the phone's shared storage", alone=True):
-            run.remove_made()
+        end("end-private", "No key and no copy of the app's data is left on the phone's shared storage", run.remove_made)
     if before is not None:
-        with run.step("end-files", "All other files on the phone and the servers are as before", alone=True):
-            if wrong := run.outside_problems(before, run.outside()):
-                raise StepFailed("; ".join(wrong[:40]))
+        if not gone:
+            end("end-files", "All other files on the phone and the servers are as before", compare_outside, run, before)
+        if gone:
+            end("end-phone-files", "All other files on the phone are as before", compare_outside, run, {"phone": before["phone"]})
+            unknown = "the files on the test servers, because they did not answer any more. " if run.folders == "deleted" else \
+                "the files on the test servers, and those of the test on the phone, because the servers did not answer any more. " \
+                "Whether the step that ran then lost a file is not known. "
+            run.report.fact(NOT_COMPARED, unknown + (FOLDERS[run.folders].partition(" The next run")[0] if lost else FOLDERS[run.folders]))      # a run that lost a file is not continued
     if "route" in undo:
-        with run.step("end-route", "The route is down and nothing of it is left", alone=True):
-            route_down(run)
+        end("end-route", "The route is down and nothing of it is left", route_down, run)
     if run.app.tidied:
         run.report.fact("Done to go on after a failure", "; ".join(run.app.tidied))
     if lost:

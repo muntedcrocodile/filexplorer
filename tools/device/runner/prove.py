@@ -82,6 +82,8 @@ class FakeChecker(Checker):
         self.app, self.root, self.quick = app, app.root, quick
 
     def ssh(self, command, timeout=120, check=True, stdin=None, again=False):
+        if self.app.gone():
+            raise Unclear("ssh ended with 255: Connection closed")
         if self.app.stalled or self.app.away:
             raise Unclear("ssh ended with 255: it uses the same route as the app")
         command = command.replace("/check/", f"{self.root}/check/").replace("/data/phone-test", f"{self.root}/check/ssh/phone-test")
@@ -108,6 +110,8 @@ class FakeChecker(Checker):
             return False
         place = self.root / "check" / server.key / "phone-test"
         shutil.rmtree(place / folder, ignore_errors=True)
+        if self.app.leaves:           # after the first folder
+            self.app.gone = lambda: True
         if self.app.bad("the clean-up takes a neighbour"):
             (place / "in/keep.txt").unlink(missing_ok=True)
         return True
@@ -153,6 +157,8 @@ class FakeRun(Run):
         return False
 
     def helper(self, script, *args, timeout=180, folder=None):
+        if (script, *args[:1]) in self.phone.app.no_helper:
+            raise Unclear(f"{script} failed")
         if script in ("remote-route-down.sh", "remote-route-up.sh") and not folder:
             self.phone.app.route(script == "remote-route-up.sh")
         if folder:
@@ -484,9 +490,13 @@ def kept_problems():
         both = {"cut-off": {"M11-sftp-lost", "M11-sftp-stop"}}
         _, report, steps = run("part", "cut-off", fault="a cut-off Replace does not name the older file", goes_on=True, only=both)
         expect(f"one part fails, and the next one passes: {steps}", steps.get("M11-sftp-lost") == FAIL and steps.get("M11-sftp-stop") == PASS)
+        expect(f"what the app said about the attempt that failed is looked at too: {steps}", steps.get("M11-sftp-lost-text") == FAIL)
         expect(f"nothing counts as lost: {report.facts}", runner.LOST not in report.facts)
         expect(f"the files of the part that failed stay, and only those: {ours()}", any("/cut-sftp-lost/aside/.fx-backup-" in path for path in ours())
                and not any(path.startswith("check/") and "cut-sftp-stop" in path for path in ours()))
+    with one_world() as (run, app, ours):
+        _, report, steps = run("aside", "cut-off", fault="an old file stays after a restart", goes_on=True, only={"cut-off": {"M11-sftp-stop"}})
+        expect(f"an old file that stays after a restart is fine when the result tells how to see it: {steps}", steps.get("M11-sftp-stop-text") == PASS and report.verdict == PASS)
     one = {"cut-off": {"M11-sftp-lost"}}
     with one_world() as (run, app, ours):
         _, report, steps = run("replace", "cut-off", stop="M11-sftp-lost", only=one)
@@ -629,8 +639,79 @@ def stop_at(fake, step):
     fake.step = watched
 
 
-def one_run(app, keys, folder, everything, sections, clean, before, cut=None, stop=None, short=False, goes_on=False, **parsed):
-    clock, fault, app.busy = Clock(app), app.fault, 0.0
+def gone_at(fake, step, seconds, also=lambda: None):
+    """The test servers go away when [step] begins, for so many [seconds]."""
+    real, clock = fake.step, fake.device.clock
+
+    def watched(name, *args, **more):
+        if name == step:
+            until = clock() + seconds
+            fake.app.device.app.gone = lambda: clock() < until
+            also()
+        return real(name, *args, **more)
+    fake.step = watched
+
+
+def gone_problems():
+    """Servers that don't answer any more: for good, for a minute, and only at the end."""
+    wrong, one = [], {"transfers": {"M1-sftp", "M1-smb"}}
+
+    def expect(what, right):
+        if not right:
+            wrong.append(what)
+
+    def not_passed(report):
+        return {step["step"]: step["result"] for step in report.steps if step["result"] != PASS}
+    with one_world() as (run, app, ours):
+        _, report, steps = run("good", "transfers,paste", gone=("M1-sftp", 1e9), only=one)
+        expect(f"one step and the end of the run are unclear, and nothing else is played: {not_passed(report)}",
+               not_passed(report) == {"M1-sftp": UNCLEAR, "stopped": UNCLEAR} and "paste-log" not in steps and report.verdict == UNCLEAR)
+        expect(f"the results say what was not compared: {report.facts}", runner.NOT_COMPARED in report.facts and runner.LOST not in report.facts)
+        expect("the other files on the phone are compared", steps.get("end-phone-files") == PASS and "end-files" not in steps)
+        expect(f"everything stays: {ours()[:3]}", any(path.startswith("sdcard/") for path in ours()) and any(path.startswith("check/") for path in ours()))
+    with one_world() as (run, app, ours):
+        beside = app.root / "sdcard/FileXplorerFixtures/other.txt"
+        _, report, steps = run("damaged", "transfers", gone=("M1-sftp", 1e9, lambda: beside.write_bytes(b"damaged")), only=one)
+        expect(f"damage on the phone is seen without the servers too: {steps}", steps.get("end-phone-files") == FAIL and report.verdict == FAIL)
+    with one_world() as (run, app, ours):
+        _, report, steps = run("back", "transfers", gone=("M1-sftp", 100), only=one)
+        expect(f"when they come back, the run goes on, and the files are compared: {not_passed(report)}",
+               steps.get("M1-smb") == PASS and runner.NOT_COMPARED not in report.facts and set(not_passed(report)) == {"M1-sftp"})
+    with one_world() as (run, app, ours):
+        def lose():
+            for path in (app.root / "sdcard/FileXplorerFixtures/test-work/auto").rglob("*"):
+                if path.is_file():
+                    path.unlink()
+        _, report, steps = run("back-lost", "transfers", gone=("M1-sftp", 100, lose), only=one)
+        expect(f"a file that was lost meanwhile is found by the step itself, once they are back: {not_passed(report)}, {report.facts}",
+               steps.get("M1-sftp") == FAIL and runner.LOST in report.facts and "M1-smb" not in steps and not any(step.startswith("restart-") for step in steps))
+    with one_world() as (run, app, ours):
+        _, report, steps = run("end", "transfers", gone=("end-files", 1e9), only={"transfers": {"M1-sftp"}})
+        expect(f"servers that go away at the end: {not_passed(report)}", not_passed(report) == {"end-files": UNCLEAR} and steps.get("end-phone-files") == PASS
+               and "already deleted" in report.facts.get(runner.NOT_COMPARED, ""))
+    # In the teardown, with a step of it that fails, so that the runner looks at the servers there
+    for step, helper in (("end-app", ("app-processes.sh", "end")), ("end-app", ("remote-route-down.sh",))):
+        with one_world() as (run, app, ours):
+            _, report, steps = run("teardown", "transfers", stop="M1-sftp", gone=(step, 1e9, lambda helper=helper: app.no_helper.add(helper)), only={"transfers": {"M1-sftp"}})
+            expect(f"every step of the teardown is played: {steps}, {report.facts}", {"end-app", "end-phone-files", "end-route"} <= steps.keys() and report.over
+                   and runner.NOT_COMPARED in report.facts and steps["end-phone-files"] == PASS and ours())
+    # After a lost file
+    with one_world() as (run, app, ours):
+        _, report, steps = run("lost", "cut-off", fault="a cut-off Replace loses both files", only={"cut-off": {"M11-sftp-lost"}},
+                               gone=("cut-off-crashes", 1e9, lambda: app.no_helper.add(("crash-scan.sh", "cut-off"))))
+        expect(f"a lost file stays the first reason: {steps}, {report.facts}", steps.get("cut-off-crashes") == UNCLEAR and runner.LOST in report.facts and report.verdict == FAIL
+               and "--resume" not in report.facts[runner.NOT_COMPARED])
+    # While the runner deletes its own folders
+    with one_world() as (run, app, ours):
+        _, report, steps = run("partly", "transfers", stop="M1-sftp", gone=("end-clean", 0, lambda: setattr(app, "leaves", True)), only={"transfers": {"M1-sftp"}})
+        told = report.facts.get(runner.NOT_COMPARED, "")
+        expect(f"the results don't say that nothing was deleted: {steps}, {told}", steps.get("end-clean") == UNCLEAR and "was deleting its own folders" in told and "Nothing was deleted" not in told)
+    return wrong
+
+
+def one_run(app, keys, folder, everything, sections, clean, before, cut=None, stop=None, short=False, goes_on=False, gone=None, **parsed):
+    clock, fault, app.busy, app.gone = Clock(app), app.fault, 0.0, lambda: False
+    app.leaves = False
     secrets = {"password": "pw-secret", "passphrase": "phrase-secret"}
     redact = runner.redactor(secrets, app.lan.private if sections == "lan" else [])
     phone = FakePhone(app, clock.pause)
@@ -644,6 +725,8 @@ def one_run(app, keys, folder, everything, sections, clean, before, cut=None, st
         cut_at(fake, cut)
     if stop:
         stop_at(fake, stop)
+    if gone:
+        gone_at(fake, *gone)
     with contextlib.suppress(Cut):
         runner.play(fake, SimpleNamespace(apk=None, clean=clean, keep=False, **parsed), [each for each in sections.split(",") if each])
     for each in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
@@ -954,7 +1037,7 @@ def prove(helpers=None, sections=None, names=None, jobs=4):
         alone = (*runner.ALONE, *runner.RELEASE)
         together = [name for name in sections if name not in alone]
         groups = [] if names else [group for group in (together, *([name] for name in sections if name in alone), whole * ["smoke", "servers"]) if group]
-        more = [pool.submit(each) for each in (again_problems, update_again_problems, kept_problems)] if whole and not names else []
+        more = [pool.submit(each) for each in (again_problems, update_again_problems, kept_problems, gone_problems)] if whole and not names else []
         good = [(group, pool.submit(good_run, group)) for group in groups]
         repeated = [] if names else [name for name in sections if name in REPEATED.values()]
         fewer = [(group, pool.submit(good_run, group, short=True)) for group in ([name for name in repeated if name != "release"], [name for name in repeated if name == "release"]) if group]
@@ -966,7 +1049,8 @@ def prove(helpers=None, sections=None, names=None, jobs=4):
             problems, steps = result.result()
             tell(f"a good app passes all {steps} steps of {', '.join(group)} with --short", problems)
         for what, result in zip(("a run that was cut off goes on, and failed steps are played again alone",
-                                 "the end of update-before alone leaves what update-after needs", "the runner keeps what somebody still needs"), more):
+                                 "the end of update-before alone leaves what update-after needs", "the runner keeps what somebody still needs",
+                                 "a run ends with one reason when the test servers are gone for good"), more):
             tell(what, result.result())
         for fault, result in waiting:
             tell(f"{fault} -> {FAULTS[fault][1]}", [problem] if (problem := result.result()) else [])

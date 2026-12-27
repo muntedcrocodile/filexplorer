@@ -19,6 +19,13 @@ from world import FilesLost, StepFailed, World, read_all
 CODE_WORDS = re.compile(r"\b\w+(Exception|Error)\b|\bE[A-Z]{4,}\b|\berrno\b|\b(java|javax|kotlin|android)\.\w+|\bnull\b|\bSTATUS_\w+")
 
 
+AWAY = 300                        # seconds without any answer from the test servers, after which the run gives up
+
+
+class ServersGone(Exception):
+    """The test servers don't answer for good. No later step could compare a file, so the run ends."""
+
+
 class SectionOver(Exception):
     """A step failed, and the rest of the section builds on it."""
 
@@ -57,8 +64,11 @@ class Run:
         self.world = None
         self.section = None       # the name of the one that runs now, which its log has too
         self.connected = set()
+        self.folders = "there"    # the runner's own ones on the servers and the phone: "there", "partly" while they are deleted, or "deleted"
         self.made = []            # what this run made on the phone and must not stay there: a key, or a copy of the app's data
         self.replacing = None     # while a Replace is cut off: a look at the server that fails when neither file is complete there
+        self.needs_servers = False      # once the run has looked at the files there
+        self.lost = False         # a step found a lost file. No later reason to end the run may hide that
         self.unsettled = False    # a step failed, so a job may still have changed files after the look
         self.short = False        # --short: some steps are not repeated on every server
         self.no_access = False    # all-files access was taken from the app, and did not come back yet
@@ -75,11 +85,12 @@ class Run:
         except (StepFailed, ScreenError, Unclear, FilesLost, Refused, OSError, subprocess.SubprocessError, ValueError, KeyError, IndexError) as problem:
             kept = self.device.evidence(self.folder / f"at-{name}")
             problem = self.after_failure(problem)
-            result = UNCLEAR if isinstance(problem, Unclear) else FAIL
-            text = str(problem) if isinstance(problem, (StepFailed, ScreenError, Unclear, FilesLost)) else repr(problem)
+            result = UNCLEAR if isinstance(problem, (Unclear, ServersGone)) else FAIL
+            text = str(problem) if isinstance(problem, (StepFailed, ScreenError, Unclear, FilesLost, ServersGone)) else repr(problem)
             self.unsettled = True
+            self.lost = self.lost or isinstance(problem, FilesLost)
             self.report.add(name, what, result, "; ".join([*notes, text]), time.monotonic() - started, kept)
-            if isinstance(problem, (FilesLost, Refused)):
+            if isinstance(problem, (FilesLost, Refused, ServersGone)):
                 raise problem
             if not alone:
                 raise SectionOver(name) from problem
@@ -87,16 +98,40 @@ class Run:
             self.report.add(name, what, PASS, "; ".join(notes), time.monotonic() - started)
 
     def after_failure(self, problem):
-        """The problem itself, or a lost file, which is worse."""
-        if self.world is None or isinstance(problem, (FilesLost, Refused)):
+        """The problem itself, or a lost file or servers that are gone, which is worse."""
+        if isinstance(problem, (FilesLost, Refused)):
             return problem
-        try:
-            self.settle()
-        except FilesLost as lost:
-            return FilesLost(f"{problem}; {lost}")
-        except (StepFailed, Unclear, OSError, subprocess.SubprocessError) as unread:
-            return StepFailed(f"{problem}; and the files could not be compared: {unread}")
-        return problem
+        if self.world is None:
+            return problem if not isinstance(problem, Unclear) or self.servers_answer() else self.gone(problem)
+        for last in (False, True):
+            try:
+                self.settle()
+                return problem
+            except FilesLost as lost:
+                return FilesLost(f"{problem}; {lost}")
+            except (StepFailed, Unclear, OSError, subprocess.SubprocessError) as unread:
+                if not self.servers_answer():
+                    return self.gone(problem)
+                if last or isinstance(unread, StepFailed):       # otherwise they may just have come back, so look once more
+                    return StepFailed(f"{problem}; and the files could not be compared: {unread}")
+
+    def servers_answer(self):
+        """Whether the test servers answer, now or within [AWAY] seconds. Yes for a run that doesn't use them."""
+        end = self.device.clock() + AWAY
+        while self.needs_servers:
+            try:
+                self.checker.ssh("true", timeout=30)
+                break
+            except (Unclear, OSError):
+                if self.device.clock() > end:
+                    return False
+                self.device.pause(10)
+        return True
+
+    def gone(self, problem):
+        """From here on nothing asks the servers again."""
+        self.needs_servers, self.world = False, None
+        return ServersGone(f"the test servers did not answer for {AWAY // 60} minutes, so the run stopped in this step. It had: {problem}")
 
     def settle(self):
         """Look for lost files, and go on from the files that are there."""
@@ -203,11 +238,11 @@ class Run:
         readers = {"phone": self.phone.tree}
         for name in names:
             readers[name] = lambda name=name: self.server_tree(name)
-        self.world = World(readers)
+        self.world, self.folders = World(readers), "there"
 
-    def outside(self):
-        """Everything the run must not change: the other fixtures on the phone and on the servers."""
-        found = read_all({"phone": lambda: self.phone.tree(FIXTURES, timeout=900)} | {name: lambda server=server: self.checker.tree(server) for name, server in self.servers.items()})
+    def outside(self, servers=True):
+        """Everything the run must not change: the other fixtures on the phone and, with [servers], on the servers."""
+        found = read_all({"phone": lambda: self.phone.tree(FIXTURES, timeout=900)} | {name: lambda server=server: self.checker.tree(server) for name, server in self.servers.items() if servers})
         found = {place: without(tree, "auto" if place != "phone" else WORK[len(FIXTURES) + 1:]) for place, tree in found.items()}
         found["phone"].pop("test-work", None)
         return found
