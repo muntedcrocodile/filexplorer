@@ -716,7 +716,7 @@ class BackendTransferTest {
 
     @Test fun aHalfDoneRestoreForAMissingSourceNamesBothFiles() {
         val (message, backup) = lateRestoreForAMissingSource(copies = true)
-        assertTrue(message, message.contains("Check c and $backup"))
+        assertTrue(message, message.startsWith("Restore unconfirmed. Check c.") && "The old file may be $backup, the new one .fx-stage-" in message)
     }
 
     @Test fun retriedRestoreStillRefusesAReplacedBackup() {

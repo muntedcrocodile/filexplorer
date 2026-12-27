@@ -637,7 +637,7 @@ class OperationJournalTest {
             throw FsException(FsError.EXISTS, "Already exists: $name")
         }
         val message = job.results.single().message!!
-        assertTrue(message, message.contains("Check file and $backup"))
+        assertTrue(message, message.startsWith("Restore unconfirmed. Check file.") && "The old file may be $backup, the new one .fx-stage-" in message)
     }
 
     @Test fun aRestoreWhoseNamesCannotBeLookedUpNamesBothFiles() {
@@ -647,7 +647,7 @@ class OperationJournalTest {
             throw FsException(FsError.IO, "Timed out")
         }
         val message = job.results.single().message!!
-        assertTrue(message, message.contains("Check file and $backup"))
+        assertTrue(message, message.startsWith("Restore unconfirmed. Check file.") && "The old file may be $backup, the new one .fx-stage-" in message)
     }
 
     /** The second link is removed after a restart, unless it was edited in the meantime or the job never saw it. */
