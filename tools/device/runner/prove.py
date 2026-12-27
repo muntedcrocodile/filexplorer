@@ -82,6 +82,8 @@ class FakeChecker(Checker):
         self.app, self.root, self.quick = app, app.root, quick
 
     def ssh(self, command, timeout=120, check=True, stdin=None, again=False):
+        if self.app.gone():
+            raise Unclear("ssh ended with 255: Connection closed")
         if self.app.stalled or self.app.away:
             raise Unclear("ssh ended with 255: it uses the same route as the app")
         command = command.replace("/check/", f"{self.root}/check/").replace("/data/phone-test", f"{self.root}/check/ssh/phone-test")
@@ -629,8 +631,53 @@ def stop_at(fake, step):
     fake.step = watched
 
 
-def one_run(app, keys, folder, everything, sections, clean, before, cut=None, stop=None, short=False, goes_on=False, **parsed):
-    clock, fault, app.busy = Clock(app), app.fault, 0.0
+def gone_at(fake, step, seconds, also=lambda: None):
+    """The test servers go away when [step] begins, for so many [seconds]."""
+    real, clock = fake.step, fake.device.clock
+
+    def watched(name, *args, **more):
+        if name == step:
+            until = clock() + seconds
+            fake.app.device.app.gone = lambda: clock() < until
+            also()
+        return real(name, *args, **more)
+    fake.step = watched
+
+
+def gone_problems():
+    """Servers that don't answer any more: for good, for a minute, and only at the end."""
+    wrong, one = [], {"transfers": {"M1-sftp", "M1-smb"}}
+
+    def expect(what, right):
+        if not right:
+            wrong.append(what)
+
+    def not_passed(report):
+        return {step["step"]: step["result"] for step in report.steps if step["result"] != PASS}
+    with one_world() as (run, app, ours):
+        _, report, steps = run("good", "transfers,paste", gone=("M1-sftp", 1e9), only=one)
+        expect(f"one step and the end of the run are unclear, and nothing else is played: {not_passed(report)}",
+               not_passed(report) == {"M1-sftp": UNCLEAR, "stopped": UNCLEAR} and "paste-log" not in steps and report.verdict == UNCLEAR)
+        expect(f"the results say what was not compared: {report.facts}", runner.NOT_COMPARED in report.facts and runner.LOST not in report.facts)
+        expect("the other files on the phone are compared", steps.get("end-phone-files") == PASS and "end-files" not in steps)
+        expect(f"everything stays: {ours()[:3]}", any(path.startswith("sdcard/") for path in ours()) and any(path.startswith("check/") for path in ours()))
+    with one_world() as (run, app, ours):
+        beside = app.root / "sdcard/FileXplorerFixtures/other.txt"
+        _, report, steps = run("damaged", "transfers", gone=("M1-sftp", 1e9, lambda: beside.write_bytes(b"damaged")), only=one)
+        expect(f"damage on the phone is seen without the servers too: {steps}", steps.get("end-phone-files") == FAIL and report.verdict == FAIL)
+    with one_world() as (run, app, ours):
+        _, report, steps = run("back", "transfers", gone=("M1-sftp", 100), only=one)
+        expect(f"when they come back, the run goes on, and the files are compared: {not_passed(report)}",
+               steps.get("M1-smb") == PASS and runner.NOT_COMPARED not in report.facts and set(not_passed(report)) == {"M1-sftp"})
+    with one_world() as (run, app, ours):
+        _, report, steps = run("end", "transfers", gone=("end-files", 1e9), only={"transfers": {"M1-sftp"}})
+        expect(f"servers that go away at the end: {not_passed(report)}", not_passed(report) == {"end-files": UNCLEAR} and steps.get("end-phone-files") == PASS
+               and runner.NOT_COMPARED in report.facts)
+    return wrong
+
+
+def one_run(app, keys, folder, everything, sections, clean, before, cut=None, stop=None, short=False, goes_on=False, gone=None, **parsed):
+    clock, fault, app.busy, app.gone = Clock(app), app.fault, 0.0, lambda: False
     secrets = {"password": "pw-secret", "passphrase": "phrase-secret"}
     redact = runner.redactor(secrets, app.lan.private if sections == "lan" else [])
     phone = FakePhone(app, clock.pause)
@@ -644,6 +691,8 @@ def one_run(app, keys, folder, everything, sections, clean, before, cut=None, st
         cut_at(fake, cut)
     if stop:
         stop_at(fake, stop)
+    if gone:
+        gone_at(fake, *gone)
     with contextlib.suppress(Cut):
         runner.play(fake, SimpleNamespace(apk=None, clean=clean, keep=False, **parsed), [each for each in sections.split(",") if each])
     for each in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
@@ -954,7 +1003,7 @@ def prove(helpers=None, sections=None, names=None, jobs=4):
         alone = (*runner.ALONE, *runner.RELEASE)
         together = [name for name in sections if name not in alone]
         groups = [] if names else [group for group in (together, *([name] for name in sections if name in alone), whole * ["smoke", "servers"]) if group]
-        more = [pool.submit(each) for each in (again_problems, update_again_problems, kept_problems)] if whole and not names else []
+        more = [pool.submit(each) for each in (again_problems, update_again_problems, kept_problems, gone_problems)] if whole and not names else []
         good = [(group, pool.submit(good_run, group)) for group in groups]
         repeated = [] if names else [name for name in sections if name in REPEATED.values()]
         fewer = [(group, pool.submit(good_run, group, short=True)) for group in ([name for name in repeated if name != "release"], [name for name in repeated if name == "release"]) if group]
@@ -966,7 +1015,8 @@ def prove(helpers=None, sections=None, names=None, jobs=4):
             problems, steps = result.result()
             tell(f"a good app passes all {steps} steps of {', '.join(group)} with --short", problems)
         for what, result in zip(("a run that was cut off goes on, and failed steps are played again alone",
-                                 "the end of update-before alone leaves what update-after needs", "the runner keeps what somebody still needs"), more):
+                                 "the end of update-before alone leaves what update-after needs", "the runner keeps what somebody still needs",
+                                 "a run ends with one reason when the test servers are gone for good"), more):
             tell(what, result.result())
         for fault, result in waiting:
             tell(f"{fault} -> {FAULTS[fault][1]}", [problem] if (problem := result.result()) else [])

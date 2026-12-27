@@ -303,6 +303,10 @@ without a failed step. A job of somebody else is never touched.
 After a failed step the rest of that part is skipped, and the next part starts. If a file is lost or
 changed that should not be, the run stops and deletes nothing. Look at the files before you use `--clean`.
 
+When the test servers don't answer for five minutes, the run stops too, because no later step could compare a file. The step that ran then
+is "unclear" and gives the reason, and "Not compared" in the results tells what nobody looked at. The other files on the phone are still
+compared (`end-phone-files`). Nothing is deleted. When the servers come back sooner, the files are compared and the run goes on.
+
 ## Pictures
 
 ```bash
