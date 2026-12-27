@@ -60,7 +60,9 @@ object TerminalRegistry {
         return sessions.filterKeys { it.tabId == tabId }.values.toList()
     }
 
-    fun isRunning(tabId: String) = all(tabId).any { it.terminal.isRunning }
+    /** False for a shell that was told to end, even before its process is gone. */
+    fun isRunning(tabId: String) =
+        all(tabId).any { it.terminal.isRunning && it.exitCode.value != LocalShellSession.CLOSED }
 
     /** True while a shell of this kind runs, starts or is still being stopped. */
     internal fun inUse(kind: ShellKind): Boolean {
