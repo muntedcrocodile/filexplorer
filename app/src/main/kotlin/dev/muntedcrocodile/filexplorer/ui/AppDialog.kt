@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.ui
 
+import android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
+import android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_PAN
+import android.view.WindowManager.LayoutParams.SOFT_INPUT_MASK_ADJUST
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.MutatePriority
 import androidx.compose.foundation.layout.Arrangement
@@ -26,17 +29,20 @@ import androidx.compose.material3.ProvideTextStyle
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
 
 /** Set inside a dialog that scrolls as a whole. [list] is the most height for a list with a scroll of its own. */
 internal class ScrollingDialog(private val scroll: ScrollState, val list: Dp) {
@@ -83,6 +89,7 @@ internal fun AppDialog(
     val low = lowForText(height, density.fontScale, keyboard)
     val scroll = rememberScrollState()
     BasicAlertDialog(onDismissRequest, if (low) Modifier.padding(bottom = covered) else Modifier, properties) {
+        KeepInPlace(low)
         CompositionLocalProvider(LocalScrollingDialog provides if (low) ScrollingDialog(scroll, listHeight(height - keyboard)) else null) {
             Surface(shape = shape, color = containerColor, tonalElevation = AlertDialogDefaults.TonalElevation) {
                 Column(if (low) Modifier.verticalScroll(scroll).padding(horizontal = 24.dp, vertical = 16.dp) else Modifier.padding(24.dp)) {
@@ -104,6 +111,20 @@ internal fun AppDialog(
                 }
             }
         }
+    }
+}
+
+/**
+ * By default, Android moves a dialog's window up to show what has the focus above the keyboard. When the dialog
+ * makes room for the keyboard itself, that moves it too far, or up and down with every letter. Android's
+ * default is set by its own name again, because "unspecified" would keep the last mode.
+ */
+@Composable
+private fun KeepInPlace(low: Boolean) {
+    val window = (LocalView.current.parent as? DialogWindowProvider)?.window ?: return
+    LaunchedEffect(window, low) {
+        if (low) window.setSoftInputMode(SOFT_INPUT_ADJUST_NOTHING)
+        else if (window.attributes.softInputMode and SOFT_INPUT_MASK_ADJUST == SOFT_INPUT_ADJUST_NOTHING) window.setSoftInputMode(SOFT_INPUT_ADJUST_PAN)
     }
 }
 
