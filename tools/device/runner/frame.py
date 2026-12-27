@@ -64,9 +64,11 @@ class Run:
         self.world = None
         self.section = None       # the name of the one that runs now, which its log has too
         self.connected = set()
+        self.folders = "there"    # the runner's own ones on the servers and the phone: "there", "partly" while they are deleted, or "deleted"
         self.made = []            # what this run made on the phone and must not stay there: a key, or a copy of the app's data
         self.replacing = None     # while a Replace is cut off: a look at the server that fails when neither file is complete there
         self.needs_servers = False      # once the run has looked at the files there
+        self.lost = False         # a step found a lost file. No later reason to end the run may hide that
         self.unsettled = False    # a step failed, so a job may still have changed files after the look
         self.short = False        # --short: some steps are not repeated on every server
         self.no_access = False    # all-files access was taken from the app, and did not come back yet
@@ -86,6 +88,7 @@ class Run:
             result = UNCLEAR if isinstance(problem, (Unclear, ServersGone)) else FAIL
             text = str(problem) if isinstance(problem, (StepFailed, ScreenError, Unclear, FilesLost, ServersGone)) else repr(problem)
             self.unsettled = True
+            self.lost = self.lost or isinstance(problem, FilesLost)
             self.report.add(name, what, result, "; ".join([*notes, text]), time.monotonic() - started, kept)
             if isinstance(problem, (FilesLost, Refused, ServersGone)):
                 raise problem
@@ -235,7 +238,7 @@ class Run:
         readers = {"phone": self.phone.tree}
         for name in names:
             readers[name] = lambda name=name: self.server_tree(name)
-        self.world = World(readers)
+        self.world, self.folders = World(readers), "there"
 
     def outside(self, servers=True):
         """Everything the run must not change: the other fixtures on the phone and, with [servers], on the servers."""

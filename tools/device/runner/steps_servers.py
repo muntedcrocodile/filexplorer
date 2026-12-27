@@ -230,17 +230,19 @@ def clean_servers(run):
 
 def between(run):
     """Before a section: nothing of the one before it is left, on the phone or on the servers."""
-    run.world = None
+    run.world, run.folders = None, "partly"
     left = clean_servers(run)
     run.phone.remove(WORK)
+    run.folders = "partly" if left else "deleted"
     return left
 
 
 def cleanup(run):
     """Delete what the runner made: phone-test/auto on each server, and its folder on the phone. The app is only used where
     nothing else works. That it deletes the right things is tested in the section "transfers"."""
-    run.world = None
+    run.world, run.folders = None, "partly"
     with run.step("Z", "Delete the runner's own folders, and nothing else") as notes:
         for name in clean_servers(run):
             delete_auto(run, name, notes)
         run.phone.remove(WORK)
+        run.folders = "deleted"

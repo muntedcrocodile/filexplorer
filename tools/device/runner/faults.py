@@ -67,6 +67,7 @@ FAULTS = {
     "a result does not tell that the new file may be unfinished": ("cut-off", "M11-sftp-lost-text", False),
     "a result does not tell how to see the new file": ("cut-off", "M11-sftp-lost-text", False),
     "a result does not tell that nothing was replaced": ("cut-off", "M11-sftp-lost-text", False),
+    "an old file that stays after a restart is hidden, and the result does not say so": ("cut-off", "M11-sftp-stop-text", False),
     "a cut-off Replace never ends": ("cut-off", "M11-sftp-lost", False),
     "a cut-off Replace takes the source": ("cut-off", "M11-sftp-lost", True),
     "a cut-off Replace makes another file": ("cut-off", "M11-sftp-lost", False),

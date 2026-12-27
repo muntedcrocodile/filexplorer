@@ -164,11 +164,11 @@ def cut_off_replace(run, name, how, far, folder, aim, notes, advice):
     left = ", ".join(f"{path} ({kinds.get(value, 'incomplete')})" for path, value in sorted(end.items()))
     said = " / ".join(" ".join(each.split()) for each in results)
     notes.append(f"{SHOWN[hit] if hit else 'not cut off in time'}: {line}; {said}; on the server: {left}")
+    # After a force-stop the app has looked at the files itself. Only an unfinished write or an old file that is still aside is left for the user.
+    if leftovers(end) and (there is None or hit == WRITING or any(path.startswith(".fx-backup-") for path in end)):
+        advice.append((SHOWN[hit], wrong_advice(results, end, old, new), said))        # also when the files are not right
     # The last request may still arrive after the cut: from "whole" the older file can move aside, but nothing takes the name away again.
     told_right(line, results, end, old, new, between=how == "lost" and there is None and hit == ASIDE and aim in (WHOLE, ASIDE))
-    # After a force-stop the app has looked at the files itself, and only an unfinished write is left for the user.
-    if leftovers(end) and (there is None or hit == WRITING):
-        advice.append((SHOWN[hit], wrong_advice(results, end, old, new), said))
     run.replacing = None
     # The files that the job named may stay for now.
     world.drop(name, folder)

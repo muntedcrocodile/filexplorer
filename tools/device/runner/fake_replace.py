@@ -161,6 +161,9 @@ class ReplaceApp(SmokeApp):
                              + (f" and {backup.name}." if backup.exists() else "."))
         if self.bad("a cut-off Replace damages the new file"):
             goal.write_bytes(goal.read_bytes()[:-1])
+        if self.fault in ("an old file that stays after a restart is hidden, and the result does not say so", "an old file stays after a restart"):
+            words = "" if self.bad("an old file that stays after a restart is hidden, and the result does not say so") else self.left_over(backup.name)
+            return self.over(job, name, f"Interrupted publication. Check big.bin, {backup.name}.{words} Source kept.")
         if not self.bad("a cut-off Replace says Completed and leaves the backup"):
             backup.unlink()
         return self.over(job, name)
