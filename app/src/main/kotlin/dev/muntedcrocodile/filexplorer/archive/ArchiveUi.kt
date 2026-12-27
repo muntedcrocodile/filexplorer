@@ -202,15 +202,21 @@ fun ArchiveJobPasswordHost() {
 /**
  * Discloses and, once the user agrees, performs the local copy described by [request]
  * (from [ArchiveStaging.needed] or [ArchiveErrors.stagingNeeded]). When nested archives need
- * further copies, each is asked for in turn. [onReady] is called when the archive can be opened.
+ * further copies, each is asked for in turn. When the archive around it needs a password first, it is asked
+ * for too, and stored if [canSubmit] is still true. [onReady] is called when the archive can be opened.
  */
 @Composable
-fun StagingConsentDialog(request: ArchiveStaging.Request, onReady: () -> Unit, onDismiss: () -> Unit) {
+fun StagingConsentDialog(
+    request: ArchiveStaging.Request, onReady: () -> Unit, onDismiss: () -> Unit, canSubmit: () -> Boolean = { true },
+) {
     var current by remember { mutableStateOf(request) }
     var copying by remember { mutableStateOf(false) }
     var copied by remember { mutableStateOf(0L) }
     var error by remember { mutableStateOf<String?>(null) }
     var job by remember { mutableStateOf<Job?>(null) }
+    // The names in a ZIP can be listed without its password, so this can be the first read that needs it.
+    var locked by remember { mutableStateOf<PasswordNeeded?>(null) }
+    val tab = request.owner?.takeIf { it.startsWith("tab:") }?.removePrefix("tab:")
     // Cancel takes the place of the copy button while copying, and the next copy's button takes it back.
     val asked = remember(current, copying) { Any() }
     val answers = remember { PromptGuard<Any>() }
@@ -230,10 +236,7 @@ fun StagingConsentDialog(request: ArchiveStaging.Request, onReady: () -> Unit, o
                         ?.takeIf { it.container != current.container }
                 }
                 val next = withContext(Dispatchers.IO) {
-                    val owner = request.owner
-                    if (owner != null && owner.startsWith("tab:")) {
-                        ArchivePasswords.withTab(owner.removePrefix("tab:")) { copyAndCheck() }
-                    } else copyAndCheck()
+                    if (tab != null) ArchivePasswords.withTab(tab) { copyAndCheck() } else copyAndCheck()
                 }
                 copying = false
                 if (next == null) onReady() else current = next
@@ -242,12 +245,19 @@ fun StagingConsentDialog(request: ArchiveStaging.Request, onReady: () -> Unit, o
                 throw e
             } catch (e: Throwable) {
                 copying = false
-                error = ArchiveErrors.passwordNeeded(e)?.let { "${visibleName(it.container.name)} is password protected; open it and enter the password first" }
-                    ?: messageOf(e)
+                locked = ArchiveErrors.passwordNeeded(e).takeIf { tab != null }
+                if (locked == null) error = messageOf(e)
             }
         }
     }
 
+    locked?.let { needed ->
+        ArchivePasswordDialog(needed.container, needed.wrongPassword, { locked = null }, tab, canSubmit) {
+            locked = null
+            start()
+        }
+        return
+    }
     FxDialog(
         title = "Copy ${visibleName(current.name)} to open it?",
         onDismiss = ::cancel,
