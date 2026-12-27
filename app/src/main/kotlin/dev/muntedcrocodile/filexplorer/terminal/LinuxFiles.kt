@@ -184,8 +184,8 @@ internal class LinuxFiles(
         private val LOCK = Any()
         private const val NEW = "new-"
         private const val OLD = "old-"
-        /** Also the version of a system: Alpine's number and the start of a checksum. */
-        private val OURS = Regex("($NEW|$OLD)[0-9a-f-]{36}|[0-9]+(\\.[0-9]+)*-[0-9a-f]{12}")
+        /** [NEW], [OLD] and the version of a system: Alpine's number and the start of a checksum. */
+        private val OURS = Regex("(new-|old-)[0-9a-f-]{36}|[0-9]+([.][0-9]+)*-[0-9a-f]{12}")
         /** What the user can add to, in the system as it came with the app. */
         private const val IMAGE_LIST = "usr/share/filexplorer/world"
         /** Not a package. The script recommended-install puts it there. */
