@@ -61,7 +61,7 @@ class TerminalApp(TroubleApp):
         state = self.root / "shell-state"
         state.unlink(missing_ok=True)
         command = command.replace("/storage/emulated/0", f"{self.root}/sdcard").replace("stty size < /dev/tty", f"echo {size}")
-        script = f"cd {shlex.quote(shell.folder)}; MARK={shlex.quote(shell.mark)}\n{command}\nprintf '%s\\n%s' \"$PWD\" \"$MARK\" > {state}"
+        script = f"cd {shlex.quote(shell.folder)}; export MARK={shlex.quote(shell.mark)}\n{command}\nprintf '%s\\n%s' \"$PWD\" \"$MARK\" > {state}"
         done = subprocess.run(["bash", "-c", script], env={**os.environ, "HOME": str(self.home), "LC_ALL": "C.UTF-8", "TERM": "dumb"}, capture_output=True, check=False)
         if not state.exists():
             shell.ended = done.returncode

@@ -66,8 +66,11 @@ class FakeApp(OldLook):
         self.selected, self.jobs, self.connections, self.trusted = [], [], {}, set()
         self.running, self.log, self.typed, self.text, self.count = False, [], "", {}, 0
         self.used, self.tidied = set(), set()
+        self.no_helper = set()       # the scripts that fail
+        self.cannot_undo = {}         # a helper's command about an earlier run: what it says when it fails
         self.came, self.accepted = {}, False          # tab: the connection it uses; whether the editor may replace its file
         self.stages, self.cuts = 0, 0
+        self.lines = set()            # all that was typed in the terminal
         self.asking, self.since = None, 0.0           # the question on the screen, and when it came there
         self.noted, self.source, self.busy = None, None, 0.0      # what Copy or Cut noted; where a job starts from; Paste is grey until then
         self.groups, self.old = {"View"}, False       # the open groups of Settings; whether this is version 0.2.x
@@ -304,10 +307,9 @@ class FakeApp(OldLook):
         if not job["plan"]:
             self.end(job)
 
-    @staticmethod
-    def keeps_folders(job):
+    def keeps_folders(self, job):
         """The app never deletes the source folders of a move from WebDAV or a document folder."""
-        return job.get("keeps", False)
+        return job.get("keeps", False) and not ("from-document" in job["title"] and self.bad("a move out of a document folder deletes the folders"))
 
     def end(self, job):
         if job["status"] == "Failed":
@@ -684,7 +686,7 @@ class FakeApp(OldLook):
                 if group == "Editor":
                     self.draw_group("Drafts")
             else:
-                self.node(about)
+                self.node(f"{about}, and more")          # a later version can have more in a group, and then says so here
 
     def draw_group(self, group):
         if group == "Storage access" and "access" in self.trusted:
@@ -965,6 +967,7 @@ class FakeApp(OldLook):
                 self.page = "Explore"
         elif name == "type":
             self.typed = args[1]
+            self.lines.add(args[1])
         elif name == "keyboard":
             self.run_typed()
         return ""

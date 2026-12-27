@@ -77,6 +77,24 @@ internal object Leftovers {
         ""
     }
 
+    private const val SHOW = "turn on Show hidden entries in Settings"
+
+    /**
+     * What to do when a replacement stopped with the [old] file moved aside. The [new] one is null
+     * when it is no longer under its hidden name. [name] is null when the new file is in place.
+     * A request to a server may still take effect, so this says "may" and doesn't claim that a
+     * file is there or complete.
+     */
+    fun aside(name: String?, old: String, new: String?): String =
+        if (new == null) "The old file may still be $old. It is hidden. To see it, $SHOW." +
+            if (name == null) "" else " If $name is missing, rename it to $name."
+        else "The old file may be $old, the new one $new. Both are hidden. To see them, $SHOW. " +
+            "If $name is missing, rename one of them to $name."
+
+    /** For a new file that was never published, so the old one still has its own name. */
+    fun unpublished(name: String): String =
+        "It may be unfinished and is hidden. To see it, $SHOW. $name was not replaced."
+
     fun find(spec: JSONObject, state: JSONObject, results: List<ItemResult>, lookup: Lookup): List<ItemResult> {
         val told = results.filter { it.outcome == ItemOutcome.FAILED }
         fun reported(name: String) = told.any { it.name == name || it.message?.contains(name) == true }
@@ -113,6 +131,8 @@ internal object Leftovers {
         val creating: Boolean = false,
         /** The job's snapshot of [dir]. */
         val folder: JSONObject? = null,
+        /** There was a file with the final name, to be replaced. */
+        val replacing: Boolean = false,
     ) {
         /** Random job-owned names. The final name alone could match any message. */
         fun ownNames() = listOfNotNull(stage, backup)
@@ -136,7 +156,7 @@ internal object Leftovers {
             if (!publishing) {
                 // An aborted remote write can still become visible after a lookup misses it (ADR-0013).
                 if (stage == null || (exists(stage, lookup) == false && dir !is Location.Remote)) return null
-                return result("Check stage $stage$place.")
+                return result("Check stage $stage$place." + if (replacing) " ${unpublished(name)}" else "")
             }
             val staged = exists(stage, lookup)
             val saved = exists(backup, lookup)
@@ -149,7 +169,7 @@ internal object Leftovers {
             if (saved != false) names.add("backup $backup")
             if (names.isEmpty()) return null
             val original = when {
-                saved != false -> " The original may be in the backup."
+                saved != false -> " " + aside(name, "the backup", if (staged != false) "the stage" else null)
                 restoring && final == true -> " The original is back in place."
                 else -> ""
             }
@@ -202,7 +222,8 @@ internal object Leftovers {
         return Remains(label(plan, index), dir, folder?.string("name"), receipt.getString("name"), receipt.string("stageName"),
             receipt.string("backup").takeIf { publishing }, publishing,
             partial = !receipt.has("replace") && receipt.createdIn(dir), restoring = phase == "restoring",
-            moving = moving, decided = outcome != null, creating = creating, folder = folder)
+            moving = moving, decided = outcome != null, creating = creating, folder = folder,
+            replacing = receipt.has("replace"))
     }
 
     private fun archive(state: JSONObject): Remains? {
@@ -213,7 +234,7 @@ internal object Leftovers {
         val dir = pending.location("directory")
         val backup = pending.string("backup")
         return Remains(name, dir, null, name, stage, backup.takeIf { publishing }, publishing,
-            partial = backup == null && pending.createdIn(dir), restoring = false)
+            partial = backup == null && pending.createdIn(dir), restoring = false, replacing = backup != null)
     }
 
     private fun isolation(spec: JSONObject, state: JSONObject, lookup: Lookup): ItemResult? {

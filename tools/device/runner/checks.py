@@ -40,6 +40,11 @@ def quote(text):
     return "'" + text.replace("'", "'\\''") + "'"
 
 
+def in_sh(command):
+    """The line to type in the app's terminal, where fish or a shell like sh runs. Both take a quoted text the same way, and sh does the rest."""
+    return f"sh -c {quote(command)}"
+
+
 def below(tree, folder):
     """The part of [tree] inside [folder], with paths relative to it."""
     return {path[len(folder) + 1:]: value for path, value in tree.items() if path.startswith(folder + "/")}

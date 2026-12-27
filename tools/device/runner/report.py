@@ -1,10 +1,21 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """One results page: results.json for scripts, results.md for people. Written after every step."""
 import json
+import os
 import time
 from pathlib import Path
 
 PASS, FAIL, UNCLEAR, SKIPPED = "pass", "fail", "unclear", "not run"
+
+
+def write_whole(path, text):
+    """Another run reads these files when this one is cut off, so there is always a whole one: the one before, or the new one."""
+    new = path.with_name(path.name + ".new")
+    with new.open("w") as file:
+        file.write(text)
+        file.flush()
+        os.fsync(file.fileno())
+    new.replace(path)
 
 
 class Report:
@@ -62,7 +73,7 @@ class Report:
     def write(self):
         data = {"verdict": self.verdict, "facts": self.facts, "steps": self.steps, "look_at": self.look_at, "not_tested": self.left_out, "sections": self.sections, "over": self.over,
                 "written": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
-        (self.folder / "results.json").write_text(json.dumps(data, indent=1, ensure_ascii=False) + "\n")
+        write_whole(self.folder / "results.json", json.dumps(data, indent=1, ensure_ascii=False) + "\n")
         lines = [f"# Phone test: {self.verdict}", "",
                  ", ".join(f"{self.count(each)} {each}" for each in (PASS, FAIL, UNCLEAR, SKIPPED)), ""]
         lines += [f"- {name}: {value}" for name, value in self.facts.items()]
@@ -76,4 +87,4 @@ class Report:
         if self.left_out:
             lines += ["", "## Not tested", ""]
             lines += [f"- {what}: {why}" for what, why in self.left_out.items()]
-        (self.folder / "results.md").write_text("\n".join(lines) + "\n")
+        write_whole(self.folder / "results.md", "\n".join(lines) + "\n")

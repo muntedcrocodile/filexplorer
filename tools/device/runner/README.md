@@ -47,15 +47,14 @@ scripts with `--helpers FOLDER`, also for `--prove`.
 In `test-fixtures/protocols/.state` the first four are in `secrets/`, and the last two in `trust/`.
 
 Environment variables with a default: `FX_PACKAGE`, the ID of the app under test. A test build with an ID of its own can be tested beside
-an installed FileXplorer. Every command to the phone names the ID, so it opens and stops only the test build. `restore` finds the app by its name in
-Android's settings, so it refuses to start when two are installed. `FX_ROUTE_MB`, the most MB in a second that go over the route (no limit). The ports `FX_PORT_SSH`, `FX_PORT_SFTP`, `FX_PORT_SMB`, `FX_PORT_WEBDAV`,
+an installed FileXplorer. Every command to the phone names the ID, so it opens and stops only the test build. `FX_ROUTE_MB`, the most MB in a second that go over the route (no limit). The ports `FX_PORT_SSH`, `FX_PORT_SFTP`, `FX_PORT_SMB`, `FX_PORT_WEBDAV`,
 `FX_PORT_SFTPGO` and `FX_PORT_RCLONE`, and `FX_STATUS_BAR`, the height of the phone's status bar in dp (24). The names of the
 steps, such as `M8` or `C3`, are only labels, and have nothing to do with the numbers in `docs/device-testing/`.
 
 | Option | Use |
 |---|---|
 | `--list` | Show the sections. |
-| `--prove` | Show that the checks work. Needs no phone. With `--sections`, only the checks of those sections. |
+| `--prove` | Show that the checks work. Needs no phone. With `--sections`, only the checks of those sections. With `fish` installed, it also checks that every line typed in the app's terminal is right in fish and in sh. |
 | `--test-app` | Needed for every run on a phone, see above. `--list` and `--prove` don't need it. |
 | `--steps LIST` | With `--sections`: play only the parts that have these steps, such as `M9,M8`, and what the section needs first. |
 | `--failed FOLDER` | Play again what did not pass in the run with this evidence folder, and nothing else. |
@@ -77,14 +76,17 @@ The exit code is 0 for pass, 1 for fail and 2 for unclear. `results.md` is the p
 with a new `EVIDENCE_DIR` and `--resume` with the old folder. It takes over the results of the sections that were done, first
 puts back the route and the phone's settings that the old run had changed, deletes what it left, and plays the section in the middle from
 its start, then the rest. The evidence of both runs belongs together: the new results name the files of the old folder.
-The run before must have had the same APK (`run.json` has its SHA-256), and the steps that `--steps` asked for stay the same. "All other files
+The run before must have had the same APK (`run.json` has its SHA-256; this counts for `--failed` too), and the steps that `--steps` asked for stay the same. "All other files
 are as before" counts from the first start: `outside-before.json` has that list, and damage from just before the cut stops the new run.
+A run that is stopped by SIGTERM, SIGHUP or Ctrl-C, for example by a time limit, stops the app, looks for lost files, and deletes the runner's own folders (`end-clean`).
+It keeps them after a failed step or a lost file, with `--keep`, and for `update-after`. A run that is killed can't do that: then use `--resume` or `--clean`.
+
 A run that was cut off after its last section still has to clean up and compare. Until then its verdict is "unclear". A run that lost a file is not continued.
 
 `--failed FOLDER --clean` plays the failed steps again, each with the part that it belongs to. A step that prepares a whole section,
 such as `K-start`, brings the whole section back, and a section that never ran is played too. The steps before and after the sections, such as
 `end-files`, belong to every run. If the other files were not as before, they are compared with the first list again.
-The new results hold only what was played again, so keep both folders.
+The new results hold only what was played again, so keep both folders. With another APK, name the steps yourself, with `--sections` and `--steps`.
 
 ## What the test servers must hold
 
@@ -111,36 +113,42 @@ the sections `tests` and `datacopy` run without extra work. By hand, before the 
 
 ## How long a full round takes
 
-About eight hours of phone time for a release, without repeats. Split it: `--resume` and `--failed` make that cheap.
-"Measured now" is a run of the present steps on a phone. Those three sections took about 0.7 seconds for each look and tap, and 0.7 of the time that was
-counted for them before. "Measured" is an earlier run, with the older and longer steps. "Counted" was never measured: it is the number of looks and taps that
-the section makes in `--prove`, corrected by that 0.7, and the fixed waits. Correct the numbers after the next round.
+About ten hours of phone time for a release, without repeats, and eleven over a slow link to the test servers. Split it: `--resume` and `--failed` make that cheap.
+"Measured now" is a run of the present steps on a phone. "Measured" is an earlier run, with the older and longer steps. "Counted" was never measured: it is
+the number of looks and taps that the section makes in `--prove`, at 0.87 seconds each, and the fixed waits. `transfers` took 0.84 seconds for each on a phone, and
+`connections` 0.93, with everything they wait for. Correct the numbers after the next round.
 
 | Section | Minutes | Basis |
 |---|---|---|
 | `tests` | 5 | Guess |
-| `connections` | 25 | Measured 29 |
-| `transfers` | 40 | Measured 37 to 60, with 150 MB files |
+| `connections` | 14 | Measured now |
+| `transfers` | 62 | Measured now: 65, before the steps read all places at once |
+| `cut-off` | 57 | Measured now |
 | `paste` | 15 | Measured now: 13, without `K4-replaced` |
-| `archives` | 55 | Counted; the 200 MB archive is read from three servers |
-| `servers` | 10 | Measured 12 |
-| `dialogs` | 10 | Measured now: 10, but five of its questions failed |
+| `archives` | 57, or 100 over a slow link | Counted, and measured now with answers after 55 to 145 ms; see below |
+| `servers` | 15 | Counted; measured 12 |
+| `dialogs` | 11 | Measured now |
 | `find` | 22 | Measured 25 |
 | `thumbnails` | 21 | Counted; most of it is the scrolling through 10,000 files |
-| `idle`, `idle-dark` | 18, 4 | Counted; `idle` has 5 minutes of fixed waits |
+| `idle`, `idle-dark` | 21, 4 | Counted; `idle` has 5 minutes of fixed waits |
 | `dav-folders` | 23 | Measured 25 |
-| `answers` | 12 | Counted |
-| `pages` | 14 | Measured now: 13, without `D2-1-3`, `D2-2-0`, `Q1-notice` and most of `Q7` |
-| `folders` | 17 | Counted |
-| `trouble` | 20 | Counted, with 9 minutes of fixed waits and 300 MB copies |
+| `answers` | 14 | Counted |
+| `pages` | 16 | Counted; measured 13, without `D2-1-3`, `D2-2-0`, `Q1-notice` and most of `Q7` |
+| `folders` | 19 | Counted |
+| `trouble` | 22 | Counted, with 9 minutes of fixed waits and 300 MB copies |
 | `terminal` | 7 | Counted |
-| `grid`, `grid-servers` | 25, 25 | Counted |
+| `grid`, `grid-servers` | 29, 27 | Counted |
 | `look` | 4 | Counted |
-| **All of these in one run** | **about 370** | |
-| `smoke` | 46 | Measured 55 |
-| `release` | 51 | Counted, against `smoke` |
-| `update-before`, `update-after` | 9, 15 | Counted; without the time to install |
+| **All of these in one run** | **about 465, or 510 over a slow link** | Only `archives` is known for both links |
+| `smoke` | 51 | Counted; measured 55 |
+| `release` | 55 | Counted |
+| `update-before`, `update-after` | 11, 23 | Counted; without the time to install |
 | `datacopy`, `restore`, `lan` | 10 each | Guess; only when they are needed |
+
+`archives` depends on the link more than the others. In the run of 100 minutes, with `FX_ROUTE_MB=3`, the steps on the phone alone took 25, as in a run before. The other 75 went to the servers:
+about 23 to download the archive of 200 MB five times (3 to 9 minutes each), and 19 to extract 124 small files there (7 to 12 seconds for each). The runner itself waited for
+nothing else, apart from two minutes in which the servers did not answer. So give a run a time limit of 150 minutes for `archives`, 90 for `cut-off` and 30 for
+`dialogs`. For another section take twice its minutes.
 
 `--short` saves about 24 minutes: 5 in `transfers`, 7 in `archives`, 6 in `smoke` and 6 in `release`. The results name what it leaves out. On SMB and WebDAV these
 are copying a folder back (`M2`), the questions about files on the phone (`M4`), and deleting on the phone (a part of `M10`). `A2` reads a small archive there,
@@ -177,6 +185,7 @@ The runner never does.
    connections, a document folder, an unsaved change and a paused copy, and leaves them there. It sees by the
    bottom bar whether that release still has the screens of 0.2.x.
 3. Install the newer release over it with `adb install -r`. Then run `--sections update-after --before FOLDER`.
+   FOLDER is the one in which the section `update-before` was played, also when `--resume` finished that run in another folder.
 4. `--sections release --apk FILE` checks the release build itself.
 
 ## Smoke test of a release build
@@ -218,10 +227,34 @@ accept only these: the file is whole at its new place, and a moved one is gone f
 problems", the source is whole, and the job names the exact `.fx-stage-…` file in the target folder. Then the step does the
 same again, which must work, and deletes the named part. `M8` and `M9-paused` say "not tested" when the pause did not come inside the big file.
 
+## A Replace on a server that is cut off
+
+The section `cut-off` has only `M11`. It replaces a file of 6 MB on SFTP, SMB and WebDAV, and cuts the job off in each of its four phases, once by a lost connection (`M11-sftp-lost`)
+and once by a force-stop (`M11-sftp-stop`): while the new file is written, after that and before the older one moves, while the older one is moved
+aside, and with the new one in place and the older one still there. A command on the SFTP server, which sees the files of all servers, waits for the
+phase, and `remote-route-stall.sh start --when-told` then stops all traffic at once. After that the route is taken down until the job has
+ended, or the app is stopped and opened again.
+
+The files on the server decide, compared by SHA-256, and not what the app shows. The original or the new file must be complete under its own
+name, `big.bin`, and `big.bin` must never be incomplete. After a force-stop the app is opened again and goes on by itself first. The name may be missing in one case only:
+the connection was lost after the older file moved aside and before the new one got its name. Then both files must be complete under their hidden
+names. A step of its own, such as `M11-sftp-lost-text`, checks the app's words about the hidden files that are left: which is the old and which the new
+file, that they are hidden, how to see them, and what to rename when `big.bin` is missing. Which file is which is decided by the checksums on the
+server, not by the hidden names. When it fails, it names what the result does not say, or says wrongly.
+After a force-stop it checks only an unfinished new file and an old file that is still hidden. When the app put the old file back, the result names the
+new file that is left, but the step doesn't ask whether it says that this file is hidden. Every `.fx-stage-…` and `.fx-backup-…` file that is left must
+be named in the result, and the file on the phone must be as before. A job that says "Completed" must have left the new file and nothing else.
+
+The notes tell which phase was hit, what the job said, and what the server had. The third phase can last only milliseconds. A phase that was missed is tried a
+second time, and if it is missed again the step says "not tested" and names it; the others count all the same. At its end
+the step deletes its folder on the server, together with the files that the jobs named. Each of the six steps is a part of its own, so a cut
+costs only the one that runs.
+
 ## The other screens and the grid
 
 Without `--sections`, all sections run that need no installation. `--list` shows them. Some need a word:
 
+- `cut-off` takes the route to the servers down for a moment, and brings it back (see above).
 - `trouble` lets the route to the servers stand still for a moment, with `remote-route-stall.sh`, and always lets it go on.
   It also switches the screen off for two minutes.
 - `terminal` judges by what commands write, because the text of a terminal is drawn. What it looks like is for a person.
@@ -276,6 +309,10 @@ without a failed step. A job of somebody else is never touched.
 
 After a failed step the rest of that part is skipped, and the next part starts. If a file is lost or
 changed that should not be, the run stops and deletes nothing. Look at the files before you use `--clean`.
+
+When the test servers don't answer for five minutes, the run stops too, because no later step could compare a file. The step that ran then
+is "unclear" and gives the reason, and "Not compared" in the results tells what nobody looked at. The other files on the phone are still
+compared (`end-phone-files`). Nothing is deleted. When the servers come back sooner, the files are compared and the run goes on.
 
 ## Pictures
 

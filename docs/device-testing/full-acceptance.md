@@ -274,7 +274,7 @@ Precondition for every row: the route is up and `remote-route-check.sh up` passe
 | R14 | Move files between local storage, a document folder and each protocol. | The copy is read back and compared before the source goes. Where proof isn't possible, the source is kept and reported. | US 35 |  |  |
 | R15 | Pause a transfer of `changes/object.txt` or the payload. Run `fixture.sh scenario mutate`, then once `replace`. **Resume**. | The changed source is kept and reported. The old partial copy isn't trusted. | US 36, 38; Dec: Durable recovery |  |  |
 | R16 | During the 16 MiB transfer run `fixture.sh disconnect <service>`, wait, `reconnect`, then **Resume**. | The job stops with a clear reason. After Resume the hashes match and finished items aren't copied again. | US 37, 39, 41 |  |  |
-| R17 | Interrupt a **Replace** on the server with a force-stop or `disconnect`, then relaunch and resume. | Either the old or the new file is complete under its name. The backup is restored or removed, and the result says so. | US 40; ADR-0013 |  |  |
+| R17 | Interrupt a **Replace** on the server with a force-stop or `disconnect`, then relaunch, and let the app go on. | The old or the new file is complete under its name, and the result says what happened to the backup. After a lost connection the name may be missing only if the connection dropped between moving the old file aside and publishing the new one. Then both files are complete on the server by SHA-256, and the result gives both full names, says which is the old and which the new file, that they are hidden, and how to show and rename them. | US 40; ADR-0013 |  |  |
 | R18 | On SFTP, open `link-file`, `broken-link` and `cycle`. Copy and delete the folder that holds them. | Links are shown as links and never followed in a job. | US 42; ADR-0018 |  |  |
 | R19 | Delete a folder on a WebDAV server that gives no ETags for folders. | The delete works or stops with a clear reason. Nothing unexpected is deleted. | Regression | Fixture gap: server without folder ETags |  |
 | R20 | Run `fixture.sh scenario large-directory` and, if space allows, `scenario sparse`. List the first and copy the second. | 10,000 entries list without freezing the app. The large file's size and hash match, or the limit is explained. | US 73; Testing: Performance |  |  |
@@ -591,7 +591,7 @@ The size must not be 0. The list must include `./files/workspace.json` and your 
 Open **Terminal** in the new app and allow notifications if asked. Enter this as one line:
 
 ```bash
-cd ~/../.. && B=/sdcard/Download/filexplorer-backup.tar && tar -xpf $B ./files && tar -xpf $B ./shared_prefs && tar -xpf $B ./no_backup
+cd ~/../.. && export B=/sdcard/Download/filexplorer-backup.tar && tar -xpf $B ./files && tar -xpf $B ./shared_prefs && tar -xpf $B ./no_backup
 ```
 
 If all went well, it prints nothing. The app stays open and still shows its old, empty state. If the
