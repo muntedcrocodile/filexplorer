@@ -86,6 +86,32 @@ class ArchiveCredentialTest {
         assertEquals(listOf(1, 2), values)
     }
 
+    /** The names are listed without the password, so copying the inner archive is the first read that needs it. */
+    @Test fun anArchiveInALockedZipIsCopiedWithTheTabsPassword() = runBlocking {
+        val root = TestEnv.init()
+        val note = Files.writeString(root.resolve("note.txt"), "inner")
+        CreateJob.run(CreateJob.spec(listOf(note.loc()), root.loc(), "inner.zip", ArchiveFormat.ZIP, null), FakeJobContext())
+        val ref = ArchivePasswords.remember("secret".toCharArray())
+        CreateJob.run(CreateJob.spec(listOf(root.resolve("inner.zip").loc()), root.loc(), "outer.zip", ArchiveFormat.ZIP, ref), FakeJobContext())
+        val outer = root.resolve("outer.zip").loc()
+        val inner = archiveRootOf(Location.Archive(outer, "inner.zip"))
+        suspend fun <T> inTab(block: () -> T) = ArchivePasswords.withTab("locked-tab") { block() }
+        val request = inTab {
+            assertEquals("inner.zip", ArchiveFileSystem.list(archiveRootOf(outer)).entries.single().name)
+            ArchiveStaging.needed(inner)!!
+        }
+        suspend fun copy() = ArchivePasswords.withTab("locked-tab") { runCatching { ArchiveStaging.stage(request) }.exceptionOrNull() }
+        val missing = ArchiveErrors.passwordNeeded(copy()!!)!!
+        assertEquals(outer to false, missing.container to missing.wrongPassword)
+        ArchivePasswords.set(missing.container, "wrong".toCharArray(), "locked-tab")
+        assertTrue(ArchiveErrors.passwordNeeded(copy()!!)!!.wrongPassword)
+        ArchivePasswords.set(missing.container, "secret".toCharArray(), "locked-tab")
+        assertNull(copy())
+        assertEquals("note.txt", inTab { ArchiveFileSystem.list(inner).entries.single().name })
+        ArchiveStaging.clear()
+        ArchivePasswords.closeTab("locked-tab")
+    }
+
     @Test fun newEncryptedArchiveIsReadableByZip4j() = runBlocking {
         val root = TestEnv.init()
         val source = Files.writeString(root.resolve("file"), "content")

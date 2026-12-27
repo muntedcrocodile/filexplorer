@@ -9,6 +9,7 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -20,6 +21,13 @@ class AppDialogTest {
         ScrollingDialog(scroll, 100.dp).toTop()
         assertEquals(0, scroll.value)
         drag.join() // The drag was ended, so it cannot scroll back.
+    }
+
+    /** On its side, a phone of 360 dp keeps about 120 dp above the keyboard. */
+    @Test fun theKeyboardTakesTheRoomOfADialog() {
+        assertFalse(lowForText(360.dp, 1f))
+        assertTrue(lowForText(360.dp, 1f, keyboard = 236.dp))
+        assertFalse(lowForText(740.dp, 1f, keyboard = 300.dp))
     }
 
     @Test fun aListLeavesRoomToDragTheDialogBy() {
