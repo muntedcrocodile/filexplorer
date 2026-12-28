@@ -144,6 +144,7 @@ internal open class LocalShellSession(
     /** Away from the main thread, because the system may have to be unpacked, or is being removed. */
     private fun enter(system: ShellSystem, dir: String, choice: LocalShell) {
         preparing = true
+        terminal.keepInput()
         _exitCode.value = null
         // A folder that the user opens now is kept until the shell is ready.
         directory.start()
@@ -171,6 +172,7 @@ internal open class LocalShellSession(
                     notice?.let(terminal::printNotice)
                     run(dir, env)
                 } else {
+                    terminal.dropInput()
                     if (entered) system.leave(context)
                     if (closed) onLifecycleChanged() else cannotStart(dir, choice, failure ?: IOException("no system"))
                 }
