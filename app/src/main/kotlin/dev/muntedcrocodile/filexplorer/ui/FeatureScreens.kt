@@ -22,13 +22,13 @@ import dev.muntedcrocodile.filexplorer.terminal.ShellSession
 import dev.muntedcrocodile.filexplorer.terminal.SshSessions
 import dev.muntedcrocodile.filexplorer.terminal.TerminalPane
 import dev.muntedcrocodile.filexplorer.terminal.TerminalRegistry
+import dev.muntedcrocodile.filexplorer.terminal.changes
 import dev.muntedcrocodile.filexplorer.workspace.Workspace
 import dev.muntedcrocodile.filexplorer.workspace.remoteOrigin
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 
 /** Entry points into feature packages (editor, remote, terminal). */
@@ -112,7 +112,7 @@ object FeatureScreens {
         if (observers[id]?.first === session) return
         observers.remove(id)?.second?.cancel()
         val job = scope.launch {
-            combine(session.cwd, session.pendingCd, session.syncAvailable) { _, _, _ -> Unit }.collect {
+            session.changes().collect {
                 if (TerminalRegistry.get(id) === session) report(id, session)
             }
         }
@@ -171,7 +171,7 @@ object FeatureScreens {
                 true
             }
         }
-        Workspace.onRejected = { AppState.show(shellStayedMessage(requested.remove(it))) }
+        Workspace.onRejected = { AppState.show(shellStayedMessage(requested.remove(it), TerminalRegistry.get(it)?.lastCdError?.value)) }
         Workspace.onNavigate = { Integration.cancelAdmission(it); AppState.clearSelection(it) }
         Workspace.closeListeners += { id ->
             observers.remove(id)?.second?.cancel()

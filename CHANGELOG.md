@@ -8,6 +8,11 @@ from another storage app.
 
 ## [Unreleased]
 
+### Fixed
+
+- In a tab with a shell, "Waiting for the shell prompt" could stay after you tapped a folder that you
+  may not open. It now ends by itself, and a message says why the shell did not go there.
+
 ## [1.0.0] - 2026-12-28
 
 Updating from 0.2.1 keeps your settings, connections, drafts and home folder.
