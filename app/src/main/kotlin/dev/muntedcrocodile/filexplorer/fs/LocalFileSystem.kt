@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.fs
 
+import android.os.Build
+import android.os.Environment
 import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
@@ -63,6 +65,8 @@ object LocalFileSystem : FileSystem {
 
     override fun parent(location: Location): Location? = parentPath(path(location))?.let { Location.Local(it) }
     override fun child(dir: Location, name: String) = Location.Local(joinPath(path(dir), name))
+
+    override fun volume(location: Location) = storageVolume(path(location))
 
     private enum class PublicationMode { RENAME_OR_LINK, COPY, UNSUPPORTED }
     private val publicationSupport = ConcurrentHashMap<Long, PublicationMode>()
@@ -422,6 +426,22 @@ private fun checkLinked(from: String, to: String, before: Entry, stat: (String) 
         }
     }
 }
+
+private val STORAGE_VOLUME = Regex("""(/storage/(?:emulated/[0-9]+|(?!(?:emulated|self)(?:/|$))[^/]+))(?:/.*)?""", RegexOption.DOT_MATCHES_ALL)
+
+/** Links to the shared storage of the Android user that runs the app. The link itself is not on it. */
+private val PRIMARY_STORAGE = Regex("""(?:/sdcard|/mnt/sdcard|/storage/self/primary)/.*""", RegexOption.DOT_MATCHES_ALL)
+
+/**
+ * Shared storage of one Android user, or a card or drive, whose folder is named after its ID.
+ * All addresses of one volume give the same result.
+ */
+internal fun storageVolume(path: String): String? =
+    if (PRIMARY_STORAGE.matches(path)) primaryStorage().path else STORAGE_VOLUME.matchEntire(path)?.groupValues?.get(1)
+
+/** Tests on a computer have no Android to ask. */
+internal fun primaryStorage(): File =
+    if (Build.VERSION.SDK_INT == 0) File("/storage/emulated/0") else Environment.getExternalStorageDirectory()
 
 internal data class Reservation(val device: Long, val inode: Long, val directory: Boolean) {
     fun matches(e: Entry) = e.device == device && e.inode == inode &&

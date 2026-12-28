@@ -417,9 +417,15 @@ class PasteTest {
                 Files.move(chosen, out.resolve("aside"))
                 Files.createDirectory(chosen)
             }
-            val job = ended(pasteAll(at(chosen)))
+            val id = pasteAll(at(chosen))
             if (known) {
-                assertEquals(where, "The destination folder was replaced after this job was started. Start a new job.", job.error)
+                val paused = queue.jobs.first { all -> all.any { it.id == id && it.status == JobStatus.PAUSED } }.single { it.id == id }
+                assertEquals(where, "The folder chosen is not the one this job used before. Nothing more was changed. " +
+                    "Cancel this job and start it again.", paused.current)
+                queue.cancel(id)
+            }
+            val job = ended(id)
+            if (known) {
                 assertEquals(where, emptyList<String>(), names(chosen))
                 assertEquals(where, old, Files.readString(a))
                 assertEquals(where, listOf("a.txt"), NotedItems.noted.value?.items?.map { it.name })

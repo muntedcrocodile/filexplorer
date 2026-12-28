@@ -199,7 +199,8 @@ internal class SaveJournal(
         if (fs.statIfPresent(location) != null) throw IOException("The destination is occupied")
         val backup = fs.stat(fs.child(parent, row.backup))
         if (!fs.matches(backup, original.size, original.sha256) ||
-            original.entry?.inode?.let { it != backup.inode || original.entry.device != backup.device } == true) {
+            // The number of its volume can be another one after a restart (ADR-0013).
+            original.entry?.inode?.let { it != backup.inode } == true) {
             throw IOException("Cannot verify the original. Check ${row.backup}")
         }
         val restored = fs.publishNoReplace(backup.location, location.name)

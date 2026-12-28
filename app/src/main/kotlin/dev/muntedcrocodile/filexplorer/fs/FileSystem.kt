@@ -128,6 +128,8 @@ interface FileSystem {
     /** Parent location, or null when [location] is a root/grant/connection/archive boundary. */
     fun parent(location: Location): Location?
     fun child(dir: Location, name: String): Location
+    /** The path that stays the same for the volume of [location] whenever Android mounts it, or null if there is none. */
+    fun volume(location: Location): String? = null
     fun capabilities(location: Location): Capabilities
 
     fun openInput(location: Location, offset: Long = 0): InputStream

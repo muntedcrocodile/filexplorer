@@ -176,10 +176,12 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
   the delete runs.
 - An interrupted copy cannot carry on from the middle of a file. The app starts that file
   again or reports it as failed, and keeps the original.
-- Android can correct the change time of a file in shared storage some time after it was written.
-  Deleting such a file, or creating or extracting an archive, can then be refused because the file
-  seems to have changed. Nothing is lost. Start the action again. A copy or move can
-  still refuse a file that was written less than about three seconds before you started it.
+- After a restart, Android can give storage and new files other internal values, although nobody
+  changed them. A copy or move goes on, but these then have to be started again. Nothing is lost:
+  - A delete job keeps the files that are left.
+  - Creating or extracting an archive can fail. What was already extracted stays.
+  - A file that a copy or move was to replace can stay as it was. The result says so.
+  - The editor can say that a file has changed when you open an unsaved draft.
 - If you choose **Replace** while moving a file from a server or a folder-picker folder, the
   original is kept. The job's results say so.
 - Moving a folder that is on a WebDAV server or in a folder-picker folder leaves the source

@@ -33,8 +33,13 @@ from another storage app.
 - **Cancel** stops reading an archive within about a second, also while the app still makes the list of
   its files or passes over a large file. Leaving the folder or closing the tab stops the opening of
   an archive. Before, the reading went on unseen until its end.
-- A copy or move from shared storage could refuse files with "Source changed before copying. Source
-  kept.", although nobody had changed them, above all when it was resumed after a restart.
+- A copy or move goes on after a restart of the phone. Before, it could refuse all remaining files
+  with "Source changed before copying. Source kept.", or pause with "Recovery uncertain" after every
+  **Resume**, although nobody had changed anything. This also works for jobs that 1.0.0 started, that
+  still waited for their turn, or that use folders under `/sdcard`. If the destination folder really
+  is another one or is missing, the job now says so and what to do.
+- After a restart of the phone, **Recovery drafts** could refuse to put back the original of an
+  interrupted save.
 - In a tab with a shell, "Waiting for the shell prompt" could stay after you tapped a folder that you
   may not open. It now ends by itself, and a message says why the shell did not go there.
 - Turning the phone or changing the font size could overwrite the last line of output in the terminal,
