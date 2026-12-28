@@ -2,7 +2,7 @@
 
 Date: 2026-12-28
 
-Status: proposed
+Status: accepted on 2026-12-29
 
 ## Context
 
@@ -30,7 +30,8 @@ more than everything else together.
 ## Decision
 
 - Charge what each structure was measured to take, rounded up. A test measures them again
-  and fails when one takes more than its charge. Count every extra field and link target.
+  and fails when one takes more than its charge. The charge covers names, link targets and
+  extra fields.
 - Give back a reader's charge when it is closed. The index is built after that.
 - The index may take a quarter of the heap, at least 16 and at most 64 MiB. All cached
   indexes together may take no more than that, except that the newest always stays.
@@ -42,6 +43,13 @@ more than everything else together.
   size. The compression ratio of at most 512 and the decoder time still bound it.
 - Decoder time is five minutes plus one second for every 8 MiB of output, so that large
   archives can finish and a decoder that delivers little still stops.
+- Because an archive may now be read for longer, Cancel must work during all of it. The
+  coroutine that started the work is known to the code that reads the archive, which looks
+  between small pieces whether it was cancelled. That covers making the index, reading and
+  passing over contents, and checking a password, in a job, a tab, a dialog and a search.
+  Leaving the folder or closing the tab stops an opening in the same way. A cancelled job
+  still closes and deletes its partial file, which takes as long as the storage needs. Publishing a
+  finished file is not stopped ([ADR 0025](0025-let-a-cancelled-worker-roll-back.md)).
 - Extraction saves only the parts of its state that changed. Comparing all records for every
   save took 51 seconds for 1,000 files and 216 seconds for 2,000 on a computer. Now 10,000 take
   about 25 seconds.

@@ -22,6 +22,9 @@ from another storage app.
   TAR with about 50,000, and extract about 14,000 at once. For more, extract the archive in parts.
 - Archives whose contents are larger than 8 GiB open, and extract after you raise the limit in the
   extract dialog. The message now says so.
+- **Cancel** stops reading an archive within about a second, also while the app still makes the list of
+  its files or passes over a large file. Leaving the folder or closing the tab stops the opening of
+  an archive. Before, the reading went on unseen until its end.
 - A copy or move from shared storage could refuse files with "Source changed before copying. Source
   kept.", although nobody had changed them, above all when it was resumed after a restart.
 

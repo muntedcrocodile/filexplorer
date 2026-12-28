@@ -124,6 +124,10 @@ internal class GuardedStream(
     }
 }
 
+/** Libraries that are given an open file leave it open when they refuse it. */
+private inline fun <C : Closeable, T> C.closedOnFailure(block: (C) -> T): T =
+    try { block(this) } catch (e: Throwable) { close(); throw e }
+
 // --- ZIP --------------------------------------------------------------------
 
 private class ZipReader(file: File, container: Location, password: CharArray?, private val budget: ArchiveBudget) :
@@ -135,7 +139,7 @@ private class ZipReader(file: File, container: Location, password: CharArray?, p
         budget.beforeOpen()
         @Suppress("DEPRECATION")
         // A one-to-one byte mapping for unflagged names, before applying CP437 below.
-        budget.decode { ZipFile(file, "ISO-8859-1", true) }
+        budget.decode { budget.channel(file).closedOnFailure { ZipFile(it, file.name, "ISO-8859-1", true) } }
     } catch (e: IOException) {
         throw damaged(container, e)
     }
@@ -237,7 +241,7 @@ private class ZipReader(file: File, container: Location, password: CharArray?, p
             // ZipFile.getInputStream retains closed decoders. Keep only one directory
             // and let each caller own the lifetime of its entry stream.
             val z = zip4j ?: budget.decode {
-                java.io.RandomAccessFile(file, "r").use { input ->
+                budget.randomAccess(file).use { input ->
                     val config = net.lingala.zip4j.model.Zip4jConfig(null, 4096, true)
                     net.lingala.zip4j.headers.HeaderReader().readAllHeaders(input, config).apply { zipFile = file }
                 }
@@ -289,8 +293,11 @@ private class SevenZReader(file: File, container: Location, password: CharArray?
         folders = budget.decode { SevenZPreflight(budget).inspect(file, password) }
         budget.beforeOpen()
         budget.decode {
-            SevenZFile.builder().setFile(file).setMaxMemoryLimitKiB(SevenZPreflight.MEMORY_KIB)
-                .apply { if (password != null) setPassword(password) }.get()
+            budget.channel(file).closedOnFailure {
+                SevenZFile.builder().setSeekableByteChannel(it).setDefaultName(file.name)
+                    .setMaxMemoryLimitKiB(SevenZPreflight.MEMORY_KIB)
+                    .apply { if (password != null) setPassword(password) }.get()
+            }
         }
     } catch (e: PasswordRequiredException) {
         throw ArchiveErrors.needPassword(container, wrong = false)

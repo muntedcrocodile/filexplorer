@@ -235,7 +235,10 @@ object ExtractJob : JobKind {
                 }
                 state.put("containerVersion", version)
                 ctx.saveState()
-                if (state.has("rootPath")) verifyReceipts()
+                if (state.has("rootPath")) {
+                    publication.mayStop = true
+                    try { verifyReceipts() } finally { publication.mayStop = false }
+                }
                 val plan = state.optJSONArray("planned")
                 if (plan != null && state.has("rootPath") &&
                     (0 until plan.length()).all { receipts.has(plan.getInt(it).toString()) }) {
@@ -498,6 +501,7 @@ object ExtractJob : JobKind {
                 val parent = receipt.getString("parent")
                 val name = receipt.getString("name")
                 if (!checked.add(childPath(parent, name))) continue
+                Stopping.check()
                 rememberLinkTarget(receipt)
                 val actual = dest.existing(parent, name)
                 if (actual == null || !publication.proves(receipt, actual)) conflict("Cannot verify earlier output: " + name)

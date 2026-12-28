@@ -382,7 +382,8 @@ fun ExtractDialog(
     val submission = rememberSubmission()
 
     suspend fun <T> scoped(block: suspend () -> T): T =
-        withContext(Dispatchers.IO) { if (tabId != null) ArchivePasswords.withTab(tabId, block) else block() }
+        withContext(Dispatchers.IO) { if (tabId != null) ArchivePasswords.withTab(tabId, block)
+            else withContext(Stopping.with(currentCoroutineContext()[Job])) { block() } }
 
     suspend fun probe() {
         val outcome = scoped {

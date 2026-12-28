@@ -180,7 +180,7 @@ class ArchiveManyFilesTest {
         return Runtime.getRuntime().run { totalMemory() - freeMemory() }
     }
 
-    /** A new process, because running out of memory in this one would end the other tests too. */
+    /** A new process, because only that can have a heap of another size. */
     @Test(timeout = 600_000) fun hostileArchivesStopInASmallHeap() {
         HostileArchives.create(root.toFile())
         val run = ProcessBuilder(File(System.getProperty("java.home"), "bin/java").path, "-Xmx128m", "-cp",
@@ -327,7 +327,7 @@ class ArchiveManyFilesTest {
         assertTrue("${job.results}", "can't open it again" in job.results.single().message!!)
     }
 
-    private companion object {
+    internal companion object {
         const val COUNT = 10_000
         fun plain(json: Any?): Any? = when (json) {
             is JSONObject -> json.keys().asSequence().associateWith { plain(json.get(it)) }

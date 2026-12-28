@@ -10,6 +10,8 @@ import java.io.InputStream
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.channels.SeekableByteChannel
+import java.nio.file.Files
 
 /** Per pass. Charge metadata before retaining it, including hidden and duplicate records.
  * Allow one MiB of compression slack for small repetitive members and decoder read-ahead.
@@ -67,6 +69,8 @@ internal class ArchiveBudget(
     }
 
     private val indexBytes = minOf(indexBytes, INDEX_BYTES)
+    // Kept, because a stream can be read on another thread than the one that opened it.
+    private val job = Stopping.job
     // Byte ceilings apply to one complete scan, including replay of receipted members.
     // Only active time accumulates across failed password attempts.
     private var expanded = 0L
@@ -113,6 +117,7 @@ internal class ArchiveBudget(
      */
     fun compressed(raw: InputStream): InputStream = object : FilterInputStream(raw.buffered()) {
         private fun checkWork() {
+            Stopping.check(job)
             requireLimit(!decoding || nanoTime() - started < work.allowedNanos - work.activeNanos, "decoder time")
             requireLimit(inputBytes < MAX_INPUT_PER_CALL, "compressed input work")
         }
@@ -151,7 +156,19 @@ internal class ArchiveBudget(
         metadata -= bytes
     }
 
+    /** Reads [file] for a library that takes no stream. */
+    fun channel(file: File): SeekableByteChannel = StoppingChannel(Files.newByteChannel(file.toPath()), job)
+
+    /** [file] with the same check, for zip4j. */
+    fun randomAccess(file: File): RandomAccessFile = object : RandomAccessFile(file, "r") {
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            Stopping.check(job)
+            return super.read(b, off, len)
+        }
+    }
+
     fun metadata(bytes: Long) {
+        Stopping.check(job)
         requireLimit(bytes in 0..(indexBytes - metadata), "index memory")
         metadata += bytes
     }
@@ -160,7 +177,10 @@ internal class ArchiveBudget(
         if (!ok) throw FsException(FsError.INVALID, "Stopped: archive exceeds the expanded size limit. Raise the limit to extract it.")
     }
 
-    fun entry() = requireLimit(++count <= maxEntries, "number of items")
+    fun entry() {
+        Stopping.check(job)
+        requireLimit(++count <= maxEntries, "number of items")
+    }
 
     fun path(name: String) {
         requireLimit(name.length <= 4096 && name.count { it == '/' || it == '\\' } <= 64, "path length or depth")
@@ -195,6 +215,7 @@ internal class ArchiveBudget(
             private val single = ByteArray(1)
             override fun read(): Int = if (read(single, 0, 1) < 0) -1 else single[0].toInt() and 255
             override fun read(b: ByteArray, off: Int, len: Int): Int {
+                Stopping.check(job)
                 val n = decode { input.read(b, off, minOf(len, 64 * 1024)) }
                 SignOfLife.report() // skipping and indexing reach no checkpoint
                 if (n > 0) {
