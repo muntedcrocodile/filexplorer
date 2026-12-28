@@ -103,6 +103,7 @@ class ArchiveDeltaTest {
         var snapshot: String? = null
         val job = FakeJobContext()
         ExtractJob.run(spec, object : JobContext by job {
+            override fun saveState(vararg paths: List<String>) = saveState()
             override fun saveState() {
                 if (state.optJSONObject("pending")?.has("published") == true) snapshot = state.toString()
             }
@@ -220,6 +221,7 @@ class ArchiveDeltaTest {
         val spec = ExtractJob.spec(archive.loc(), null, out.loc(), null, ArchivePasswords.remember(pw))
         var snapshot: String? = null
         ExtractJob.run(spec, object : JobContext by FakeJobContext() {
+            override fun saveState(vararg paths: List<String>) = saveState()
             override fun saveState() {
                 if (state.optInt("next") == 1 && !state.has("pending")) snapshot = state.toString()
             }

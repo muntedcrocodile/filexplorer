@@ -345,6 +345,10 @@ private fun rememberSubmission(): Submission {
     return remember { Submission(scope) }
 }
 
+/** The same words as the job itself uses, before it starts. */
+internal fun overLimit(total: Long, maxBytes: Long): String? = if (total <= maxBytes) null else
+    "This archive expands to ${formatBytes(total)}, more than the limit of ${formatBytes(maxBytes)}. Raise the limit to extract it."
+
 // --- extract -------------------------------------------------------------------
 
 /**
@@ -378,7 +382,8 @@ fun ExtractDialog(
     val submission = rememberSubmission()
 
     suspend fun <T> scoped(block: suspend () -> T): T =
-        withContext(Dispatchers.IO) { if (tabId != null) ArchivePasswords.withTab(tabId, block) else block() }
+        withContext(Dispatchers.IO) { if (tabId != null) ArchivePasswords.withTab(tabId, block)
+            else withContext(Stopping.with(currentCoroutineContext()[Job])) { block() } }
 
     suspend fun probe() {
         val outcome = scoped {
@@ -427,6 +432,7 @@ fun ExtractDialog(
         val gib = maxGiB.trim().toLongOrNull()
         val items = maxItems.trim().toIntOrNull()
         if (gib == null || gib !in 1..(Long.MAX_VALUE shr 30) || items == null || items <= 0) { error = "Limits must be positive whole numbers"; return }
+        if (members == null) info?.let { overLimit(it.totalSize, gib shl 30) }?.let { error = it; return }
         if (newDir) {
             try { validateName(dirName.trim()) } catch (e: FsException) { error = e.userMessage; return }
         }

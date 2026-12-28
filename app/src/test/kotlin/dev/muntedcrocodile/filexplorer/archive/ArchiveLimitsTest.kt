@@ -174,10 +174,10 @@ class ArchiveLimitsTest {
 
     @Test fun mobileMetadataCeilingsAreIndependentOfPayloadLimits() {
         val budget = ArchiveBudget(indexBytes = Long.MAX_VALUE)
-        for (n in listOf((4L shl 20) + 1, 1L shl 32)) {
+        for (n in listOf((8L shl 20) + 1, 1L shl 32)) {
             assertThrows(FsException::class.java) { budget.header(n) }
         }
-        repeat(4) { budget.header(4L shl 20) }
+        repeat((ArchiveBudget.INDEX_BYTES shr 20).toInt()) { budget.header(1L shl 20) }
         assertThrows(FsException::class.java) { budget.metadata(1) }
     }
 
@@ -293,6 +293,7 @@ class ArchiveLimitsTest {
         var snapshot: String? = null
         val job = FakeJobContext()
         ExtractJob.run(spec, object : JobContext by job {
+            override fun saveState(vararg paths: List<String>) = saveState()
             override fun saveState() {
                 if (state.optInt("next") == 3 && !state.has("pending")) snapshot = state.toString()
             }

@@ -245,13 +245,15 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
   that point outside the destination folder and special files, such as pipes, are never
   extracted. The job then ends as **Completed with problems**, and its results name what is
   missing, up to 400 items. Check them before you delete the archive.
-- An archive whose contents are larger than 8 GiB in total can't be opened or extracted. A higher
-  limit in the extract dialog does not help.
-- An archive with very many files can't be opened: about 3,000 files in a ZIP, 4,500 in a 7z and 5,500
-  in a TAR are safe, fewer if their paths are long. The message is "Stopped: archive exceeds the index
-  memory limit". Compress can make a ZIP with more files than the app can open again. Such a file is
-  not damaged: extract it with another app or, if it has no password, with `unzip` in the Linux
-  terminal.
+- To extract an archive whose contents are larger than 8 GiB, raise the limit in the extract
+  dialog. Such an archive can take a long time to open if it is a compressed TAR, because the app has
+  to read all of it.
+- How many files an archive can have depends on the phone's memory and the length of the paths. On most
+  phones you can open a ZIP with about 25,000 files and a 7z or TAR with about 50,000, and extract about
+  14,000 at once. Phones with little memory manage half of that. For more, open the archive and extract
+  it in parts. If it can't be opened, the message is "Stopped: archive exceeds the index memory limit".
+  Compress can make an archive with more files than that, and then says so. It is not damaged: extract
+  it with another app or, if it is a ZIP without a password, with `unzip` in the Linux terminal.
 - A hard-linked file in a TAR archive becomes a separate copy where hard links are not possible,
   so it takes up its full size again.
 - Extracting an archive with many files to an SFTP server or a folder-picker folder can take

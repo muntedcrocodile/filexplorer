@@ -61,6 +61,7 @@ internal fun conflict(message: String): Nothing = throw FsException(FsError.EXIS
  * once before each change, and [at] and [look] serve the steps in between, which change nothing.
  */
 internal class ArchiveDestination(private val root: Location, private val ctx: JobContext) {
+    private val changes = ctx as? ChangedSaves ?: (ctx as? PauseWatch)?.changes
     val fs: FileSystem = FileSystems.of(root)
     private val pins = ctx.state.optJSONObject("directories") ?: JSONObject().also { ctx.state.put("directories", it) }
 
@@ -110,7 +111,8 @@ internal class ArchiveDestination(private val root: Location, private val ctx: J
             (entry.location is Location.Local && (entry.inode == null || entry.device == null))) {
             throw FsException(FsError.UNSUPPORTED, "Cannot verify destination directory " + entry.name)
         }
-        pins.put(rel, entry.receipt().put("created", created))
+        val receipt = entry.receipt().put("created", created)
+        if (changes != null) changes.put("directories", rel, receipt) else pins.put(rel, receipt)
         ctx.saveState()
     }
 
