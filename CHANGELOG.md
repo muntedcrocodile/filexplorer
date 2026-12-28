@@ -12,6 +12,8 @@ from another storage app.
 
 - In a tab with a shell, "Waiting for the shell prompt" could stay after you tapped a folder that you
   may not open. It now ends by itself, and a message says why the shell did not go there.
+- Turning the phone or changing the font size could overwrite the last line of output in the terminal,
+  or show the first line of a long command twice. In fish this no longer happens.
 
 ## [1.0.0] - 2026-12-28
 

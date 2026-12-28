@@ -402,6 +402,11 @@ public final class TerminalEmulator {
         resizeScreen();
     }
 
+    /** FileXplorer: another shell uses the screen from now on. */
+    public void promptEnded() {
+        mMainBuffer.promptEnded();
+    }
+
     private void resizeScreen() {
         final int[] cursor = {mCursorCol, mCursorRow};
         int newTotalRows = (mScreen == mAltBuffer) ? mRows : mMainBuffer.mTotalRows;
@@ -2047,6 +2052,12 @@ public final class TerminalEmulator {
                     }
                 }
                 break;
+            case 133: // FileXplorer: where a shell's prompt starts (A) and a command starts or ends (C, D).
+                if (mScreen != mMainBuffer) break;
+                // fish says where a command starts. Another shell may not, and its output would be taken for a prompt.
+                if (textParameter.startsWith("A;") && textParameter.contains("click_events=1")) mScreen.promptStarted(mCursorRow);
+                else if (textParameter.startsWith("C") || textParameter.startsWith("D")) mScreen.promptEnded();
+                break;
             case 110: // Reset foreground color.
             case 111: // Reset background color.
             case 112: // Reset cursor color.
@@ -2489,6 +2500,7 @@ public final class TerminalEmulator {
 
     /** Reset terminal state so user can interact with it regardless of present state. */
     public void reset() {
+        mMainBuffer.promptEnded();
         setCursorStyle();
         mArgIndex = 0;
         mContinueSequence = false;

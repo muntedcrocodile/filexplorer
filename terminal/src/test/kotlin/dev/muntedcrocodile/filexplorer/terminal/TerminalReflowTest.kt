@@ -117,5 +117,55 @@ class TerminalReflowTest {
     @Test fun theNormalScreenKeepsTheTextInTheScrollback() =
         assertEquals("one two three 4.\nrow 2", narrowedWithCursorOnTop("").screen.transcriptText.lines().take(2).joinToString("\n"))
 
+    private val prompt = "\u001b]133;A;click_events=1\u001b\\> \u001b]133;B\u001b\\"
+
+    /** A shell like fish waits with [command] typed. After a resize it goes up by the rows it drew before and draws again. */
+    private fun turned(output: String, command: String, from: Int, sizes: List<Pair<Int, Int>>): String {
+        var columns = from
+        val emulator = TerminalEmulator(MockTerminalOutput(), columns, 8, 200, object : TerminalSessionClient {})
+        fun show(text: String) = text.toByteArray().let { emulator.append(it, it.size) }
+        show("$output$prompt$command")
+        for ((width, height) in sizes) {
+            emulator.resize(width, height)
+            val up = (2 + command.length - 1) / columns
+            show("\r" + "\u001b[A".repeat(up) + "\u001b[J$prompt$command")
+            columns = width
+        }
+        return emulator.screen.transcriptText.trim()
+    }
+
+    @Test fun aPromptThatTakesFewerRowsLeavesTheOutputAboveIt() =
+        assertEquals("one\nlast\n> $long", turned("one\r\nlast\r\n", long, 20, listOf(40 to 8)))
+
+    @Test fun aPromptThatTakesMoreRowsIsNotShownTwice() {
+        assertEquals("one\nlast\n> $long", turned("one\r\nlast\r\n", long, 40, listOf(20 to 8)))
+        assertEquals("one\nlast\n> $long", turned("one\r\nlast\r\n", long, 20, listOf(9 to 8, 20 to 8)))
+    }
+
+    @Test fun aPromptHigherThanTheNewScreenIsNotLeftInTheScrollback() {
+        for (width in listOf(20, 19))
+            assertEquals("one\nlast\n> x", turned("one\r\nlast\r\n", "x".repeat(70), 20, listOf(width to 3)).take(12))
+        assertEquals("one\nlast\n> ${"x".repeat(70)}", turned("one\r\nlast\r\n", "x".repeat(70), 20, listOf(20 to 4)))
+    }
+
+    /** fish fills the row of an unfinished line with blanks, so that its prompt starts a new row. */
+    @Test fun aPromptIsNotJoinedWithAnUnfinishedLine() =
+        assertEquals("one\nlast\n> ", turned("one\r\nlast${" ".repeat(17)}\r \r", "", 20, listOf(40 to 8)).lines().joinToString("\n") { it.trimEnd() } + " ")
+
+    @Test fun theOutputOfACommandIsJoinedAgain() {
+        assertEquals("> run\n$long", widened("${prompt}run\r\n\u001b]133;C;cmdline_url=run\u001b\\$long"))
+        // Not every shell says where a command starts, so a prompt without the mark of fish does not count.
+        assertEquals("> run\n$long", widened("\u001b]133;A\u001b\\> run\r\n$long"))
+    }
+
+    @Test fun aPromptThatNobodyDrawsAgainIsJoinedAgain() {
+        val emulator = TerminalEmulator(MockTerminalOutput(), 20, 8, 200, object : TerminalSessionClient {})
+        val bytes = "$prompt$long".toByteArray()
+        emulator.append(bytes, bytes.size)
+        emulator.promptEnded()
+        emulator.resize(40, 8)
+        assertEquals("> $long", emulator.screen.transcriptText.trim())
+    }
+
     @Test fun aWrappedLineIsStillJoined() = assertEquals("$long\nnext", widened("$long\r\nnext"))
 }

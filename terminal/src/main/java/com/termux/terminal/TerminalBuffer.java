@@ -1,4 +1,4 @@
-// Modified by FileXplorer from termux-app v0.118.0 (Apache-2.0): getSelectedText() accepts any range.
+// Modified by FileXplorer from termux-app v0.118.0 (Apache-2.0): getSelectedText() accepts any range; a waiting shell's prompt keeps its rows after a resize.
 package com.termux.terminal;
 
 import java.util.Arrays;
@@ -20,6 +20,12 @@ public final class TerminalBuffer {
     private int mActiveTranscriptRows = 0;
     /** The index in the circular buffer where the visible screen starts. */
     private int mScreenFirstRow = 0;
+    /**
+     * FileXplorer: the first row of the prompt at which a shell waits, or null. After a resize the shell goes up by as
+     * many rows as it drew before and draws its prompt and command line again, so {@link #resize} must not give them
+     * more or fewer rows.
+     */
+    private TerminalRow mPromptRow;
 
     /**
      * Create a transcript screen.
@@ -201,6 +207,35 @@ public final class TerminalBuffer {
         if (row > -mActiveTranscriptRows) clearLineWrap(row - 1);
     }
 
+    /** FileXplorer: a shell that draws its prompt again after a resize has started one in {@code row}. */
+    void promptStarted(int row) {
+        separateFromAbove(row);
+        mPromptRow = mLines[externalToInternalRow(row)];
+    }
+
+    /** FileXplorer: what follows on the screen is no longer a command line, or no longer from the same shell. */
+    void promptEnded() {
+        mPromptRow = null;
+    }
+
+    /** FileXplorer: the first row of the prompt that the cursor is in, or {@link Integer#MAX_VALUE}. */
+    private int promptRow(int cursorRow) {
+        if (mPromptRow != null) for (int row = Math.min(cursorRow, mScreenRows - 1); row >= 0; row--)
+            if (mLines[externalToInternalRow(row)] == mPromptRow) return row;
+        return Integer.MAX_VALUE;
+    }
+
+    /** FileXplorer: the rows from {@code row} to the last one with text or the cursor. */
+    private int usedRowsFrom(int row, int cursorRow) {
+        int last = mScreenRows - 1;
+        while (last > cursorRow) {
+            TerminalRow line = mLines[externalToInternalRow(last)];
+            if (line != null && !line.isBlank()) break;
+            last--;
+        }
+        return last - row + 1;
+    }
+
     public void clearLineWrap(int row) {
         mLines[externalToInternalRow(row)].mLineWrap = false;
     }
@@ -215,7 +250,10 @@ public final class TerminalBuffer {
      */
     public void resize(int newColumns, int newRows, int newTotalRows, int[] cursor, long currentStyle, boolean altScreen) {
         // newRows > mTotalRows should not normally happen since mTotalRows is TRANSCRIPT_ROWS (10000):
-        if (newColumns == mColumns && newRows <= mTotalRows) {
+        int promptRow = altScreen ? Integer.MAX_VALUE : promptRow(cursor[1]);
+        // FileXplorer: a prompt that no longer fits is cut below, or its first rows would stay in the scrollback.
+        boolean promptFits = promptRow == Integer.MAX_VALUE || usedRowsFrom(promptRow, cursor[1]) <= newRows;
+        if (newColumns == mColumns && newRows <= mTotalRows && promptFits) {
             // Fast resize where just the rows changed.
             int shiftDownOfTopRow = mScreenRows - newRows;
             if (shiftDownOfTopRow > 0 && shiftDownOfTopRow < mScreenRows) {
@@ -252,7 +290,7 @@ public final class TerminalBuffer {
 
             final int oldActiveTranscriptRows = mActiveTranscriptRows;
             final int oldScreenFirstRow = mScreenFirstRow;
-            final int oldScreenRows = mScreenRows;
+            int oldScreenRows = mScreenRows;
             final int oldTotalRows = mTotalRows;
             mTotalRows = newTotalRows;
             mScreenRows = newRows;
@@ -272,7 +310,12 @@ public final class TerminalBuffer {
             // Blank lines should be skipped only if at end of transcript (just as is done in the "fast" resize), so we
             // keep track how many blank lines we have skipped if we later on find a non-blank line.
             int skippedBlankLines = 0;
+            // FileXplorer: of a prompt higher than the screen, the rows that end with the cursor are kept.
+            int firstPromptRow = promptRow == Integer.MAX_VALUE ? promptRow : Math.max(promptRow, oldCursorRow - newRows + 1);
+            if (promptRow != Integer.MAX_VALUE) oldScreenRows = Math.min(oldScreenRows, firstPromptRow + newRows);
+            mPromptRow = null;
             for (int externalOldRow = -oldActiveTranscriptRows; externalOldRow < oldScreenRows; externalOldRow++) {
+                if (externalOldRow >= promptRow && externalOldRow < firstPromptRow) continue;
                 // Do what externalToInternalRow() does but for the old state:
                 int internalOldRow = oldScreenFirstRow + externalOldRow;
                 internalOldRow = (internalOldRow < 0) ? (oldTotalRows + internalOldRow) : (internalOldRow % oldTotalRows);
@@ -294,6 +337,35 @@ public final class TerminalBuffer {
                         currentOutputExternalColumn = 0;
                     }
                     skippedBlankLines = 0;
+                }
+
+                if (externalOldRow >= firstPromptRow) {
+                    // FileXplorer: one row stays one row, cut at the new width. The shell soon draws all of it again.
+                    if (externalOldRow == firstPromptRow) mPromptRow = mLines[externalToInternalRow(currentOutputExternalRow)];
+                    int column = 0;
+                    for (int i = 0; i < oldLine.getSpaceUsed(); i++) {
+                        char c = oldLine.mText[i];
+                        int codePoint = (Character.isHighSurrogate(c)) ? Character.toCodePoint(c, oldLine.mText[++i]) : c;
+                        int displayWidth = WcWidth.width(codePoint);
+                        if (column + displayWidth > mColumns) break;
+                        if (displayWidth > 0) setChar(column, currentOutputExternalRow, codePoint, oldLine.getStyle(column));
+                        else if (column > 0) setChar(column - 1, currentOutputExternalRow, codePoint, oldLine.getStyle(column - 1));
+                        column += Math.max(displayWidth, 0);
+                    }
+                    if (cursorAtThisRow) {
+                        newCursorColumn = Math.min(oldCursorColumn, mColumns - 1);
+                        newCursorRow = currentOutputExternalRow;
+                        newCursorPlaced = true;
+                    }
+                    if (externalOldRow != oldScreenRows - 1) {
+                        if (currentOutputExternalRow == mScreenRows - 1) {
+                            if (newCursorPlaced) newCursorRow--;
+                            scrollDownOneLine(0, mScreenRows, currentStyle);
+                        } else {
+                            currentOutputExternalRow++;
+                        }
+                    }
+                    continue;
                 }
 
                 int lastNonSpaceIndex = 0;
@@ -421,6 +493,7 @@ public final class TerminalBuffer {
             mLines[blankRow] = new TerminalRow(mColumns, style);
         } else {
             mLines[blankRow].clear(style);
+            if (mLines[blankRow] == mPromptRow) mPromptRow = null;
         }
     }
 
