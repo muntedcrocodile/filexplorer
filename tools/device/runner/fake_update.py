@@ -1,0 +1,216 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""The stand-in app and phone for a restart of the phone, an update over unfinished jobs, large archives, and a server that comes back in the dark."""
+import json
+import re
+
+import steps_large
+from fake_app import LOCAL
+from fake_linux import LinuxApp
+
+STAT = "stat -c '%z|%n' *"
+LATE = 11                      # so many files have another change time after a restart
+SLOW = 40                      # looks until the app has read the large TAR
+
+
+class UpdateApp(LinuxApp):
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.boot, self.later, self.late_paths = "boot-1", False, set()
+        self.reading, self.listing, self.spent, self.limit_told = 0, None, 0, False
+
+    # A restart of the phone, and an update
+
+    def start_job(self, verb, names, target=None):
+        super().start_job(verb, names, target)
+        self.jobs[0]["noted"] = [(name, path.stat().st_ctime_ns // 1_000_000) for path, _, name in self.jobs[0]["plan"] if verb != "Delete" and path.is_file()]
+        self.jobs[0]["from"] = self.here
+
+    def restart_phone(self):
+        self.stop()
+        if not self.bad("nobody restarts the phone"):
+            self.boot = "boot-2"
+        self.later = not self.bad("no change time differs after the restart")
+        for job in self.jobs:
+            waiting = [each for each in job["plan"] if each and each[0].is_file() and "/restart/" in str(each[0])][-LATE:]
+            self.late_paths |= {path.name for path, *_ in waiting}
+            for path, *_ in waiting:
+                if job["verb"] == "Copy" and self.bad("a copy refuses files with a later change time") or job["verb"] == "Move" and self.bad("a move refuses files with a later change time"):
+                    job["accepted"][str(path)] = None
+        self.at_the_break("restart/move", "a file is lost at the restart")
+
+    def newer(self):
+        """The newer version is installed over an older one that left jobs."""
+        self.stop()
+        if self.bad("the update removes the app's data"):
+            self.installed = "again"
+        for job in self.jobs:
+            if job["status"] == "Paused" and self.bad("the newer version starts the paused copy by itself"):
+                job["status"] = "Running"
+            if job["status"] == "Paused" and self.bad("the newer version forgets a file of the paused copy"):
+                job["plan"].pop()
+                job["done"] += 1
+            if job.get("phase") and self.bad("the newer version forgets the cut-off Replace"):
+                job.update(phase=None, plan=[], status="Completed", results=[("Done", "big.bin", None)])
+            if job.get("phase") and self.bad("the newer version deletes both files of the Replace"):
+                for path in self.files(job)[1:4]:
+                    path.unlink(missing_ok=True)
+
+    def at_the_break(self, folder, fault):
+        files = sorted((self.root / "sdcard/FileXplorerFixtures/test-work/auto" / folder).glob("*"))
+        if files and self.bad(fault):
+            files[-1].unlink()
+
+    def run_typed(self):
+        if "/../jobs/*.json" in self.typed and "cat " in self.typed and any("noted" in job for job in self.jobs):
+            folder = self.home.parent / "jobs"
+            for number, job in enumerate(job for job in self.jobs if "noted" in job):
+                plan = [{"location": {"k": "local", "path": f"{job['from']}/{name}"}, "name": name, "type": "FILE", "changed": changed} for name, changed in job["noted"]]
+                if self.bad("the record of a job misses files"):
+                    plan.pop()
+                first = {"status": "QUEUED", "title": job["title"], "created": max(changed for _, changed in job["noted"]) + 12_000}
+                lines = ['["FXJ",3]', *(f"00000000 00000000 {json.dumps(each)}" for each in (first, {"changes": [[["plan"], plan]]}, {"status": "PAUSED"}))]
+                (folder / f"noted-{number}.json").write_text("\n".join(lines) + "\n")
+        return super().run_typed()
+
+    # The dark
+
+    def wait_for_server(self, job):
+        if not self.away and self.dark and self.bad("a cut-off Replace stays aside in the dark"):
+            job.pop("late", None), job.pop("waits", None)
+            return self.lost(job)
+        return super().wait_for_server(job)
+
+    # Large archives
+
+    def is_large(self, address):
+        return address.rpartition("/")[2].startswith("large.") or address.endswith("large.tar.gz!/")
+
+    def open(self, path, folder):
+        if not self.selected and not folder and path.name.endswith(".tar.gz"):
+            before = self.here
+            self.move_to(self.under(path.name) + "!/")
+            if path.name.startswith("large."):
+                self.listing = [before, SLOW]
+            return None
+        return super().open(path, folder)
+
+    def tick(self):
+        super().tick()
+        if self.reading:
+            self.reading -= 1
+        if self.listing:
+            self.listing[1] -= 1
+            if self.listing[1] <= 0:
+                self.listing = None
+
+    def draw_explore(self):
+        if self.listing:
+            self.node("Refresh", lambda: None, x=700, y=100, width=90)
+            self.node(f"Location {self.here}", x=0, y=200, width=1400)
+            return self.node("Listing…")
+        return super().draw_explore()
+
+    def draw_extract(self, name):
+        if self.reading:
+            self.node(f"Extract {name}")
+            self.node(steps_large.READING)
+            return self.node("Cancel", self.leave_reading)
+        super().draw_extract(name)
+        if "GiB" not in self.text:
+            self.text["GiB"] = "8"
+        self.field("GiB")
+        if self.limit_told and not self.bad("the limit is not explained"):
+            self.node("This archive expands to 9.0 GB, more than the limit of 8.0 GB. Raise the limit to extract it.")
+        return None
+
+    def show(self, *top):
+        if top and top[0] == "extract" and "large.tar.gz" in str(top):
+            self.reading = SLOW
+        elif not top:
+            self.limit_told = False
+            self.text.pop("GiB", None)
+        super().show(*top)
+
+    def leave_reading(self):
+        self.reading = 0
+        if self.bad("the app reads on after Cancel"):
+            self.spent = 1
+        if self.bad("Cancel waits until the archive is read"):
+            self.clock.now += 30
+        self.show()
+
+    def extract(self, address, copy):
+        name = address.rpartition("/")[2]
+        if self.is_large(name) and int(self.text.get("GiB", 8)) * steps_large.GIB < steps_large.PARTS * steps_large.GIB:
+            self.limit_told = True
+            return None
+        super().extract(address, copy)
+        job = self.jobs[0]
+        self.appeared_files(job, name)
+        return None
+
+    def appeared_files(self, job, name):
+        files = [each for each in job["plan"] if each[0].is_file()]
+        if name.startswith("many.") and self.bad("one of many files is wrong"):
+            files[-1][0].write_bytes(b"wrong")
+        if name.startswith("many.") and self.bad("one of many files is missing"):
+            job["plan"].remove(files[-1])
+        if name.startswith("large.") and "/whole" in job["place"] and self.bad("a large file is cut short"):
+            files[-1][0].write_bytes(files[-1][0].read_bytes()[:-1])
+        if name.startswith("many.") and self.bad("the app is killed by its memory"):
+            self.pid += 1
+
+    def cancel(self, job):
+        if job["verb"] == "Extract" and "large.zip" in job["title"]:
+            part = next(self.real(goal) for path, goal, _ in job["plan"] if path.is_file())
+            stage = part.with_name(job["stage"]) if job.get("stage") else None
+            if self.bad("Cancel leaves a hidden part"):
+                part.with_name(".fx-stage-left").write_bytes(b"part")
+            elif self.bad("Cancel leaves half a file under its name"):
+                part.write_bytes(b"part")
+            if stage:
+                stage.unlink(missing_ok=True)
+            if self.bad("a cancelled extraction takes long to stop"):
+                self.clock.now += 30
+            if self.bad("a cancelled extraction works on"):
+                self.spent = 1
+            job.update(status="Cancelled", question=None, part=None)
+            return None
+        return super().cancel(job)
+
+    # agent-device and adb
+
+    def command(self, *args, stdin=None):
+        if args[0] == "back" and self.listing:
+            before = self.listing[0]
+            self.listing = None
+            if self.bad("Back does nothing while an archive opens"):
+                self.listing = [before, 200]
+                return ""
+            self.move_to(before)
+            return ""
+        return super().command(*args, stdin=stdin)
+
+    def shell(self, command, stdin=None):
+        if command == "cat /proc/sys/kernel/random/boot_id":
+            return 0, f"{self.boot}\n"
+        if command.startswith("df -k"):
+            free = 6 if self.bad("the phone has little room") else 200
+            return 0, f"Filesystem 1K-blocks Used Available Use% Mounted on\n/dev/fuse 999999999 1 {free * 1024 * 1024} 1% /storage/emulated\n"
+        if command.startswith("cat /proc/") and command.endswith("/stat"):
+            ticks = int(self.clock() * (90 if self.spent else 2))
+            return 0, f"{self.pid} (d.e filexplorer) S {' '.join(['1'] * 10)} {ticks} 0 0 0\n"
+        if command.startswith("am start -a ") or command.startswith("grep -E 'MemTotal"):
+            return 0, "MemTotal: 8000000 kB\nMemAvailable: 3000000 kB\n90\n"
+        if command.startswith("dumpsys meminfo") and self.bad("the phone does not tell the memory"):
+            return 1, ""
+        code, output = super().shell(command, stdin)
+        if command.endswith(STAT) and self.later:
+            lines = []
+            for line in output.splitlines():
+                time, _, name = line.partition("|")
+                if name in self.late_paths:
+                    time = re.sub(r"\.(\d{3})", lambda found: f".{(int(found[1]) + 10) % 1000:03}", time)
+                lines.append(f"{time}|{name}")
+            output = "\n".join(lines) + "\n"
+        return code, output

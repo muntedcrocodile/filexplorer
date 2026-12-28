@@ -69,6 +69,7 @@ class ArchiveApp(FakeApp):
                     if member.issym():
                         self.softs.setdefault(container, []).append(member.name)
                     else:
+                        (folder / member.name).parent.mkdir(parents=True, exist_ok=True)
                         (folder / member.name).write_bytes(opened.extractfile(member).read())
         if self.fault == "a nested archive is not the right one" and "!/" in container and self.bad(self.fault):
             next(path for path in sorted(folder.rglob("*")) if path.is_file()).write_bytes(b"other")
@@ -349,7 +350,7 @@ class ArchiveApp(FakeApp):
         address = self.under(name)
         self.node(self.visible(address))
         super().draw_details(name)
-        if re.search(r"\.(zip|tar|7z)$", name):
+        if re.search(r"\.(zip|tar|tar\.gz|7z)$", name):
             self.node("Extract…", lambda: (self.text.update({"Directory name": name.rpartition(".")[0], "new": True}), self.show("extract", name)))
         self.node("SHA-256 checksum", lambda: self.checksum(name))
         self.node("Close", self.show)

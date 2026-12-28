@@ -11,6 +11,8 @@ from frame import SectionOver
 from phone import SHOWN_WORK, WORK
 from screen import ScreenError
 from steps_connections import ensure, server_folder
+from steps_idle_dark import clocks, wake
+from steps_trouble import SLEEP
 from steps_transfers import Side, delete_again, delete_auto, goes_on, hashes, judge, only_new, put
 from world import FilesLost, StepFailed
 
@@ -20,8 +22,11 @@ SHOWN = {WRITING: "while the new file is written", WHOLE: "after it is written, 
          ASIDE: "while the older file is moved aside", INSTALLED: "with the new file in place, and the older one still aside"}
 HIDDEN = re.compile(r"\.fx-(?:stage|backup)-[0-9A-Za-z-]+")
 RESTORED = re.compile(r"Restored big\.bin|The original should be back")
-LOST, PAUSED, STOPPED = HOWS = ("lost", "paused", "stop")
-HOW = {LOST: "a lost connection that comes back while the job waits", PAUSED: "a lost connection that comes back only after the job has paused", STOPPED: "a force-stop"}
+LOST, PAUSED, DARK, STOPPED = HOWS = ("lost", "paused", "dark", "stop")
+HOW = {LOST: "a lost connection that comes back while the job waits", PAUSED: "a lost connection that comes back only after the job has paused", STOPPED: "a force-stop",
+       DARK: "a lost connection that comes back while the screen is off"}
+ONLY_SFTP = (DARK,)                # one server is enough for what the phone does by itself
+DARK_FIRST, DARK_LATER = 20, 60    # seconds with the screen off before and after the server is back
 OFFER = "choose Resume to put the old file back"
 
 
@@ -150,7 +155,10 @@ def cut_off_replace(run, name, how, far, folder, aim, notes, advice):
             notes.append(f"without the server: {line}; {words}")
             if line.startswith("Paused") and OFFER not in words:
                 raise StepFailed(f"the job paused without telling what Resume does: {words}")
-            run.helper("remote-route-up.sh")
+            if how == DARK:
+                back_in_the_dark(run, line, notes)
+            else:
+                run.helper("remote-route-up.sh")
             down = False
             far.now, there = None, None             # the tab lost its connection, and the runner could not look either
             if line.startswith("Paused"):
@@ -185,6 +193,27 @@ def cut_off_replace(run, name, how, far, folder, aim, notes, advice):
     world.known |= {(name, f"{folder}/{path}") for path in leftovers(end)}
     world.check("a Replace that was cut off")
     return hit
+
+
+def back_in_the_dark(run, line, notes):
+    """Bring the route back while the screen is off. The job must go on without anybody looking."""
+    if line.startswith("Paused"):
+        raise Unclear("not tested: the job had paused before the screen went off")
+    try:
+        run.phone.key(SLEEP)
+        run.device.pause(3)
+        first, start, woke, _ = clocks(run)
+        if first not in ("Asleep", "Dozing"):
+            raise Unclear(f"not tested: the screen did not go off, the phone is {first}")
+        run.device.pause(DARK_FIRST)
+        run.helper("remote-route-up.sh")
+        run.device.pause(DARK_LATER)
+        last, end, woke_later, _ = clocks(run)
+    finally:
+        wake(run)
+    notes.append(f"the screen was off for {end - start:.0f} s, and the server came back after about {DARK_FIRST} s of it")
+    if last not in ("Asleep", "Dozing") or woke != woke_later:
+        raise Unclear("not tested: the screen came on by itself in between")
 
 
 def older_files(run, name, top, phases):
@@ -225,8 +254,8 @@ def tell_advice(run, name, how, advice):
 
 def cut_each_phase(run, name, how, advice):
     """By a lost connection or by a force-stop. The wait until the job pauses is long, so that is done only while the older file is aside."""
-    what, world, server, phases = HOW[how], run.world, run.servers[name], (ASIDE,) if how == PAUSED else PHASES
-    with run.step(f"M11-{name}-{how}", f"A Replace on {name}, cut off by {what} {'while the older file is aside' if how == PAUSED else 'in each phase'}: the original or the new file is complete under its name") as notes:
+    what, world, server, phases = HOW[how], run.world, run.servers[name], (ASIDE,) if how in (PAUSED, DARK) else PHASES
+    with run.step(f"M11-{name}-{how}", f"A Replace on {name}, cut off by {what} {'while the older file is aside' if how in (PAUSED, DARK) else 'in each phase'}: the original or the new file is complete under its name") as notes:
         server_folder(run, name)
         if "cut/new/big.bin" not in world.expected["phone"]:
             put(run, "cut/new", {})
@@ -262,4 +291,6 @@ def cut_off(run):
         run.watch(*names)
     for name in names:            # each is a part of its own, so that one that fails, or a run that is cut off, costs no other
         for how in HOWS:
+            if how in ONLY_SFTP and name != "sftp":
+                continue
             run.part(lambda name=name, how=how: cut_replaces(run, name, how), f"M11-{name}-{how}", f"M11-{name}-{how}-text")

@@ -36,6 +36,7 @@ from steps_find import find                              # noqa: E402
 from steps_folders import folders, give_access           # noqa: E402
 from steps_idle import idle                              # noqa: E402
 from steps_idle_dark import idle_dark                    # noqa: E402
+from steps_large import large                            # noqa: E402
 from steps_lan import finish_lan, lan, read_target       # noqa: E402
 from steps_paste import paste                            # noqa: E402
 from steps_pages import pages                            # noqa: E402
@@ -49,6 +50,8 @@ from steps_grid import grid                              # noqa: E402
 from steps_grid_servers import grid_servers              # noqa: E402
 from steps_linux import linux                            # noqa: E402
 from steps_look import look                              # noqa: E402
+from steps_restart import RESTART_FILES, restart_after, restart_before  # noqa: E402
+from steps_unfinished import UNFINISHED_FILES, unfinished_after, unfinished_before  # noqa: E402
 from steps_smoke import smoke                            # noqa: E402
 from steps_terminal import terminal                      # noqa: E402
 from steps_trouble import trouble                        # noqa: E402
@@ -83,13 +86,23 @@ SECTIONS = {
     "datacopy": (data_copy, "a full copy of the app's own data, which must exist before the app is uninstalled", False, False),
     "update-before": (update_before, "fill a fresh installation of the older release with things to keep", True, True),
     "update-after": (update_after, "after the newer release was installed over it: everything is still there", True, False),
+    "restart-before": (restart_before, "a copy and a move of 300 files each, paused, before somebody restarts the phone", True, True),
+    "restart-after": (restart_after, "after the restart: which change times differ now, and Resume finishes both jobs", True, False),
+    "unfinished-before": (unfinished_before, "on an older version: a paused copy, and a Replace on a server that is cut off and left", True, True),
+    "unfinished-after": (unfinished_after, "after the newer version was installed over it: both jobs come to their end, and no file is lost", True, False),
+    "large": (large, "archives with 10,000 files, and with more than 8 GiB of contents: open, extract, cancel, memory", True, True),
     "release": (release, "the release build itself: identity, About, terminal, transfers, archives, grid", True, True),
     "smoke": (smoke, "a short test of the release build right after a fresh installation, in about 46 minutes", True, False),
     "restore": (bring_back, "bring the app's data back from a backup, by the written steps, and compare it", False, False),
     "lan": (lan, "one connection to one server in the local network", False, True),
 }
 QUIET = ("restore", "lan")     # no picture is taken and no screen is kept
-ALONE = ("datacopy", "update-before", "update-after", *QUIET)   # each needs its own installation, or a break after it
+# After somebody did something in between: (the section before, the files of its evidence that the second one needs)
+PAIRS = {"update-after": ("update-before", BEFORE_FILES), "restart-after": ("restart-before", RESTART_FILES),
+         "unfinished-after": ("unfinished-before", UNFINISHED_FILES)}
+FIRSTS = [first for first, _ in PAIRS.values()]
+CLOSED = ("tests", "restart-after", "unfinished-after")   # the app must not be opened before the section does it
+ALONE = ("datacopy", *PAIRS, *FIRSTS, "large", *QUIET)   # each needs its own installation, a break after it, or much room
 RELEASE = ("smoke", "release")   # only for the release build. They may be together with others, but nobody gets them without asking
 PORTS = {"SSH": 22222, "SFTP": 22223, "SMB": 24445, "WEBDAV": 24443, "SFTPGO": 22224, "RCLONE": 22225}
 HELPERS = ("lib.sh", "identity.sh", "app-processes.sh", "app-state.sh", "logcat.sh", "crash-scan.sh",
@@ -139,7 +152,7 @@ def options(arguments):
     parser.add_argument("--bundle", type=Path, help="folder with password, key-passphrase, client_key, client_key_encrypted, ca.crt and known_hosts")
     parser.add_argument("--helpers", type=Path, default=here.parent, help="folder with the helper scripts (default: the one above this)")
     parser.add_argument("--apk", type=Path, help="the APK that must be installed; its bytes are compared")
-    parser.add_argument("--before", type=Path, help="for update-after: the evidence folder of update-before")
+    parser.add_argument("--before", type=Path, help="for update-after, restart-after and unfinished-after: the evidence folder of the section before it")
     parser.add_argument("--restored", type=Path, help="for restore: a private JSON file that tells what must be back, see README.md")
     parser.add_argument("--lan-target", type=Path, help="for lan: a private file with the address and the port")
     parser.add_argument("--short", action="store_true", help=f"leave out what repeats a check on another server: {LEFT_OUT}")
@@ -235,8 +248,9 @@ def settings(parsed):
     chosen = list(parsed.only)
     if missing := missing_helpers(parsed.helpers):
         sys.exit(missing)
-    if chosen == ["update-after"] and not (parsed.before and all((parsed.before / name).is_file() for name in BEFORE_FILES)):
-        sys.exit("--before must name the evidence folder of a finished update-before")
+    for after, (first, files) in PAIRS.items():
+        if chosen == [after] and not (parsed.before and all((parsed.before / name).is_file() for name in files)):
+            sys.exit(f"--before must name the evidence folder of a finished {first}")
     if chosen == ["release"] and not parsed.apk:
         sys.exit("release needs the APK that is installed: --apk")
     for name, given, read in (("restore", parsed.restored, read_expected), ("lan", parsed.lan_target, read_target)):
@@ -314,7 +328,7 @@ def play(run, parsed, chosen):
     try:
         # First of all, and through agent-device: it refuses when another session of it holds the phone.
         with run.step("start-session", "agent-device drives the phone"):
-            if chosen == ["tests"]:       # one of its tests needs an app without any data, so don't open the app
+            if len(chosen) == 1 and chosen[0] in CLOSED:       # such as a test that needs an app without any data
                 run.device.run("open", OTHER_APP)
             else:
                 run.app.start(relaunch=True)
@@ -347,8 +361,8 @@ def play(run, parsed, chosen):
             with run.step("start-clean", "Nothing of an earlier run is left, and all other files are listed") as notes:
                 left = [name for name, server in run.servers.items() if run.checker.exists(server, "auto")]
                 on_phone = run.phone.exists(WORK)
-                # What update-before left is for update-after, also when only the end of update-before is played again.
-                follows = chosen == ["update-after"] or not chosen and "update-before" in covers
+                # What the first of a pair left is for the second, also when only the end of the first is played again.
+                follows = len(chosen) == 1 and chosen[0] in PAIRS or not chosen and bool({*FIRSTS} & {*covers})
                 if (left or on_phone) and not parsed.clean and not old and not follows:
                     raise Unclear("folders of an earlier run are still there; look at them, then use --clean")
                 now = run.outside()
@@ -366,7 +380,7 @@ def play(run, parsed, chosen):
         for number, name in enumerate(chosen):
             section(run, name, getattr(parsed, "only", {}).get(name, ()), clean=number > 0 and needs_servers)
         # The test package leaves nothing in these folders, so its result doesn't matter here.
-        if needs_servers and not parsed.keep and chosen != ["update-before"] and not (follows and not chosen) and all(each["result"] == PASS for each in report.steps if each["step"] != "S1"):
+        if needs_servers and not parsed.keep and not {*FIRSTS} & {*chosen} and not (follows and not chosen) and all(each["result"] == PASS for each in report.steps if each["step"] != "S1"):
             prepare_app(run)
             cleanup(run)
     except (FilesLost, Refused):
@@ -377,8 +391,8 @@ def play(run, parsed, chosen):
         report.add("stopped", "The run ended early", UNCLEAR, reason)
     except (SectionOver, Stopped, KeyboardInterrupt) as reason:
         report.add("stopped", "The run ended early", UNCLEAR, reason if isinstance(reason, Stopped) else "")
-        # A step that failed keeps its files, so that somebody can look at them. update-after needs those of update-before, also a second time.
-        stopped = not isinstance(reason, SectionOver) and before is not None and not parsed.keep and not {"update-before", "update-after"} & {*covers} \
+        # A step that failed keeps its files, so that somebody can look at them. The second of a pair needs those of the first, also a second time.
+        stopped = not isinstance(reason, SectionOver) and before is not None and not parsed.keep and not {*PAIRS, *FIRSTS} & {*covers} \
             and not any(each["result"] == FAIL for each in report.steps)
     except Exception as problem:                # a mistake in the runner itself; the teardown must still run
         report.add("runner", "The runner itself failed", UNCLEAR, repr(problem))

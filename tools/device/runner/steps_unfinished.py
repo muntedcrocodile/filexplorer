@@ -1,0 +1,174 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Sections "unfinished-before" and "unfinished-after": jobs that an older version left unfinished, over an update.
+
+The older version leaves a paused copy, and a Replace on a server that a force-stop cut off while the older file was aside.
+Somebody installs the newer version over it, which then has to read both jobs and bring them to an end.
+"""
+import json
+import shutil
+
+from checks import Unclear, leftovers
+from phone import SHOWN_WORK, WORK
+from steps_connections import ensure, server_folder
+from steps_cut_off import ASIDE, CUT, HIDDEN, RESTORED, older_files, phase_of, settled, still_there, told_right
+from steps_release import SMALL_FILES, done_of, small_files
+from steps_restart import resume, run_line_of
+from steps_transfers import Side, goes_on, hashes, only_new, put, world_check_first
+from world import FilesLost, StepFailed
+
+STATE = "unfinished.json"
+APP_STATE = "app-state-before.txt"
+UNFINISHED_FILES = (STATE, APP_STATE)
+SAME = ("uid", "firstInstallTime", "dataDir", "signer", "allFilesAccess")
+TRIES = 3                      # the phase can last only milliseconds
+
+
+def copy_title(run):
+    return f"Copy {SMALL_FILES} items → {run.servers['sftp'].address}/auto/kept"
+
+
+def replace_title(run, folder):
+    return f'Copy "big.bin" → {run.servers["sftp"].address}/auto/{folder}'
+
+
+def leave_replace(run, notes):
+    """Cut a Replace off while the older file is aside, and leave the app closed. Gives the folder on the server."""
+    app, d, world = run.app, run.device, run.world
+    put(run, "cut/new", {})
+    run.phone.make_big(f"{WORK}/cut/new/big.bin", CUT)
+    world.expected["phone"].update(only_new(world.expected["phone"], run.phone.tree(), "cut/new/big.bin"))
+    size = int(run.phone.shell(f"stat -c %s {WORK}/cut/new/big.bin"))
+    new = world.part("phone", "cut/new")["big.bin"]
+    for number in range(1, TRIES + 1):
+        top = f"cut-left-{number}"
+        folder = f"{top}/{ASIDE}"
+        older_files(run, "sftp", top, (ASIDE,))
+        old = world.part("sftp", folder)["big.bin"]
+        app.clear_jobs()
+        far = Side(run, 2, "sftp", f"{run.servers['sftp'].address}/auto")
+        far.show(folder)
+        Side(run, 1, "phone", SHOWN_WORK).show("cut/new")
+        app.select(["big.bin"])
+        title = app.transfer(["big.bin"], far.address(folder))
+        d.until(lambda screen: screen.matching(r'"(.+)" already exists'), "the question about the older file", 60)
+        run.replacing = lambda folder=folder, old=old: still_there(settled(run, "sftp", folder), old, new)
+        still = True
+        try:
+            still = run.stall_at(run.checker.moment(run.servers["sftp"], f"auto/{folder}", ASIDE, size),
+                                 lambda: app.answer_conflict(d.last, lambda path: ("Replace", False)))
+            if still:
+                run.phone.force_stop()
+        finally:
+            if still:
+                run.helper("remote-route-stall.sh", "end")
+        if still:
+            there = settled(run, "sftp", folder)
+            still_there(there, old, new)
+            if phase_of(there, old, new) == ASIDE:
+                run.replacing = None
+                notes.append(f"try {number}: on the server: {', '.join(sorted(there))}")
+                return {"folder": folder, "old": old, "new": new, "there": there}
+            line = goes_on(run, title, notes)
+        else:
+            line = app.finish(title, seconds=300)
+        there = settled(run, "sftp", folder)
+        still_there(there, old, new)
+        run.replacing = None
+        notes.append(f"try {number} missed the moment: {line}")
+        world.put("sftp", folder, there)
+        world.known |= {("sftp", f"{folder}/{path}") for path in leftovers(there)}
+        world.check("a Replace that was cut off too early or too late")
+    raise Unclear(f"not tested: the older file was not seen aside in {TRIES} tries")
+
+
+def unfinished_before(run):
+    app, d = run.app, run.device
+    with run.step("J-start", "A connection, a folder on the server, and the files"):
+        ensure(run, "sftp")
+        server_folder(run, "sftp")
+        run.watch("sftp")
+        put(run, "kept", small_files())
+        run.world.check("fixtures")
+        far = Side(run, 2, "sftp", f"{run.servers['sftp'].address}/auto")
+        far.make("kept")
+    with run.step("J-copy", f"A paused copy of {SMALL_FILES} files to SFTP") as notes:
+        app.clear_jobs()
+        far.show("kept")
+        Side(run, 1, "phone", SHOWN_WORK).show("kept")
+        app.select_all(SMALL_FILES)
+        title = app.transfer([str(number) for number in range(SMALL_FILES)], far.address("kept"))
+        app.page("Jobs")
+        d.until(lambda screen: (line := app.job(screen, title)) and done_of(line) and 0 < done_of(line)[0] < SMALL_FILES, "the copy to be in the middle", 120, look=0.1)
+        d.tap("Pause", which=0)
+        line = app.until_status(title, "Paused")
+        notes.append(line)
+        if done_of(line)[0] >= SMALL_FILES:
+            raise Unclear("not tested: the copy was over before it could be paused")
+        now = run.server_tree("sftp")                 # what it has copied so far
+        run.world.put("sftp", "kept", {name: value for name, value in hashes(small_files()).items() if f"kept/{name}" in now})
+        run.world.known |= {("sftp", path) for path in leftovers(now)}
+        run.world.expected["sftp"].update({path: now[path] for path in leftovers(now)})
+        run.world.check("the paused copy")
+    with run.step("J-replace", "A Replace on SFTP, cut off by a force-stop while the older file is aside. The app stays closed") as notes:
+        state = leave_replace(run, notes)
+        notes.append(run.helper("app-state.sh", "snapshot", "before").splitlines()[-1])
+        (run.folder / STATE).write_text(json.dumps({"copy": line, "replace": state}))
+        run.report.fact("Unfinished jobs", "Now install the new build over this one with `adb install -r`, don't open the app, then run unfinished-after with --before and this folder.")
+
+
+def read_state(path):
+    return dict(line.split("=", 1) for line in path.read_text().splitlines() if "=" in line)
+
+
+def unfinished_after(run):
+    app = run.app
+    state = json.loads((run.before / STATE).read_text())
+    left, title = state["replace"], copy_title(run)
+    folder, old, new = left["folder"], left["old"], left["new"]
+    with run.step("J-same", "The same installation, with its data", alone=True) as notes:
+        shutil.copy(run.before / APP_STATE, run.folder)
+        run.helper("app-state.sh", "snapshot", "after")
+        before, after = (read_state(run.folder / f"app-state-{label}.txt") for label in ("before", "after"))
+        notes.append(f"version code {before.get('versionCode')}, then {after.get('versionCode')}")
+        if missing := [name for name in SAME if not before.get(name) or not after.get(name)]:
+            raise Unclear(f"not told by the phone: {', '.join(missing)}")
+        if changed := [name for name in SAME if before[name] != after[name]]:
+            raise StepFailed(f"not the same installation: {', '.join(changed)}")
+    with run.step("J-there", "The files are as the older version left them"):
+        run.watch("sftp")
+        want, copied = hashes(small_files()), run.world.part("sftp", "kept")
+        if run.world.part("phone", "kept") != want or any(want.get(name) != value for name, value in copied.items() if name not in leftovers(copied)):
+            raise FilesLost("a file of the paused copy is not as before")
+        there = settled(run, "sftp", folder)
+        still_there(there, old, new)
+        if there != left["there"]:
+            raise Unclear(f"the server has other files than before the update: {', '.join(sorted(there))}")
+        for path in leftovers(run.world.expected["sftp"]):
+            if path.startswith("kept/"):
+                del run.world.expected["sftp"][path]       # its unfinished part goes when the copy goes on
+    with run.step("J-replaced", "The newer version ends the Replace: the original or the new file is complete under its name", alone=True) as notes:
+        run.replacing = lambda: still_there(settled(run, "sftp", folder), old, new)
+        line = goes_on(run, replace_title(run, folder), notes)
+        results, there = app.results(), settled(run, "sftp", folder)
+        notes += [line, " / ".join(" ".join(each.split()) for each in results), f"on the server: {', '.join(sorted(there))}"]
+        told_right(line, results, there, old, new)
+        run.replacing = None
+        if not (there["big.bin"] == new or any(RESTORED.search(each) for each in results)):
+            raise StepFailed("the original is back, but the job does not say so")
+        run.world.drop("sftp", folder)
+        run.world.put("sftp", folder, there)
+        run.world.known |= {("sftp", f"{folder}/{path}") for path in there if HIDDEN.fullmatch(path)}
+    with run.step("J-waited", "The paused copy did not start by itself", alone=True):
+        now = run_line_of(run, title)
+        if not now.startswith("Paused") or done_of(now) != done_of(state["copy"]):
+            raise StepFailed(f"it was {state['copy']}, and is {now}")
+    with run.step("J-resumed", f"Resume finishes it: {SMALL_FILES} files, and none was refused", alone=True) as notes:
+        app.asked, app.destination, app.deleting = [], title.partition(" → ")[2], []
+        app.start_of(title)
+        run_line_of(run, title)
+        resume(run, title)
+        line = app.finish(title, seconds=900)
+        run.world.put("sftp", "kept", want)
+        world_check_first(run, line, notes, 0, "the resumed copy")
+        if done_of(line) != (SMALL_FILES, SMALL_FILES):
+            raise StepFailed(f"not all {SMALL_FILES} files: {line}")
