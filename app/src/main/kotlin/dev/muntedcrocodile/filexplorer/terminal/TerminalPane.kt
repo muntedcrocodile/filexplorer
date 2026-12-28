@@ -200,6 +200,10 @@ private fun RequestNotificationPermissionOnce() {
     }
 }
 
+internal fun clipboardNotice(changes: Int) =
+    if (changes == 1) "A program in the terminal changed the clipboard"
+    else "Programs in the terminal changed the clipboard $changes times"
+
 /** TerminalView above the extra-key strip, wired together. */
 internal class TerminalWorkspace(context: Context) : LinearLayout(context) {
     val terminal = TerminalView(context)
@@ -210,6 +214,7 @@ internal class TerminalWorkspace(context: Context) : LinearLayout(context) {
         addView(terminal, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
         addView(keys, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         keys.terminalView = terminal
+        terminal.onProgramCopy = { AppState.show(clipboardNotice(it)) }
         terminal.onTextSize = { fit(fitted) }
     }
 

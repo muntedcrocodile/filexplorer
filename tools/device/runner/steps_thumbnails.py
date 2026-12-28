@@ -169,7 +169,7 @@ def many(run):
             memory.read("after the list pass")
             show_as(run, LIST)
             if not d.look().has(f"Details and actions for {first}"):
-                d.run("scroll", "top", check=False, timeout=600)
+                fling(run, memory, "back to the top", first, down=False)
             d.wait(f"Details and actions for {first}", 60)
             fling(run, memory, "first grid pass, down", last)
             memory.read("after the first grid pass")

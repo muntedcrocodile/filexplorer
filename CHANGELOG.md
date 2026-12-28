@@ -8,6 +8,26 @@ from another storage app.
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-28
+
+Updating from 0.2.1 keeps your settings, connections, drafts and home folder.
+
+### Security
+
+These are weaknesses of 0.2.1.
+
+- A program in the terminal, also on an SSH server, could change the clipboard unnoticed. The app
+  now says when one does, and a terminal that is not on screen can't change it. A program that only
+  asks for the clipboard no longer empties it.
+- When you opened an archive inside an encrypted archive, a copy without that encryption could stay
+  in the app's private storage for a long time. It is now deleted when nothing uses it any more.
+  Going back into that archive makes the copy again.
+- Deleting a connection left the copies of its archives in the app's private storage. They are now
+  deleted with it, or as soon as no unfinished job or copied item needs them.
+- Files that commands left in the terminal's temporary folder stayed there. The temporary folders,
+  also `/tmp` in the Linux terminal, are now cleared when no local shell runs. Keep files that you
+  still need in the home folder.
+
 ### Changed
 
 - The page **View** is now **Settings** and holds all settings, in groups that open and close:
@@ -30,8 +50,9 @@ from another storage app.
   Cut, Paste, Delete, More and Info. A button you can't use is grey. With two folders on screen,
   the bar belongs to the active one, and touching a folder makes it active. The two folders now
   keep their places when you do that.
-- Extracting an archive writes in larger pieces. This should cost less time when Android's
-  shared storage is slow. Before, a small ZIP could then take minutes.
+- Extracting an archive, or copying files out of an opened one, writes in larger pieces. This
+  should cost less time when Android's shared storage is slow. Before, a small ZIP could then take
+  minutes.
 - The local shell is now fish instead of zsh. It suggests commands as you type. Your home folder is
   kept, with your `.zshrc`, but fish does not read that file: put settings in
   `~/.config/fish/config.fish`.
@@ -39,10 +60,8 @@ from another storage app.
   Enter puts the chosen one on the line without running it. Start a line with a space to keep it out.
   Until now the history was lost when the shell closed. If your own `.zshrc` saved one, run
   `HISTFILE=~/.zsh_history atuin import zsh` with the name of your file to take it over.
-- **Pause** and **Cancel** take effect inside a file while you extract. On a server, Pause can
-  still wait for up to 4 MB.
-- Copying files out of an opened archive also writes in larger pieces.
-- **Cancel** takes effect inside a file while you create a TAR archive.
+- **Pause** and **Cancel** take effect inside a file while you extract, and **Cancel** also while
+  you create a TAR archive. On a server, Pause can still wait for up to 4 MB.
 - A cancelled job shows **Cancelling…** until it has really stopped changing files. Before, it
   could show **Cancelled** after 35 seconds while it was still writing.
 
@@ -145,10 +164,9 @@ from another storage app.
 - An archive inside a password-protected ZIP asks for the password when it needs it. Before, it said
   to enter the password first, and there was no way to do that.
 - A screen reader says which format is chosen when you create an archive.
-- A second tap on a bookmark of a place closes the list of its tabs.
-- A copy setting that was damaged in storage is reported instead of silently turned off.
 - The labels of the bottom bar no longer touch each other with large text.
 - TalkBack reads each choice in the archive dialogs once, together with its name.
+- When the same message appears twice in a row, you can see, and TalkBack reads, that it is a new one.
 
 ## [0.2.1]
 
@@ -324,5 +342,6 @@ development builds, never in a released version.
 - SSH terminals do not follow the file list, and Android may end them in the background. The
   local shell does not save its history.
 
-[Unreleased]: https://github.com/muntedcrocodile/filexplorer/compare/v0.2.1...main
+[Unreleased]: https://github.com/muntedcrocodile/filexplorer/compare/v1.0.0...main
+[1.0.0]: https://github.com/muntedcrocodile/filexplorer/releases/tag/v1.0.0
 [0.2.1]: https://github.com/muntedcrocodile/filexplorer/releases/tag/v0.2.1

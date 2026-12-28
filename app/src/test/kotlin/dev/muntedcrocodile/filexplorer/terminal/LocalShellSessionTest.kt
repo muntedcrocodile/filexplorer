@@ -51,15 +51,19 @@ class LocalShellSessionTest {
     }
 
     /** A session in Linux. What it wants to do on the main thread waits for [turn]. */
-    private class InSystem(private val counted: Counted, private val requests: File?) : LocalShellSession(
-        ContextWrapper(null), "tab", "/",
+    private class InSystem(
+        val counted: Counted, private val requests: File?, start: String = "/", first: String = start, changed: () -> Unit = {},
+    ) : LocalShellSession(
+        ContextWrapper(null), "tab", start,
         listOf(object : LocalShell("fish in Linux") {
             override val system get() = counted
             override fun prepare(context: Context) = ShellEnvironment(File("fish"), listOf("fish"), emptyMap(), requests)
-        }), {}, ShellKind.LINUX,
+        }), changed, ShellKind.LINUX, first,
     ) {
         private val actions = LinkedBlockingQueue<() -> Unit>()
         var exit: ((Int) -> Unit)? = null
+        val startedIn = mutableListOf<String>()
+        lateinit var report: (ShellProtocol.Message) -> Unit
 
         init {
             TerminalSession::class.java.methods.single { it.name.startsWith("setPost") }.invoke(terminal, { r: Runnable -> r.run() })
@@ -71,9 +75,120 @@ class LocalShellSessionTest {
             object : LocalPtyTransport(env.executable.path, env.argv, env.environment, dir) {
                 override fun start(cols: Int, rows: Int, onOutput: (ByteArray, Int) -> Unit, onExit: (Int) -> Unit) {
                     onReport(ShellProtocol.Message.Idle)
+                    startedIn += dir
+                    report = onReport
                     exit = onExit
                 }
             }
+    }
+
+    @Test fun theTemporaryFolderIsKeptFromThePreparationUntilTheShellHasEnded() {
+        val cache = java.nio.file.Files.createTempDirectory("shell-session").toFile()
+        val temp = ShellTemp(cache, { false }) { it() }
+        val made = File(ShellTemp.linux(cache), "made")
+        var android = 1
+        lateinit var session: InSystem
+        // As the registry counts.
+        fun changed() = temp.running(android + if (session.isAlive || session.isPreparing) 1 else 0)
+        session = InSystem(Counted(), null) { changed() }
+        temp.running(android)
+        session.startIfNeeded()
+        assertTrue(made.mkdirs()) // the preparation does this on its own thread
+        android = 0
+        changed() // the only other shell ends
+        assertTrue(made.exists())
+        session.turn()
+        assertTrue(made.exists())
+        session.exit!!(0)
+        assertEquals(0, cache.list()!!.size)
+        cache.delete()
+    }
+
+    /** Runs [block] with a registry whose sessions are [InSystem]. */
+    private fun withRegistry(temp: ShellTemp?, block: (context: Context, made: List<InSystem>) -> Unit) {
+        val context = object : ContextWrapper(null) {
+            override fun getApplicationContext(): Context = this
+        }
+        val create = TerminalRegistry.create
+        val made = mutableListOf<InSystem>()
+        TerminalRegistry.temp = temp
+        TerminalRegistry.create = { _, _, start, _, first, changed ->
+            InSystem(Counted(), File("requests"), start, first, changed).also { made += it }
+        }
+        try {
+            block(context, made)
+        } finally {
+            TerminalRegistry.create = create
+            TerminalRegistry.temp = null
+        }
+    }
+
+    @Test fun aTabClosedDuringThePreparationKeepsTheTemporaryFolderUntilThePreparationEnds() {
+        val cache = java.nio.file.Files.createTempDirectory("shell-registry").toFile()
+        val folder = File(ShellTemp.linux(cache), "made")
+        withRegistry(ShellTemp(cache, { false }) { it() }) { context, made ->
+            for (fails in listOf(false, true)) {
+                TerminalRegistry.getOrStart(context, "running", cache.path).startIfNeeded()
+                val running = made.last()
+                running.turn()
+                TerminalRegistry.getOrStart(context, "closed", cache.path).startIfNeeded()
+                val closed = made.last()
+                closed.counted.fails = fails
+                TerminalRegistry.close("closed")
+                assertTrue(folder.mkdirs()) // the preparation goes on
+                running.exit!!(0)
+                assertEquals("only running shells need the service", 0, TerminalRegistry.liveCount.value)
+                assertTrue(folder.exists())
+                closed.turn()
+                assertFalse(closed.isAlive)
+                assertEquals("given back", 0, cache.list()!!.size)
+                TerminalRegistry.close("running")
+            }
+        }
+        cache.delete()
+    }
+
+    @Test fun aShellOfTheOtherKindStartsAtTheTabsFirstFolderAndElseAtHome() {
+        val first = java.nio.file.Files.createTempDirectory("shell-first").toFile()
+        val gone = java.nio.file.Files.createTempDirectory("shell-gone").toFile()
+        withRegistry(null) { context, made ->
+            TerminalRegistry.getOrStart(context, "tab", first.path)
+            TerminalRegistry.choose(context, "tab", ShellKind.LINUX, gone.path)
+            TerminalRegistry.getOrStart(context, "tab", gone.path).startIfNeeded()
+            assertTrue(gone.delete()) // cleared before the shell starts
+            val session = made.last()
+            session.turn()
+            session.exit!!(0)
+            assertTrue(first.delete())
+            session.restart()
+            session.turn()
+            session.exit!!(0)
+            assertEquals(listOf(first.path, "home"), session.startedIn.map { if (it == first.path) it else File(it).name })
+            TerminalRegistry.close("tab")
+        }
+    }
+
+    @Test fun aRestartDoesNotNeedAFolderThatIsGone() {
+        val gone = java.nio.file.Files.createTempDirectory("shell-gone").toFile()
+        val first = java.nio.file.Files.createTempDirectory("shell-first").toFile()
+        val session = InSystem(Counted(), File("requests"), first.path)
+        fun runIn(folder: File) {
+            session.turn()
+            session.report(ShellProtocol.Message.Ready(ShellProtocol.VERSION))
+            session.report(ShellProtocol.Message.Cwd(folder.path))
+        }
+        session.startIfNeeded()
+        runIn(gone)
+        session.exit!!(0)
+        session.restart()
+        runIn(gone)
+        assertTrue(gone.delete())
+        session.exit!!(0)
+        session.restart()
+        session.turn()
+        session.exit!!(0)
+        assertEquals(listOf(first.path, gone.path, first.path), session.startedIn)
+        first.delete()
     }
 
     @Test fun theSystemIsHeldFromTheStartUntilTheShellHasEnded() {

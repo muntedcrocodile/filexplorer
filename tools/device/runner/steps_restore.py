@@ -14,6 +14,7 @@ from checks import DIR, OTHER, Unclear, in_sh, losses, quote, without
 from datacopy import type_command
 from phone import FIXTURES, WORK
 from screen import ScreenError
+from steps_connections import open_access
 from steps_release import to_drafts
 from world import FilesLost, StepFailed
 
@@ -109,8 +110,7 @@ def open_first(run):
     app, d = run.app, run.device
     if app.tab_count(d.look()) != 1 or not d.last.has("Grant"):
         raise Unclear("this is not a freshly installed app: it should have one tab and ask for all-files access")
-    d.tap("Grant", which=0, leaves=True)
-    d.wait(ACCESS)
+    open_access(run, "Grant", which=0)
     if not d.last.control(d.last.find(ACCESS)).checked:
         d.tap(ACCESS, leaves=True)
         d.until(lambda screen: screen.control(screen.find(ACCESS)).checked, "the switch to be on", 5)

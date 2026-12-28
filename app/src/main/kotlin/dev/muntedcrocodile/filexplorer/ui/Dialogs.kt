@@ -912,7 +912,15 @@ fun ConflictHost() {
 /** The text node is always there, because a live region added together with its text may not be read out. */
 @Composable
 fun ToastHost() {
-    val msg = AppState.toast
+    val repeats = AppState.toastRepeats
+    var shown by remember { mutableStateOf(repeats) }
+    // A repeated message goes away for a moment. Else nobody would see, and TalkBack would not say, that it is new.
+    LaunchedEffect(repeats) {
+        if (shown == repeats) return@LaunchedEffect
+        delay(200) // Compose reports text changes to TalkBack every 100 ms
+        shown = repeats
+    }
+    val msg = AppState.toast.takeIf { shown == repeats }
     val accessibility = LocalAccessibilityManager.current
     LaunchedEffect(msg) {
         if (msg == null) return@LaunchedEffect

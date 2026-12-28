@@ -1,0 +1,9 @@
+Easier copying, a better terminal and safer file jobs.
+
+• Copy, Cut and Paste, also between the phone and servers
+• One list for places, bookmarks and tabs, and a new Settings page
+• Terminal: fish instead of zsh, saved history, and a small Linux without root
+• Faster extracting on slow storage
+• Fixes for interrupted jobs, and for security: clipboard, copies of archives
+
+An update keeps your data. Keep backups: there is no trash, and deleting is permanent.

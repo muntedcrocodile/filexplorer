@@ -34,12 +34,18 @@ def folder(run, name, inside):
     app.enter(server.address, inside)
 
 
+def unfinished(screen):
+    """The number at Jobs in the bottom bar. Paused jobs count too."""
+    return max((int(match[1]) for match in screen.matching(r"Jobs (\d+)")), default=0)
+
+
 def wait_for_a_copy(run, grid):
     app, d = run.app, run.device
     with run.step("R1", "Thumbnails from a server wait while a copy from it runs, and load afterwards") as notes:
         clear_kept(run)
         app.clear_jobs()
         put(run, "wait", {})
+        others = unfinished(d.look())
         Side(run, 1, "phone", SHOWN_WORK).show("wait")
         folder(run, "sftp", "stall-src")
         app.select(["big.bin"])
@@ -51,7 +57,7 @@ def wait_for_a_copy(run, grid):
         seen, end = [], d.clock() + 60
         while d.clock() < end:
             screen = d.look()
-            if not screen.matching(r"Jobs \d+"):
+            if unfinished(screen) <= others:
                 break
             seen.append(loading(screen))
             d.pause(1)

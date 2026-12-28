@@ -8,9 +8,13 @@ and inside archives, and open a real shell in any local folder.
 It is free software, has no ads or tracking, and does not need root. It runs on Android 15
 or later, on 64-bit ARM phones and tablets. Get it with [Obtainium or as an APK](#install).
 
-**This is an alpha version.** It has been tested on few devices, and the full test on a phone has
-not finished yet. Keep backups of files that matter, and read the
-[known limits](#known-limits) first.
+Keep backups of files that matter, and read the [known limits](#known-limits) first.
+
+File jobs, archives, the editor, the terminal and Linux were tested on one 64-bit ARM phone with
+Android 17, on a userdebug build of LineageOS, not the maker's own system. Test servers: OpenSSH, Samba
+and Apache (WebDAV); for SFTPGo and rclone only connecting and opening a file. The update from 0.2.1
+was tested with builds signed with a test key. On GrapheneOS only the terminal with fish and Linux was
+tried, with an earlier test build. Not tried: TalkBack and other phones.
 
 <!--
 Screenshots: remove this comment's markers once the files exist.
@@ -121,6 +125,17 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
   left under a hidden name starting with `.fx-backup-`, or a copy under `.fx-stage-` or
   `.fxpart-`. Once the job has ended, its failed items name these files. Check every
   hidden file before you delete it. It may be the only copy.
+- If the connection to a server is lost while a file there is being replaced, there may be no file
+  with the normal name. The old and the new file are then both on the server under hidden names. The
+  job's result names both, and says which is the old one and which the new one. Turn on **Show hidden
+  entries** in **Settings**, check them, and rename the one you want to keep.
+- Some WebDAV servers give neither a file's size in the folder list nor its length when it is
+  downloaded. If the connection breaks there, that can look like the end of the file. The copy is then
+  too short, and a move can delete the original. If the list shows no sizes on your server, copy
+  instead of moving, and compare the copies before you delete anything.
+- If an archive holds a file with the archive's own name, and you extract it into the archive's folder
+  and choose **Replace**, the archive is overwritten while it is being read. Everything not yet
+  extracted is lost. Extract into another folder.
 - An interrupted save in the text editor can leave files starting with `.fx-backup-` and
   `.fx-edit-`. To recover it, open the file again, or open **Recovery drafts** under
   **Settings → Editor**.
@@ -139,9 +154,10 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
   may not be fully written to the drive yet. Eject a USB drive or SD card before you unplug it.
 - A file that changes while it is being archived can be stored with old and new parts mixed,
   without an error. The job fails only if the file's size changes.
-- Without all-files access, Android can hide files in shared storage from the app. Copies and
-  archives then leave them out, and the job does not say so. Grant the access before you copy
-  or archive a folder that you mean to delete.
+- Without all-files access, Android can hide files in shared storage from the app. A copy then
+  leaves them out, and the job still says **Completed**. Grant the access before you copy a folder
+  that you mean to delete. Without it, you also can't cut, paste, delete or create an archive in
+  shared storage.
 - On SFTP servers without usable hard links, a file that another program saves under the same
   name at the same moment can still be overwritten. Where a rename replaces files, as on
   SFTPGo, FileXplorer first claims the name with an empty file, and another program can
@@ -156,6 +172,9 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
   the delete runs.
 - An interrupted copy cannot carry on from the middle of a file. The app starts that file
   again or reports it as failed, and keeps the original.
+- A copy or move can refuse files that were written just before it started, with "Source changed
+  before copying. Source kept.", although nobody changed them. The originals stay where they are.
+  Copy or move these files again.
 - If you choose **Replace** while moving a file from a server or a folder-picker folder, the
   original is kept. The job's results say so.
 - Moving a folder that is on a WebDAV server or in a folder-picker folder leaves the source
@@ -168,6 +187,8 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
   save a new file.
 - Some SFTP servers, such as rclone's, give FileXplorer no safe way to claim a file name. It
   does not create, copy, save or rename files there, and says that no file was changed.
+- Changing only upper and lower case in a name, such as `Photo` to `photo`, fails on shared storage
+  and SD cards. Rename it to a different name first, then to the name you want.
 - Android limits how long background transfers may run. A long job can pause until you
   open the app and resume it.
 - Without root, the app cannot see other apps' private data or change a local file's owner.
@@ -179,13 +200,14 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
 
 - SMB needs version 3 and an account, not guest access. WebDAV needs HTTPS, and some
   changes also need the server to supply strong ETags.
+- If a server stops answering during an upload, **Cancel** can take about 30 seconds. The result names
+  the hidden copy that may be left on the server.
+- Copying many small files to an SFTP server can take several seconds per file.
 - SFTP cannot rule out that another user on the server swaps part of a path between the
   app's check and its use of the file.
 - If the password of an SFTP connection is not saved, and a tab opens its folder and its
   terminal at the same time, the app can ask for the password twice. The terminal then says
   "Credentials changed. Sign in again." and "Could not connect". Tap **Reconnect**.
-- If an SFTP server stops answering on an open connection, the app says "The server refused to
-  do this" after a while. Check the server and the network, then try again.
 - To make thumbnails, the app reads the images, videos and PDFs you scroll past in a
   server folder, up to 25 MiB each, on mobile data too. This cannot be turned off.
 - Searching file contents on a server downloads up to 8 MiB of each file it checks.
@@ -206,7 +228,7 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
 - SSH terminals do not follow the file list, and Android may end them while the app is
   in the background. SMB, WebDAV, folder-picker folders and archives have no terminal.
 - Turning the phone can overwrite the last line of output in the terminal. Run the command
-  again to see it.
+  again to see it. The first line of a long command can also be shown twice.
 - In a tab with a shell, "Waiting for the shell prompt" can stay after you tap a folder that
   you may not open. Tap **Cancel**.
 
@@ -218,6 +240,13 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
   that point outside the destination folder and special files, such as pipes, are never
   extracted. The job then ends as **Completed with problems**, and its results name what is
   missing, up to 400 items. Check them before you delete the archive.
+- An archive whose contents are larger than 8 GiB in total can't be opened or extracted. A higher
+  limit in the extract dialog does not help.
+- An archive with very many files can't be opened: about 3,000 files in a ZIP, 4,500 in a 7z and 5,500
+  in a TAR are safe, fewer if their paths are long. The message is "Stopped: archive exceeds the index
+  memory limit". Compress can make a ZIP with more files than the app can open again. Such a file is
+  not damaged: extract it with another app or, if it has no password, with `unzip` in the Linux
+  terminal.
 - A hard-linked file in a TAR archive becomes a separate copy where hard links are not possible,
   so it takes up its full size again.
 - Extracting an archive with many files to an SFTP server or a folder-picker folder can take

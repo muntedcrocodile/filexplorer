@@ -1,6 +1,6 @@
 FileXplorer is a file manager for people who want to see exactly where a file is and what it is. It has a built-in terminal and does not need root. It runs on Android 15 or later, on 64-bit ARM phones and tablets.
 
-This is an early version, so keep a backup of files that matter.
+It has been tested on few devices. Keep backups of files that matter.
 
 <b>Browsing</b><ul><li>Lists show type and mode, link count, owner, group, size, modification time and link target. You choose which fields appear.</li><li>Sort by name, size, date, mode, owner, group, links, type or extension, with folders first, files first or both mixed.</li><li>Sizes in decimal, binary or exact bytes, and times in a strftime format you choose. Set them for all tabs or one tab, and save them as presets.</li><li>A grid view for each tab, and thumbnails for images, videos, PDFs, APKs, text and audio cover art. On servers, only images, videos and PDFs up to 25 MiB get them, which uses data and can't be turned off.</li><li>Tabs, a split view of two folders, bookmarks and a path bar where you can tap any parent folder.</li></ul>
 <b>Storage</b><ul><li>Shared storage, and folders from other apps through Android's document picker.</li><li>SFTP, SMB 3 and WebDAV over HTTPS.</li><li>ZIP, 7z, TAR, TAR.GZ, TAR.XZ and TAR.BZ2 archives open like folders. FileXplorer can create ZIP (with optional AES-256 encryption), TAR, TAR.GZ and TAR.XZ.</li></ul>

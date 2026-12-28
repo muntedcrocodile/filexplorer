@@ -22,13 +22,25 @@ object TerminalRegistry {
      * a pane that is still drawn would take its loss for a change and start another shell.
      */
     private val shown = mutableStateMapOf<String, ShellKind>()
-    // Hold closing sessions (and the service) until the transport has reaped its supervisor.
+    /** Where each tab's first shell started. */
+    private val firstDirs = mutableMapOf<String, String>()
+    // Hold closing sessions (and the service) until the transport has reaped its supervisor. One that
+    // is still being prepared uses the temporary folder, so it is held too.
     private val retiring = mutableSetOf<LocalShellSession>()
     private var appContext: Context? = null
+    internal var temp: ShellTemp? = null // tests replace this and [create]
+    internal var create: (Context, String, String, ShellKind, String, () -> Unit) -> LocalShellSession =
+        { app, tabId, startDir, kind, firstDir, changed -> LocalShellSession(app, tabId, startDir, kind.shells, changed, kind, firstDir) }
     private val _liveCount = MutableStateFlow(0)
 
     /** Number of sessions whose shell is currently running. */
     val liveCount: StateFlow<Int> = _liveCount.asStateFlow()
+
+    /** Clears what the shells of an earlier process left. Call it at the start of the app, before any shell. */
+    fun start(context: Context) {
+        checkMain()
+        temp = ShellTemp(context.applicationContext.cacheDir).also { it.clear() }
+    }
 
     /** Returns the session of the kind that the tab shows, ready to start in [startDir] after layout. */
     fun getOrStart(context: Context, tabId: String, startDir: String): ShellSession {
@@ -37,7 +49,7 @@ object TerminalRegistry {
         sessions[key]?.let { return it }
         val app = context.applicationContext
         appContext = app
-        val session = LocalShellSession(app, tabId, startDir, key.kind.shells, { changed() }, key.kind)
+        val session = create(app, tabId, startDir, key.kind, firstDirs.getOrPut(tabId) { startDir }) { changed() }
         sessions[key] = session
         changed()
         return session
@@ -94,6 +106,7 @@ object TerminalRegistry {
     /** Hangs up the tab's shells and forgets the sessions. */
     fun close(tabId: String) {
         checkMain()
+        firstDirs.remove(tabId)
         val ending = sessions.keys.filter { it.tabId == tabId }.mapNotNull(sessions::remove)
         if (ending.isEmpty()) return
         ending.forEach(::retire)
@@ -120,14 +133,16 @@ object TerminalRegistry {
     }
 
     private fun retire(session: LocalShellSession) {
-        if (session.isAlive) retiring += session
+        if (session.isAlive || session.isPreparing) retiring += session
         session.close()
     }
 
     private fun changed() {
-        retiring.removeAll { !it.isAlive }
-        val live = retiring.size + sessions.values.count { it.isAlive }
+        retiring.removeAll { !it.isAlive && !it.isPreparing }
+        val all = retiring + sessions.values
+        val live = all.count { it.isAlive }
         _liveCount.value = live
+        temp?.running(live + all.count { it.isPreparing })
         appContext?.let { TerminalService.sync(it, live) }
     }
 

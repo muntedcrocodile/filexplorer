@@ -308,6 +308,9 @@ def shell(run, command):
     run.app.page("Terminal")
     run.device.pause(5)
     run.app.allow_notifications()
+    if run.device.look().has("Shell exited with status 0"):          # by the "exit" below, the time before
+        run.device.tap("Restart")
+        run.device.pause(5)
     terminal_line(run, command)
     terminal_line(run, "exit")
     run.app.page("Explore")

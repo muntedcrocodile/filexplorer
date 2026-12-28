@@ -24,6 +24,7 @@ import dev.muntedcrocodile.filexplorer.ui.currentEntry
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -38,6 +39,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
@@ -75,6 +77,8 @@ class ArchiveAccessTest {
         ArchivePasswords.clearAll()
         ArchivePasswords.jobControl = previousControl
         PasswordCache.clock = previousClock
+        ArchiveStaging.connectionExists = { true }
+        ArchiveStaging.tabsAt(emptyMap())
     }
 
     // --- archives ---
@@ -515,6 +519,209 @@ class ArchiveAccessTest {
         jobs.letRun()
         jobs.assertCompleted(id)
         assertBothCopied()
+    }
+
+    // --- copies that must not stay ---
+
+    /** An archive in an encrypted one on the phone, opened in tab "a". The only copy is the decrypted one. */
+    private suspend fun openNested(): Location.Archive {
+        val inner = zip(*both)
+        val bytes = ByteArrayOutputStream()
+        net.lingala.zip4j.io.outputstream.ZipOutputStream(bytes, "outer".toCharArray()).use { zip ->
+            zip.putNextEntry(ZipParameters().apply {
+                fileNameInZip = "inner.zip"; isEncryptFiles = true; encryptionMethod = EncryptionMethod.AES
+            })
+            zip.write(inner)
+            zip.closeEntry()
+        }
+        val outer = save("outer.zip", bytes.toByteArray()).loc()
+        val nested = Location.Archive(outer, "inner.zip")
+        tabs("a" to archiveRootOf(outer))
+        open("a", outer, "outer")
+        open("a", nested)
+        return nested
+    }
+
+    private fun tabs(vararg at: Pair<String, Location>) = ArchiveStaging.tabsAt(mapOf(*at))
+    private fun copies() = root.resolve("staging").toFile().list().orEmpty().size
+    private fun restartStaging() = ArchiveStaging.init(root.resolve("staging").toFile())
+
+    @Test fun aDecryptedCopyGoesWhenTheLastTabLeavesIt() = test {
+        val nested = openNested()
+        entries("a", nested)
+        assertEquals("kept until the tab gets there", 1, copies())
+        tabs("a" to archiveRootOf(nested), "b" to Location.Archive(nested, "folder"))
+        tabs("a" to nested.container, "b" to Location.Archive(nested, "folder"))
+        assertEquals("another tab is still in it", 1, copies())
+        val reader = ArchiveStaging.resolve(nested)
+        tabs("a" to nested.container)
+        assertEquals("a file is still being read", 1, copies())
+        reader.close()
+        assertEquals(0, copies())
+        assertEquals(0L, ArchiveStaging.usedBytes())
+    }
+
+    @Test fun aDecryptedCopyGoesWhenItsTabCloses() = test {
+        openNested()
+        tabs()
+        assertEquals(0, copies())
+    }
+
+    @Test fun aDecryptedCopyGoesWhenItsDialogIsCancelled() = test {
+        openNested()
+        ArchiveStaging.doneCopying("b")
+        delay(100)
+        assertEquals(1, copies())
+        ArchiveStaging.doneCopying("a")
+        while (copies() > 0) delay(5)
+    }
+
+    @Test fun aCopyFromAnArchiveWithoutEncryptionStays() = test {
+        val archive = server(save("a.zip", zip(*both)))
+        open("a", archive)
+        tabs("a" to archiveRootOf(archive))
+        tabs()
+        restartStaging()
+        val shared = Location.Remote("conn", save("b.zip", zip(*both)).toString())
+        open("a", shared)
+        tabs()
+        restartStaging()
+        assertEquals(1, copies())
+    }
+
+    @Test fun decryptedCopiesAreGoneAfterARestart() = test {
+        val nested = openNested()
+        tabs("a" to archiveRootOf(nested))
+        val copy = root.resolve("staging").toFile().listFiles()!!.single()
+        val data = java.io.File(copy, "data").readBytes()
+        val meta = JSONObject(java.io.File(copy, "meta").readText())
+        restartStaging()
+        assertEquals(0, copies())
+
+        // The app ended while it deleted one, and an earlier version left another.
+        root.resolve("staging/generation-half").toFile().apply { mkdirs() }.resolve("data").writeBytes(data)
+        val old = root.resolve("staging/generation-old").toFile().apply { mkdirs() }
+        old.resolve("data").writeBytes(data)
+        old.resolve("meta").writeText(meta.apply { remove("decrypted") }.toString())
+        restartStaging()
+        assertEquals(0, copies())
+    }
+
+    @Test fun aPausedJobKeepsItsDecryptedCopyAcrossARestartUntilItEnds() = test {
+        val nested = openNested()
+        val (jobs, id) = restarted { copy("a", members(nested)) }
+        tabs()
+        assertEquals(1, copies())
+        jobs.queue.resume(id)
+        jobs.letRun()
+        jobs.assertCompleted(id) // without the password of the outer archive, so from the copy
+        assertBothCopied()
+        while (copies() > 0) delay(5)
+    }
+
+    @Test fun aDecryptedCopyOfAJobThatEndedJustBeforeTheAppGoesAtTheNextStart() = test {
+        val nested = openNested()
+        val gone = UUID.randomUUID().toString()
+        ArchiveStaging.claim(nested, gone) // the app ended before it could take the claim back
+        ArchiveStaging.resumableJobs = { null }
+        restartStaging()
+        tabs()
+        assertEquals("nobody knows the jobs yet", 1, copies())
+        ArchiveStaging.resumableJobs = { emptySet() }
+        tabs()
+        assertEquals(0, copies())
+    }
+
+    @Test fun notedItemsKeepTheirDecryptedCopyUntilTheyAreDropped() = test {
+        val nested = openNested()
+        val note = ArchiveAccess.NOTE + "1"
+        ArchiveAccess.hold("a", note, members(nested))
+        tabs()
+        assertEquals(1, copies())
+        ArchiveAccess.release(note)
+        assertEquals(0, copies())
+    }
+
+    @Test fun copiesGoWithTheirConnection() = test {
+        val first = server(save("a.zip", zip(*both)))
+        val other = server(save("b.zip", zip(*both)))
+        open("a", first)
+        open("a", other)
+        tabs("a" to archiveRootOf(first))
+        assertEquals(2, copies())
+        ArchiveStaging.connectionExists = { it != first.connectionId }
+        tabs("a" to archiveRootOf(first))
+        assertEquals("also while a tab still shows it", 1, copies())
+        ArchivePasswords.withTab("a") { ArchiveStaging.resolve(other).close() }
+
+        // The app ended between deleting the connection and deleting the copies.
+        val shared = Location.Remote("conn", save("c.zip", zip(*both)).toString())
+        open("a", shared)
+        restartStaging()
+        assertEquals(1, copies())
+        ArchiveStaging.connectionExists = { false }
+        tabs()
+        assertEquals(0, copies())
+    }
+
+    @Test fun noCopyStaysWhenTheConnectionIsDeletedJustBeforeItIsReady() = test {
+        val archive = server(save("a.zip", zip(*both)))
+        ArchivePasswords.withTab("a") {
+            val request = ArchiveStaging.needed(archiveRootOf(archive))!!
+            val failure = runCatching {
+                // The server still answers, and nothing looks for deleted connections after this.
+                ArchiveStaging.stage(request) { _, _ -> ArchiveStaging.connectionExists = { false } }
+            }.exceptionOrNull()
+            assertEquals("The connection was deleted.", (failure as FsException).userMessage)
+        }
+        assertEquals(0, copies())
+        assertEquals(0L, ArchiveStaging.usedBytes())
+    }
+
+    @Test fun lookingForUnusedCopiesBeforeTheJobQueueStartsAlwaysFails() {
+        assertThrows(UninitializedPropertyAccessException::class.java) { Archives.removeUnusedCopies() }
+    }
+
+    @Test fun theDialogSaysHowLongTheCopyStays() = test {
+        val nested = openNested()
+        ArchivePasswords.withTab("a") {
+            assertTrue(ArchiveStaging.decrypted(nested))
+            assertFalse(ArchiveStaging.decrypted(nested.container))
+            tabs()
+            val request = ArchiveStaging.needed(Location.Archive(nested, ""))!!
+            assertEquals("The copy is removed when you leave this archive.", copyNote(request, true))
+            assertEquals("The copy is cached while the original is unchanged.", copyNote(request, false))
+            assertNull(copyNote(request, null))
+        }
+    }
+
+    @Test fun aPausedJobKeepsItsCopyWhenTheConnectionIsDeleted() = test {
+        val archive = server(save("a.zip", zip(*both)))
+        open("a", archive)
+        val (jobs, id) = restarted { copy("a", members(archive)) }
+        ArchiveStaging.connectionExists = { false }
+        tabs()
+        assertEquals(1, copies())
+        jobs.queue.resume(id)
+        jobs.letRun()
+        jobs.assertCompleted(id)
+        assertBothCopied()
+        while (copies() > 0) delay(5)
+    }
+
+    @Test fun clearingStagingNeverFollowsALink() = test {
+        val precious = Files.createDirectory(root.resolve("precious"))
+        Files.writeString(precious.resolve("file"), "keep")
+        val staging = root.resolve("staging")
+        Files.createDirectories(staging.resolve("part-x"))
+        Files.createSymbolicLink(staging.resolve("part-x/link"), precious)
+        Files.createSymbolicLink(staging.resolve("linked"), precious)
+        restartStaging()
+        assertEquals(0, copies())
+        Files.delete(staging)
+        Files.createSymbolicLink(staging, precious)
+        restartStaging()
+        assertEquals("keep", Files.readString(precious.resolve("file")))
     }
 
     // --- the archive goes away ---

@@ -47,10 +47,12 @@ from steps_cut_off import cut_off                        # noqa: E402
 from steps_transfers import transfers                    # noqa: E402
 from steps_grid import grid                              # noqa: E402
 from steps_grid_servers import grid_servers              # noqa: E402
+from steps_linux import linux                            # noqa: E402
 from steps_look import look                              # noqa: E402
 from steps_smoke import smoke                            # noqa: E402
 from steps_terminal import terminal                      # noqa: E402
 from steps_trouble import trouble                        # noqa: E402
+from steps_zip_repeats import zip_repeats                # noqa: E402
 from world import FilesLost, StepFailed                  # noqa: E402
 
 # Name: (function, what it covers, needs the servers, needs the app prepared)
@@ -61,6 +63,7 @@ SECTIONS = {
     "cut-off": (cut_off, "a Replace on SFTP, SMB and WebDAV that a lost connection or a force-stop cuts off in each phase", True, True),
     "paste": (paste, "files that change between Copy or Cut and Paste, options for one paste, and document folders", True, True),
     "archives": (archives, "copy out of archives, extract and create, on the phone and three servers", True, True),
+    "zip-repeats": (zip_repeats, "one small ZIP extracted 20 times on the phone, each time quickly", True, True),
     "servers": (other_servers, "SFTPGo, rclone, links, hidden direction character", True, True),
     "dialogs": (dialogs, "every part of the questions with text at twice its size, upright and on its side", True, True),
     "find": (find, "Find and Replace in the editor, and the search for files", True, True),
@@ -73,6 +76,7 @@ SECTIONS = {
     "folders": (folders, "folders that cannot be listed, error texts, and files that Android hides", True, True),
     "trouble": (trouble, "a dead and a stalled server, the form for a connection, and a copy with the screen off", True, True),
     "terminal": (terminal, "the shells on the phone and over SSH: output, turning, cd, hostile output, exit", True, True),
+    "linux": (linux, "fish and the Linux system in the local terminal: history, apk, Remove, clipboard, ending shells from the notification", True, True),
     "grid": (grid, "tiles, their sizes, thumbnails, selecting and moving around, with files on the phone", True, True),
     "grid-servers": (grid_servers, "thumbnails from servers: they wait for copies, never ask, and go with their connection", True, True),
     "look": (look, "pictures that only eyes can judge: line numbers, the pages of Open with and Share, the icon", True, True),
@@ -117,6 +121,7 @@ APP_CHANGES = """A run changes the data of the FileXplorer app on the phone:
 - it deletes the connections whose names start with "auto-", and adds its own
 - it changes the first two tabs, and adds others
 - it writes auto-search, auto-copy, auto-home and auto-home.txt in the terminal's home folder, and removes the first three
+- the section "linux" removes the Linux system of the terminal with all programs in it, adds commands to the terminal's history, and changes the phone's clipboard
 - it changes the app's all-files access, and saves a view preset with the name auto-view
 - the section "restore" overwrites the app's files, settings and connections with those of a backup"""
 

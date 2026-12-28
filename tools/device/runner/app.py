@@ -174,12 +174,33 @@ class App:
         found = screen.matching(r"Tabs \((\d+)\)")
         return int(found[-1][1]) if found else None
 
-    def page(self, name):
-        """Tap a button of the bottom bar."""
+    def shell_kind(self, screen):
+        """Android or Linux if the page of a local terminal is on the screen: the picture at the end of its folder line says it."""
+        found = screen.matching(r"(Android|Linux) shell")
+        return found[0][1] if found else None
+
+    def choose_shell(self, kind):
+        """The menu of the Terminal button. A new tab begins with the kind that was chosen last."""
+        self.page("Terminal")
+        self.device.until(self.shell_kind, "the picture that says which shell runs")
+        self.page("Terminal", again=True)
+        self.device.tap(kind, which=0)
+        self.device.until(lambda screen: self.shell_kind(screen) == kind, f"the picture for {kind}")
+        self.device.pause(8)
+
+    def page(self, name, again=False):
+        """Tap a button of the bottom bar. In a local terminal a tap on Terminal opens a menu, so only [again] taps there."""
+        if name == "Terminal" and not again and self.shell_kind(self.device.look()):
+            return
         name = "View" if self.old and name == "Settings" else name
         pattern = {"Tabs": r"Tabs \(\d+\)", "Jobs": r"Jobs( \d+)?"}.get(name, re.escape(name))
-        found = self.device.until(lambda screen: screen.matching(pattern), f"{name} in the bottom bar")
-        self.device.tap(found[-1][0], which=-1)
+
+        def button(screen):
+            # The number of jobs can go between two looks, so each look reads the words again.
+            found = screen.matching(pattern)
+            return screen.find(found[-1][0], which=-1) if found else None
+        # Android's question about notifications can come up as Jobs opens. It is not the app, and agent-device calls that a failed tap.
+        self.device.press_at(*self.device.steady(button, f"{name} in the bottom bar").middle, leaves=name == "Jobs")
 
     def drawer(self):
         """Open the tabs list. It scrolls to the active tab by itself."""
@@ -286,7 +307,7 @@ class App:
         """Show a folder on the phone. With [listed] False, one that cannot be listed."""
         d = self.device
         d.until(lambda screen: screen.has("More") or screen.has(UNAVAILABLE), "the file list")
-        while not d.last.has("More"):         # the tab's connection is gone, and the menu with it
+        while d.last.has(UNAVAILABLE):        # the tab's connection is gone. "More" is there, and does nothing
             if not d.last.has("Back"):
                 self.leave_gone()
                 return self.go_phone(path, listed)
@@ -370,8 +391,8 @@ class App:
     def on_connections(screen):
         return screen.has("Connections") and screen.has("Add")
 
-    def add_connection(self, name, server, ports, picture=None, load=None, host="127.0.0.1"):
-        """[load] picks a file in Android's file picker: load(file name)."""
+    def add_connection(self, name, server, ports, picture=None, load=None, host="127.0.0.1", start=True):
+        """[load] picks a file in Android's file picker: load(file name). Without [start] the form names no start folder."""
         d = self.device
         d.tap("Add")
         d.wait("New connection")
@@ -383,7 +404,8 @@ class App:
         if server.kind.startswith("SMB"):
             d.fill("Share name", "files")
             d.fill("Domain or workgroup (optional)", "FIXTURE")
-        d.fill("Start folder (optional)", server.folder)
+        if start:
+            d.fill("Start folder (optional)", server.folder)
         if server.kind.startswith("WebDAV"):
             d.seek("Load certificate from a file")
             load("Load certificate from a file", "ca.crt")
@@ -697,7 +719,7 @@ class App:
     def to_jobs(self, screen):
         """One tap on the way to the Jobs page. No waiting: a question can come up at any moment and hide the bar."""
         if not screen.has("Clear finished") and (found := screen.matching(r"Jobs( \d+)?")):
-            self.device.press_at(*screen.find(found[-1][0], which=-1).middle)
+            self.device.press_at(*screen.find(found[-1][0], which=-1).middle, leaves=True)      # see page()
 
     def finish(self, title, answer=None, seconds=300, picture=None):
         """Follow a job on the Jobs page until it ends. Gives its status line. A job that waits never ends."""

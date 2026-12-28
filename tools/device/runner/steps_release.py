@@ -11,6 +11,7 @@ import time
 from app import LICENCES
 from checks import DIR, Unclear
 from editor import open_text, write
+from gestures import Grid
 from phone import SHOWN_WORK, WORK
 from screen import ScreenError
 from steps_archives import Bench, add_folder, on_a_server, prepare, status
@@ -128,7 +129,7 @@ def update_before(run):
         run.world.check("a change that was not saved")
     with run.step("U2-paused", f"A paused copy of {SMALL_FILES} small files to SFTP") as notes:
         app.tab(3)
-        d.wait("Refresh")
+        app.at(places(run)[2], 60)
         app.select_all(SMALL_FILES)
         title = app.transfer([str(number) for number in range(SMALL_FILES)], places(run)[1])
         app.page("Jobs")
@@ -340,6 +341,26 @@ def release(run):
             raise StepFailed("the commands typed in the terminal did not write what they should")
         app.page("Explore")
         notes.append(run.helper("app-processes.sh", "after-exit", "app-only").splitlines()[-1])
+    with run.step("V2-linux", "Linux starts in the terminal", alone=True):
+        app.restart()
+        app.tab(1)
+        run.phone.make_folder(f"{WORK}/linux")
+        app.go_phone(f"{SHOWN_WORK}/linux")
+        app.page("Terminal")
+        d.pause(5)
+        app.choose_shell("Linux")
+        path = f"{WORK}/linux.txt"
+        terminal_line(run, f"cat /etc/alpine-release > {path}")
+        found = run.phone.shell(f"cat {path}", check=False).strip()
+        run.phone.remove(path)
+        terminal_line(run, "exit")
+        app.choose_shell("Android")
+        terminal_line(run, "exit")
+        app.page("Explore")
+        app.go_phone("/storage/emulated/0")
+        run.phone.remove(f"{WORK}/linux")
+        if not re.fullmatch(r"\d+\.\d+\.\d+\S*", found):
+            raise StepFailed("no shell runs in Linux")
     names = ("sftp", "smb", "webdav")
     with run.step("V-start", "The connections, a folder on each server, and the archives"):
         app.restart()
@@ -413,10 +434,9 @@ def many_tiles(run):
         app.tab(1)
         app.go_phone(f"{SHOWN_WORK}/tiles")
         d.wait("Details and actions for tile0000.txt", 60)
-        d.tap("Switch to grid view")
-        d.wait("Switch to list view")
-        for _ in range(40):
-            d.run("scroll", "down", "0.9", check=False)
+        grid = Grid(run)
+        grid.show()                           # it may be on already: the app keeps the view
+        grid.hand.fling(True, 20)
         tile = r"Details and actions for (tile\d{4}\.txt)"
         shown = [match[1] for match in d.until(lambda screen: screen.matching(tile), "files after the scrolling")]
         notes.append(f"scrolled to {shown[-1]}")

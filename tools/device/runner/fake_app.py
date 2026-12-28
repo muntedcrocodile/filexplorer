@@ -68,6 +68,9 @@ class FakeApp(OldLook):
         self.used, self.tidied = set(), set()
         self.no_helper = set()       # the scripts that fail
         self.cannot_undo = {}         # a helper's command about an earlier run: what it says when it fails
+        self.lower, self.lower_on = 0, None      # how far an old page is scrolled, and which
+        self.old_access = True            # Android's page for all-files access is still open, from an app that is gone
+        self.behind = {}                  # tab: the folder on the phone where it was last, for Back on the page of a deleted connection
         self.came, self.accepted = {}, False          # tab: the connection it uses; whether the editor may replace its file
         self.stages, self.cuts = 0, 0
         self.lines = set()            # all that was typed in the terminal
@@ -337,6 +340,8 @@ class FakeApp(OldLook):
     def draw(self):
         self.nodes, self.y = [], 100
         {"DocumentsUI": self.draw_picker, "Access": self.draw_access}.get(self.page, self.draw_app)()
+        if self.old:
+            self.cut_old()
         return self.nodes
 
     def node(self, label, act=None, x=200, y=None, kind="text", width=900, hidden=False, **more):
@@ -370,7 +375,8 @@ class FakeApp(OldLook):
         if waiting:
             return self.draw_question(waiting)
         self.draw_removed() if self.page == "Explore" and self.removed() else getattr(self, f"draw_{self.page.lower()}")()
-        names = [f"Tabs ({len(self.tabs)})", "Explore", "Terminal", "Jobs", "View" if self.old else "Settings"]
+        active = sum(job["status"] in ("Running", "Paused", "Waiting for your choice") for job in self.jobs)
+        names = [f"Tabs ({len(self.tabs)})", "Explore", "Terminal", f"Jobs {active}" if active else "Jobs", "View" if self.old else "Settings"]
         for i, name in enumerate(names):
             no_shell = name == "Terminal" and self.server_of(self.here) in ("smb", "webdav")
             button = self.node(name + ", unavailable: only SFTP servers have one" * no_shell, lambda name=name: self.go(name), x=i * 280, y=2800, width=270, kind="group")
@@ -385,6 +391,11 @@ class FakeApp(OldLook):
         self.node("Remote location unavailable")
         self.node("The saved connection was removed.")
         self.node("Connection settings…", lambda: self.show("connections"))
+        if self.active in self.behind:
+            self.node("Back", lambda: self.move_to(self.behind.pop(self.active)))
+        for i, name in enumerate(("Copy", "Cut", "Paste", "Delete", "More", "Info") if not self.old else ()):      # the bar is there, and nothing in it can be used
+            self.node(name, x=i * 180, y=2650, width=170, kind="button")
+            self.nodes[-1]["enabled"] = False
 
     def status(self, number, more=""):
         """The line above the list."""
@@ -398,7 +409,7 @@ class FakeApp(OldLook):
         if name.startswith("Tabs"):
             self.top = ("drawer",)
         else:
-            self.page = name
+            self.page = name.split()[0]           # "Jobs 1"
 
     def show(self, *top):
         self.top = top or None
@@ -580,6 +591,8 @@ class FakeApp(OldLook):
         return sorted(paths, key=lambda path: (not path.is_dir() or path.is_symlink(), path.name))
 
     def move_to(self, address):
+        if self.server_of(self.here) is None:
+            self.behind[self.active] = self.here
         self.tabs[self.active], self.selected = address, []
         if self.server_of(address) is None:
             self.came.pop(self.active, None)
@@ -701,7 +714,7 @@ class FakeApp(OldLook):
 
     def draw_access(self):
         on = "access" in self.trusted
-        self.node("Allow access to manage all files", lambda: self.trusted.add("access"), kind="switch", checked=on)
+        self.node("Allow access to manage all files", lambda: None if self.old_access else self.trusted.add("access"), kind="switch", checked=on)
 
     def draw_connections(self):
         self.node("Connections")
@@ -947,6 +960,8 @@ class FakeApp(OldLook):
         if name == "press":
             if self.question() is None or self.question() == self.asking and self.clock.now - self.since >= 0.5:
                 self.press(int(args[1]), int(args[2]))
+        elif name == "scroll" and self.old:
+            self.lower = max(0, self.lower + (1 if args[1] == "down" else -1))
         elif name == "fill":
             node = next(node for node in self.draw() if node["ref"] == args[1][1:])
             self.text[node["key"]] = stdin if "--text-stdin" in args else args[2]
@@ -966,7 +981,7 @@ class FakeApp(OldLook):
             else:
                 self.page = "Explore"
         elif name == "type":
-            self.typed = args[1]
+            self.typed = args[1].replace("%s", " ")      # as Android's "input text"
             self.lines.add(args[1])
         elif name == "keyboard":
             self.run_typed()
@@ -1022,6 +1037,9 @@ class FakeApp(OldLook):
     # adb
 
     def shell(self, command, stdin=None):
+        if command == "am force-stop com.android.settings":
+            self.old_access = False
+            return 0, ""
         if command.startswith("am force-stop"):
             self.stop()
             return 0, ""

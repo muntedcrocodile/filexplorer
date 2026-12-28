@@ -225,7 +225,7 @@ Start a log per scenario, and run `app-processes.sh` where it says so.
 | L91 | Run `read -s x` and type a test word. Then check the screen, the history and the log. | The word isn't shown and appears in none of them. | US 64; Dec: Terminal recovery/privacy |  |  |
 | L92 | Run `vi` and `top`, print colours and 2,000 lines, then scroll back. | The full-screen programs draw and exit cleanly. Scrollback works. | US 63 |  |  |
 | L93 | Rotate and open or close the keyboard while `vi` runs. Check `stty size`. | The size follows and the program redraws. The session stays the same. | US 63, 70 | Approval |  |
-| L94 | Change folders in the explorer, then with `cd` in the shell. Repeat in vi mode (`fish_vi_key_bindings`) and during a Ctrl+R search. | Both sides follow, and no command text is typed into the shell. An unfinished command line is kept. | US 68; ADR-0003; ADR-0007 |  |  |
+| L94 | Change folders in the explorer, then with `cd` in the shell. Repeat with fish's vi keys (`fish_vi_key_bindings`) and during a Ctrl+R search. | Both sides follow, and no command text is typed into the shell. An unfinished command line is kept. | US 68; ADR-0003; ADR-0029 |  |  |
 | L95 | Run `sleep 60`, then open another folder in the explorer. Tap **Cancel**. Do it again and wait. Do it once more and type `cd` in the shell first. Finally choose a folder that is deleted while waiting. | **Waiting for the shell prompt to open …** shows and typing still reaches the program. Cancel keeps the folder. A typed `cd` is followed. A refused change leaves the tab and its history alone. | US 67, 68 |  |  |
 | L96 | Run `ls -l /proc/$$/fd`, and `ls -l /proc/self/fd` as a child. | No app files or sockets are visible. Descriptors 3 and 4 exist only in the shell and only with folder sync on. | Dec: Terminal recovery/privacy |  |  |
 | L97 | Type `exit`, then **Restart**. Close the tab with a command running. Start two sessions and use **End local shells** in the notification. Run `app-processes.sh` with `app-only` at once and 30 s after each. | Restart gives a new shell. After each close only the app is left, and nothing uses CPU. | US 70; ADR-0002 |  |  |
@@ -616,7 +616,7 @@ the app again.
 | Paused jobs. They stay paused. | |
 | Files in `$HOME`, with their links, names, times and modes | |
 
-The new app may rewrite some of its own files, such as `workspace.json` and the shell's `.zshrc`.
+The new app may rewrite some of its own files, such as `workspace.json` and the shell's startup file.
 That isn't a loss.
 
 If a connection had a saved password or key, the app says "Cannot unlock saved credentials". Edit the

@@ -64,11 +64,17 @@ def to_access(run):
     return d.last.has("Manage all-files access")
 
 
+def open_access(run, button, which=None):
+    """Android's page with the switch. One that is still open from an app that was uninstalled would come up again, and its switch does nothing."""
+    run.phone.shell(f"am force-stop {OTHER_APP}")
+    run.device.tap(button, which, leaves=True)
+    run.device.wait(ACCESS_SWITCH)
+
+
 def allow_files(run):
     d = run.device
     if not to_access(run):
-        d.tap("Grant all-files access", leaves=True)
-        d.wait(ACCESS_SWITCH)
+        open_access(run, "Grant all-files access")
         d.tap(ACCESS_SWITCH, leaves=True)
         d.until(lambda screen: screen.control(screen.find(ACCESS_SWITCH)).checked, "the switch to be on", 5)
         d.back()

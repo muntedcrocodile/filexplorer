@@ -305,6 +305,8 @@ def jobs(run, grid):
         app.tab(2)
         app.go_phone(f"{BASE}/copied")
         app.tab(1)
+        app.go_phone(f"{BASE}/pics")
+        grid.show()
         grid.hand.top()
         for name in five:
             (grid.tap if grid.count() else grid.hold)(name)

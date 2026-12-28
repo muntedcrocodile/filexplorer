@@ -271,7 +271,7 @@ class ScreensApp(ReleaseApp):
         self.flings += 1
         folder = self.real(self.here)
         last = max(0, sum(1 for _ in folder.iterdir()) - 40)
-        if self.bad("the list does not scroll"):
+        if self.bad("the list does not scroll") or self.grid and self.bad("the grid does not scroll"):
             return
         self.offset = min(self.offset + 50, last) if down else max(self.offset - 50, 0)
         if self.flings == 30 and self.bad("the app dies while scrolling"):

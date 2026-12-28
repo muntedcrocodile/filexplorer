@@ -109,7 +109,7 @@ class PagesApp(AnswersApp):
         if self.page == "Settings" and self.text.get(LIMIT) == "7" and self.bad("the edit limit is forgotten"):
             self.text[LIMIT] = "10"
         super().go(name)
-        if name == "Jobs" and not self.bad("Jobs does not ask again"):
+        if name.startswith("Jobs") and not self.bad("Jobs does not ask again"):
             for job in self.jobs:
                 job["later"] = False
 

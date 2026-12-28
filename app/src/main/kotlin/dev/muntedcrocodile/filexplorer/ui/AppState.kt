@@ -74,6 +74,9 @@ object AppState {
     /** Selected entries per tab. */
     val selection = mutableStateMapOf<String, Set<Location>>()
     var toast by mutableStateOf<String?>(null)
+    /** Counts the messages that came while the same text was still shown. */
+    internal var toastRepeats by mutableStateOf(0)
+        private set
     /** What is closed in the tabs list. Everything starts open. */
     internal var closedSections by mutableStateOf(emptySet<FolderSection>())
     /** Places and bookmarks whose list of tabs is closed. */
@@ -118,7 +121,10 @@ object AppState {
         searches.forgetIf(gone)
         for (o in overlays) if (o is Overlay.Search && o.session.root?.let(gone) == true) o.session.close()
     }
-    fun show(message: String) { toast = message }
+    fun show(message: String) {
+        if (toast == message) toastRepeats++
+        toast = message
+    }
 
     // Keep offsets only, never a LazyListState retaining a disposed pane or its entries.
     private val scroll = mutableMapOf<String, LinkedHashMap<Location, Pair<Int, Int>>>()

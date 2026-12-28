@@ -23,6 +23,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -222,8 +223,21 @@ fun StagingConsentDialog(
     // Cancel takes the place of the copy button while copying, and the next copy's button takes it back.
     val asked = remember(current, copying) { Any() }
     val answers = remember { PromptGuard<Any>() }
-    fun cancel() { answers.answer(asked) { job?.cancel(); onDismiss() } }
+    fun cancel() { answers.answer(asked) {
+        job?.cancel()
+        ArchiveStaging.doneCopying(request.owner?.removePrefix("tab:"), job)
+        onDismiss()
+    } }
     val scope = rememberCoroutineScope()
+    /** Null until it is known. */
+    val decrypted by produceState<Boolean?>(null, current) {
+        value = null
+        value = withContext(Dispatchers.IO) {
+            suspend fun look() = runCatching { ArchiveStaging.decrypted(current.container) }.getOrNull()
+            val owner = request.owner
+            if (owner != null) ArchivePasswords.withTab(owner.removePrefix("tab:")) { look() } else look()
+        }
+    }
 
     fun start() {
         error = null
@@ -270,8 +284,7 @@ fun StagingConsentDialog(
         Line("This archive can't be read where it is. FileXplorer needs to copy it into its own storage first.")
         Line("Size: ${current.sizeBytes?.let { formatBytes(it) } ?: "unknown"}")
         Muted("From: ${visibleName(current.source)}")
-        Muted(if (current.ticket == null) "The copy is cached while the original is unchanged."
-            else "This storage cannot confirm changes. A new request will require a fresh copy.")
+        copyNote(current, decrypted)?.let { Muted(it) }
         if (copying) {
             val total = current.sizeBytes
             if (total != null && total > 0) {
@@ -285,6 +298,14 @@ fun StagingConsentDialog(
     }
 }
 
+/** How long the copy is kept. [decrypted] is null while that isn't known. */
+internal fun copyNote(request: ArchiveStaging.Request, decrypted: Boolean?): String? = when {
+    request.ticket != null -> "This storage cannot confirm changes. A new request will require a fresh copy."
+    decrypted == null -> null
+    decrypted -> "The copy is removed when you leave this archive."
+    else -> "The copy is cached while the original is unchanged."
+}
+
 // --- submitting ----------------------------------------------------------------
 
 /**
@@ -293,7 +314,8 @@ fun StagingConsentDialog(
  * until the job is saved or refused, so nothing starts after a Cancel. Main thread only.
  */
 internal class Submission(private val scope: CoroutineScope) {
-    private var work: Job? = null
+    var work: Job? = null
+        private set
     var committing by mutableStateOf(false)
         private set
 
@@ -426,7 +448,9 @@ fun ExtractDialog(
                     newDirectory = if (newDir) dirName.trim() else null, passwordRef = ref,
                     maxBytes = gib shl 30, maxEntries = items, copyRequest = staging, copyRequests = approved,
                 )
-                submission.commit(onStarted) { ExtractJob.submit(archive, spec, tabId) }
+                submission.commit(onStarted) {
+                    ExtractJob.submit(archive, spec, tabId).also { ArchiveStaging.doneCopying(tabId) } // the job has them now
+                }
             } catch (e: Throwable) {
                 if (e is CancellationException) throw e
                 error = messageOf(e)
@@ -437,7 +461,7 @@ fun ExtractDialog(
 
     FxDialog(
         title = "Extract ${visibleName(container.name)}",
-        onDismiss = { submission.cancel(onDismiss) },
+        onDismiss = { submission.cancel { ArchiveStaging.doneCopying(tabId, submission.work); onDismiss() } },
         confirm = {
             Action(when { outerCopy != null -> "Copy " + visibleName(outerCopy.name); staging != null -> "Copy and extract"; else -> "Extract" },
                 enabled = !loading && !busy && loadError == null) { answers.answer(asked) { start() } }
