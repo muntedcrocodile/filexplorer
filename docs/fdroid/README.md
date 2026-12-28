@@ -166,7 +166,7 @@ workflow builds the same way and signs in a separate job.
 ## Versions
 
 The version code and name are literals in [`app/build.gradle.kts`](../../app/build.gradle.kts), and
-the first release is 0.2.1 with code `201000`. A release starts with a manual run on `main`.
+the current release is 1.0.0 with code `1000000`. A release starts with a manual run on `main`.
 Publishing the result creates the tag `vX.Y.Z` on the commit that was built. The recipe follows those tags, and F-Droid is expected to read
 the version from the tagged source without help. Both numbers go up with every release.
 [ADR 0024](../adr/0024-commit-the-release-version.md) gives the reasons.
@@ -194,12 +194,15 @@ still needs reproducible builds.
 
 ### Reproducible builds
 
-No one has yet compared two builds of the same commit. The known causes of differences are:
+Only one pair of builds has been compared so far, from two machines: the APK of 1.0.0 and a test build of the
+same sources with another application ID. Apart from that ID and the Git information, only fish
+differed. The known causes of differences are:
 
 | Cause | State | Left to do | Size |
 |---|---|---|---|
 | Version | Literal in the source | Nothing | |
 | Build paths in fish, atuin, PRoot and the Linux system | Paths are mapped, and the build stops if its own path is in a program. Two builds of fish and of the Linux system in different folders were identical | Compare on F-Droid's server | S |
+| Order of the C files in fish | The build script of `pcre2-sys` compiles PCRE2 in the order that the file system lists the files. The same code then lands in another order | Sort them with a patch | S |
 | Build path, build ID and debug data in the terminal library | Paths are mapped, the build ID is off, and `:app` names the NDK that strips it. The release checks look for leftovers | Expected fixed. Compare | S |
 | Dependency list in the signing block | Turned off. The release checks reject it | Expected fixed | |
 | JDK version | CI uses 17; F-Droid defaults to a newer one | Same major version on both sides. The recipe installs 17 | S |
@@ -230,7 +233,7 @@ S, M and L are relative sizes.
 
 | # | Work | Size | Depends on |
 |---|---|---|---|
-| 1 | Publish the first release, tagged `v0.2.1` | S | |
+| 1 | Publish a release with the current build, tagged `v1.0.0`: done on 28 December 2026 | S | |
 | 2 | Add screenshots | S | |
 | 3 | Build the recipe in F-Droid's container, run `fdroid lint`, and scan the source and the APK | M | 1 |
 | 4 | Build one commit twice on different machines, compare with `diffoscope`, fix what differs | M to L | 1 |
