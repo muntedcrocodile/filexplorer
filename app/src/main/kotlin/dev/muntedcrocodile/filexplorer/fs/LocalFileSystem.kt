@@ -427,10 +427,10 @@ private fun checkLinked(from: String, to: String, before: Entry, stat: (String) 
     }
 }
 
-private val STORAGE_VOLUME = Regex("(/storage/(?:emulated/[0-9]+|(?!(?:emulated|self)(?:/|$))[^/]+))(?:/.*)?", RegexOption.DOT_MATCHES_ALL)
+private val STORAGE_VOLUME = Regex("""(/storage/(?:emulated/[0-9]+|(?!(?:emulated|self)(?:/|$))[^/]+))(?:/.*)?""", RegexOption.DOT_MATCHES_ALL)
 
 /** Links to the shared storage of the Android user that runs the app. The link itself is not on it. */
-private val PRIMARY_STORAGE = Regex("(?:/sdcard|/mnt/sdcard|/storage/self/primary)/.*", RegexOption.DOT_MATCHES_ALL)
+private val PRIMARY_STORAGE = Regex("""(?:/sdcard|/mnt/sdcard|/storage/self/primary)/.*""", RegexOption.DOT_MATCHES_ALL)
 
 /**
  * Shared storage of one Android user, or a card or drive, whose folder is named after its ID.
