@@ -13,7 +13,7 @@ packages keep Alpine's names and versions, so that "apk add" can install more fr
 An interrupted build goes on with the step that was cut off.
 Needs gcc, make, perl, patch, bash and fakeroot on this machine.
 """
-import glob, hashlib, io, json, os, re, shutil, subprocess, sys, tarfile, urllib.request
+import glob, hashlib, io, json, os, re, shutil, subprocess, sys, tarfile, time, urllib.request
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -43,7 +43,8 @@ ARCHIVES = {
     f'busybox-{BUSYBOX}.tar.bz2': ((f'https://busybox.net/downloads/busybox-{BUSYBOX}.tar.bz2',
                                     f'{DISTFILES}/busybox-{BUSYBOX}.tar.bz2'),
                                    '34f9ea6ff8636f2c9241153b9114eefa9e65674a45318ae1ef95bb5f31c53bb2'),
-    f'apk-tools-v{APK}.tar.gz': ((f'https://gitlab.alpinelinux.org/alpine/apk-tools/-/archive/v{APK}/apk-tools-v{APK}.tar.gz',),
+    f'apk-tools-v{APK}.tar.gz': ((f'https://gitlab.alpinelinux.org/alpine/apk-tools/-/archive/v{APK}/apk-tools-v{APK}.tar.gz',
+                                  f'{DISTFILES}/apk-tools-v{APK}.tar.gz'),
                                  '98dc1c6b1dc502e720e8e083e55ec12729e72e218873f0fb1c586b94e6170fa5'),
     f'cacert-{CERTIFICATES}.pem': ((f'https://curl.se/ca/cacert-{CERTIFICATES}.pem',),
                                    'e356a5219f234da64b8589947e3a6f1ed9fc0906358c8d354d804bf3c0ff2f12'),
@@ -87,11 +88,16 @@ def recipe_files(name):
     """The files of Alpine's recipe for a package: names and contents."""
     path = recipe_path(name)
     url = f'https://gitlab.alpinelinux.org/alpine/aports/-/archive/{APORTS}/aports-{APORTS}.tar.gz?path=main/{name}'
-    for attempt in range(2):
+    for attempt in range(4):
         if not path.is_file():
             base.CACHE.mkdir(parents=True, exist_ok=True)
-            with urllib.request.urlopen(url, timeout=60) as source:
-                content = source.read()
+            try:
+                with urllib.request.urlopen(url, timeout=60) as source:
+                    content = source.read()
+            except OSError as error:  # the server is sometimes too slow
+                print(f'{name}: {error}', file=sys.stderr)
+                time.sleep(20 * attempt)
+                continue
             part = path.with_name(path.name + '.part')
             part.write_bytes(content)
             part.replace(path)
@@ -108,7 +114,7 @@ def recipe_files(name):
             break
         path.unlink()
     else:
-        raise SystemExit(f'Alpine\'s recipe for {name} does not have the pinned contents')
+        raise SystemExit(f'Alpine\'s recipe for {name} could not be downloaded with the pinned contents')
     return files
 
 
