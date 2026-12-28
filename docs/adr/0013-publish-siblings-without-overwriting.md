@@ -259,9 +259,11 @@ source too. Just before removal the worker checks the source against the plan an
 its SHA-256 with the copy. Storage can report times in steps of up to two
 seconds, so an edit after that comparison could go unseen if the file was also
 changed just before the job. The comparison therefore waits until 3 seconds after
-the job started. A file on this device needs that only if its modification time or ctime is within the
-3 seconds before the comparison. The clock of a server can differ, so there every move waits,
-once for the whole job. The same wait comes before the contents check that lets a
+the job started. If the ctime is not the planned one, the job can have accepted it only
+just now, so it waits until 3 seconds after this check instead. A file on this device
+needs either wait only if its modification time or ctime is within the 3 seconds before
+the comparison. The clock of a server can differ, so there every move waits, once for the
+whole job. The same wait comes before the contents check that lets a
 job replace one of its own sources. One limit is accepted here: if a server or provider
 returns an old version of the source, the worker can delete a newer one that it
 never saw.
@@ -490,16 +492,23 @@ What must never happen in a copy or move, also then:
 Before a resumed job compares anything, it gives every saved local entry the number that
 its volume has now, and saves that. A volume is known by its path, such as
 `/storage/emulated/0` or `/storage/<ID>`, which receipts of older versions contain too.
+`/sdcard`, `/mnt/sdcard` and `/storage/self/primary` are other addresses of the shared storage
+of the current Android user. They count as the same volume, so that one file still has one
+number under all its addresses.
 This alone permits nothing: the inode and everything else must still match. So the
 job goes on neither with another card nor in another folder at the same path. If the
 destination folder is missing or has another inode, the job pauses, says which folder it is,
 and asks to connect the storage or to cancel the job and start it again. Numbers of
 other places, such as the app's own folder, are not changed.
 
+A job that waited in the queue, or was cut off before it saved a plan, has only the items and
+the folder that the user chose. Before the first comparison they get the numbers of now too,
+in each run. The same folder rule applies to them.
+
 If only the ctime of a local file differs, that says nothing about its contents, so the job
 reads it. Type, inode, size, modification time, mode, link count, owner and group must be equal.
 
-- The job has not read the source yet: there is nothing to compare it with. The source is
+- The job has not read the source yet, also if it has no plan yet: there is nothing to compare it with. The source is
   copied as it is now. If a program edited it since the plan, kept its size and
   restored its modification time, the copy holds the edited contents. Nothing is lost.
 - The job has read it before, or it is a stage or the published copy: the job reads it
