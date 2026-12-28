@@ -2,11 +2,14 @@
 package dev.muntedcrocodile.filexplorer.ui
 
 import android.view.KeyEvent
+import dev.muntedcrocodile.filexplorer.terminal.ShellKind
 
 /** One bottom-bar item. [selected] is null for an item that opens something instead of being a page. */
 internal class BarItem(
     val glyph: String, val label: String, val selected: Boolean?, val enabled: Boolean = true,
-    val disabledReason: String? = null, val highlight: Boolean = false, private val onPress: () -> Unit,
+    val disabledReason: String? = null, val highlight: Boolean = false,
+    /** The local shell on the screen, for the Terminal item. A press then opens the menu with Android and Linux. */
+    val shell: ShellKind? = null, private val onPress: () -> Unit,
 ) {
     /** What a tap and the item's keyboard shortcut both do. */
     fun press() {

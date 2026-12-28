@@ -63,6 +63,11 @@ object FeatureScreens {
         location is Location.Remote && Remote.store.matches(location) &&
             Remote.shellAvailability(location.connectionId) != false
 
+    /** The folder of the local shell that the terminal page shows for this location, or null if it shows none. */
+    @Composable
+    internal fun localShellDirectory(location: Location): String? =
+        if (unavailable(location) || terminalAvailable(location)) null else Integration.shellDirectory(location).first
+
     /** One-line shell status for the tabs drawer. */
     fun terminalState(tabId: String): String? {
         val s = TerminalRegistry.get(tabId) ?: return null

@@ -3,6 +3,7 @@ package dev.muntedcrocodile.filexplorer.terminal
 
 import android.content.Context
 import android.os.Looper
+import androidx.compose.runtime.mutableStateMapOf
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -16,8 +17,11 @@ object TerminalRegistry {
     private data class Key(val tabId: String, val kind: ShellKind)
 
     private val sessions = LinkedHashMap<Key, LocalShellSession>()
-    /** The kind each tab shows. A tab can keep a running shell of the other kind. */
-    private val shown = mutableMapOf<String, ShellKind>()
+    /**
+     * The kind each tab shows. A tab can keep a running shell of the other kind. The entry of a closed tab stays:
+     * a pane that is still drawn would take its loss for a change and start another shell.
+     */
+    private val shown = mutableStateMapOf<String, ShellKind>()
     // Hold closing sessions (and the service) until the transport has reaped its supervisor.
     private val retiring = mutableSetOf<LocalShellSession>()
     private var appContext: Context? = null
@@ -39,13 +43,30 @@ object TerminalRegistry {
         return session
     }
 
-    /** Shows the other kind in this tab, and first in new ones. A shell that runs keeps running. */
-    fun choose(context: Context, tabId: String, kind: ShellKind) {
+    /**
+     * Shows this kind in the tab, and first in new ones. A shell that runs keeps running. A new one starts
+     * in the folder of the shell that showed before, or in [startDir].
+     */
+    fun choose(context: Context, tabId: String, kind: ShellKind, startDir: String) {
         checkMain()
+        val folder = sessions[Key(tabId, kind(tabId))]?.cwd?.value ?: startDir
         shown[tabId] = kind
         ShellKind.prefer(context, kind)
+        getOrStart(context, tabId, folder)
     }
 
+    /** What the menu says about this kind of shell in the tab. */
+    fun state(tabId: String, kind: ShellKind): String {
+        val session = sessions[Key(tabId, kind)]
+        return when {
+            kind == kind(tabId) -> "On screen"
+            session == null -> "Not started yet"
+            session.exitCode.value == null -> "Still running"
+            else -> "Stopped"
+        }
+    }
+
+    /** The kind that the tab shows. Compose sees when it changes. */
     fun kind(tabId: String): ShellKind = shown[tabId] ?: ShellKind.ANDROID
 
     /** The session that the tab shows. */
@@ -73,7 +94,6 @@ object TerminalRegistry {
     /** Hangs up the tab's shells and forgets the sessions. */
     fun close(tabId: String) {
         checkMain()
-        shown.remove(tabId)
         val ending = sessions.keys.filter { it.tabId == tabId }.mapNotNull(sessions::remove)
         if (ending.isEmpty()) return
         ending.forEach(::retire)

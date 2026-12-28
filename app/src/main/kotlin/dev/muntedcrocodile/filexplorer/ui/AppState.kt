@@ -67,6 +67,8 @@ sealed interface DialogRequest {
 /** UI-only state (process-wide so it survives configuration changes). */
 object AppState {
     var page by mutableStateOf(Page.EXPLORE)
+    /** Whether the menu with Android and Linux is open. */
+    var shellMenu by mutableStateOf(false)
     val overlays = mutableStateListOf<Overlay>()
     var dialog by mutableStateOf<DialogRequest?>(null)
     /** Selected entries per tab. */

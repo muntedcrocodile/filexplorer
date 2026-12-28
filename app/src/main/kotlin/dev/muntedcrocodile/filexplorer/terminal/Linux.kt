@@ -101,7 +101,7 @@ internal object Linux : ShellSystem {
         if (missing.isEmpty()) return null
         val names = missing.map { if (it == LinuxFiles.BUN) "Bun" else it }
         val shown = names.take(8).joinToString(", ") + if (names.size > 8) " and ${names.size - 8} more" else ""
-        return "\n[An update replaced the Linux system. Only files in your home folder were kept. Missing: $shown.\nTo install them again: restore-programs. To stop this message: restore-programs --forget]\n"
+        return "[An update replaced the Linux system. Only files in your home folder were kept. Missing: $shown.\nTo install them again: restore-programs. To stop this message: restore-programs --forget]\n"
     }
 
     /** Android has no resolv.conf, so the app writes the name servers that Android itself uses. */

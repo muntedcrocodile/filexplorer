@@ -13,6 +13,7 @@ object TerminalTheme {
     const val MUTED = 0xFF83929E.toInt()
     const val BORDER = 0xFF28333D.toInt()
     const val ACCENT = 0xFF059669.toInt()
+    const val ACCENT_TEXT = 0xFF05A473.toInt()
     const val FOCUS = 0xFF34D399.toInt()
     const val WARN = 0xFFF59E0B.toInt()
     /** Used for text only, so it matches the app's `Fx.dangerText`. */

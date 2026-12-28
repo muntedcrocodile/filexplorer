@@ -48,7 +48,9 @@ from another storage app.
 
 ### Added
 
-- A small Linux in the terminal, without root access. Choose **Linux** at the top of a local terminal.
+- A small Linux in the terminal, without root access. To choose it, tap **Terminal**
+  again while a local terminal is open, or swipe left on the line with the folder. A swipe to the
+  right goes back to Android. A robot or a penguin at the end of that line shows which one runs.
   It has the same home folder, history and shell. Install programs with `apk add`, or run
   `sh ~/recommended-install` for git, Python and Bun. An update of Linux keeps your home folder and
   replaces everything else in it. `restore-programs` then installs your programs from `apk` again.

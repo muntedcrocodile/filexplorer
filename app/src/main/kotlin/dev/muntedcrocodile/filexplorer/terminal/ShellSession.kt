@@ -144,7 +144,7 @@ internal open class LocalShellSession(
     /** Away from the main thread, because the system may have to be unpacked, or is being removed. */
     private fun enter(system: ShellSystem, dir: String, choice: LocalShell) {
         preparing = true
-        // Nothing takes input yet, so the screen says why. The line goes when the shell runs.
+        // Nothing takes input yet, so the screen says why. The text is short enough for one line, which goes when the shell runs.
         terminal.printNotice("Starting Linux…")
         _exitCode.value = null
         // A folder that the user opens now is kept until the shell is ready.
@@ -156,7 +156,7 @@ internal open class LocalShellSession(
             val env = try {
                 // After an installation or update of the app or a removal of the system.
                 if (!system.ready(context)) onMain {
-                    if (!closed) terminal.printNotice("$CLEAR_LINE\n[Preparing Linux. This takes a moment, and later starts are fast.]\n")
+                    if (!closed) terminal.printNotice("${CLEAR_LINE}Preparing Linux…")
                 }
                 system.enter(context)
                 entered = true

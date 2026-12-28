@@ -34,6 +34,11 @@ manager. This record allows them, within the limits below.
   base system. It runs under PRoot, which needs no root access, and has the app's own access and no more.
 - fish, atuin, their settings, the history and the home folder are the same as in the Android
   terminal. The folder follows in both directions. A folder that Linux cannot see is refused.
+- A second tap on **Terminal** in the bottom bar opens a menu with Android and Linux. A swipe on the line
+  with the folder does the same: right is Android, left is Linux. The terminal itself takes no such swipe,
+  and one that starts in the area of the system's back gesture is left to the system. A picture, a thin
+  marker and the colour of **Terminal** show which kind runs: green for Android, red for Linux. SSH terminals
+  have none of this.
 - The system comes with the app. It is unpacked into the app's private storage, beside its final
   place, and renamed when it is complete. A new version replaces the system and never the home folder.
 - Linux gets the phone's time zone and name servers from the app, new for each shell. git in it

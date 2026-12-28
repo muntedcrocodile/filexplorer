@@ -41,11 +41,13 @@ class LocalShellSessionTest {
     private class Counted : ShellSystem {
         var users = 0
         var fails = false
-        override fun ready(context: Context) = true
+        var ready = true
+        override fun ready(context: Context) = ready
         override fun enter(context: Context) { if (fails) throw IOException("no space") else users++ }
         override fun leave(context: Context) { users-- }
         override fun prepareEarly(context: Context) = true
-        override fun notice(context: Context) = "[Something is missing]"
+        var notice: String? = "[Something is missing]"
+        override fun notice(context: Context) = notice
     }
 
     /** A session in Linux. What it wants to do on the main thread waits for [turn]. */
@@ -102,6 +104,50 @@ class LocalShellSessionTest {
         failing.turn()
         assertEquals(-1, failing.exitCode.value)
         assertEquals(0, counted.users)
+    }
+
+    /** The lines on the screen and above it. */
+    private fun InSystem.lines(): List<String> = terminal.emulator.screen.transcriptText.lines().map { it.trimEnd() }
+    private fun InSystem.atLineStart() = terminal.emulator.cursorCol == 0
+
+    @Test fun whatSaysThatLinuxStartsOrIsPreparedLeavesNothingBehind() {
+        val counted = Counted().apply { notice = null }
+        for (first in listOf(true, false)) {
+            counted.ready = !first
+            val session = InSystem(counted, File("requests"))
+            session.startIfNeeded()
+            assertEquals(listOf("Starting Linux…"), session.lines())
+            if (first) {
+                session.turn()
+                assertEquals(listOf("Preparing Linux…"), session.lines())
+            }
+            session.turn()
+            assertTrue(session.isAlive)
+            assertEquals(listOf(""), session.lines())
+            assertTrue(session.atLineStart() && session.terminal.emulator.cursorRow == 0)
+
+            // On a full screen, where each new line moves the others up.
+            session.terminal.printNotice((1..100).joinToString("") { "line $it\n" })
+            session.exit!!(0)
+            val before = session.lines()
+            session.restart()
+            if (first) session.turn()
+            session.turn()
+            assertTrue(session.isAlive)
+            assertEquals(before + listOf("", "[Restarting shell]"), session.lines())
+            assertTrue(session.atLineStart())
+            session.exit!!(0)
+        }
+    }
+
+    @Test fun theReasonStaysWhenLinuxCannotBePrepared() {
+        val session = InSystem(Counted().apply { ready = false; fails = true }, null)
+        session.startIfNeeded()
+        repeat(2) { session.turn() }
+        assertEquals(-1, session.exitCode.value)
+        val text = session.terminal.emulator.screen.transcriptText
+        assertTrue(text, "[The local shell could not start." in text)
+        assertFalse(text, "Linux…" in text)
     }
 
     @Test fun aShellWithoutRequestsHasNoFolderSync() {

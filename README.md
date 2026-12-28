@@ -31,7 +31,7 @@ Screenshots: remove this comment's markers once the files exist.
 
 - **Terminal.** Each tab in a local folder can run the fish shell there, and the shell and the
   file list follow each other when you change directory. fish suggests commands as you type, and
-  Up or Ctrl-R searches the saved history. Choose **Linux** in the terminal for a small Linux
+  Up or Ctrl-R searches the saved history. Tap **Terminal** again and choose **Linux** for a small Linux
   system in which you can install programs such as git and Python, without root access. Extra keys give you Esc, Tab, Ctrl, Alt, the
   arrows and more. SFTP connections can open an SSH terminal on the server, optionally in
   tmux.
