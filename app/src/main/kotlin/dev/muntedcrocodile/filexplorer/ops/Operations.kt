@@ -43,6 +43,7 @@ import dev.muntedcrocodile.filexplorer.remote.RemotePaths
 import dev.muntedcrocodile.filexplorer.remote.SftpChecks
 import dev.muntedcrocodile.filexplorer.remote.WebDavCollections
 import dev.muntedcrocodile.filexplorer.remote.WebDavSession
+import dev.muntedcrocodile.filexplorer.remote.lostConnection
 import dev.muntedcrocodile.filexplorer.remote.webDavDeletePrefix
 import dev.muntedcrocodile.filexplorer.remote.webDavIsolationName
 import java.io.File
@@ -871,8 +872,27 @@ private const val SOURCE_KEPT = "Replaced. Source kept, because it may be the sa
 private const val NAME_UNSURE = "Copied. Source kept, because FileXplorer could not confirm that the server refuses to replace a file"
 private const val SOURCE_GONE = "Source no longer exists"
 
+private const val UNREACHABLE = "The server can't be reached. Choose Resume when it can be reached again."
+
+/** The checkpoint is fine, but nobody can look at the folder now. */
+private class Unreachable : InvalidCheckpoint(UNREACHABLE)
+
+/**
+ * Seconds before each new look at a replacement that a lost connection interrupted. The first look
+ * comes at once. After the last one the job pauses.
+ */
+private val PUT_BACK_WAITS = listOf(0, 2, 5, 10, 20, 30, 30, 30)
+private const val MAX_RESTORES = 3
+/** For a request that was on its way when the connection was lost. */
+private const val LATE_REQUEST_MS = 5_000L
+
+private fun FsException.mayPass() = error == FsError.DISCONNECTED || error == FsError.IO || cause is Unreachable
+
 private fun Entry.checkSavedFolder(fs: FileSystem) {
-    val actual = try { fs.stat(location) } catch (_: FsException) { damaged() }
+    val actual = try { fs.stat(location) } catch (e: FsException) {
+        if (e.error == FsError.DISCONNECTED) throw FsException(FsError.INVALID, UNREACHABLE, Unreachable())
+        damaged()
+    }
     valid(matches(actual, childrenChanged = true))
 }
 
@@ -1364,18 +1384,19 @@ private class TransferRun(
         when (phase) {
             "publishing", "restoring" -> {
                 val replace = receipt.optJSONObject("replace")?.entry()
-                // The backup first, see [movedBack].
-                val backup = receipt.optString("backup").takeIf { it.isNotEmpty() }?.let { child(fs, dir, it) }
-                val final = child(fs, dir, name)
                 // The stage may hold the only copy of the deleted source, so it is kept and named.
                 val stage = receipt.optString("stageName").takeIf { it.isNotEmpty() }
                 val source = listOfNotNull(SOURCE_GONE, stage?.let { "Check $it" }).joinToString(". ")
+                val (backup, final, new) = if (replace != null && dir is Location.Remote)
+                    putBack(item, replace, beforeRestore = beforeRestore) { source } else look(item)
                 if (replace != null && backup != null && final == null) {
                     beforeRestore()
                     restoreBackup(item, replace, backup, source, stage)
                 }
                 if (replace != null && backup == null && final != null) return item.record(Outcome.FAILED,
                     if (phase == "restoring") movedBackMessage(name, source) else item.goneMessage(without = receipt.getString("backup")))
+                if (replace != null && backup != null) return item.record(Outcome.FAILED,
+                    "$SOURCE_GONE. Check $name. ${aside(name, backup.name, new?.name, final)}")
             }
             "published" -> {
                 if (item.source.type != EntryType.DIRECTORY) return item.record(Outcome.FAILED, "Copied. $SOURCE_GONE")
@@ -1791,19 +1812,15 @@ private class TransferRun(
         if (phase == "restoring") {
             // The app stopped while it put the original back. The backup name is unique and a restore
             // never overwrites, so sending it again is harmless even if the first one still arrives.
-            val backup = child(fs, dir, receipt.getString("backup"))
-            val final = child(fs, dir, name)
-            val stage = child(fs, dir, receipt.getString("stageName"))
+            val (backup, final, stage) = if (replace != null && dir is Location.Remote) putBack(item, replace) else look(item)
             if (replace != null && backup != null && final == null) restoreBackup(item, replace, backup, sourceKept(stage), stage?.name)
             if (replace != null && backup == null && final != null && replace.etag == null && final.isOriginal(replace))
                 restored(name, sourceKept(stage))
             if (movedBack(item, name, receipt.getString("backup"))) invalid(movedBackMessage(name, sourceKept(stage)))
-            invalid("Restoration uncertain. Check $name and ${receipt.getString("backup")}. ${sourceKept(stage)}.")
+            invalid("Restoration uncertain. Check $name. ${aside(name, receipt.getString("backup"), stage?.name, final)} Source kept.")
         }
         if (phase == "publishing") {
-            val final = child(fs, dir, name)
-            val stage = child(fs, dir, receipt.getString("stageName"))
-            val backup = receipt.optString("backup").takeIf { it.isNotEmpty() }?.let { child(fs, dir, it) }
+            val (backup, final, stage) = if (replace != null && dir is Location.Remote) putBack(item, replace) else look(item)
             if (backup != null && final == null && replace != null) {
                 restoreBackup(item, replace, backup, sourceKept(stage), stage?.name)
             }
@@ -1813,7 +1830,8 @@ private class TransferRun(
             if (created != null && (final == null || !created.samePublication(final) ||
                     (dir is Location.Remote && !created.matches(final))))
                 invalid("Destination changed during publication. Check $name and ${before.name}. Source kept.")
-            if (stage == null && backup == null && final != null) {
+            // The untouched original is not the new file, even if the server shows no other name.
+            if (stage == null && backup == null && final != null && replace?.matches(final) != true) {
                 if (created == null && (fs.capabilities(dir).publishByCopy ||
                         (dir is Location.Local && !before.sameLocalIdentity(final)) ||
                         (before.inode != null && before.inode != final.inode)))
@@ -1824,7 +1842,9 @@ private class TransferRun(
             val unchanged = if (replace == null) final == null else final != null && replace.matches(final)
             if (backup != null || !unchanged || stage == null || !before.matches(stage)) {
                 val names = listOfNotNull(name, receipt.getString("stageName"), receipt.opt("backup") as? String)
-                val aside = if (backup == null) "" else " ${Leftovers.aside(name, backup.name, stage?.name)}"
+                // A server can show a moved file late, so a missing backup doesn't mean that nothing is aside.
+                val aside = if (replace == null) "" else if (backup != null) " ${aside(name, backup.name, stage?.name, final)}"
+                    else if (dir is Location.Remote) " ${aside(name, receipt.getString("backup"), receipt.getString("stageName"), final)}" else ""
                 invalid("Interrupted publication. Check ${names.joinToString()}.$aside Source kept.")
             }
         }
@@ -1919,10 +1939,80 @@ private class TransferRun(
     private fun movedBackMessage(name: String, source: String) =
         "The original should be back under its own name. Check $name. $source."
 
-    private suspend fun restoreBackup(item: Item, expected: Entry, backup: Entry, source: String, stage: String?): Nothing {
+    /** As [Leftovers.aside]. A lost connection can leave the empty file that claimed the name on some servers. */
+    private fun aside(name: String, old: String, new: String?, final: Entry?) = Leftovers.aside(name, old, new) +
+        if (final?.type == EntryType.FILE && final.size == 0L) " If $name is empty, delete it first." else ""
+
+    /** What a replacement has at its three names. */
+    private data class Look(val backup: Entry?, val final: Entry?, val stage: Entry?)
+
+    /** The backup first, see [movedBack]. */
+    private fun look(item: Item): Look {
+        val receipt = item.receipt()
+        val dir = targetParent(item).location
+        fun at(key: String) = receipt.optString(key).takeIf { it.isNotEmpty() }?.let { child(fs, dir, it) }
+        return Look(at("backup"), at("name"), at("stageName"))
+    }
+
+    /**
+     * Puts the original back on a server after a lost connection, if only its backup name is left.
+     * Then this throws the item's result. Otherwise it changes nothing and returns what it saw. It
+     * waits for a server that can't be reached, and at last pauses the job, which records no
+     * result, so Resume or the next start comes here again (ADR-0013). [lost] says that a request
+     * of this run may still be on its way.
+     */
+    private suspend fun putBack(
+        item: Item, replace: Entry, lost: Boolean = false, beforeRestore: () -> Unit = {},
+        source: (Entry?) -> String = ::sourceKept,
+    ): Look {
+        val name = item.receipt().getString("name")
+        var late = lost
+        var restores = 0
+        var last: FsException? = null
+        for (wait in PUT_BACK_WAITS) {
+            if (wait > 0) {
+                job.progress(bytes, if (itemOnly) null else total, count, plan.size,
+                    "Connection lost. Trying to put the old $name back.")
+                job.rest(wait * 1000L)
+            }
+            job.checkpoint()
+            try {
+                var now = look(item)
+                if (late && now.backup == null && now.final != null) {
+                    // The original may only now be moved aside.
+                    job.rest(LATE_REQUEST_MS)
+                    now = look(item)
+                }
+                late = false
+                if (now.backup == null && now.final != null && item.receipt().optString("phase") == "restoring") {
+                    // A restore whose answer was lost has arrived.
+                    beforeRestore()
+                    if (replace.etag == null && now.final.isOriginal(replace)) restored(name, source(now.stage))
+                    interrupted = null // the backup is gone, and [source] names the stage
+                    invalid(movedBackMessage(name, source(now.stage)))
+                }
+                if (now.backup == null || now.final != null) return now
+                beforeRestore()
+                restores++
+                restoreBackup(item, replace, now.backup, source(now.stage), now.stage?.name, again = restores < MAX_RESTORES)
+            } catch (e: FsException) {
+                if (!e.mayPass()) throw e
+                last = e
+                if (restores == MAX_RESTORES) break
+            }
+        }
+        val prompt = "$name may be missing on the server. When the server can be reached, choose Resume to put the old file back."
+        throw FsException(FsError.INVALID, prompt, InvalidCheckpoint(prompt)).apply { last?.let(::addSuppressed) }
+    }
+
+    /** With [again], a failure that may pass is thrown as it is, so that the caller looks again. */
+    private suspend fun restoreBackup(
+        item: Item, expected: Entry, backup: Entry, source: String, stage: String?, again: Boolean = false,
+    ): Nothing {
         val savedName = item.receipt().getString("backup")
         if (backup.name != savedName || !backup.isOriginal(expected))
-            invalid("Cannot confirm the original. Check ${expected.name} and $savedName. $source.")
+            invalid("Cannot confirm the original, so it was not put back. " +
+                "${Leftovers.aside(expected.name, savedName, stage)} ${source.removeSuffix(". Check $stage")}.")
         job.checkpoint()
         try {
             // The new file they describe is gone, and "restoring" with them would count as damaged.
@@ -1933,6 +2023,10 @@ private class TransferRun(
             fs.restoreBackupExclusive(backup, expected.name)
         } catch (e: FsException) {
             if (e.cause is InvalidCheckpoint) throw e
+            // Without a connection nobody can say more now. The job pauses at last.
+            if (e.error == FsError.DISCONNECTED || (again && e.mayPass())) throw e
+            if (e.error == FsError.UNSUPPORTED) invalid("${e.userMessage.trimEnd('.')}. " +
+                "${Leftovers.aside(expected.name, savedName, stage)} ${source.removeSuffix(". Check $stage")}.")
             if (movedBack(item, expected.name, savedName)) invalid(movedBackMessage(expected.name, source))
             invalid("Restore unconfirmed. Check ${expected.name}. ${e.userMessage.trimEnd('.')}. " +
                 "${Leftovers.aside(expected.name, savedName, stage)} ${source.removeSuffix(". Check $stage")}.")
@@ -2189,9 +2283,22 @@ private class TransferRun(
             if (failure === rejected) publishing = false
             (failure.cause as? CancellationException)?.let { throw it }
             if (publishing && replace != null && receipt.optString("phase") in setOf("publishing", "restoring")) {
-                // The publisher may have a rollback MOVE in flight. A lookup
-                // cannot determine its outcome. Never issue a second rollback.
                 val backup = receipt.getString("backup")
+                // Requests may still be on their way, so [putBack] looks before each new one, and the
+                // server must refuse a taken name.
+                var taken: Entry? = null
+                if (dir is Location.Remote && !receipt.has("created")) {
+                    interrupted = item
+                    try {
+                        val now = putBack(item, replace, lost = failure.lostConnection())
+                        if (now.backup != null) taken = now.final
+                    } catch (e: FsException) {
+                        // Refused for good, for example the sign-in. A result of [restoreBackup] is complete.
+                        if (e.error == FsError.INVALID) throw e
+                        failure.addSuppressed(e)
+                    }
+                    interrupted = null
+                }
                 val left = leftStage(failure.userMessage)
                 // Every failure after which the original may still be aside names the backup.
                 if (backup !in failure.userMessage)
@@ -2202,9 +2309,10 @@ private class TransferRun(
                 // But a failure that names the file too comes from a last look that didn't find it unchanged.
                 val placed = receipt.has("created")
                 val unsure = placed && failure.userMessage.endsWith(" Check $name and backup $backup")
-                val check = if (unsure) " Check $name." else ""
+                val check = if (unsure || taken != null) " Check $name." else ""
                 val also = if (placed && left != null) " Check $left too." else ""
-                invalid("$reason.$check ${Leftovers.aside(name.takeIf { !placed || unsure }, backup, left.takeIf { !placed })}$also Source kept.")
+                val advice = if (placed) Leftovers.aside(name.takeIf { unsure }, backup, null) else aside(name, backup, left, taken)
+                invalid("$reason.$check $advice$also Source kept.")
             }
             if (publishing && replace == null && receipt.optString("phase") == "publishing") {
                 val settled = try { settleLink(item, dir, receipt.getJSONObject("stage").entry()) }

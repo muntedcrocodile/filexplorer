@@ -125,6 +125,7 @@ class SftpNamesTest {
                 val node = server.files[path] ?: throw FsException(FsError.NOT_FOUND, path)
                 return RemoteStat(path, RemotePaths.name(path), EntryType.FILE, size = node.text.length.toLong(), modified = node.time)
             }
+            override fun checkRestore(path: String) = server.names.checkRestore(path)
             override fun abort() = server.cancel.abort()
             override fun close() {}
             override fun list(path: String) = error("unexpected listing")
@@ -145,9 +146,20 @@ class SftpNamesTest {
         try { return block(RemoteFileSystem(pool)) } finally { pool.shutdown() }
     }
 
+    /** Also with working links, because the new file's own RENAME could still arrive. */
+    @Test fun anOriginalIsNotRestoredWhereARenameReplaces() {
+        for (server in listOf(sftpGo(), linkingButReplacing(), rclone())) {
+            server.files["/d/.fx-backup-1"] = Node("old")
+            connected(server) { fs ->
+                fails(FsError.UNSUPPORTED) { fs.restoreBackupExclusive(fs.stat(at("/d/.fx-backup-1")), "target") }
+            }
+            assertEquals(mapOf("/d/.fx-backup-1" to "old"), server.texts())
+        }
+    }
+
     /** The app died while it replaced a file, on an account that may not delete. */
     @Test fun anOriginalIsRestoredAfterARestartEvenIfTestFilesRemain() {
-        for (server in safe()) {
+        for (server in listOf(openSsh(), openSshWithoutLinks())) {
             server.files["/d/.fx-backup-1"] = Node("old")
             server.files["/d/.fx-stage-1"] = Node("new", time = 5)
             server.onRequest = { name, _ -> if (name == "remove") throw SFTPException(StatusCode.PERMISSION_DENIED, "no") }

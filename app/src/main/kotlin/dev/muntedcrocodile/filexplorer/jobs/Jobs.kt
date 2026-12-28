@@ -158,6 +158,11 @@ interface JobContext {
     fun saveState(vararg paths: List<String>) = saveState()
     /** Lets [millis] pass. Ends early only by throwing CancellationException. */
     suspend fun waitFor(millis: Long) = delay(millis)
+    /**
+     * As [waitFor], for a wait on something outside the device, such as a server that can't be reached.
+     * Other jobs may run meanwhile and the device may sleep. The caller must hold no connection.
+     */
+    suspend fun rest(millis: Long) = waitFor(millis)
     /** The clocks that [waitFor] is used with. */
     fun nanoTime(): Long = System.nanoTime()
     fun currentTimeMillis(): Long = System.currentTimeMillis()
@@ -327,6 +332,8 @@ internal class JobQueue(
          */
         var refuseSave = false
         var slot = false
+        /** In [JobContext.rest], without a slot. */
+        var resting = false
         var interrupted = false
         var removed = false
         /** When the worker last reported through [JobQueue.signOfLife]. */
@@ -672,9 +679,11 @@ internal class JobQueue(
         if (session?.revoked == true) return
         var slots = tasks.values.count { it.slot }
         val queued = tasks.values.filter {
-            it.snapshot.status == JobStatus.QUEUED && !it.interrupted && !cancelling.containsKey(it.snapshot.id)
+            it.snapshot.status == JobStatus.QUEUED && !it.interrupted && !it.resting && !cancelling.containsKey(it.snapshot.id)
         }
-        if (queued.isEmpty() && slots == 0) return stopForeground()
+        // A resting job goes on by itself, and Android may refuse to start the service again by then.
+        val resting = tasks.values.any { it.resting && it.snapshot.status in setOf(JobStatus.RUNNING, JobStatus.QUEUED) }
+        if (queued.isEmpty() && slots == 0) return if (resting) Unit else stopForeground()
         if (session == null && queued.isNotEmpty()) {
             lateinit var request: ForegroundSession
             request = ForegroundSession(
@@ -721,7 +730,7 @@ internal class JobQueue(
             keepAwake() // before the worker starts, and before the next admission is synced
             if (task.worker == null) launch(task, kind)
         }
-        if (slots == 0) stopForeground()
+        if (slots == 0 && !resting) stopForeground()
     }
 
     private fun stopForeground() {
@@ -772,6 +781,7 @@ internal class JobQueue(
             command {
                 task.worker = null
                 task.slot = false
+                task.resting = false
                 task.deadline?.cancel()
                 if (task.removed) tasks.remove(task.snapshot.id)
                 if (task.snapshot.status.finished) {
@@ -893,6 +903,27 @@ internal class JobQueue(
                 task.remote?.unwind()
                 throw CancellationException("Cancellation requested")
             }
+        }
+
+        override suspend fun rest(millis: Long) {
+            checkpoint()
+            flushProgress()
+            onActive {
+                task.resting = true
+                task.slot = false
+                task.admission = null
+                schedule()
+            }
+            delay(millis)
+            onActive {
+                task.resting = false
+                // Paused meanwhile, or paused and resumed: the next checkpoint waits for the slot.
+                task.runnable.value = false
+                if (task.snapshot.status == JobStatus.RUNNING) save(task.snapshot.copy(status = JobStatus.QUEUED))
+                schedule()
+                publish()
+            }
+            checkpoint()
         }
 
         private var pendingProgress: ((JobSnapshot) -> JobSnapshot)? = null
