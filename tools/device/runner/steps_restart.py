@@ -245,7 +245,7 @@ def resume_kind(run, kind, state):
 def resume_at_once(run):
     """The first thing after the restart, so that the media scan can come while the job runs. If it does not, the runner gives some files
     that still wait another change time. Their contents and dates stay as they are."""
-    state, kind = json.loads((run.before / STATE).read_text()), AT_ONCE
+    state, kind, resumed = json.loads((run.before / STATE).read_text()), AT_ONCE, False
     with run.step("T-at-once", f"Resume the {WHAT[kind]} at once, and change times differ while it runs", alone=True) as notes:
         notes.append(restarted(run, state))
         folder, d = f"restart/{kind}", run.device
@@ -253,6 +253,7 @@ def resume_at_once(run):
         old = change_times(run, folder)
         before = differing(state["jobs"][kind]["planned"], old)
         resume_kind(run, kind, state)
+        resumed = True
         notes.append(f"{uptime(run):.0f} s after the start of the phone, Resume; {len(before)} of {len(old)} change times differed before it")
         paused = None
         while True:
@@ -260,7 +261,7 @@ def resume_at_once(run):
             done = done_of(line)[0]
             if waiting := [name for name in differing(old, change_times(run, folder)) if name >= f"file{done + 1:03}.bin"]:
                 notes.append(f"while it ran, at {line}, {uptime(run):.0f} s after the start, the phone changed the times of {len(waiting)} files that waited")
-                return
+                break
             if line.startswith(("Completed", "Failed", "Cancelled")):
                 raise Unclear(f"not tested: no change time differed while the job ran: {line}")
             if not line.startswith("Paused"):
@@ -268,8 +269,13 @@ def resume_at_once(run):
             elif d.clock() - (paused := paused or d.clock()) > WAITS:
                 raise StepFailed(f"nobody paused the job again, but it waits: {line}; {run.app.current(d.look(), title_of(run, kind))}")
             if done >= (FILES // 5 if before else FILES // 2) and not line.startswith("Paused"):
-                return touch(run, kind, old, notes)
+                touch(run, kind, old, notes)
+                break
             d.pause(0.5)
+    if resumed:
+        with run.step("T-at-once-over", "That job ends, before anything lists the files. A file that goes meanwhile would spoil a list", alone=True) as notes:
+            run.app.page("Jobs")
+            notes.append(run.app.finish(title_of(run, kind), seconds=900))
 
 
 def touch(run, kind, old, notes):
@@ -376,7 +382,7 @@ def restart_after(run):
         restarted(run, state)
         run.watch("sftp")
         run.world.remember(run.world.actual)          # the parts of the paused jobs
-        for kind in LATER:                            # the other job is running
+        for kind in LATER:                            # the other job is over
             whole(run, kind, run.world.part("phone", f"restart/{kind}"), run.world.part(*TARGET[kind]))
     with run.step(f"T-{AT_ONCE}-ended", f"All {FILES} files of the {WHAT[AT_ONCE]} are there, and none was refused", alone=True) as notes:
         app.start()

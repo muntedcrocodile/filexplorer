@@ -337,7 +337,7 @@ def play(run, parsed, chosen):
         report.write()
         return                    # not our phone, so not even a teardown
     try:
-        early = chosen == ["restart-after"] and not old and not failed      # its first job goes on before the media scan comes, and runs through the next steps
+        early = chosen == ["restart-after"] and not old and not failed      # its first job goes on before the media scan comes
         if early:
             undo.append("route")
             with run.step("start-early", "The route to the test servers is up at once"):

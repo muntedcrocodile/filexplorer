@@ -31,10 +31,10 @@ class UpdateApp(LinuxApp):
             self.boot = "boot-2"
         same = self.bad("no change time differs after the restart")
         for job in self.jobs:
-            job["late"] = set()
+            job["rescanned"] = set()
             if self.kind(job) in ("copy", "replace", "move", "kept") and not same:         # the scan comes after the first job was resumed
-                job["late"] = {path.name for path, *_ in [each for each in job["plan"] if each and each[0].is_file()][-LATE:]}
-                self.late_paths |= {f"{path.parent.name}/{path.name}" for path, *_ in job["plan"] if path.name in job["late"]}
+                job["rescanned"] = {path.name for path, *_ in [each for each in job["plan"] if each and each[0].is_file()][-LATE:]}
+                self.late_paths |= {f"{path.parent.name}/{path.name}" for path, *_ in job["plan"] if path.name in job["rescanned"]}
         self.at_the_break("restart/move", "a file is lost at the restart")
 
     @staticmethod
@@ -45,7 +45,7 @@ class UpdateApp(LinuxApp):
     def tick(self):
         super().tick()
         for job in self.jobs:
-            if job["status"] == "Running" and "late" in job:
+            if job["status"] == "Running" and "rescanned" in job:
                 for kind, fault in (("upload", "the job that goes on at once pauses again"), ("move", "a move pauses again after the restart"), ("copy", "a copy waits for ever when the number of the storage changed"), ("kept", "the paused copy pauses again after the update")):
                     if self.kind(job) == kind and self.bad(fault):
                         job["status"] = "Paused"
@@ -59,14 +59,14 @@ class UpdateApp(LinuxApp):
     REFUSES = {"copy": "a copy refuses files with a later change time", "move": "a move refuses files with a later change time", "kept": "the newer version refuses files with a later change time"}
 
     def other_now(self, job, path):
-        if path.name in job.get("late", ()) and self.kind(job) in self.REFUSES and self.bad(self.REFUSES[self.kind(job)]):
+        if path.name in job.get("rescanned", ()) and self.kind(job) in self.REFUSES and self.bad(self.REFUSES[self.kind(job)]):
             return True
-        changed = "late" in job and self.kind(job) == "upload" and path.stat().st_ctime_ns // 1_000_000 != dict(job["noted"])[path.name]
+        changed = "rescanned" in job and self.kind(job) == "upload" and path.stat().st_ctime_ns // 1_000_000 != dict(job["noted"])[path.name]
         return changed and self.bad("a file is refused because its time changed while the job ran") or super().other_now(job, path)
 
     def advance(self, job):
-        source, target, name = job["plan"][0] if job["plan"] else (None, None, None)
-        if name in job.get("late", ()) and not job["part"]:
+        source, target, name = job["plan"][0] if job.get("rescanned") and job["plan"] else (None, None, None)
+        if name in job.get("rescanned", ()) and not job["part"]:
             if self.kind(job) == "copy" and self.bad("a file is lost when a job goes on"):
                 source.unlink()
                 return self.next(job, name)

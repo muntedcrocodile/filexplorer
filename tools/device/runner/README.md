@@ -145,8 +145,8 @@ the number of looks and taps that the section makes in `--prove`, at 0.87 second
 | `smoke` | 51 | Counted; measured 55 |
 | `release` | 55 | Counted |
 | `update-before`, `update-after` | 15, 27 | Counted; without the time to install |
-| `restart-before`, `restart-after` | 6, 16 | Counted; without the restart |
-| `unfinished-before`, `unfinished-after` | 6, 7 | Counted; without the time to install |
+| `restart-before`, `restart-after` | 9, 19 | Counted; without the restart |
+| `unfinished-before`, `unfinished-after` | 7, 7 | Counted; without the time to install, and without a restart |
 | `large` | 35 | Counted; it depends on the speed of the phone's storage |
 | `datacopy`, `restore`, `lan` | 10 each | Guess; only when they are needed |
 
