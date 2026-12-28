@@ -2,6 +2,8 @@
 package dev.muntedcrocodile.filexplorer.jobs
 
 import android.content.Context
+import android.os.Build
+import android.os.SystemClock
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
@@ -166,6 +168,11 @@ interface JobContext {
     /** The clocks that [waitFor] is used with. */
     fun nanoTime(): Long = System.nanoTime()
     fun currentTimeMillis(): Long = System.currentTimeMillis()
+    /** A clock that nobody can set and that also runs while the device sleeps. */
+    fun elapsedMillis(): Long = // Host tests have no SystemClock.
+        if (Build.VERSION.SDK_INT == 0) System.nanoTime() / 1_000_000 else SystemClock.elapsedRealtime()
+    /** When the user started the job, by [currentTimeMillis]. Always before its plan. Null if not known. */
+    val created: Long? get() = null
     /** True when this run resumes a job interrupted by process death. */
     val recovered: Boolean
 }
@@ -819,6 +826,7 @@ internal class JobQueue(
     private inner class ContextImpl(private val task: Task) : JobContext {
         override val id = task.snapshot.id
         override val recovered = task.resumeFromCheckpoint
+        override val created = task.snapshot.created
         override val appContext get() = app()
         override val state = JSONObject(task.record.state.toString())
         private var defaultDecision: ConflictDecision? = null

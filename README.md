@@ -176,9 +176,10 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
   the delete runs.
 - An interrupted copy cannot carry on from the middle of a file. The app starts that file
   again or reports it as failed, and keeps the original.
-- A copy or move can refuse files that were written just before it started, with "Source changed
-  before copying. Source kept.", although nobody changed them. The originals stay where they are.
-  Copy or move these files again.
+- Android can correct the change time of a file in shared storage some time after it was written.
+  Deleting such a file, or creating or extracting an archive, can then be refused because the file
+  seems to have changed. Nothing is lost. Start the action again. A copy or move can
+  still refuse a file that was written less than about three seconds before you started it.
 - If you choose **Replace** while moving a file from a server or a folder-picker folder, the
   original is kept. The job's results say so.
 - Moving a folder that is on a WebDAV server or in a folder-picker folder leaves the source

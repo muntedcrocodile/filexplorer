@@ -959,6 +959,28 @@ class JobQueueTest {
         }
     }
 
+    /** ADR-0013: what the worker reads for its plan must be newer than this time, also after a restart. */
+    @Test fun aJobKeepsTheTimeWhenItWasStarted() = runBlocking {
+        withTimeout(30000) {
+            val before = System.currentTimeMillis()
+            val seen = CompletableDeferred<Pair<Long?, Long>>()
+            val q = queue { seen.complete(it.created to System.currentTimeMillis()) }
+            val id = q.submit()
+            starts.receive().promoted()
+            q.await(id, JobStatus.COMPLETED)
+            val (created, ran) = seen.await()
+            assertTrue(created!! in before..ran)
+            assertEquals(created, disk(id).snapshot.created)
+
+            val old = UUID.randomUUID().toString()
+            JobJournal(temp.root).write(JobRecord(JobSnapshot(old, "test", "Job", JobStatus.RUNNING, created = 1234)))
+            val again = queue { check(it.created == 1234L) }
+            starts.receive().promoted()
+            again.await(old, JobStatus.COMPLETED)
+            Unit
+        }
+    }
+
     @Test fun damagedCancellationPausesRunningDelete() = damagedTail("ops.delete", JobStatus.RUNNING)
     @Test fun tornCancellationPausesQueuedMove() = damagedTail("ops.transfer", JobStatus.QUEUED)
     @Test fun tornCancellationPausesQueuedArchive() = damagedTail("archive.create", JobStatus.QUEUED)

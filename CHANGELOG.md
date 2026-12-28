@@ -17,6 +17,11 @@ from another storage app.
   put back after a lost connection or a restart, because the new file could still arrive and replace
   it. Both files stay, and the job's result names them and says which is the old one.
 
+### Fixed
+
+- A copy or move from shared storage could refuse files with "Source changed before copying. Source
+  kept.", although nobody had changed them, above all when it was resumed after a restart.
+
 ## [1.0.0] - 2026-12-28
 
 Updating from 0.2.1 keeps your settings, connections, drafts and home folder.

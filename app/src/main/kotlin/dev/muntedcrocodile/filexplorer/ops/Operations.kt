@@ -302,6 +302,26 @@ internal fun Entry.matchesBound(now: Entry, childrenChanged: Boolean = false): B
         (sameValidator(this, now) || sameFolderValidator(this, now)) && linkTarget == now.linkTarget && mode == now.mode
 }
 
+/**
+ * The change time of [now], if it proves that the file is still as planned here although its change
+ * time differs. Null if it proves nothing.
+ *
+ * Android's shared storage can show a change time that is a little too early, and the right one only
+ * after the system has dropped the file from memory. No call gets the right one sooner. The right one
+ * is still older than the job. A change after the plan has a later time than [created], when the
+ * job was started. So how far the two times are apart doesn't matter (ADR-0013).
+ */
+internal fun Entry.olderChange(now: Entry, created: Long): Long? {
+    val planned = changed ?: return null
+    val actual = now.changed ?: return null
+    // Another link to the file could change it too, and the job's own removals of links are tracked apart.
+    val known = location is Location.Local && type == EntryType.FILE && device != null && inode != null &&
+        links == 1L && now.links == 1L && uid == now.uid && gid == now.gid
+    // Storage can round a time down, so a time shortly before the start proves nothing.
+    val older = actual > planned && actual < created - TIME_STEP_MS
+    return actual.takeIf { known && older && copy(changed = actual).matches(now) }
+}
+
 // A visible copy changes size and timestamps while the backend writes it.
 private fun Entry.samePublication(final: Entry) = location == final.location && name == final.name &&
     type == final.type && device == final.device && inode == final.inode
@@ -354,7 +374,7 @@ private suspend fun plan(
 
 private class Item(val index: Int, val source: Entry, val parent: Item?) {
     val key = index.toString() // index into the frozen plan, never a display name
-    /** The ctime seen after this job removed or renamed another hard link to this file. */
+    /** The ctime seen after this job removed or renamed another hard link to this file, or from [olderChange]. */
     var changed: Long? = null
     val expected get() = changed?.let { source.copy(changed = it) } ?: source
     fun matches(observed: Entry, childrenChanged: Boolean = false) = expected.matches(observed, childrenChanged)
@@ -413,6 +433,11 @@ private class HardLinks(items: List<Item>, private val state: JSONObject) {
 }
 
 private const val LINK_CHANGED = "linkChanged"
+
+/** The device's clock was set back since the job was started, so [olderChange] proves nothing any more. */
+private const val CLOCK_SET_BACK = "clockSetBack"
+
+private fun JobContext.beforeCreated() = created.let { it != null && currentTimeMillis() < it }
 
 private fun JSONObject.validateLinkChanged(key: String, items: List<Item>) {
     val source = items[key.removePrefix(LINK_CHANGED).planIndex(items.size)].source
@@ -691,6 +716,7 @@ object TransferJob : JobKind {
         }
         state.validateLegacy()
         val replay = state.has("plan")
+        val clockBack = ctx.beforeCreated() && !state.has(CLOCK_SET_BACK)
         if (!replay) {
             val done = state.optJSONArray("done") ?: JSONArray()
             val oldKeys = (0 until done.length()).mapTo(HashSet()) { done.getString(it) }
@@ -716,7 +742,11 @@ object TransferJob : JobKind {
             if (oldOutcomes.length() != 0) state.put("legacyOutcomes", oldOutcomes)
             state.put("plan", plan).put("destination", directory.snapshot())
             state.put("outcomes", JSONObject())
+            if (clockBack) state.put(CLOCK_SET_BACK, true)
             ctx.saveState()
+        } else if (clockBack) {
+            state.put(CLOCK_SET_BACK, true)
+            ctx.saveState(listOf(CLOCK_SET_BACK))
         }
         // One-shot: folders are "given" only by the user's Resume after a confirmable pause.
         val flagged = state.has(RESUME_CONFIRMATION)
@@ -1078,6 +1108,7 @@ private fun JSONObject.validateTransfer(
                 valid(opt(key) == true)
             }
             key.startsWith(LINK_CHANGED) -> validateLinkChanged(key, items)
+            key == CLOCK_SET_BACK -> valid(opt(key) == true)
             else -> valid(key in setOf("plan", "destination", "outcomes", "done", "renamed", "legacyOutcomes"))
         }
     }
@@ -1245,6 +1276,7 @@ private class TransferRun(
 ) {
     /** Not before the sources were last observed for the plan. */
     private val started = job.nanoTime()
+    private val clockOffset = job.currentTimeMillis() - job.elapsedMillis()
     private val move = spec.getBoolean("move")
     private val verify = move || spec.optBoolean("verify")
     private val state = job.state
@@ -1766,6 +1798,33 @@ private class TransferRun(
             invalid(ALIAS)
     }
 
+    /**
+     * Whether the source is still as planned. Expects its [olderChange] from then on, at most once
+     * in a run. Call this only before the contents are read, or read again and compared.
+     */
+    private fun unchanged(item: Item): Boolean {
+        val now = item.fs.stat(item.source.location)
+        if (item.matches(now)) return true
+        val created = job.created
+        if (item.changed != null || created == null || clockSetBack()) return false
+        item.changed = item.source.olderChange(now, created) ?: return false
+        return true
+    }
+
+    /**
+     * Saves what it finds, because the clock can be right again later. It can't see that the clock
+     * was set back and forward again since the last look, or while no run of the job was active.
+     */
+    private fun clockSetBack(): Boolean {
+        if (state.has(CLOCK_SET_BACK)) return true
+        // Small corrections by the network's time stay well within the TIME_STEP_MS of [olderChange].
+        val back = clockOffset - (job.currentTimeMillis() - job.elapsedMillis()) > CLOCK_STEP_MS
+        if (!back && !job.beforeCreated()) return false
+        state.put(CLOCK_SET_BACK, true)
+        job.saveState(listOf(CLOCK_SET_BACK))
+        return true
+    }
+
     private suspend fun transfer(item: Item) {
         val src = item.source
         val receipt = item.receipt()
@@ -1774,7 +1833,7 @@ private class TransferRun(
         val dir = targetParent(item).location
         if (!receipt.has("name")) {
             item.checkParents()
-            if (!item.matches(item.fs.stat(src.location)))
+            if (!unchanged(item))
                 return item.record(Outcome.CHANGED, "Source changed before copying. Source kept.")
             var name = src.name
             val newName = item.parent == null && spec.newNames()
@@ -1860,7 +1919,7 @@ private class TransferRun(
         job.checkpoint()
         targetParent(item)
         item.checkParents()
-        if (!item.matches(item.fs.stat(src.location)))
+        if (!unchanged(item))
             return item.record(Outcome.CHANGED, item.failure("Source changed before copying. Source kept."))
         // Local storage checks this again before each change.
         if (dir is Location.Local) ReservedNames.check(joinPath(dir.path, name))
@@ -2485,7 +2544,7 @@ private class TransferRun(
                     // show an edit before this check, and the time shows one after it.
                     waitForNewTime(src)
                     item.checkParents()
-                    item.recheck()
+                    if (!unchanged(item)) invalid("Item changed. Kept ${src.name}")
                     val current = sha256 { item.fs.openInput(src.location) }
                     if (current != receipt.getString("hash")) invalid("Source changed. Original kept.")
                 }
@@ -2519,6 +2578,7 @@ private class TransferRun(
 
 /** Longer than any step in which storage reports times. FAT has the longest, two seconds. */
 private const val TIME_STEP_MS = 3_000L
+private const val CLOCK_STEP_MS = 1_000L
 
 /** Notices a pause long enough for a server to close an idle stream. */
 private class PauseWatch(private val job: JobContext) : JobContext by job {
