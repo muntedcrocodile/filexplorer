@@ -277,6 +277,8 @@ class GridApp(TerminalApp):
 
     def command(self, *args, stdin=None):
         moving = self.tiled and self.page == "Explore" and not self.top
+        if moving and args[0] == "scroll" and self.as_grid:
+            return ""                   # as on a phone: only a swipe moves a grid
         if moving and args[0] == "scroll":
             self.places[self.place] = 0 if args[1] == "top" else self.places.get(self.place, 0)
             if args[1] in ("down", "up"):

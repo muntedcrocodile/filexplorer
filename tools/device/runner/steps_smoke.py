@@ -183,6 +183,13 @@ def terminal(run):
         terminal_line(run, "exit")
         run.app.page("Explore")
         notes.append(run.helper("app-processes.sh", "after-exit", "app-only").splitlines()[-1])
+        shell.open()                          # the tab keeps the shell that has ended, until somebody taps Restart
+        run.device.wait("Shell exited with status 0")
+        run.device.tap("Restart")
+        run.device.pause(5)
+        if shell.ask(f"echo {mark}") != mark:
+            raise StepFailed("no new shell starts after Restart")
+        run.app.page("Explore")
 
 
 def thumbnails(run):

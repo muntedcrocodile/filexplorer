@@ -106,7 +106,7 @@ the sections `tests` and `datacopy` run without extra work. By hand, before the 
     thumbnails), and `broken.jpg` and `broken.mp4`, which cannot be decoded;
   - `thumbs/`: `Harbour lights.jpg`, `Coral waves.webp`, `Soft confetti.gif`, `Mountain portrait.jpg` and `Leaf badge.png`
     from `test-fixtures/device`.
-- **On the OpenSSH server only,** in `phone-test`: `pics200/` with `p001.jpg` to `p200.jpg`, `stall-src/big.bin` (150 MB), and
+- **On the OpenSSH server only,** in `phone-test`: `pics200/` with `p001.jpg` to `p200.jpg`, `stall-src/big.bin` (60 MB), and
   `linktest/` with `target.txt` (mode 0644), `link.txt` (a link to it) and a file whose name has the character U+202E.
 
 `fixtures()` and `archives()` in `prove.py` make small copies of all this, and show the exact names.
@@ -135,14 +135,16 @@ the number of looks and taps that the section makes in `--prove`, at 0.87 second
 | `answers` | 14 | Counted |
 | `pages` | 16 | Counted; measured 13, without `D2-1-3`, `D2-2-0`, `Q1-notice` and most of `Q7` |
 | `folders` | 19 | Counted |
-| `trouble` | 22 | Counted, with 9 minutes of fixed waits and 300 MB copies |
+| `trouble` | 24 | Counted, with 9 minutes of fixed waits and 300 MB copies |
 | `terminal` | 7 | Counted |
+| `linux` | 15 | Counted; without the download of one small program. `unzip` alone took 137 s on a phone |
+| `zip-repeats` | 16 | Counted |
 | `grid`, `grid-servers` | 29, 27 | Counted |
 | `look` | 4 | Counted |
-| **All of these in one run** | **about 465, or 510 over a slow link** | Only `archives` is known for both links |
+| **All of these in one run** | **about 490, or 535 over a slow link** | Only `archives` is known for both links |
 | `smoke` | 51 | Counted; measured 55 |
 | `release` | 55 | Counted |
-| `update-before`, `update-after` | 11, 23 | Counted; without the time to install |
+| `update-before`, `update-after` | 15, 27 | Counted; without the time to install |
 | `datacopy`, `restore`, `lan` | 10 each | Guess; only when they are needed |
 
 `archives` depends on the link more than the others. In the run of 100 minutes, with `FX_ROUTE_MB=3`, the steps on the phone alone took 25, as in a run before. The other 75 went to the servers:
@@ -258,6 +260,10 @@ Without `--sections`, all sections run that need no installation. `--list` shows
 - `trouble` lets the route to the servers stand still for a moment, with `remote-route-stall.sh`, and always lets it go on.
   It also switches the screen off for two minutes.
 - `terminal` judges by what commands write, because the text of a terminal is drawn. What it looks like is for a person.
+- `linux` needs a phone with internet: `L4-apk` installs the program `pv` (about 95 kB) from Alpine Linux in the app's Linux system. Without internet that
+  step is "unclear". The section takes the last command from the history with the Up key, puts a text on the phone's clipboard, and taps "End local shells"
+  in the notification. `L4-unzip` puts a ZIP with 5,000 small files on the phone, which the app can't open, and extracts it with `unzip` in Linux. The section also removes the Linux system in Settings, with everything that was installed in it.
+- `zip-repeats` extracts one small ZIP 20 times. A round of 20 seconds or more fails the step, also when every file is right.
 - `grid-servers` signs in with a wrong password on purpose. The app must do so exactly once for each server. The results give
   the times in UTC, and somebody has to count the failed sign-ins in the servers' logs.
 - `look` opens Android's pages for "Open with" and "Share", and the list of all apps. It touches nothing there. Of the list of
@@ -299,7 +305,8 @@ Write their results nowhere public.
 - Font size and rotation for `dialogs`, `pages` and `terminal`, the display size (`wm density`) for `grid`, and the app's
   all-files access for `folders`. The old values go back after each check, also after a failed one. They are also in
   `settings-before.txt`, for the case that the runner is killed. No other setting can be changed.
-- For a moment, folders in the terminal's home: `auto-search` for the section `find`, `auto-copy` and `auto-home` for `folders`.
+- For a moment, folders in the terminal's home: `auto-search` for the section `find`, `auto-copy` and `auto-home` for `folders`, and the file `auto-linux.txt` for `linux`.
+  The commands that the runner types stay in the terminal's history.
 - A private key or the certificate is on shared storage only while the app imports it.
 
 After a failure the next part starts the app again. What the failure left then asks or goes on: the runner cancels its own unfinished jobs,

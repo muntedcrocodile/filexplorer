@@ -11,7 +11,12 @@ def settings(app, group):
         return app.page("Settings")
     app.drawer()
     app.device.tap("Locations & access…")
-    return app.device.wait("Connections (SFTP, SMB, WebDAV)…")
+    return app.device.wait("Locations & access")          # bookmarks and document folders push its end below the edge of the screen
+
+
+def screen_has(choice, d):
+    d.pause(0.5)
+    return choice(d.look())
 
 
 def transfer(app, names, destination, move):
@@ -21,6 +26,11 @@ def transfer(app, names, destination, move):
     d.tap(verb, which=-1)
     top = d.wait(title)[0].box[1]
     choice = lambda screen: screen.find(destination, which=0, below=top)
+    for direction in ("down",) * 6 + ("up",) * 6:         # tabs and bookmarks can be more than the question has room for
+        if screen_has(choice, d):
+            break
+        d.run("scroll", direction, "0.3", check=False)
+        d.pause(0.5)
     node = d.steady(choice, "the destination")
     if not d.last.control(node).checked:
         d.press_at(*node.middle)

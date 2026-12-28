@@ -117,8 +117,6 @@ class ReleaseApp(ArchiveApp):
     # agent-device
 
     def command(self, *args, stdin=None):
-        if args[0] == "scroll" and self.grid and not self.bad("the grid does not scroll"):
-            self.offset = min(self.offset + 50, 1940) if args[1] == "down" else max(self.offset - 50, 0)
         if args[0] == "open":
             for job in self.jobs:
                 if job["status"] == "Paused" and self.bad("the paused copy starts by itself"):

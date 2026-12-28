@@ -9,7 +9,7 @@ from editor import settled_words, words
 from phone import SHOWN_WORK, WORK
 from screen import ScreenError
 from steps_archives import SFTP_HOME, server_write
-from steps_connections import ACCESS_SWITCH, add, connection, ensure, server_folder, to_access
+from steps_connections import ACCESS_SWITCH, add, connection, ensure, open_access, server_folder, to_access
 from steps_transfers import BIG, Side, hashes, in_the_middle, moving, only_new, put
 from world import FilesLost, StepFailed
 
@@ -26,8 +26,7 @@ def access(run, on):
     app, d = run.app, run.device
     app.restart()
     if to_access(run) != on:
-        d.tap(NOT_GRANTED if on else GRANTED, leaves=True)
-        d.wait(ACCESS_SWITCH)
+        open_access(run, NOT_GRANTED if on else GRANTED)
         d.tap(ACCESS_SWITCH, leaves=True)
         d.until(lambda screen: bool(screen.control(screen.find(ACCESS_SWITCH)).checked) == on, "the switch to change", 5)
         app.restart()

@@ -9,7 +9,7 @@ NOBODY = "192.0.2.1"
 class TroubleApp(FoldersApp):
     def __init__(self, *args):
         super().__init__(*args)
-        self.hosts, self.connecting, self.problem = {}, None, None
+        self.hosts, self.start_at, self.connecting, self.problem = {}, {}, None, None
         self.stalled = self.dark = False
         self.tested, self.asked_key = False, 0.0
 
@@ -17,9 +17,12 @@ class TroubleApp(FoldersApp):
 
     def save_connection(self):
         self.hosts[self.text["Name"]] = self.text.get("Server address")
+        self.start_at[self.text["Name"]] = self.text.get("Start folder (optional)")
         return super().save_connection()
 
     def connect(self, name):
+        if self.hosts.get(name) == NOBODY and self.start_at.get(name):
+            return self.show("listing")         # the tab opens first, and connects then
         if self.hosts.get(name) == NOBODY:
             self.connecting, self.problem = (name, self.clock()), None
             return None
@@ -48,6 +51,9 @@ class TroubleApp(FoldersApp):
             if not self.bad("no Retry for a dead server"):
                 self.node("Retry", lambda: self.connect(self.problem))
             self.node("Dismiss", lambda: setattr(self, "problem", None))
+
+    def draw_listing(self):
+        self.node("Listing…")
 
     def edit(self, name):
         self.tested = False
@@ -129,7 +135,11 @@ class TroubleApp(FoldersApp):
         elif command.startswith("dumpsys power | grep mWakefulness"):
             return 0, f"  mWakefulness={'Asleep' if self.dark else 'Awake'}\n"
         elif command.startswith("dumpsys power | grep -E"):
-            return 0, "  PARTIAL_WAKE_LOCK 'FileXplorer:jobs' (uid=10001 pid=1)\n" if self.bad("a wake lock stays") else ""
+            if "\\b" in command:
+                return 0, "grep: bad regex: trailing backslash (\\)\n"
+            busy = any(job["status"] == "Running" for job in self.jobs)
+            held = not self.bad("a copy without a wake lock") if busy else self.bad("a wake lock stays")
+            return 0, "  PARTIAL_WAKE_LOCK              'FileXplorer:jobs' ACQ=-1s231ms (uid=10001 pid=1)\n" if held else ""
         elif command.startswith("dumpsys package"):
             code, text = super().shell(command, stdin)
             return code, f"    userId=10001\n{text}"

@@ -35,7 +35,7 @@ from fake_archives import lock
 from fake_restore import looks_kept
 from fake_dav_folders import rounds_problem
 from fake_look import OTHERS
-from fake_replace import ReplaceApp
+from fake_linux import LinuxApp
 from faults import FAULTS
 from frame import Run
 from painted import crop
@@ -123,7 +123,10 @@ class FakeDevice(Device):
         self.app = app
 
     def run(self, *args, stdin=None, check=True, timeout=90):
-        return self.app.command(*args, stdin=stdin)
+        output = self.app.command(*args, stdin=stdin)
+        if args[0] == "press" and check and self.app.escaped:
+            raise ScreenError("agent-device press failed: the tap left the app")
+        return output
 
 
 class FakeRun(Run):
@@ -280,12 +283,13 @@ def play(sections, fault=None, clean=False, answer="text", short=False):
             old.mkdir(parents=True)
             (old / "old.txt").write_text("old")
         failed_before = clean and not set(sections.split(",")) & {*runner.ALONE, *runner.RELEASE}
-        app, before = ReplaceApp(root, everything, {fingerprint}), None
+        app, before = LinuxApp(root, everything, {fingerprint}), None
         app.lan, app.lan_answer = Target(LAN, 22), answer
         if failed_before:
             leave_behind(app, root)
         if sections == "restore":
             app.install(Path(temporary) / "restored.json")
+            app.unasked = False           # the restored app has asked before
         app.old = sections in ("update-before", "update-after")        # filled in version 0.2.x
         for chosen in ("update-before", "update-after") if sections == "update-after" else (sections,):
             folder = Path(temporary) / chosen.partition(",")[0]
@@ -336,7 +340,7 @@ def again_problems():
         root, keys = Path(temporary) / "world", Path(temporary) / "bundle"
         everything = servers(runner.PORTS)
         fixtures(root, everything)
-        app = ReplaceApp(root, everything, {bundle(keys, runner.PORTS)})
+        app = LinuxApp(root, everything, {bundle(keys, runner.PORTS)})
         app.lan, app.lan_answer = Target(LAN, 22), "text"
 
         def run(name, sections, fault=None, cut=None, clean=False, apk_now="0", **parsed):
@@ -467,7 +471,7 @@ def one_world():
         root, keys = Path(temporary) / "world", Path(temporary) / "bundle"
         everything = servers(runner.PORTS)
         fixtures(root, everything)
-        app = ReplaceApp(root, everything, {bundle(keys, runner.PORTS)})
+        app = LinuxApp(root, everything, {bundle(keys, runner.PORTS)})
         app.lan, app.lan_answer = Target(LAN, 22), "text"
 
         def run(name, sections, fault=None, clean=False, before=None, **more):
@@ -542,7 +546,7 @@ def update_again_problems():
         root, keys = Path(temporary) / "world", Path(temporary) / "bundle"
         everything = servers(runner.PORTS)
         fixtures(root, everything)
-        app = ReplaceApp(root, everything, {bundle(keys, runner.PORTS)})
+        app = LinuxApp(root, everything, {bundle(keys, runner.PORTS)})
         app.old = True
 
         def run(name, sections, before=None, cut=None, **parsed):

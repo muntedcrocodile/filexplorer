@@ -87,9 +87,9 @@ def output(run, shell, where, folder):
             raise StepFailed("the shell was not told its new size")
 
 
-def following(run, shell, folder):
+def following(run, shell, folder, step="D5-cd", what="The file list follows cd in the terminal, and the terminal follows the list"):
     app, d = run.app, run.device
-    with run.step("D5-cd", "The file list follows cd in the terminal, and the terminal follows the list"):
+    with run.step(step, what):
         terminal_line(run, "cd sub")
         app.page("Explore")
         app.at(f"{folder}/sub", 10)
