@@ -557,6 +557,7 @@ class RemoteExtractRequestsTest {
         var saved: String? = null
         val fake = FakeJobContext()
         val job = object : JobContext by fake {
+            override fun saveState(vararg paths: List<String>) = saveState()
             override fun saveState() {
                 if (fake.state.optJSONObject("pending")?.let(wanted) == true) saved = fake.state.toString()
             }

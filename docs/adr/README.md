@@ -26,5 +26,6 @@ A superseded record is kept to show what changed.
 | [0025](0025-let-a-cancelled-worker-roll-back.md) | Let a cancelled worker roll back before the job ends | Accepted |
 | [0028](0028-note-items-and-paste-instead-of-choosing-a-destination.md) | Note items and paste them, instead of choosing a destination in a dialog | Accepted |
 | [0029](0029-package-fish-atuin-and-a-small-linux.md) | Package fish, atuin and a small Linux for the local terminal | Proposed |
+| [0030](0030-bound-archives-by-measured-memory.md) | Bound archives by measured memory | Accepted |
 
 Numbers 0015, 0016 and 0019 were never used. No records are missing.

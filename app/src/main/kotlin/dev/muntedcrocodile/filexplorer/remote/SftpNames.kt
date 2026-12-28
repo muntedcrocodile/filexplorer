@@ -162,6 +162,16 @@ internal class SftpNames(
         guaranteed = true
     }
 
+    /**
+     * Where RENAME replaces files, a RENAME sent before the connection was lost can still arrive and
+     * replace the original that was just put back. So links don't help either: only a server that was
+     * seen to refuse RENAME passes. Without an answer this fails.
+     */
+    fun checkRestore(path: String) {
+        if (!refusesRename(path)) throw FsException(FsError.UNSUPPORTED,
+            "The old file was not put back, because this server can replace files when it renames one")
+    }
+
     /** Moves the user's file to a private random name, which nothing else can have. */
     fun setAside(from: String, to: String) =
         sftpRenameExclusive(to, { server.lstat(to) != null }) { server.rename(from, to) }

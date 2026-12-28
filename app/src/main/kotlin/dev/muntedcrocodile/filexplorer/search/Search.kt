@@ -3,6 +3,7 @@ package dev.muntedcrocodile.filexplorer.search
 
 import com.google.re2j.Pattern
 import dev.muntedcrocodile.filexplorer.editor.SearchPatternException
+import dev.muntedcrocodile.filexplorer.archive.Stopping
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
@@ -16,6 +17,7 @@ import java.nio.ByteBuffer
 import java.nio.CharBuffer
 import java.nio.charset.CodingErrorAction
 import java.util.concurrent.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.ensureActive
@@ -104,7 +106,7 @@ object Search {
         while (queue.isNotEmpty()) {
             currentCoroutineContext().ensureActive()
             val (dir, rel, depth) = queue.removeFirst()
-            val listing = try { fs.list(dir) } catch (e: FsException) {
+            val listing = try { Stopping.with(coroutine[Job]) { fs.list(dir) } } catch (e: FsException) {
                 emit(SearchEvent.Problem(dir, e.userMessage)); continue
             } catch (e: IOException) {
                 currentCoroutineContext().ensureActive()
@@ -128,7 +130,7 @@ object Search {
                 if (contentMatcher != null) {
                     if (e.type != EntryType.FILE) continue
                     val result = try {
-                        grep(fs.openInput(e.location), contentMatcher, q.contentByteLimit, Guard({ coroutine.isActive }, regexBudgetNanos))
+                        grep(Stopping.with(coroutine[Job]) { fs.openInput(e.location) }, contentMatcher, q.contentByteLimit, Guard({ coroutine.isActive }, regexBudgetNanos))
                     } catch (x: FsException) {
                         emit(SearchEvent.Problem(e.location, x.userMessage)); continue
                     } catch (x: IOException) {

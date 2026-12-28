@@ -31,6 +31,8 @@ internal class ArchiveIndex(
     val members: List<RawMember>,
     val totalSize: Long,
     val containerModified: Long?,
+    /** About how much memory this index takes. */
+    val weight: Long = 0,
 ) {
     val root: Node get() = nodes.getValue("")
     val memberCount: Int get() = members.size
@@ -44,16 +46,15 @@ internal class ArchiveIndex(
             val unsafe = ArrayList<Pair<String, String>>()
             fun dir(path: String): Node {
                 nodes[path]?.let { if (!it.isDir) { it.isDir = true; it.member = null }; return it }
-                budget.metadata(512L + path.length * 4L)
+                budget.node(path, directory = true)
                 val parent = dir(ArchivePaths.parentOf(path) ?: "")
                 return Node(path, null, true).also { nodes[path] = it; parent.children[ArchivePaths.nameOf(path)] = it }
             }
             var total = 0L
             for (m in list.members) {
                 budget.path(m.rawName)
-                budget.metadata(768)
                 when (val p = ArchivePaths.normalize(m.rawName)) {
-                    is MemberPath.Unsafe -> unsafe.add(m.rawName to p.reason)
+                    is MemberPath.Unsafe -> { budget.metadata(64); unsafe.add(m.rawName to p.reason) }
                     MemberPath.Root -> Unit
                     is MemberPath.Safe -> {
                         names.check(p.path, m.encodedName)
@@ -63,6 +64,7 @@ internal class ArchiveIndex(
                             val parent = dir(ArchivePaths.parentOf(p.path) ?: "")
                             val existing = nodes[p.path]
                             if (existing != null && existing.isDir && existing.children.isNotEmpty()) continue // keep the directory
+                            if (existing == null) budget.node(p.path, directory = false)
                             val node = existing ?: Node(p.path, m, false).also { parent.children[ArchivePaths.nameOf(p.path)] = it; nodes[p.path] = it }
                             node.isDir = false
                             node.member = m // a later member with the same name wins, as when extracting
@@ -73,7 +75,7 @@ internal class ArchiveIndex(
             }
             return ArchiveIndex(
                 format, nodes, unsafe, list.truncated, list.members.any { it.encrypted } || headersEncrypted,
-                headersEncrypted, list.members, total, containerModified,
+                headersEncrypted, list.members, total, containerModified, budget.metadata,
             )
         }
     }
@@ -103,7 +105,9 @@ object ArchiveFileSystem : FileSystem {
     private data class Key(val container: Location, val generation: ArchiveStaging.Generation)
     private const val CACHE_SIZE = 2
     private val cache = object : LinkedHashMap<Key, ArchiveIndex>(16, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Key, ArchiveIndex>) = size > CACHE_SIZE
+        // Two large indexes together may not take more than one is allowed to. The newest always stays.
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Key, ArchiveIndex>) =
+            size > CACHE_SIZE || (size > 1 && values.sumOf { it.weight } > ArchiveBudget.INDEX_BYTES)
     }
 
     override fun handles(location: Location) = location is Location.Archive
@@ -140,11 +144,8 @@ object ArchiveFileSystem : FileSystem {
         if (budget == null) synchronized(cache) { cache[key] }?.let { return Opened(resolved, it) }
         val meter = (budget ?: ArchiveBudget()).apply { beforeOpen = resolved.check }
         val format = meter.decode { ArchiveFormat.detect(resolved.file, container.name, meter) }
-        val list: MemberList
         var headersEncrypted = false
-        ArchiveReader.open(resolved.file, format, container, password, meter).use { reader ->
-            list = reader.members(budget?.maxEntries ?: browseLimit)
-        }
+        val list = members(resolved, format, container, password, meter, budget?.maxEntries ?: browseLimit)
         if (budget == null && format == ArchiveFormat.SEVEN_Z && password != null) {
             // Distinguish "listing needed the password" from "only contents are encrypted".
             // Only browsing needs this distinction. Extraction retries share a decoder budget.
@@ -159,6 +160,12 @@ object ArchiveFileSystem : FileSystem {
         }
         return Opened(resolved, index)
     }
+
+    /** Apart, so that nothing keeps the reader's tables while the index is built. */
+    private fun members(
+        resolved: ArchiveStaging.Resolved, format: ArchiveFormat, container: Location, password: CharArray?,
+        budget: ArchiveBudget, limit: Int,
+    ): MemberList = ArchiveReader.open(resolved.file, format, container, password, budget).use { it.members(limit) }
 
     /** Drops cached indexes of [container] (e.g. after a new password or a fresh copy). */
     fun invalidate(container: Location) { synchronized(cache) { cache.keys.removeAll { it.container == container } } }

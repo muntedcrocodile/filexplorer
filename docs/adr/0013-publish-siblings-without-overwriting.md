@@ -467,6 +467,43 @@ link count differ, it saves the new ctime with the removal and expects that one
 from then on. If the look or the save doesn't happen, the other links are kept.
 An edit that restores the file time in the instant before that look is missed.
 
+Shared storage on Android is a FUSE file system. With its write-back cache the
+kernel shows its own ctime for a regular file, which can be earlier than the one
+that the storage below has saved. The saved one appears only after the kernel has
+dropped the file from memory, for example after a restart. `fstat` and
+`AT_STATX_FORCE_SYNC` show the early one too. The difference depends on when the
+last write reached the storage, so no fixed tolerance would be right.
+
+A copy or move therefore accepts another ctime of a local file only as proof that
+the file is older than the job: it is later than the planned ctime, and more than
+three seconds before the job was created. Everything else must be equal, including
+owner, group and a link count of one. The plan is always made after the job was
+created, so a change after the plan has a later ctime. The three seconds cover
+storage that rounds times down. They only make the rule stricter. What must
+never happen:
+
+- A file that changed after the plan is taken for unchanged, even if its size and
+  modification time are the same as before.
+- Another file at the same path is taken for the planned one.
+- A move removes a source whose contents are not proven equal to the copy, or that
+  changed after that proof. The job accepts the other ctime before it reads the
+  source again to compare it, and expects exactly that ctime from then on.
+- The expected ctime of a file moves more than once in a run, so that a change
+  between a check and the read, publication or removal goes unnoticed.
+- A doubtful case is accepted. Without a creation time, or with a ctime that is
+  earlier than planned or too recent, the source counts as changed and is kept.
+
+The rule compares times of the device's clock. If the job sees that the clock was
+set back, it saves that and never uses the rule again. It can't see a clock that
+was set back and forward again between two looks, or while the job was not running.
+If in that time a program also edits the file, keeps its size and restores its
+modification time, the job doesn't notice the edit. A copy then holds the contents
+from when the file was read. A move still removes the source only if its contents
+equal the copy.
+
+Deletion jobs, archive jobs, the check before a paste and the editor don't use this
+rule. They still treat another ctime as a change.
+
 Each transfer records a fresh stage name before creation or conditional PUT,
 and the backup name before replacement. Recovery checks all three names.
 A remote write without a confirmed outcome can still become visible after
@@ -489,16 +526,8 @@ and item before MOVE. The exact journalled name provides ownership evidence
 across a MOVE that changes the ETag. Recovery checks the original's type
 and size and binds the exclusive restore to the checked backup validator.
 The publisher and recovery worker persist rollback intent before restoring.
-A rollback that fails or times out is the item's result and names both files.
-It is never sent again. If the app stops during a rollback, or the job pauses
-before sending it, Resume sends it if the backup still passes the checks above
-and the original name is free. A first request that still arrives is harmless,
-because the backup name is unique and neither request overwrites. One gap remains
-on an SFTP server whose RENAME replaces files: another program that replaces the
-placeholder at that moment can lose its file (see
-[SFTP servers and occupied names](#sftp-servers-and-occupied-names)). If the retry
-fails, the worker looks up both names again. The result names the backup unless
-it is gone and a file has the original name.
+What happens when a rollback fails is described in
+[Putting the original back after a lost connection](#putting-the-original-back-after-a-lost-connection).
 If confirmation fails the job reports both names. A writer that knows and
 reuses the private name can still interfere with recovery.
 When the original is confirmed at its backup name and the destination is
@@ -562,3 +591,46 @@ If both paths appear absent on recovery, the MOVE may still be in flight.
 The worker reports both paths as uncertain. Recovery restores that sibling with
 Overwrite: F when the public name is free. If restoration is uncertain the
 job reports both paths. A matching prefix alone never establishes ownership.
+
+## Putting the original back after a lost connection
+
+If the connection to a server is lost during a Replace, there may be no file with the
+normal name. The transfer worker then looks at the backup name first, then at the normal
+name and the stage. If only the backup name is left, it puts the original back. It does the
+same at Resume and after a restart. Archive jobs and the editor don't do this.
+
+These things may never happen:
+
+- A file with the normal name is never overwritten, moved or deleted, whoever made it and
+  even if it is empty. The app then leaves all files and names them.
+- The app never puts an original back on a server that can replace files when it renames
+  one, such as SFTPGo. The new file's own RENAME may still be on its way there and could
+  replace the original. Hard links on such a server change nothing. The app tries the
+  server's behaviour on its own empty files. If that gives no answer, it does the same as on
+  such a server. The rollback on the connection that is still open is not affected.
+- No request is repeated blindly. Each try begins with a new look at the names. If the
+  backup is gone and a file has the normal name, the result says that the original should be
+  back, and not that it is.
+- A late request does no harm. The server refuses a late install because the name is taken.
+  A late first restore finds no backup.
+- A backup that is not the original any more is not put back. It needs the recorded random
+  name, type and size. SFTP also compares the time and mode, and SMB the file index and the
+  exact write time. WebDAV gives a moved file new validators, so a change of the same size
+  is not seen there. Such a file is only moved, so its contents stay.
+- This recovery deletes neither the stage nor the backup and does not send the new file again.
+- While it is open whether the original is back, no result is recorded. "restoring" is saved
+  before the request. So a second loss or the end of the app leads back to the first look.
+
+The worker looks at once and then waits 2, 5, 10, 20, 30, 30 and 30 seconds between further
+looks. It sends at most three restores in one run. While it waits it holds no connection, no
+wake lock and no place among the running jobs. Only the foreground service stays, because
+Android may refuse to start it again. After the last look the job pauses, and Resume starts
+again. A refused sign-in, a changed connection or destination folder, or a taken name ends
+this at once.
+
+Whenever the app gives up, the result names both files, says which one is the old one and
+says what to do.
+
+One small gap remains. OpenSSH without hard links looks at the name first and then renames.
+Another program that takes the name between these two steps can lose its file. The app can't
+see or prevent that.

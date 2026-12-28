@@ -31,7 +31,7 @@ IN_USE = "Close the Linux terminals first."
 QUESTION = "Remove the Linux system?"
 CHANGED = "A program in the terminal changed the clipboard"
 END = "End local shells"
-MANY, TOO_MANY = 5000, "Stopped: archive exceeds the index memory limit"
+MANY, TOO_MANY = 60_000, "Stopped: archive exceeds the index memory limit"
 CLOSING = "Close tab and end its shell?"
 OUT, ONCE = f"{WORK}/linux-out.txt", f"{WORK}/linux-once.txt"
 
@@ -178,9 +178,9 @@ class OneWay(io.RawIOBase):
 
 
 def many_files():
-    """5,000 small files in 50 folders, each with contents of its own, and a ZIP of them."""
+    """60,000 small files in 50 folders, each with contents of its own, and a ZIP of them."""
     source, out = random.Random("many"), OneWay()
-    files = {f"box {number % 50:02}/n\u00f6te {number:04}.txt": f"{number}\n".encode() + source.randbytes(source.randrange(300)) for number in range(MANY)}
+    files = {f"box {number % 50:02}/n\u00f6te {number:05}.txt": f"{number}\n".encode() + source.randbytes(source.randrange(300)) for number in range(MANY)}
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as made:
         for path, data in files.items():
             made.writestr(zipfile.ZipInfo(path, (2024, 1, 1, 0, 0, 0)), data, zipfile.ZIP_DEFLATED)
@@ -213,7 +213,7 @@ def unzip(run, shell):
         notes.append(f"{MANY:,} files in {(end - start).seconds} s")
         run.phone.remove(f"{WORK}/linux/many")
         run.world.drop("phone", "linux/many")
-        run.world.check("after the 5,000 files were deleted")
+        run.world.check("after the 60,000 files were deleted")
 
 
 def programs(run, shell):

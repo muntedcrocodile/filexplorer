@@ -110,7 +110,7 @@ object ExtractJob : JobKind {
 
     override suspend fun run(spec: JSONObject, ctx: JobContext) {
         val passwordRef = spec.optString("passwordRef").takeIf { it.isNotEmpty() }
-        remoteArchiveJob(ctx) { ArchivePasswords.withJob(ctx.id) { Run(spec, PauseWatch(ctx), passwordRef).execute() } }
+        remoteArchiveJob(ctx) { ArchivePasswords.withJob(ctx.id) { Run(spec, ChangedSaves(ctx, MAPS), passwordRef).execute() } }
     }
 
     override fun onTerminal(spec: JSONObject) {
@@ -119,7 +119,28 @@ object ExtractJob : JobKind {
 
     override fun onEnded(id: String) = ArchiveAccess.release(id)
 
-    private class Run(val spec: JSONObject, val ctx: PauseWatch, val passwordRef: String?) {
+    /** Parts of the state that have an entry for every file or folder. */
+    private val MAPS = setOf("receipts", "directories", "dirMeta", "hardTargets", "planned")
+
+    /**
+     * The records of all extractions that are running, in memory. A record is kept twice, by the
+     * worker and by the job queue. That takes much more than the archive's index.
+     */
+    internal class Records(val limit: Long) {
+        private var used = 0L
+        @Synchronized fun take(bytes: Long): Boolean = (bytes <= limit - used).also { if (it) used += bytes }
+        @Synchronized fun giveBack(bytes: Long) { used -= bytes }
+
+        companion object {
+            const val EACH = 4096L
+            /** One that is only passed over. */
+            const val PASSED = 256L
+        }
+    }
+    internal var records = Records(ArchiveBudget.indexBytes(Runtime.getRuntime().maxMemory()))
+
+    private class Run(val spec: JSONObject, val saves: ChangedSaves, val passwordRef: String?) {
+        val ctx = PauseWatch(saves)
         val archive = Location.fromJson(spec.getJSONObject("archive"))
         val container = containerOf(archive)
         val selection: List<String>? = spec.optJSONArray("members")?.let { a -> (0 until a.length()).map { a.getString(it) } }
@@ -152,7 +173,38 @@ object ExtractJob : JobKind {
         /** Android can refuse a hard link in a folder that otherwise supports them, such as the app's own. */
         private var linksRefused = false
 
+        /** Memory reserved in [records]. */
+        private var reserved = 0L
+
         suspend fun execute() {
+            try { extractOrFinish() } finally { records.giveBack(reserved) }
+        }
+
+        /** Before anything is written. Waits while another extraction has the memory. */
+        private suspend fun reserveRecords(idx: ArchiveIndex, plan: List<RawMember>) {
+            if (reserved > 0) return
+            val base = 4 * ArchiveBudget.text(destination.toJson().toString())
+            var items = 0
+            var bytes = Records.PASSED * (idx.members.size - plan.size)
+            fun add(path: String) {
+                items++
+                bytes += Records.EACH + base + 4 * ArchiveBudget.text(path)
+            }
+            for (m in plan) if (m.type != EntryType.DIRECTORY) add(m.rawName)
+            for (n in idx.nodes.values) if (n.isDir && n.path.isNotEmpty() && selected(n.path) != null) add(n.path)
+            if (bytes > records.limit) throw FsException(FsError.INVALID,
+                "This archive has $items items. One job can extract about ${records.limit / (bytes / maxOf(1, items))} of them " +
+                    "with the memory this app may use. Open the archive and extract it in parts.")
+            while (!records.take(bytes)) {
+                ctx.checkpoint()
+                ctx.progress(bytesDone = this.bytes, bytesTotal = null, itemsDone = entries, itemsTotal = null,
+                    current = "Waiting for another extraction to finish")
+                ctx.waitFor(500)
+            }
+            reserved = bytes
+        }
+
+        private suspend fun extractOrFinish() {
             if (maxBytes <= 0 || maxEntries <= 0) throw FsException(FsError.INVALID, "Invalid archive limits")
             correctEarlierSkips()
             val recovered = publication.recover()
@@ -183,7 +235,10 @@ object ExtractJob : JobKind {
                 }
                 state.put("containerVersion", version)
                 ctx.saveState()
-                if (state.has("rootPath")) verifyReceipts()
+                if (state.has("rootPath")) {
+                    publication.mayStop = true
+                    try { verifyReceipts() } finally { publication.mayStop = false }
+                }
                 val plan = state.optJSONArray("planned")
                 if (plan != null && state.has("rootPath") &&
                     (0 until plan.length()).all { receipts.has(plan.getInt(it).toString()) }) {
@@ -280,10 +335,11 @@ object ExtractJob : JobKind {
             }
             selection?.forEach { if (idx.nodes[it] == null) throw FsException(FsError.NOT_FOUND, "$it is not in ${container.name}") }
             precheck(idx, plan)
+            reserveRecords(idx, plan)
             root = prepareRoot()
             if (!idx.truncated) {
                 state.put("planned", JSONArray().apply { plan.forEach { put(it.ordinal) } })
-                ctx.saveState()
+                saves.saveAll()
             }
             opened.reader(container, password, budget(decoding)).use { reader ->
                 reader.forEach { m, open ->
@@ -312,7 +368,7 @@ object ExtractJob : JobKind {
                     }
                     // Directories have separate identity pins. Skips and unselected members
                     // also advance the decoder, but have no published file to reconcile.
-                    if (!receipts.has(key)) receipts.put(key, false)
+                    if (!receipts.has(key)) saves.put("receipts", key, false)
                     next = m.ordinal + 1
                     save()
                 }
@@ -405,9 +461,7 @@ object ExtractJob : JobKind {
             if (count > maxEntries) throw FsException(
                 FsError.INVALID, "This archive has $count items, more than the limit of $maxEntries. Raise the limit to extract it.",
             )
-            if (total > maxBytes) throw FsException(
-                FsError.INVALID, "This archive expands to ${formatBytes(total)}, more than the limit of ${formatBytes(maxBytes)}. Raise the limit to extract it.",
-            )
+            overLimit(total, maxBytes)?.let { throw FsException(FsError.INVALID, it) }
             declaredTotal = total
             // Count what handle() counts: archive entries. The limit above also covers folders that only
             // appear in the paths of other entries, and counts a repeated name once.
@@ -433,9 +487,9 @@ object ExtractJob : JobKind {
 
         private fun record(ordinal: Int, entry: Entry, parent: String) {
             val receipt = publication.receipt(entry).put("parent", parent)
-            receipts.put(ordinal.toString(), receipt)
+            saves.put("receipts", ordinal.toString(), receipt)
             rememberLinkTarget(receipt)
-            publication.pending?.optString("hardPath")?.takeIf { it.isNotEmpty() }?.let { hardTargets.put(it, ordinal) }
+            publication.pending?.optString("hardPath")?.takeIf { it.isNotEmpty() }?.let { saves.put("hardTargets", it, ordinal) }
             state.remove("pending")
         }
 
@@ -447,6 +501,7 @@ object ExtractJob : JobKind {
                 val parent = receipt.getString("parent")
                 val name = receipt.getString("name")
                 if (!checked.add(childPath(parent, name))) continue
+                Stopping.check()
                 rememberLinkTarget(receipt)
                 val actual = dest.existing(parent, name)
                 if (actual == null || !publication.proves(receipt, actual)) conflict("Cannot verify earlier output: " + name)
@@ -493,7 +548,7 @@ object ExtractJob : JobKind {
                         val directory = childPath(root, rel)
                         dest.ensure(directory)
                         if (dest.created(directory) && (m.modified != null || m.mode != null)) {
-                            dirMeta.put(rel, JSONArray().put(m.modified ?: -1).put(m.mode ?: -1))
+                            saves.put("dirMeta", rel, JSONArray().put(m.modified ?: -1).put(m.mode ?: -1))
                         }
                         extracted++
                     }

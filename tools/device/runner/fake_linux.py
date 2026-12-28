@@ -55,7 +55,7 @@ class LinuxApp(ReplaceApp):
         if not container or self.server_of(container) or "!/" in container or not zipfile.is_zipfile(source := self.real(container)):
             return False
         with zipfile.ZipFile(source) as opened:
-            return len(opened.infolist()) > 4000
+            return len(opened.infolist()) > 50_000
 
     # The screen
 

@@ -11,7 +11,9 @@ import java.util.Timer
 import java.util.TimerTask
 import java.util.UUID
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.asContextElement
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
@@ -35,7 +37,7 @@ object ArchivePasswords {
      * follows dispatcher switches. Unscoped calls cannot borrow tab passwords.
      */
     suspend fun <T> withTab(tabId: String, block: suspend () -> T): T =
-        withContext(scope.asContextElement("tab:$tabId")) { block() }
+        withContext(scope.asContextElement("tab:$tabId") + Stopping.with(currentCoroutineContext()[Job])) { block() }
 
     /** [fs] with each call made in the tab's scope, for viewers that read on their own
      * threads. Opened streams keep the password and source lease they started with.
@@ -53,7 +55,7 @@ object ArchivePasswords {
     }
 
     internal suspend fun <T> withJob(id: String, block: suspend () -> T): T =
-        withContext(scope.asContextElement("job:$id")) { block() }
+        withContext(scope.asContextElement("job:$id") + Stopping.with(currentCoroutineContext()[Job])) { block() }
 
     fun set(container: Location, password: CharArray, tabId: String? = null) {
         val key = tabId?.let { "tab:$it" } ?: owner ?: return
