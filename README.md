@@ -233,7 +233,8 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
 - SSH terminals do not follow the file list, and Android may end them while the app is
   in the background. SMB, WebDAV, folder-picker folders and archives have no terminal.
 - In shells other than fish, for example bash on an SSH server, turning the phone while a command is
-  typed can overwrite the last line of output or show the first line of the command twice.
+  typed can overwrite the last line of output or show the first line of the command twice. In fish a
+  line can show twice after several quick changes.
 
 **Archives**
 

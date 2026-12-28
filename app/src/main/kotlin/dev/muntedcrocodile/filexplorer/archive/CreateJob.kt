@@ -223,7 +223,7 @@ object CreateJob : JobKind {
             buffered.flush()
             val again = ArchiveBudget.canOpen(format, items.asSequence().filter { it !in leftOut }.map { it.path })
             ctx.state.put("summary", "$stored items, " + formatBytes(done) + " before compression" +
-                if (again) "" else ". This app can't open it again, because it has too many items or too long paths. Other apps can.")
+                if (again) "" else ". This app may be unable to open it again, because it has very many items or long paths. Other apps can.")
         }
         val final = retryAfterPause(watch, publication, ::write)
         ctx.progress(done, totalBytes, count, items.size, null)

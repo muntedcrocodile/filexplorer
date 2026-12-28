@@ -64,3 +64,6 @@ be extracted in one job. With 128 MB it is half of that.
 
 A new version of Commons Compress or zip4j can need more memory for an entry. The test then
 fails, and the charge has to follow.
+
+The limit for the index holds for each archive, not for two very large ones that are opened or
+extracted at the same time.
