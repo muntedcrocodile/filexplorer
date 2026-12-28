@@ -1478,7 +1478,9 @@ public final class TerminalEmulator {
             }
             break;
             case 'A': // "CSI${n}A" - Cursor up (CUU) ${n} rows.
-                setCursorRow(Math.max(0, mCursorRow - getArg0(1)));
+                int up = getArg0(1);
+                if (up > mCursorRow) mScreen.upBeyondTop(up - mCursorRow);
+                setCursorRow(Math.max(0, mCursorRow - up));
                 break;
             case 'B': // "CSI${n}B" - Cursor down (CUD) ${n} rows.
                 setCursorRow(Math.min(mRows - 1, mCursorRow + getArg0(1)));
@@ -2055,7 +2057,7 @@ public final class TerminalEmulator {
             case 133: // FileXplorer: where a shell's prompt starts (A) and a command starts or ends (C, D).
                 if (mScreen != mMainBuffer) break;
                 // fish says where a command starts. Another shell may not, and its output would be taken for a prompt.
-                if (textParameter.startsWith("A;") && textParameter.contains("click_events=1")) mScreen.promptStarted(mCursorRow);
+                if (textParameter.startsWith("A;") && textParameter.contains("click_events=1")) mCursorRow = mScreen.promptStarted(mCursorRow, getStyle());
                 else if (textParameter.startsWith("C") || textParameter.startsWith("D")) mScreen.promptEnded();
                 break;
             case 110: // Reset foreground color.

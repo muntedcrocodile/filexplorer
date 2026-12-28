@@ -26,6 +26,10 @@ public final class TerminalBuffer {
      * more or fewer rows.
      */
     private TerminalRow mPromptRow;
+    /** FileXplorer: the screen's size changed, and the shell has not drawn its prompt again. */
+    private boolean mPromptOutdated;
+    /** FileXplorer: how far the shell wanted to go up into the scrollback, where its prompt starts. */
+    private int mRowsNotReached;
 
     /**
      * Create a transcript screen.
@@ -207,20 +211,65 @@ public final class TerminalBuffer {
         if (row > -mActiveTranscriptRows) clearLineWrap(row - 1);
     }
 
-    /** FileXplorer: a shell that draws its prompt again after a resize has started one in {@code row}. */
-    void promptStarted(int row) {
+    /**
+     * FileXplorer: a shell that draws its prompt again after a resize has started one in {@code row}.
+     * Returns the row in which it is then.
+     */
+    int promptStarted(int row, long style) {
+        // A shell can't go up into the scrollback. When it draws its prompt again below the start of the old one, the
+        // rows that it did not reach are left over. Others can be the output of a job, and stay.
+        int old = mPromptOutdated ? promptRow(row) : Integer.MAX_VALUE;
+        if (old < row && (row == 0 || row - old == mRowsNotReached)) row = removeRows(old, row, style);
+        mPromptOutdated = false;
+        mRowsNotReached = 0;
         separateFromAbove(row);
         mPromptRow = mLines[externalToInternalRow(row)];
+        return row;
     }
 
     /** FileXplorer: what follows on the screen is no longer a command line, or no longer from the same shell. */
     void promptEnded() {
         mPromptRow = null;
+        mPromptOutdated = false;
+        mRowsNotReached = 0;
     }
 
-    /** FileXplorer: the first row of the prompt that the cursor is in, or {@link Integer#MAX_VALUE}. */
+    /** FileXplorer: the cursor was to go {@code rows} rows further up than the top of the screen. */
+    void upBeyondTop(int rows) {
+        int start = promptRow(0);
+        if (start < 0) mRowsNotReached = Math.min(mRowsNotReached + rows, -start);
+    }
+
+    /**
+     * FileXplorer: removes the rows from {@code start} to before {@code end}. The rows above them, also in the scrollback,
+     * move down. Without enough scrollback the rows below move up. Returns the row in which {@code end} is then.
+     */
+    private int removeRows(int start, int end, long style) {
+        int count = end - start;
+        if (count <= mActiveTranscriptRows) {
+            for (int row = start - 1; row >= -mActiveTranscriptRows; row--) swapRows(row, row + count);
+            mActiveTranscriptRows -= count;
+            return end;
+        }
+        if (start < 0) return end;
+        for (int row = end; row < mScreenRows; row++) swapRows(row, row - count);
+        for (int row = mScreenRows - count; row < mScreenRows; row++) allocateFullLineIfNecessary(externalToInternalRow(row)).clear(style);
+        return start;
+    }
+
+    private void swapRows(int one, int other) {
+        int a = externalToInternalRow(one), b = externalToInternalRow(other);
+        TerminalRow row = mLines[a];
+        mLines[a] = mLines[b];
+        mLines[b] = row;
+    }
+
+    /**
+     * FileXplorer: the first row of the prompt that the cursor is in, or {@link Integer#MAX_VALUE}. It is in the
+     * scrollback, and negative, when the prompt and the command line are higher than the screen.
+     */
     private int promptRow(int cursorRow) {
-        if (mPromptRow != null) for (int row = Math.min(cursorRow, mScreenRows - 1); row >= 0; row--)
+        if (mPromptRow != null) for (int row = Math.min(cursorRow, mScreenRows - 1); row >= -mActiveTranscriptRows; row--)
             if (mLines[externalToInternalRow(row)] == mPromptRow) return row;
         return Integer.MAX_VALUE;
     }
@@ -251,7 +300,8 @@ public final class TerminalBuffer {
     public void resize(int newColumns, int newRows, int newTotalRows, int[] cursor, long currentStyle, boolean altScreen) {
         // newRows > mTotalRows should not normally happen since mTotalRows is TRANSCRIPT_ROWS (10000):
         int promptRow = altScreen ? Integer.MAX_VALUE : promptRow(cursor[1]);
-        // FileXplorer: a prompt that no longer fits is cut below, or its first rows would stay in the scrollback.
+        if (promptRow != Integer.MAX_VALUE) mPromptOutdated = true;
+        // FileXplorer: a prompt that no longer fits is cut below the cursor. Above it, the shell counts on every row.
         boolean promptFits = promptRow == Integer.MAX_VALUE || usedRowsFrom(promptRow, cursor[1]) <= newRows;
         if (newColumns == mColumns && newRows <= mTotalRows && promptFits) {
             // Fast resize where just the rows changed.
@@ -310,12 +360,10 @@ public final class TerminalBuffer {
             // Blank lines should be skipped only if at end of transcript (just as is done in the "fast" resize), so we
             // keep track how many blank lines we have skipped if we later on find a non-blank line.
             int skippedBlankLines = 0;
-            // FileXplorer: of a prompt higher than the screen, the rows that end with the cursor are kept.
-            int firstPromptRow = promptRow == Integer.MAX_VALUE ? promptRow : Math.max(promptRow, oldCursorRow - newRows + 1);
-            if (promptRow != Integer.MAX_VALUE) oldScreenRows = Math.min(oldScreenRows, firstPromptRow + newRows);
+            if (promptRow != Integer.MAX_VALUE)
+                oldScreenRows = Math.min(oldScreenRows, Math.max(promptRow + newRows, oldCursorRow + 1));
             mPromptRow = null;
             for (int externalOldRow = -oldActiveTranscriptRows; externalOldRow < oldScreenRows; externalOldRow++) {
-                if (externalOldRow >= promptRow && externalOldRow < firstPromptRow) continue;
                 // Do what externalToInternalRow() does but for the old state:
                 int internalOldRow = oldScreenFirstRow + externalOldRow;
                 internalOldRow = (internalOldRow < 0) ? (oldTotalRows + internalOldRow) : (internalOldRow % oldTotalRows);
@@ -339,9 +387,9 @@ public final class TerminalBuffer {
                     skippedBlankLines = 0;
                 }
 
-                if (externalOldRow >= firstPromptRow) {
+                if (externalOldRow >= promptRow) {
                     // FileXplorer: one row stays one row, cut at the new width. The shell soon draws all of it again.
-                    if (externalOldRow == firstPromptRow) mPromptRow = mLines[externalToInternalRow(currentOutputExternalRow)];
+                    if (externalOldRow == promptRow) mPromptRow = mLines[externalToInternalRow(currentOutputExternalRow)];
                     int column = 0;
                     for (int i = 0; i < oldLine.getSpaceUsed(); i++) {
                         char c = oldLine.mText[i];

@@ -143,9 +143,42 @@ class TerminalReflowTest {
     }
 
     @Test fun aPromptHigherThanTheNewScreenIsNotLeftInTheScrollback() {
-        for (width in listOf(20, 19))
-            assertEquals("one\nlast\n> x", turned("one\r\nlast\r\n", "x".repeat(70), 20, listOf(width to 3)).take(12))
-        assertEquals("one\nlast\n> ${"x".repeat(70)}", turned("one\r\nlast\r\n", "x".repeat(70), 20, listOf(20 to 4)))
+        for (size in listOf(20 to 3, 19 to 3, 20 to 4))
+            assertEquals("one\nlast\n> ${"x".repeat(70)}", turned("one\r\nlast\r\n", "x".repeat(70), 20, listOf(size)))
+    }
+
+    @Test fun aPromptThatStartsInTheScrollbackLeavesTheOutputAboveIt() {
+        val command = "x".repeat(170) // Nine rows on a screen of eight.
+        for (size in listOf(40 to 8, 40 to 12, 90 to 8))
+            assertEquals("$size", "one\nlast\n> $command", turned("one\r\nlast\r\n", command, 20, listOf(size)))
+    }
+
+    /** The screen gets low and high again before the shell draws. It still goes up by the rows of the first size. */
+    @Test fun aPromptThatIsNotDrawnBetweenTwoSizesKeepsAllItsRows() {
+        val command = "x".repeat(70)
+        for (between in listOf(20 to 3, 40 to 2, 9 to 3)) {
+            val emulator = TerminalEmulator(MockTerminalOutput(), 20, 8, 200, object : TerminalSessionClient {})
+            fun show(text: String) = text.toByteArray().let { emulator.append(it, it.size) }
+            show("one\r\nlast\r\n$prompt$command")
+            emulator.resize(between.first, between.second)
+            emulator.resize(40, 8)
+            show("\r" + "\u001b[A".repeat(3) + "\u001b[J$prompt$command")
+            assertEquals("$between", "one\nlast\n> $command", emulator.screen.transcriptText.trim())
+        }
+    }
+
+    /** The last row scrolls the prompt away. The shell goes back to it, reaches only the top, and counts from there. */
+    @Test fun aPromptThatTheShellCouldNotReachIsNotShownTwice() {
+        for (job in listOf("", "job done\r\n")) {
+            val emulator = TerminalEmulator(MockTerminalOutput(), 20, 4, 200, object : TerminalSessionClient {})
+            fun show(text: String) = text.toByteArray().let { emulator.append(it, it.size) }
+            show("one\r\nlast\r\n$prompt${"x".repeat(90)}\r\u001b[4A$job")
+            emulator.resize(40, 8)
+            show("\r\u001b[J$prompt${"x".repeat(90)}")
+            val shown = emulator.screen.transcriptText.trim()
+            if (job.isEmpty()) assertEquals("one\nlast\n> ${"x".repeat(90)}", shown)
+            else assertEquals(shown, 1, shown.lines().count { it.startsWith("job done") })
+        }
     }
 
     /** fish fills the row of an unfinished line with blanks, so that its prompt starts a new row. */
