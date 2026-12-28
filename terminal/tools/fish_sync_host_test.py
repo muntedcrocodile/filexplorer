@@ -149,6 +149,18 @@ os.execve(command[0], command[0 if command[0].endswith('proot') else 1:], os.env
     def type(self, text):
         os.write(self.master, text.encode() if isinstance(text, str) else text)
 
+    def interrupt(self):
+        """Presses Ctrl+C until the waiting request is answered, as a user does whose line stays.
+
+        A function that runs takes a Ctrl+C for itself, and the wake-ups start one every few milliseconds.
+        The text then stays and the request waits, which is right. A lost request is never answered.
+        """
+        for _ in range(40):
+            self.type(b'\x03')
+            with self.news:
+                if self.news.wait_for(lambda: self.waiting is None, 0.25):
+                    return
+
     def cd(self, rid, path):
         self.waiting = str(rid)
         new = self.root / 'request.new'
@@ -334,7 +346,7 @@ def _(sh, root):
 
 @case('a line of only a line break waits')
 def _(sh, root):
-    deferred(sh, root, lambda: sh.type(b'\x1b\r'), lambda: sh.type(b'\x03'))
+    deferred(sh, root, lambda: sh.type(b'\x1b\r'), sh.interrupt)
 
 
 @case('a bracketed paste waits until its command has run')
@@ -382,7 +394,7 @@ def _(sh, root):
 
 @case('open quote over two lines waits')
 def _(sh, root):
-    deferred(sh, root, lambda: sh.type("echo 'one\r"), lambda: sh.type(b'\x03'))
+    deferred(sh, root, lambda: sh.type("echo 'one\r"), sh.interrupt)
 
 
 # Ctrl+X alone copies. Without FileXplorer's patch, a signal makes fish do that at once and forget
@@ -416,7 +428,7 @@ def _(sh, root):
     sh.no_event({'cdok'}, 0.6)
     sh.type(b'\x1b')
     time.sleep(0.4)
-    sh.type(b'\x03')
+    sh.interrupt()
     assert sh.event({'cdok'}) == ('cdok', '1', str(target))
 
 

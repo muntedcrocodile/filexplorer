@@ -324,7 +324,7 @@ class ArchiveManyFilesTest {
         val out = Files.createDirectory(root.resolve("made"))
         val job = FakeJobContext()
         runBlocking { CreateJob.run(CreateJob.spec(listOf(root.resolve("source").loc()), out.loc(), "a.zip", ArchiveFormat.ZIP, null), job) }
-        assertTrue("${job.results}", "can't open it again" in job.results.single().message!!)
+        assertTrue("${job.results}", "may be unable to open it again" in job.results.single().message!!)
     }
 
     internal companion object {

@@ -12,6 +12,7 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.awaitHorizontalTouchSlopOrCancellation
 import androidx.compose.foundation.gestures.horizontalDrag
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -66,6 +67,8 @@ import dev.muntedcrocodile.filexplorer.ui.Fx
 import kotlin.math.abs
 
 internal val ShellKind.tint: Color get() = if (this == ShellKind.ANDROID) Fx.focus else Fx.linux
+/** The colour of the key that opens the menu. */
+internal val ShellKind.keyTint: Color get() = if (this == ShellKind.ANDROID) Fx.accentText else Fx.linux
 @get:DrawableRes
 private val ShellKind.picture: Int get() = if (this == ShellKind.ANDROID) R.drawable.ic_shell_android else R.drawable.ic_shell_linux
 private val ShellKind.other: ShellKind get() = if (this == ShellKind.ANDROID) ShellKind.LINUX else ShellKind.ANDROID
@@ -151,9 +154,12 @@ internal fun ShellMarker(kind: ShellKind, way: Float? = null, tint: Color = kind
     })
 }
 
-/** The menu with both kinds, at the place where it is called. It opens with [AppState.shellMenu]. */
+/**
+ * The menu with both kinds, at the place where it is called. It opens with [AppState.shellMenu].
+ * [low]: there is little height, so what a shell does stands beside its name and not below it.
+ */
 @Composable
-internal fun ShellMenu(tabId: String, startDir: String) {
+internal fun ShellMenu(tabId: String, startDir: String, low: Boolean = false) {
     val context = LocalContext.current
     // The menu takes the focus, but the keyboard stays open: on its side the phone would else change to the other layout.
     DropdownMenu(AppState.shellMenu, onDismissRequest = { AppState.shellMenu = false }, containerColor = Fx.panel2,
@@ -161,10 +167,10 @@ internal fun ShellMenu(tabId: String, startDir: String) {
         val chosen = TerminalRegistry.kind(tabId)
         for (kind in ShellKind.entries) DropdownMenuItem(
             text = {
-                Column {
-                    Text(kind.label, color = if (kind == chosen) Fx.accentText else Fx.fg, fontSize = 13.sp)
-                    Text(TerminalRegistry.state(tabId, kind), color = Fx.muted, fontSize = 9.sp)
-                }
+                val name = @Composable { Text(kind.label, color = if (kind == chosen) Fx.accentText else Fx.fg, fontSize = 13.sp, maxLines = 1) }
+                val state = @Composable { Text(TerminalRegistry.state(tabId, kind), color = Fx.muted, fontSize = 9.sp, maxLines = 1) }
+                if (low) Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) { name(); state() }
+                else Column { name(); state() }
             },
             leadingIcon = { Icon(painterResource(kind.picture), null, Modifier.size(20.dp), tint = kind.tint) },
             trailingIcon = if (kind == chosen) ({ Text("✓", color = Fx.accentText, fontSize = 13.sp, modifier = Modifier.clearAndSetSemantics {}) }) else null,

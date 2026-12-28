@@ -39,6 +39,11 @@ between two keys, never within one. `filexplorer.fish` reads the newest request 
 if the prompt is idle, the line is empty and no key sequence is half typed. The patch
 `fish-4.10.0-input-idle.patch` adds that test to `commandline`. Reports go over fd 4 in the format below.
 
+After a change of the width fish goes up by the rows that it drew before and draws its prompt and
+command line again. The emulator therefore does not wrap these rows anew: each stays one row, cut at
+the new width, until fish has drawn them. fish marks its prompt and the start of a command with OSC 133.
+Shells without these marks are wrapped like all other text.
+
 In Linux the shell sees other paths. `LinuxPaths` translates them in both directions, and a folder
 that Linux cannot see is refused.
 

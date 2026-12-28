@@ -232,10 +232,9 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
   repository can make git run programs. To check the owner again, delete the lines in `/etc/gitconfig`.
 - SSH terminals do not follow the file list, and Android may end them while the app is
   in the background. SMB, WebDAV, folder-picker folders and archives have no terminal.
-- Turning the phone can overwrite the last line of output in the terminal. Run the command
-  again to see it. The first line of a long command can also be shown twice.
-- In a tab with a shell, "Waiting for the shell prompt" can stay after you tap a folder that
-  you may not open. Tap **Cancel**.
+- In shells other than fish, for example bash on an SSH server, turning the phone while a command is
+  typed can overwrite the last line of output or show the first line of the command twice. In fish a
+  line can show twice after several quick changes.
 
 **Archives**
 

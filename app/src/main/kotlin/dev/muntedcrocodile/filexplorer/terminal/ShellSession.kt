@@ -10,9 +10,11 @@ import dev.muntedcrocodile.filexplorer.fs.shortErrorText
 import java.io.File
 import java.io.IOException
 import kotlin.concurrent.thread
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 
 /** A tab's interactive shell. Owned by [TerminalRegistry] (process lifetime), not by any Activity. */
 interface ShellSession {
@@ -29,6 +31,8 @@ interface ShellSession {
     val lastCdError: StateFlow<String?>
     /** True once the shell confirmed the directory-sync integration is active. */
     val syncAvailable: StateFlow<Boolean>
+    /** Grows whenever an explorer request ends, whatever its result. */
+    val endedRequests: StateFlow<Long>
 
     /** Queues an absolute directory; applied only at an idle prompt, never typed into the terminal. */
     fun requestCd(path: String)
@@ -38,6 +42,12 @@ interface ShellSession {
     fun restart()
     fun close()
 }
+
+/**
+ * Tells when to look at the session again. A refused request can begin and end between two looks and then leaves the
+ * other states as they were, so only [ShellSession.endedRequests] shows it.
+ */
+internal fun ShellSession.changes(): Flow<Unit> = combine(cwd, pendingCd, syncAvailable, endedRequests) { _, _, _, _ -> }
 
 /**
  * A shell can't start in a folder that is gone, such as one in the cleared temporary folder, and
@@ -67,6 +77,7 @@ internal open class LocalShellSession(
     override val pendingCd = directory.pendingCd
     override val lastCdError = directory.lastCdError
     override val syncAvailable = directory.syncAvailable
+    override val endedRequests = directory.endedRequests
 
     private var transport: LocalPtyTransport? = null
     private var initial = true
@@ -289,10 +300,12 @@ internal class LocalDirectorySync(private val deliver: (Long, String) -> Boolean
     private val _pendingCd = MutableStateFlow<String?>(null)
     private val _lastCdError = MutableStateFlow<String?>(null)
     private val _syncAvailable = MutableStateFlow(false)
+    private val _endedRequests = MutableStateFlow(0L)
     val cwd: StateFlow<String?> = _cwd.asStateFlow()
     val pendingCd: StateFlow<String?> = _pendingCd.asStateFlow()
     val lastCdError: StateFlow<String?> = _lastCdError.asStateFlow()
     val syncAvailable: StateFlow<Boolean> = _syncAvailable.asStateFlow()
+    val endedRequests: StateFlow<Long> = _endedRequests.asStateFlow()
 
     private val lock = Any()
     private var nextRequestId = 1L
@@ -308,10 +321,8 @@ internal class LocalDirectorySync(private val deliver: (Long, String) -> Boolean
 
     fun stop(clearCwd: Boolean = false) = synchronized(lock) {
         closed = true
-        pendingId = 0
-        _pendingCd.value = null
         _syncAvailable.value = false
-        _lastCdError.value = null
+        end(error = null)
         if (clearCwd) _cwd.value = null
     }
 
@@ -320,9 +331,7 @@ internal class LocalDirectorySync(private val deliver: (Long, String) -> Boolean
             if (closed) return
             syncLost = true
             _syncAvailable.value = false
-            _pendingCd.value = null
-            pendingId = 0
-            _lastCdError.value = "Shell directory sync is unavailable"
+            end("Shell directory sync is unavailable")
         }
     }
 
@@ -354,7 +363,8 @@ internal class LocalDirectorySync(private val deliver: (Long, String) -> Boolean
     }
 
     private fun describe(reason: String) = when (reason) {
-        "missing" -> "no such directory"
+        // The shell cannot tell these two apart.
+        "missing" -> "no such directory, or no permission to see it"
         "notdir" -> "not a directory"
         "denied" -> "permission denied"
         else -> "cd failed"
@@ -363,10 +373,16 @@ internal class LocalDirectorySync(private val deliver: (Long, String) -> Boolean
     fun resolve(id: Long, error: String?) {
         synchronized(lock) {
             if (id != pendingId) return // an older, superseded request
-            pendingId = 0
-            _pendingCd.value = null
-            _lastCdError.value = error
+            end(error)
         }
+    }
+
+    /** The reason comes first, so that whoever sees the end of a request also sees why. */
+    private fun end(error: String?) {
+        _lastCdError.value = error
+        pendingId = 0
+        _pendingCd.value = null
+        _endedRequests.value++
     }
 
     fun requestCd(path: String) {
@@ -391,11 +407,7 @@ internal class LocalDirectorySync(private val deliver: (Long, String) -> Boolean
     }
 
     /** For a request that cannot even be sent. */
-    fun refuse(reason: String) = synchronized(lock) {
-        pendingId = 0
-        _pendingCd.value = null
-        _lastCdError.value = reason
-    }
+    fun refuse(reason: String) = synchronized(lock) { end(reason) }
 
     private fun sendRequest(id: Long, path: String) {
         if (!deliver(id, path)) resolve(id, "Could not queue directory request")

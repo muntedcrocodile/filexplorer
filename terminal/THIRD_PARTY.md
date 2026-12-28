@@ -52,7 +52,8 @@ https://github.com/termux/termux-app/tree/6e2689f55295fa444be8ac8592c527c2c5ef32
   and bundled MIT/Markus Kuhn permission notices.
 - `TerminalBuffer` is one more exception to the byte-identical files above. Its
   `getSelectedText` accepts any range, because a selection can be older than the
-  screen's size and rows. Both changes are marked `FileXplorer` in the source.
+  screen's size and rows. The prompt of a waiting shell (OSC 133) keeps its rows
+  when the width changes. The changes are marked `FileXplorer` in the source.
 
 The verbatim upstream declaration in `terminal-notices/termux-LICENSE.txt`
 uses paths relative to the Termux repository at the revision above. The same
@@ -65,7 +66,7 @@ explains the licence decision. Each has its licence texts and sources in the APK
 
 | Program | Licence | Changed by |
 |---|---|---|
-| fish 4.10.0 | GPL-2.0-only and others | `shell-runtime/patches/fish-*.patch` |
+| fish 4.10.0 | GPL-2.0-only and others | `shell-runtime/patches/fish-*.patch`, `rust-pcre2-*.patch` |
 | atuin 18.29.0 | MIT | `atuin-*.patch`, `ratatui-image-*.patch` |
 | PRoot 5.1.107.105 with talloc 2.6.0 | GPL-2.0-or-later, LGPL-3.0-or-later | `proot-*.patch` |
 | Linux system: musl, zlib, OpenSSL, BusyBox, apk-tools and Alpine's base files | see `filexplorer-linux/notices/SOURCES.txt` | patches of Alpine Linux |
