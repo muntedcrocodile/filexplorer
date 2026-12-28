@@ -8,6 +8,11 @@ from another storage app.
 
 ## [Unreleased]
 
+### Fixed
+
+- A copy or move from shared storage could refuse files with "Source changed before copying. Source
+  kept.", although nobody had changed them, above all when it was resumed after a restart.
+
 ## [1.0.0] - 2026-12-28
 
 Updating from 0.2.1 keeps your settings, connections, drafts and home folder.
