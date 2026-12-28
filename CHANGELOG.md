@@ -22,6 +22,8 @@ from another storage app.
   TAR with about 50,000, and extract about 14,000 at once. For more, extract the archive in parts.
 - Archives whose contents are larger than 8 GiB open, and extract after you raise the limit in the
   extract dialog. The message now says so.
+- A copy or move from shared storage could refuse files with "Source changed before copying. Source
+  kept.", although nobody had changed them, above all when it was resumed after a restart.
 
 ## [1.0.0] - 2026-12-28
 
