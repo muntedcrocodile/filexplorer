@@ -2,7 +2,6 @@
 package dev.muntedcrocodile.filexplorer.ops
 
 import android.os.Build
-import android.os.Environment
 import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
@@ -19,6 +18,7 @@ import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.fs.ReservedNames
 import dev.muntedcrocodile.filexplorer.fs.joinPath
+import dev.muntedcrocodile.filexplorer.fs.primaryStorage
 import dev.muntedcrocodile.filexplorer.fs.sameFolderValidator
 import dev.muntedcrocodile.filexplorer.fs.sameValidator
 import dev.muntedcrocodile.filexplorer.fs.validateName
@@ -198,7 +198,7 @@ internal fun Location.Document.externalPath(): File? {
     val relative = documentId.substringAfter(':', "/")
     if (relative.startsWith('/') || relative.split('/').any { it == ".." }) return null
     val root = when {
-        volume == "primary" -> if (Build.VERSION.SDK_INT == 0) File("/storage/emulated/0") else Environment.getExternalStorageDirectory()
+        volume == "primary" -> primaryStorage()
         volume.matches(Regex("[a-fA-F0-9-]+")) -> File("/storage", volume)
         else -> return null
     }
@@ -367,7 +367,9 @@ private fun Entry.contents(): List<Entry> {
 private suspend fun plan(
     roots: List<Location>, selected: List<Entry>? = null,
     /** Whether a selected folder may have other contents by now. */
-    newContents: Boolean = false, check: suspend () -> Unit,
+    newContents: Boolean = false,
+    /** Whether a selected file may have another change time. Its contents were never read, so it is planned as it is now. */
+    newTime: Boolean = false, check: suspend () -> Unit,
 ): JSONArray {
     val result = JSONArray()
     val active = LinkedHashMap<Location, Entry>()
@@ -376,7 +378,8 @@ private suspend fun plan(
         if (depth > 512 || location in active) invalid("Folder cycle or path too deep")
         for (ancestor in active.values) ancestor.recheck()
         val entry = FileSystems.of(location).stat(location)
-        if (observed != null && !observed.matches(entry, childrenChanged = newContents && parent < 0)) invalid("Item changed. Kept ${observed.name}")
+        if (observed != null && !observed.matches(entry, childrenChanged = newContents && parent < 0) &&
+            !(newTime && observed.onlyTimeDiffers(entry))) invalid("Item changed. Kept ${observed.name}")
         val index = result.length()
         val planned = when {
             selected == null -> entry
@@ -750,13 +753,16 @@ object TransferJob : JobKind {
             }
             if (done.length() > 0) state.put("done", done)
             ArchiveAccess.unlock(ctx, sources)
-            val accepted = spec.accepted(sources)
-            val plan = plan(sources, accepted, newContents = !spec.getBoolean("move"), ctx::checkpoint)
+            // The device can have restarted since the user chose these, also while the job waited in the queue.
+            val chosen = JSONObject(spec.toString()).apply { renumberVolumes() }
+            val accepted = chosen.accepted(sources)
+            val folder = chosen.acceptedFolder(dest)
+            if (folder != null && orMissing { targetFs.stat(dest) } == null) folder.missingFolder()
+            val plan = plan(sources, accepted, newContents = !spec.getBoolean("move"), newTime = true, ctx::checkpoint)
             ctx.checkpoint()
             val items = plan.items()
             val directory = Operations.checkDestination(items.filter { it.parent == null }.map { it.source }, dest, spec.newNames(), ctx::checkpoint, targetFs)
-            if (spec.acceptedFolder(dest)?.matches(directory, childrenChanged = true) == false)
-                invalid("The destination folder was replaced after this job was started. Start a new job.")
+            if (folder?.matches(directory, childrenChanged = true) == false) folder.otherFolder()
             if (items.any { aliases(it.source, directory) }) invalid("Cannot transfer a folder into itself")
             // Outcomes and done lists from the oldest journals lack identity. Carry them as exclusions only.
             if (oldOutcomes.length() != 0) state.put("legacyOutcomes", oldOutcomes)
@@ -938,12 +944,16 @@ private fun Entry.checkSavedFolder(fs: FileSystem) {
     val actual = try { fs.stat(location) } catch (e: FsException) {
         if (e.error == FsError.DISCONNECTED) throw FsException(FsError.INVALID, UNREACHABLE, Unreachable())
         if (e.error != FsError.NOT_FOUND) damaged()
-        unusable("The folder $name can't be found. If it is on a card or drive, connect it and choose Resume. " +
-            "Otherwise cancel this job and start it again.")
+        missingFolder()
     }
-    if (!matches(actual, childrenChanged = true))
-        unusable("The folder $name is not the one this job used before. Nothing more was changed. Cancel this job and start it again.")
+    if (!matches(actual, childrenChanged = true)) otherFolder()
 }
+
+private fun Entry.missingFolder(): Nothing = unusable("The folder $name can't be found. If it is on a card or drive, " +
+    "connect it and choose Resume. Otherwise cancel this job and start it again.")
+
+private fun Entry.otherFolder(): Nothing =
+    unusable("The folder $name is not the one this job used before. Nothing more was changed. Cancel this job and start it again.")
 
 private fun unusable(prompt: String): Nothing = throw FsException(FsError.INVALID, prompt, InvalidCheckpoint(prompt))
 
@@ -2573,11 +2583,11 @@ private class TransferRun(
         do {
             item.checkParents()
             val now = item.fs.stat(item.source.location)
-            val newTime = item.expected.onlyTimeDiffers(now)
-            if (newTime) item.changed = now.changed
+            if (item.expected.onlyTimeDiffers(now)) item.changed = now.changed
             // Some backends expose only coarse timestamps or no validators at all. The contents
-            // show an edit before this check, and the time shows one after it.
-            waitForNewTime(now, if (newTime) job.nanoTime() else started)
+            // show an edit before this check, and the time shows one after it. If the time is not the
+            // planned one, the job may have accepted it only just now, however long it has been running.
+            waitForNewTime(now, if (item.changed != null) job.nanoTime() else started)
             item.checkParents()
             val then = item.fs.stat(item.source.location)
         } while (item.expected.onlyTimeDiffers(then) && ++tries < MAX_READS)

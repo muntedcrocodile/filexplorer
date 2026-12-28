@@ -46,6 +46,8 @@ class RestartTest {
     private val root = TestEnv.init()
     private val internal = Files.createDirectory(root.resolve("internal"))
     private val card = Files.createDirectory(root.resolve("card"))
+    /** The other address of the internal storage. */
+    private val sdcard = Files.createSymbolicLink(root.resolve("sdcard"), internal)
     private val phone = Phone().also(FileSystems::register)
     private val server = Server().also(FileSystems::register)
     private var tests = 0
@@ -62,7 +64,7 @@ class RestartTest {
     private fun reading(path: Path, input: InputStream): InputStream = object : FilterInputStream(input) {
         private val digest = MessageDigest.getInstance("SHA-256")
         override fun read(b: ByteArray, off: Int, len: Int) = `in`.read(b, off, len).also { if (it > 0) digest.update(b, off, it) }
-        override fun close() { super.close(); reads.add(path to digest.digest().hex()) }
+        override fun close() { super.close(); reads.add(path to digest.digest().hex()); phone.onRead(path) }
     }
 
     private inner class Phone : LinkTimesFs(root) {
@@ -71,9 +73,17 @@ class RestartTest {
         private val scanned = HashMap<Long, Pair<Long, Long>>()
         var looks = 0
         var onLook: (Int) -> Unit = {}
+        var onRead: (Path) -> Unit = {}
 
-        override fun volume(location: Location) = volumeOf(Path.of((location as Location.Local).path))?.toString()
-        private fun volumeOf(path: Path) = listOf(internal, card).firstOrNull { path.startsWith(it) }
+        override fun volume(location: Location): String? {
+            val path = Path.of((location as Location.Local).path)
+            val (at, name) = listOf(internal to "/storage/emulated/0", sdcard to "/sdcard", card to "/storage/1234-ABCD")
+                .firstOrNull { path.startsWith(it.first) } ?: return null
+            return storageVolume("$name/${at.relativize(path)}")
+        }
+        private fun volumeOf(path: Path) = if (path.startsWith(sdcard)) internal else listOf(internal, card).firstOrNull { path.startsWith(it) }
+        /** Storage with coarse times shows an edit of [path] only as [time], if at all. */
+        fun show(path: Path, time: Long) = super.stat(path.loc()).let { scanned[it.inode!!] = it.changed!! to time }
         override fun capabilities(location: Location) = super.capabilities(location).copy(nativeMove = false)
         override fun move(location: Location, newParent: Location, newName: String): Location? = null
         override fun delete(location: Location) { alive(); super.delete(location) }
@@ -143,6 +153,27 @@ class RestartTest {
 
     private fun resumed(state: JSONObject, results: List<ItemResult>) =
         FakeJobContext(recovered = true, state = JSONObject(state.toString()), onConflict = replace).also { it.results.addAll(results) }
+
+    private fun Path.onSdcard() = sdcard.resolve(internal.relativize(this))
+
+    /** As a paste saves it: with the items and the folder as the user saw them. */
+    private fun Case.pasted(): JSONObject {
+        var saved: JSONObject? = null
+        val submit = Operations.submit
+        Operations.submit = { _, _, spec, id -> saved = JSONObject(spec.toString()); id }
+        try {
+            val accepted = Accepted(Operations.locations(spec.getJSONArray("sources")).map(phone::look), "note", emptyMap(),
+                Location.fromJson(spec.getJSONObject("dest")).let { FileSystems.of(it).stat(it) }) { id, send -> send(); id }
+            val dest = Location.fromJson(spec.getJSONObject("dest"))
+            runBlocking {
+                if (spec.getBoolean("move")) Operations.move(accepted, dest, Operations.TransferOptions())
+                else Operations.copy(accepted, dest, Operations.TransferOptions())
+            }
+        } finally {
+            Operations.submit = submit
+        }
+        return requireNotNull(saved).also { assertTrue(it.has("accepted") && it.has("acceptedFolder")) }
+    }
 
     /** Runs until the save number [saves] and returns what a restart would find, or null if the job ended before. */
     private fun stopAt(spec: JSONObject, saves: Int): FakeJobContext? {
@@ -383,10 +414,141 @@ class RestartTest {
         }
     }
 
+    /** Every saved entry gets the number of now, even if nothing is left at the address it was saved with. */
+    @Test fun aTabAtSdcardGoesOnAfterARestart() {
+        fun numbers(value: Any?): List<Long> = when (value) {
+            is JSONArray -> (0 until value.length()).flatMap { numbers(value.get(it)) }
+            is JSONObject -> value.keys().asSequence().toList().flatMap { if (it == "device") listOf(value.getLong(it)) else numbers(value.get(it)) }
+            else -> emptyList()
+        }
+        for (move in listOf(false, true)) for (end in listOf("from", "to", "both")) for (change in listOf("number", "both")) {
+            var saves = 0
+            while (true) {
+                val case = case(move)
+                if (end != "to") case.spec.put("sources", JSONArray(listOf("a", "b").map { case.from.resolve(it).onSdcard().loc().toJson() }))
+                if (end != "from") case.spec.put("dest", case.to.onSdcard().loc().toJson())
+                val job = stopAt(case.spec, ++saves) ?: break
+                val had = job.results.size
+                phone.numbers[internal] = phone.numbers.getValue(internal) - 5
+                if (change == "both") phone.scan()
+                run(case, job)
+                val what = "move $move, $end, $change, saves $saves: ${job.results}"
+                // A removal that was just beginning is never repeated, also without a restart of the device.
+                assertTrue(what, job.results.drop(had).all { it.outcome == ItemOutcome.DONE || "Interrupted deletion." in it.message.orEmpty() })
+                for (n in listOf("a", "b")) assertEquals(what, "text $n", Files.readString(case.to.resolve(n)))
+                assertEquals(what, setOf(phone.numbers[internal]), numbers(job.state).toSet())
+            }
+            assertTrue("$saves", saves > 5)
+        }
+    }
+
+    /** The job waited in the queue, or was cut off before it saved a plan. It has only what the user chose. */
+    @Test fun aJobWithoutAPlanGoesOnAfterARestart() {
+        for (move in listOf(false, true)) for (remote in listOf(false, true)) for (cut in listOf(false, true))
+            for (change in listOf("nothing", "number", "time", "both")) for (address in listOf(internal, sdcard)) {
+                val case = case(move, remote)
+                if (address == sdcard) case.spec.put("sources", JSONArray(listOf("a", "b").map { case.from.resolve(it).onSdcard().loc().toJson() }))
+                val spec = case.pasted()
+                if (change == "number" || change == "both") phone.numbers[internal] = phone.numbers.getValue(internal) - 5
+                if (change == "time" || change == "both") phone.scan()
+                val job = FakeJobContext(recovered = cut)
+                run(Case(case.dir, case.from, case.to, spec), job)
+                val what = "move $move, remote $remote, cut $cut, $change, $address: ${job.results}"
+                assertTrue(what, job.results.isNotEmpty() && job.results.all { it.outcome == ItemOutcome.DONE })
+                for (n in listOf("a", "b")) {
+                    assertEquals(what, "text $n", Files.readString(case.to.resolve(n)))
+                    assertEquals(what, !move, Files.exists(case.from.resolve(n)))
+                }
+                assertEquals(what, if (move) 2 else 0, removed)
+            }
+    }
+
+    @Test fun aJobWithoutAPlanTakesNoOtherFileOrFolder() {
+        for (move in listOf(false, true)) for (change in listOf("size", "inode", "folder", "missing folder")) {
+            val case = case(move, target = card)
+            val chosen = Case(case.dir, case.from, case.to, case.pasted())
+            phone.numbers[internal] = phone.numbers.getValue(internal) - 5
+            phone.numbers[card] = phone.numbers.getValue(card) - 5
+            phone.scan()
+            val a = case.from.resolve("a")
+            when (change) {
+                "size" -> edit(a, "longer text")
+                "inode" -> { Files.move(a, case.dir.resolve("old")); write(a, "TEXT A") }
+                else -> {
+                    Files.move(case.to, root.resolve("away${tests++}"))
+                    if (change == "folder") Files.createDirectory(case.to)
+                }
+            }
+            val failure = assertThrows(FsException::class.java) { run(chosen, FakeJobContext(recovered = true)) }
+            val said = when (change) {
+                "folder" -> "The folder to is not the one this job used before."
+                "missing folder" -> "The folder to can't be found."
+                else -> "Item changed. Kept a"
+            }
+            assertTrue("$change: ${failure.userMessage}", failure.userMessage.startsWith(said))
+            assertEquals(change, "folder" in change, failure.cause is InvalidCheckpoint)
+            assertTrue(change, Files.exists(a) && Files.exists(case.from.resolve("b")))
+            assertEquals(0, removed)
+        }
+    }
+
+    /**
+     * The job accepts a new change time when it has already run for long. Right after its last look at
+     * the contents, another program edits the file within the same time step, unless the job waited.
+     */
+    @Test fun aSourceWithANewTimeIsNotRemovedAfterAnEditInTheSameStep() {
+        var saves = 0
+        var stopped: Pair<Case, FakeJobContext>? = null
+        while (stopped == null) {
+            val case = case(move = true, files = listOf("a"))
+            val job = requireNotNull(stopAt(case.spec, ++saves))
+            if (job.state.optJSONObject("item0")?.optString("phase") == "copied") stopped = case to job
+        }
+        val (case, job) = stopped
+        val a = case.from.resolve("a")
+        phone.numbers[internal] = phone.numbers.getValue(internal) - 5
+        phone.scan()
+        val shown = phone.look(a.loc()).changed!!
+        var passed = 0L
+        var waited = false
+        var read = 0
+        phone.onRead = { path ->
+            if (path == a) when (++read) {
+                1 -> passed += 60_000 // compared with the saved checksum, and the new time is accepted
+                2 -> { edit(a); if (!waited) phone.show(a, shown) }
+            }
+        }
+        run(case, object : JobContext by job {
+            override fun nanoTime() = passed * 1_000_000
+            override fun currentTimeMillis() = shown
+            override suspend fun waitFor(millis: Long) { waited = true; passed += millis }
+        })
+        assertTrue("$read", read >= 2)
+        assertTrue("${job.results}", Files.exists(a))
+        assertEquals("TEXT A", Files.readString(a))
+        assertEquals("text a", Files.readString(case.to.resolve("a")))
+        assertEquals(ItemOutcome.FAILED, job.results.last().outcome)
+    }
+
+    /** Its new time is older than any time step, so an edit would show. */
+    @Test fun aSourceWithAnOldNewTimeIsNotWaitedFor() {
+        for (saves in 1..8) {
+            val case = case(move = true)
+            val job = requireNotNull(stopAt(case.spec, saves))
+            phone.scan()
+            run(case, object : JobContext by job {
+                override fun currentTimeMillis() = System.currentTimeMillis() + 3_600_000
+            })
+            assertTrue("$saves: ${job.results}", job.results.all { it.outcome == ItemOutcome.DONE })
+            assertEquals("$saves", emptyList<Long>(), job.waits)
+        }
+    }
+
     /** The file to replace is a source of the job under a second name, which only the numbers show. */
     @Test fun replaceNeverHitsTheSourceAfterANewNumber() {
-        for (move in listOf(false, true)) {
+        for (move in listOf(false, true)) for (address in listOf(internal, sdcard)) {
             val case = case(move)
+            if (address == sdcard) case.spec.put("sources", JSONArray(listOf("a", "b").map { case.from.resolve(it).onSdcard().loc().toJson() }))
             val a = case.from.resolve("a")
             val second = Files.createLink(case.dir.resolve("a"), a)
             // The plan is saved, and nothing else.
@@ -556,7 +718,9 @@ class RestartTest {
         assertEquals("/storage/emulated/0", storageVolume("/storage/emulated/0"))
         assertEquals("/storage/emulated/10", storageVolume("/storage/emulated/10/a/b\nc"))
         assertEquals("/storage/1234-ABCD", storageVolume("/storage/1234-ABCD/DCIM"))
-        for (path in listOf("/storage", "/storage/", "/storage/emulated", "/storage/emulated/x", "/storage/self/primary", "/data/user/0/app", "/x/storage/emulated/0"))
+        for (path in listOf("/sdcard/a", "/mnt/sdcard/a/b\nc", "/storage/self/primary/a"))
+            assertEquals(path, "/storage/emulated/0", storageVolume(path))
+        for (path in listOf("/storage", "/storage/", "/storage/emulated", "/storage/emulated/x", "/storage/self/primary", "/sdcard", "/sdcard2/x", "/mnt/sdcard", "/data/user/0/app", "/x/storage/emulated/0"))
             assertNull(path, storageVolume(path))
     }
 
