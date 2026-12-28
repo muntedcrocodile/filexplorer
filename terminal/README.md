@@ -89,8 +89,8 @@ Both shells: `TERM=xterm-256color`, `TERMINFO=files/terminfo` (copied from `file
 `COLORTERM=truecolor`, `LANG=C.UTF-8`, `TMPDIR`=cache dir, plus the inherited app environment
 (`ANDROID_*`, `BOOTCLASSPATH`, …) so toybox/`am`/`pm` work.
 
-A shell reads the saved history when it starts. It doesn't see commands that were typed in another
-shell after that. A new shell does.
+The search on Up and Ctrl-R, and the command `history`, also show what other shells ran meanwhile. The
+suggestions while you type use the history that the shell read at its start.
 
 ## Logging
 
