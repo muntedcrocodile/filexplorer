@@ -771,6 +771,86 @@ class RemoteFixtureTest {
         }
     }
 
+    /** Loses its connection just before or just after the server carries out the change with this number. */
+    private class LostAt(val at: Int, val after: Boolean) {
+        var changes = 0
+        var down = false
+        fun wrap(real: ProtocolSession): ProtocolSession = object : ProtocolSession by real {
+            private fun change(act: () -> Unit) {
+                val now = changes++ == at
+                if (!now || after) act()
+                if (!now) return
+                down = true
+                real.abort()
+                throw FsException(FsError.DISCONNECTED, "Connection lost")
+            }
+            override fun setAside(from: String, to: String, expected: Entry) = change { real.setAside(from, to, expected) }
+            override fun publishNoReplace(from: String, to: String, expected: Entry) = change { real.publishNoReplace(from, to, expected) }
+            override fun restoreBackup(from: String, to: String, type: EntryType) = change { real.restoreBackup(from, to, type) }
+            override fun deleteBackup(path: String, expected: Entry) = change { real.deleteBackup(path, expected) }
+        }
+    }
+
+    /** Both files are compared as the server has them, after a Replace lost its connection at each step. */
+    private fun cutOffReplace(conn: Connection, creds: RemoteCredentials, root: String, putsBack: Boolean) {
+        fun sha(bytes: ByteArray) = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+        val old = ByteArray(70_000) { (it * 7).toByte() }
+        val new = ByteArray(90_000) { (it * 13).toByte() }
+        // The second cut comes while the original is put back.
+        for (at in 0..2) for (after in listOf(false, true)) for (second in listOf(false, true)) {
+            val what = "${conn.id}, cut at $at ${if (after) "after" else "before"} the server did it, second loss: $second"
+            val local = TestEnv.init()
+            val plain = pool(conn, creds)
+            var cut = LostAt(at, after)
+            val pool = SessionPool({ conn }, creds, opener = {
+                if (cut.down) throw FsException(FsError.DISCONNECTED, "Cannot reach the server")
+                cut.wrap(plain.openSession(conn, creds))
+            })
+            val fs = RemoteFileSystem(pool).also(FileSystems::register)
+            fun path(name: String) = "$root/fx-cut-${local.fileName}$name"
+            val far = Location.Remote(conn.id, path(""), conn.address, conn.fingerprint)
+            val s = plain.openSession(conn, creds)
+            s.mkdir(path(""))
+            try {
+                s.openOutput(path("/a.bin"), append = false).use { it.write(old) }
+                val phone = Files.write(local.resolve("a.bin"), new)
+                val fake = FakeJobContext()
+                var losses = 0
+                val job = object : dev.muntedcrocodile.filexplorer.jobs.JobContext by fake {
+                    override suspend fun rest(millis: Long) {
+                        if (!cut.down) return
+                        cut = if (second && losses++ == 0) LostAt(0, after) else LostAt(99, after)
+                    }
+                }
+                val spec = JSONObject().put("sources", JSONArray().put(phone.loc().toJson())).put("dest", far.toJson()).put("move", false)
+                try { runBlocking { TransferJob.run(spec, job) } } catch (e: FsException) { throw AssertionError(what, e) }
+                val there = s.list(path("")).associate { it.name to sha(read(s.openInput(it.path, 0))) }
+                val message = fake.results.single().message.orEmpty()
+                assertTrue("$what: $there", sha(new) in there.values)
+                assertTrue("$what: $there", sha(old) in there.values || there["a.bin"] == sha(new))
+                there.keys.filter { it.startsWith(".fx-") }.forEach { assertTrue("$what: $message", it in message) }
+                if (putsBack) assertTrue("$what: $there, $message", there["a.bin"] in setOf(sha(old), sha(new)))
+                else if ("a.bin" !in there) assertTrue("$what: $message", "The old file was not put back" in message && "rename one of them to a.bin" in message)
+                assertArrayEquals(new, Files.readAllBytes(phone))
+            } finally {
+                runCatching { s.removeAll(path("")) }
+                s.close()
+                pool.shutdown()
+                plain.shutdown()
+                FileSystems.register(FakeProviderFileSystem)
+                FileSystems.register(JavaIoFileSystem)
+                local.toFile().deleteRecursively()
+            }
+        }
+    }
+
+    @Test fun cutOffReplaceOnOpenSsh() = cutOffReplace(sftpConn(auth = SftpAuth.KEY), goCredentials(), "/data", putsBack = true)
+    @Test fun cutOffReplaceOnOpenSshWithoutLinks() =
+        cutOffReplace(sftpConn(port = 22223, key = TrustedHostKey("ssh-ed25519", fingerprintOf("sftp-only-host.pub")), auth = SftpAuth.KEY), goCredentials(), "/data", putsBack = true)
+    @Test fun cutOffReplaceOnSftpGo() = cutOffReplace(goConn("sftpgo"), goCredentials(), "", putsBack = false)
+    @Test fun cutOffReplaceOnSmb() = cutOffReplace(smbConn(), FixedCredentials(secret("password")), "", putsBack = true)
+    @Test fun cutOffReplaceOnWebDav() = cutOffReplace(davConn(), FixedCredentials(secret("password")), "", putsBack = true)
+
     // ---------------- archives ----------------
 
     /**

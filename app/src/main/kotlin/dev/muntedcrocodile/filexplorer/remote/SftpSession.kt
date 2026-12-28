@@ -280,6 +280,8 @@ class SftpSession(private val conn: Connection, internal val client: SSHClient) 
 
     override fun restoreBackup(from: String, to: String, type: EntryType) = run(from) { names.publish(from, to) }
 
+    override fun checkRestore(path: String) = run(path) { names.checkRestore(path) }
+
     override fun setModified(path: String, millis: Long): Boolean = run(path) {
         change(path, FileAttributes.Flag.ACMODTIME) { now ->
             val atime = if (now.has(FileAttributes.Flag.ACMODTIME)) now.atime else millis / 1000

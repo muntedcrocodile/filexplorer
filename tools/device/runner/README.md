@@ -234,13 +234,13 @@ same again, which must work, and deletes the named part. `M8` and `M9-paused` sa
 The section `cut-off` has only `M11`. It replaces a file of 6 MB on SFTP, SMB and WebDAV, and cuts the job off in each of its four phases, once by a lost connection (`M11-sftp-lost`)
 and once by a force-stop (`M11-sftp-stop`): while the new file is written, after that and before the older one moves, while the older one is moved
 aside, and with the new one in place and the older one still there. A command on the SFTP server, which sees the files of all servers, waits for the
-phase, and `remote-route-stall.sh start --when-told` then stops all traffic at once. After that the route is taken down until the job has
-ended, or the app is stopped and opened again.
+phase, and `remote-route-stall.sh start --when-told` then stops all traffic at once. After that the route is taken down until the
+job says that it waits for the server, or the app is stopped and opened again. `M11-sftp-paused` leaves the route down until the job has paused by itself,
+which takes more than two minutes, brings it back and taps **Resume**. It does so only while the older file is aside.
 
 The files on the server decide, compared by SHA-256, and not what the app shows. The original or the new file must be complete under its own
-name, `big.bin`, and `big.bin` must never be incomplete. After a force-stop the app is opened again and goes on by itself first. The name may be missing in one case only:
-the connection was lost after the older file moved aside and before the new one got its name. Then both files must be complete under their hidden
-names. A step of its own, such as `M11-sftp-lost-text`, checks the app's words about the hidden files that are left: which is the old and which the new
+name, `big.bin`, and `big.bin` must never be incomplete. After a force-stop the app is opened again and goes on by itself first. The name may be
+missing only until the server can be reached again. A step of its own, such as `M11-sftp-lost-text`, checks the app's words about the hidden files that are left: which is the old and which the new
 file, that they are hidden, how to see them, and what to rename when `big.bin` is missing. Which file is which is decided by the checksums on the
 server, not by the hidden names. When it fails, it names what the result does not say, or says wrongly.
 After a force-stop it checks only an unfinished new file and an old file that is still hidden. When the app put the old file back, the result names the
@@ -249,7 +249,7 @@ be named in the result, and the file on the phone must be as before. A job that 
 
 The notes tell which phase was hit, what the job said, and what the server had. The third phase can last only milliseconds. A phase that was missed is tried a
 second time, and if it is missed again the step says "not tested" and names it; the others count all the same. At its end
-the step deletes its folder on the server, together with the files that the jobs named. Each of the six steps is a part of its own, so a cut
+the step deletes its folder on the server, together with the files that the jobs named. Each of the nine steps is a part of its own, so a cut
 costs only the one that runs.
 
 ## The other screens and the grid

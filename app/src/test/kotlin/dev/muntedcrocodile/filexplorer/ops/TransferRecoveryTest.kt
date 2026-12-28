@@ -120,7 +120,7 @@ class TransferRecoveryTest {
 
     /**
      * The app ends while the server moves the original to its backup name. After the restart one lookup
-     * fails, and the next ones don't show that move yet.
+     * fails, and the next ones don't show that move yet, so the names stay in the result.
      */
     @Test fun aBackupThatAServerHasNotShownYetIsNamed() {
         class Killed : Error()
@@ -157,10 +157,10 @@ class TransferRecoveryTest {
         val next = FakeJobContext(recovered = true, state = JSONObject(first.state.toString()))
         runBlocking { TransferJob.run(spec, next) }
         val message = next.results.single().message.orEmpty()
-        assertEquals("Connection lost. The old file may be ${receipt.getString("backup")}, " +
-            "the new one ${receipt.getString("stageName")}. Both are hidden. To see them, $show " +
-            "If file is missing, rename one of them to file. Source kept. Look in ${server.at(dest).display}.", message)
-        assertEquals("looked again", 0, looksAfter)
+        for (key in listOf("backup", "stageName")) assertTrue(message, receipt.getString(key) in message)
+        assertTrue(message, message.startsWith("Interrupted publication. Check file, "))
+        assertTrue("did not look again", looksAfter > 0)
+        assertEquals("original", Files.readString(dest.resolve("file")))
     }
 
     private val show = "turn on Show hidden entries in Settings."
@@ -183,15 +183,19 @@ class TransferRecoveryTest {
 
     private fun lost(): Nothing = throw FsException(FsError.DISCONNECTED, "Connection lost")
 
-    /** The connection is lost after the old file was moved aside. No file has the normal name then. */
+    /**
+     * The connection is lost after the old file was moved aside, and then the server refuses the
+     * sign-in. No file has the normal name then.
+     */
     @Test fun aReplacementThatStopsHalfwayTellsWhichFileIsWhich() {
         var gone = false
+        fun refused(): Nothing = throw FsException(FsError.AUTH, "Sign-in refused")
         val server = object : SftpLikeFs() {
             override fun rename(location: Location, newName: String): Location.Remote {
                 if (gone) lost()
                 return super.rename(location, newName).also { gone = true }
             }
-            override fun stat(location: Location) = if (gone) lost() else super.stat(location)
+            override fun stat(location: Location) = if (gone) refused() else super.stat(location)
         }
         val job = replaced(server)
         val old = job.hidden("backup")
@@ -208,6 +212,7 @@ class TransferRecoveryTest {
     @Test fun aRestoreThatFailsAfterARestartTellsWhichFileIsWhich() {
         class Killed : Error()
         Remote.init(ConnectionStore(root.resolve("profiles").toFile(), root.resolve("secrets").toFile(), null))
+        var tries = 0
         val server = object : SftpLikeFs() {
             override fun replaceRecoverably(
                 staged: Location, expected: Entry, backupName: String, expectedStage: Entry?,
@@ -217,7 +222,10 @@ class TransferRecoveryTest {
                 rename(expected.location, backupName)
                 throw Killed()
             }
-            override fun restoreBackupExclusive(backup: Entry, name: String) = lost()
+            override fun restoreBackupExclusive(backup: Entry, name: String): Unit {
+                tries++
+                throw FsException(FsError.IO, "The server refused")
+            }
         }
         FileSystems.register(server)
         Files.writeString(source.resolve("file"), "payload")
@@ -227,10 +235,11 @@ class TransferRecoveryTest {
         assertThrows(Killed::class.java) { runBlocking { TransferJob.run(spec, first) } }
         val next = FakeJobContext(recovered = true, state = JSONObject(first.state.toString()))
         runBlocking { TransferJob.run(spec, next) }
-        assertEquals("Restore unconfirmed. Check file. Connection lost. The old file may be ${next.hidden("backup")}, " +
+        assertEquals("Restore unconfirmed. Check file. The server refused. The old file may be ${next.hidden("backup")}, " +
             "the new one ${next.hidden("stageName")}. Both are hidden. To see them, $show " +
             "If file is missing, rename one of them to file. Source kept. Look in ${server.at(dest).display}.",
             next.results.single().message)
+        assertEquals(3, tries)
     }
 
     /** The connection is lost while the new file is written. The old one was not touched. */

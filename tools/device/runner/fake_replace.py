@@ -6,6 +6,15 @@ from fake_app import CHUNK
 from fake_smoke import SmokeApp
 
 LOST = "Connection lost"
+WAITING = "Connection lost. Trying to put the old big.bin back."
+OFFER = "big.bin may be missing on the server. When the server can be reached, choose Resume to put the old file back."
+PATIENCE = 30                     # looks until the job pauses
+
+
+# With these the older file is not put back, so that the runner has to notice what the app says or leaves.
+STAYS = {"a cut-off Replace stays aside when the server is back", "a cut-off Replace loses both files", "a cut-off Replace loses both files on SMB",
+         "a cut-off Replace leaves an incomplete file under the final name", "a cut-off Replace does not name the older file",
+         "a cut-off Replace names another backup", "a cut-off Replace cuts the new file short", "the old and the new file have each other's hidden name"}
 
 
 class ReplaceApp(SmokeApp):
@@ -19,13 +28,41 @@ class ReplaceApp(SmokeApp):
         if self.away and self.running:
             for job in self.jobs:
                 if job["status"] == "Running" and job.get("phase"):
-                    self.lost(job)
+                    if job["phase"] in ("whole", "aside") and not self.gives_up(job):
+                        if not self.bad("a cut-off Replace never ends"):
+                            job.update(waits=0, working=WAITING)
+                    else:
+                        self.lost(job)
+
+    def stays(self, job):
+        return self.fault in STAYS and (not self.fault.endswith("on SMB") or self.server_of(job["plan"][0][1]) == "smb")
+
+    def gives_up(self, job):
+        return job["phase"] == "aside" and self.bad("a cut-off Replace gives up without the server")
+
+    def wait_for_server(self, job):
+        """The job tries again and again, and then pauses. When the server is back, it puts the older file back."""
+        if self.away:
+            job["waits"] += 1
+            if job["waits"] > PATIENCE and not self.bad("a cut-off Replace never pauses"):
+                silent = self.bad("a cut-off Replace pauses without a word")
+                job.update(status="Paused", waits=0, late=True, working="" if silent else OFFER)
+            return
+        late = job.pop("late", False)
+        del job["waits"]
+        if job["phase"] == "whole" or self.stays(job) or late and self.bad("Resume does not put the older file back"):
+            return self.lost(job)
+        source, goal, stage, backup, name = self.files(job)
+        backup.rename(goal)
+        self.over(job, name, f"Restored big.bin after interrupted publication. Source kept. Check {stage.name}.")
 
     def advance(self, job):
         if job.get("recovered") and job["plan"] and job["plan"][0] and job["plan"][0][1] and not job["plan"][0][0].exists():
             job.update(plan=[], phase=None, failed=1, results=[("Failed", job["plan"][0][2], "Not found")])      # the clean-up took it while the app was closed
             return self.end(job)
         if job["plan"] and job["plan"][0] and "/cut-" in str(job["plan"][0][1]) and "big" in job["plan"][0][2] and (job.get("phase") or job.get("answer") == "Replace"):
+            if "waits" in job:
+                return self.wait_for_server(job)
             if self.stalled or self.away:
                 return None
             return self.goes_back(job) if job.pop("stopped", False) else self.replace_on_server(job)
@@ -74,7 +111,7 @@ class ReplaceApp(SmokeApp):
         """No answer comes any more. The app can only say what may be there."""
         source, goal, stage, backup, name = self.files(job)
         where = self.server_of(job["plan"][0][1])
-        words = {"writing": [stage.name], "whole": [stage.name], "aside": ["big.bin", backup.name, stage.name], "installed": ["big.bin", backup.name]}[job["phase"]]
+        words = {"writing": [stage.name], "whole": ["big.bin", backup.name, stage.name], "aside": ["big.bin", backup.name, stage.name], "installed": ["big.bin", backup.name]}[job["phase"]]
         if self.bad("a cut-off Replace never ends"):
             return
         if self.bad("a cut-off Replace makes another file"):
@@ -82,8 +119,9 @@ class ReplaceApp(SmokeApp):
         if job["phase"] == "writing" and self.bad("a cut-off Replace takes the source"):
             source.unlink()
         if job["phase"] == "whole" and self.bad("a cut-off Replace does not name the new file"):
-            words = ["big.bin"]
+            return self.over(job, name, f"{LOST}. Check big.bin. Source kept.")
         if job["phase"] == "aside":
+            self.bad("a cut-off Replace stays aside when the server is back")
             if where == "sftp" and self.bad("a cut-off Replace loses both files") or where == "smb" and self.bad("a cut-off Replace loses both files on SMB"):
                 backup.unlink()
                 stage.unlink()
@@ -99,7 +137,7 @@ class ReplaceApp(SmokeApp):
                 spare = stage.with_name("spare")
                 stage.rename(spare), backup.rename(stage), spare.rename(backup)
         older = next((word for word in words if word.startswith(".fx-backup-")), "gone")
-        advice = self.advice(older, stage.name) if job["phase"] == "aside" else self.left_over(older) if job["phase"] == "installed" else self.unfinished()
+        advice = self.advice(older, stage.name) if job["phase"] in ("whole", "aside") else self.left_over(older) if job["phase"] == "installed" else self.unfinished()
         if job["phase"] == "installed" and self.bad("a cut-off Replace takes the name away again"):
             goal.rename(stage)
             words, advice = [*words, stage.name], self.advice(backup.name, stage.name)

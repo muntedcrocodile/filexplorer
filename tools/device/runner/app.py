@@ -16,6 +16,7 @@ JOB_ASKS = "An unfinished job needs this password to continue."
 UNAVAILABLE = "Remote location unavailable"       # a tab whose connection was deleted, or leads elsewhere now
 REMOVED = "The saved connection was removed."
 NOT_LISTED = "Could not list this folder"
+WAITS_FOR_SERVER = "Connection lost. Trying to put the old"
 WAITS = 20                # seconds after which a paused job surely waits for somebody
 DRAWER = r"(Places|Bookmarks)(, .*)?|\+ New tab|\d+\. .+"       # one of these is always there while the tabs list is open
 PASTE = r"Paste(, \d+ waiting)?"        # the button while it can be used
@@ -751,6 +752,19 @@ class App:
                 raise ScreenError(f"nobody paused the job, but it waits: {line}")
             return line if line and line.startswith(FINISHED) else None
         return d.until(ended, f"the job {title!r} to end", seconds)
+
+    def without_server(self, title, until_paused=False, seconds=240):
+        """Follow a job whose server is gone, until it ends or pauses, or until it says that it waits for the server.
+        Gives its status line and the words below."""
+        def seen(screen):
+            if not screen.has("Clear finished"):
+                self.to_jobs(screen)
+                return None
+            line, words = self.job(screen, title), self.current(screen, title) or ""
+            if not line:
+                return None
+            return (line, words) if line.startswith((*FINISHED, "Paused")) or (WAITS_FOR_SERVER in words and not until_paused) else None
+        return self.device.until(seen, f"the job {title!r} to {'pause' if until_paused else 'wait for the server'}", seconds)
 
     def until_status(self, title, status, seconds=60):
         return self.device.until(lambda screen: (line := self.job(screen, title)) and line.startswith(status) and line,

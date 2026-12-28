@@ -229,6 +229,61 @@ class JobWakeLockTest {
         lock.assertReleased(2)
     }
 
+    /** A job that waits for a server keeps neither the lock nor a slot, but the service stays. */
+    @Test fun aRestingJobReleasesAndLetsOthersRun() = test {
+        val rested = CompletableDeferred<Unit>()
+        val q = queue { spec, ctx ->
+            if (spec.getInt("n") > 0) return@queue
+            ctx.rest(1_000)
+            rested.complete(Unit)
+        }
+        val waiting = List(2) { q.submit() } // as many as there are slots
+        waiting.forEach { q.await(it, JobStatus.RUNNING) }
+        lock.held.first { !it }
+        q.await(q.submit(1), JobStatus.COMPLETED)
+        assertFalse("The other job did not wait for them", rested.isCompleted)
+        assertEquals("The service stopped", 0, teardowns.get())
+        waiting.forEach { q.await(it, JobStatus.COMPLETED) }
+        lock.held.first { !it }
+        assertEquals(lock.acquired, lock.released)
+    }
+
+    @Test fun cancelEndsARestAtOnceAndNothingRunsAfterIt() = test {
+        var after = false
+        val q = queue { _, ctx ->
+            ctx.rest(50_000)
+            after = true
+        }
+        val id = q.submit()
+        q.await(id, JobStatus.RUNNING)
+        lock.held.first { !it }
+        q.cancel(id)
+        q.await(id, JobStatus.CANCELLED).also { assertFalse(after) }
+        lock.held.first { !it }
+        delay(50)
+        assertFalse(after)
+        assertEquals(lock.acquired, lock.released)
+    }
+
+    @Test fun aJobPausedWhileItRestsWaitsForResume() = test {
+        var after = false
+        val q = queue { _, ctx ->
+            ctx.rest(200)
+            after = true
+        }
+        val id = q.submit()
+        q.await(id, JobStatus.RUNNING)
+        lock.held.first { !it }
+        q.pause(id)
+        q.await(id, JobStatus.PAUSED)
+        delay(500)
+        assertFalse(after)
+        assertFalse(lock.held.value)
+        q.resume(id)
+        q.await(id, JobStatus.COMPLETED)
+        assertTrue(after)
+    }
+
     /** An archive password prompt pauses the job, then waits without reaching a checkpoint. */
     @Test fun aPausedWorkerThatNeverReachesACheckpointReleases() = test {
         val asked = CompletableDeferred<Unit>()
