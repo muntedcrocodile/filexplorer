@@ -8,6 +8,21 @@ from another storage app.
 
 ## [Unreleased]
 
+### Changed
+
+- Extracting an archive with thousands of files is much faster. Each file took longer than the one
+  before.
+- When Compress makes an archive with so many files that the app can't open it again, the job's
+  result says so.
+
+### Fixed
+
+- Archives with many files open and extract. Until now about 3,000 files in a ZIP, 4,500 in a 7z and
+  5,500 in a TAR were safe. On most phones you can now open a ZIP with about 25,000 files and a 7z or
+  TAR with about 50,000, and extract about 14,000 at once. For more, extract the archive in parts.
+- Archives whose contents are larger than 8 GiB open, and extract after you raise the limit in the
+  extract dialog. The message now says so.
+
 ## [1.0.0] - 2026-12-28
 
 Updating from 0.2.1 keeps your settings, connections, drafts and home folder.

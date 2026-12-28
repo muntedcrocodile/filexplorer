@@ -23,13 +23,17 @@ internal class ArchiveNames(private val budget: ArchiveBudget) {
             val spelling = Spelling(part, wire)
             val previous = names[key]
             if (previous == null) {
-                budget.metadata(192L + 2L * (key.length + part.length + (wire?.length ?: 0)))
+                budget.metadata(cost(key, part, wire))
                 names[key] = spelling
             } else if (previous != spelling) {
                 throw FsException(FsError.INVALID, "Ambiguous archive name: " + path)
             }
             parent = key
         }
+    }
+
+    companion object {
+        fun cost(key: String, part: String, wire: String?) = 208L + 2L * (key.length + part.length + (wire?.length ?: 0))
     }
 }
 

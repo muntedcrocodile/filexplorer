@@ -68,6 +68,9 @@ internal abstract class ArchiveReader(
     /** Opens one member's content. The stream is valid while this reader is open. */
     abstract fun open(member: RawMember): InputStream
 
+    /** Counts [members] as kept, one by one. */
+    protected fun Sequence<RawMember>.kept(budget: ArchiveBudget): List<RawMember> = onEach(budget::member).toList()
+
     protected fun tooLarge(e: MemoryLimitException) =
         FsException(FsError.UNSUPPORTED, "${container.name} needs more memory to decompress than this app allows", e)
 
@@ -125,6 +128,7 @@ internal class GuardedStream(
 
 private class ZipReader(file: File, container: Location, password: CharArray?, private val budget: ArchiveBudget) :
     ArchiveReader(file, ArchiveFormat.ZIP, container, password) {
+    private val before = budget.metadata
     private val zip: ZipFile = try {
         budget.beforeOpen()
         budget.decode { budget.zip(file) }
@@ -144,6 +148,7 @@ private class ZipReader(file: File, container: Location, password: CharArray?, p
         zip.close()
         throw e
     }
+    private var tables = budget.metadata - before
     private var zip4j: net.lingala.zip4j.model.ZipModel? = null
     private var headers: Map<Long, net.lingala.zip4j.model.FileHeader>? = null
 
@@ -172,9 +177,11 @@ private class ZipReader(file: File, container: Location, password: CharArray?, p
         val modified = runCatching { e.lastModifiedTime?.toMillis() }.getOrNull() ?: e.time.takeIf { it > 0 }
         // Mirror ZipArchiveEntry.setName so each decoded component is paired with
         // its own original bytes, even for DOS archives with backslash separators.
-        val wire = String(e.rawName, Charsets.ISO_8859_1)
+        val name = name(e)
+        // Most names are the same in both spellings. Keep one string for them.
+        val wire = String(e.rawName, Charsets.ISO_8859_1).let { if (it == name) name else it }
         return RawMember(
-            ordinal = i, rawName = name(e), type = type,
+            ordinal = i, rawName = name, type = type,
             encodedName = if (e.platform == ZipArchiveEntry.PLATFORM_FAT && '/' !in wire) wire.replace('\\', '/') else wire,
             size = if (type == EntryType.DIRECTORY) null else e.size.takeIf { it >= 0 },
             modified = modified, mode = unixMode?.and(0xfff), linkTarget = target, encrypted = encrypted(e),
@@ -182,7 +189,7 @@ private class ZipReader(file: File, container: Location, password: CharArray?, p
     }
 
     override fun members(limit: Int): MemberList =
-        MemberList(entries.asSequence().take(limit).mapIndexed { i, e -> convert(i, e) }.toList(), entries.size > limit)
+        MemberList(entries.asSequence().take(limit).mapIndexed { i, e -> convert(i, e) }.kept(budget), entries.size > limit)
 
     override suspend fun forEach(visitor: suspend (RawMember, () -> InputStream) -> Unit) {
         entries.forEachIndexed { i, e -> visitor(convert(i, e)) { open(e) } }
@@ -265,6 +272,8 @@ private class ZipReader(file: File, container: Location, password: CharArray?, p
     }
 
     override fun close() {
+        budget.release(tables)
+        tables = 0
         zip.close()
     }
 }
@@ -273,6 +282,7 @@ private class ZipReader(file: File, container: Location, password: CharArray?, p
 
 private class SevenZReader(file: File, container: Location, password: CharArray?, private val budget: ArchiveBudget) :
     ArchiveReader(file, ArchiveFormat.SEVEN_Z, container, password) {
+    private val before = budget.metadata
     private val folders: List<SevenZPreflight.Folder>
     private val sz: SevenZFile = try {
         budget.beforeOpen()
@@ -296,6 +306,7 @@ private class SevenZReader(file: File, container: Location, password: CharArray?
         sz.entries.asSequence().onEach {
             budget.entry()
             budget.path(it.name.orEmpty())
+            budget.metadata(ArchiveBudget.text(it.name))
             budget.declare(it.size)
             total += it.size
             budget.ratio(total, file.length())
@@ -305,6 +316,7 @@ private class SevenZReader(file: File, container: Location, password: CharArray?
         throw e
     }
 
+    private var tables = budget.releaseHeaders().let { budget.metadata - before }
     private val folderByEntry = run {
         var stream = 0
         entries.map { if (it.hasStream()) folders.getOrNull(stream++) else null }
@@ -352,7 +364,7 @@ private class SevenZReader(file: File, container: Location, password: CharArray?
     }
 
     override fun members(limit: Int): MemberList = MemberList(
-        entries.asSequence().take(limit).withIndex().filter { !it.value.isAntiItem }.map { convert(it.index, it.value, readLink = true) }.toList(),
+        entries.asSequence().take(limit).withIndex().filter { !it.value.isAntiItem }.map { convert(it.index, it.value, readLink = true) }.kept(budget),
         entries.size > limit,
     )
 
@@ -396,7 +408,11 @@ private class SevenZReader(file: File, container: Location, password: CharArray?
         else -> damaged(container, x)
     }
 
-    override fun close() = sz.close()
+    override fun close() {
+        budget.release(tables)
+        tables = 0
+        sz.close()
+    }
 }
 
 // --- TAR --------------------------------------------------------------------
@@ -482,7 +498,8 @@ private class TarStreamReader(file: File, format: ArchiveFormat, container: Loca
                         budget.requireLimit(++extensions <= 16, "TAR extension depth")
                         val size = TarUtils.parseOctalOrBinary(record, 124, 12)
                         budget.requireLimit(size in 0..65536, "TAR extension size")
-                        budget.metadata(512 + 4 * size)
+                        // Only global records outlive the next entry, one object for each small field.
+                        if (record[156].toInt().toChar() == 'g') budget.metadata(512 + 24 * size)
                         if (record[156].toInt().toChar() in "xgXL") {
                             // Commons strips leading slashes from extension names and may
                             // parse a sparse map before it returns the corresponding member.
@@ -496,7 +513,6 @@ private class TarStreamReader(file: File, format: ArchiveFormat, container: Loca
                     } else {
                         extensions = 0
                         budget.entry()
-                        budget.metadata(768)
                     }
                     return record
                 }
@@ -561,7 +577,7 @@ private class TarStreamReader(file: File, format: ArchiveFormat, container: Loca
         var truncated = false
         stream().use { tar ->
             walk(tar) { i, e ->
-                if (i >= limit) { truncated = true; false } else { list.add(tarMember(i, e)); true }
+                if (i >= limit) { truncated = true; false } else { list.add(tarMember(i, e).also(budget::member)); true }
             }
         }
         return MemberList(list, truncated)
