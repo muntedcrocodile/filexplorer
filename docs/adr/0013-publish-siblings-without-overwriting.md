@@ -467,6 +467,43 @@ link count differ, it saves the new ctime with the removal and expects that one
 from then on. If the look or the save doesn't happen, the other links are kept.
 An edit that restores the file time in the instant before that look is missed.
 
+Shared storage on Android is a FUSE file system. With its write-back cache the
+kernel shows its own ctime for a regular file, which can be earlier than the one
+that the storage below has saved. The saved one appears only after the kernel has
+dropped the file from memory, for example after a restart. `fstat` and
+`AT_STATX_FORCE_SYNC` show the early one too. The difference depends on when the
+last write reached the storage, so no fixed tolerance would be right.
+
+A copy or move therefore accepts another ctime of a local file only as proof that
+the file is older than the job: it is later than the planned ctime, and more than
+three seconds before the job was created. Everything else must be equal, including
+owner, group and a link count of one. The plan is always made after the job was
+created, so a change after the plan has a later ctime. The three seconds cover
+storage that rounds times down. They only make the rule stricter. What must
+never happen:
+
+- A file that changed after the plan is taken for unchanged, even if its size and
+  modification time are the same as before.
+- Another file at the same path is taken for the planned one.
+- A move removes a source whose contents are not proven equal to the copy, or that
+  changed after that proof. The job accepts the other ctime before it reads the
+  source again to compare it, and expects exactly that ctime from then on.
+- The expected ctime of a file moves more than once in a run, so that a change
+  between a check and the read, publication or removal goes unnoticed.
+- A doubtful case is accepted. Without a creation time, or with a ctime that is
+  earlier than planned or too recent, the source counts as changed and is kept.
+
+The rule compares times of the device's clock. If the job sees that the clock was
+set back, it saves that and never uses the rule again. It can't see a clock that
+was set back and forward again between two looks, or while the job was not running.
+If in that time a program also edits the file, keeps its size and restores its
+modification time, the job doesn't notice the edit. A copy then holds the contents
+from when the file was read. A move still removes the source only if its contents
+equal the copy.
+
+Deletion jobs, archive jobs, the check before a paste and the editor don't use this
+rule. They still treat another ctime as a change.
+
 Each transfer records a fresh stage name before creation or conditional PUT,
 and the backup name before replacement. Recovery checks all three names.
 A remote write without a confirmed outcome can still become visible after
