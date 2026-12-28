@@ -236,14 +236,16 @@ internal class TerminalWorkspace(context: Context) : LinearLayout(context) {
         terminal.layoutParams = params
     }
 
-    /** The key for the menu takes touches in 48 dp of height, so also just above it. */
+    /** The key for the menu also takes touches in the free space just above it, up to 48 dp. Keys and text keep their own. */
     override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
         super.onLayout(changed, l, t, r, b)
-        val key = keys.menuKey?.takeIf { keys.rows > 0 && it.isVisible }
+        val key = keys.menuKey?.takeIf { keys.rows == 1 && it.isVisible }
         reach.setEmpty()
         if (key != null) {
             key.getDrawingRect(reach)
             offsetDescendantRectToMyCoords(key, reach)
+            reach.left = maxOf(reach.left, terminal.right)
+            reach.right = width
             reach.bottom = height
             reach.top = height - (48 * resources.displayMetrics.density).roundToInt()
         }
