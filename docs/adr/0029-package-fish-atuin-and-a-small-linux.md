@@ -44,7 +44,7 @@ manager. This record allows them, within the limits below.
 - Linux gets the phone's time zone and name servers from the app, new for each shell. git in it
   trusts repositories on shared storage, whose files belong to Android, and there only.
 - The app downloads nothing for it. `apk add` and the script `recommended-install` download programs
-  when the user starts them. The script first says what it downloads, from where and how much.
+  when the user starts them. The script asks first, and names the source and the size.
 - PRoot is changed: a program stopped with Ctrl+Z stays stopped, and all programs end if PRoot ends.
 
 ### Where the programs come from
