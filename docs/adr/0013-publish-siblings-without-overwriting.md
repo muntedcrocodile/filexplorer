@@ -263,7 +263,8 @@ the job started. If the ctime is not the planned one, the job can have accepted 
 just now, so it waits until 3 seconds after this check instead. A file on this device
 needs either wait only if its modification time or ctime is within the 3 seconds before
 the comparison. The clock of a server can differ, so there every move waits, once for the
-whole job. The same wait comes before the contents check that lets a
+whole job. In a move to another volume, each further hard link to one file can wait up to
+3 seconds, because removing the link before it gave it another ctime. The same wait comes before the contents check that lets a
 job replace one of its own sources. One limit is accepted here: if a server or provider
 returns an old version of the source, the worker can delete a newer one that it
 never saw.
@@ -492,9 +493,9 @@ What must never happen in a copy or move, also then:
 Before a resumed job compares anything, it gives every saved local entry the number that
 its volume has now, and saves that. A volume is known by its path, such as
 `/storage/emulated/0` or `/storage/<ID>`, which receipts of older versions contain too.
-`/sdcard`, `/mnt/sdcard` and `/storage/self/primary` are other addresses of the shared storage
-of the current Android user. They count as the same volume, so that one file still has one
-number under all its addresses.
+Folders under `/sdcard`, `/mnt/sdcard` and `/storage/self/primary` are in the shared storage of the
+current Android user. They count as the same volume, so that one file still has one number under
+all its addresses. These three paths themselves are links and stay outside this rule.
 This alone permits nothing: the inode and everything else must still match. So the
 job goes on neither with another card nor in another folder at the same path. If the
 destination folder is missing or has another inode, the job pauses, says which folder it is,

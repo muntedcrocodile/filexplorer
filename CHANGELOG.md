@@ -36,7 +36,7 @@ from another storage app.
 - A copy or move goes on after a restart of the phone. Before, it could refuse all remaining files
   with "Source changed before copying. Source kept.", or pause with "Recovery uncertain" after every
   **Resume**, although nobody had changed anything. This also works for jobs that 1.0.0 started, that
-  still waited for their turn, or that came from a tab at `/sdcard`. If the destination folder really
+  still waited for their turn, or that use folders under `/sdcard`. If the destination folder really
   is another one or is missing, the job now says so and what to do.
 - After a restart of the phone, **Recovery drafts** could refuse to put back the original of an
   interrupted save.
