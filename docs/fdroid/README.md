@@ -202,7 +202,7 @@ differed. The known causes of differences are:
 |---|---|---|---|
 | Version | Literal in the source | Nothing | |
 | Build paths in fish, atuin, PRoot and the Linux system | Paths are mapped, and the build stops if its own path is in a program. Two builds of fish and of the Linux system in different folders were identical | Compare on F-Droid's server | S |
-| Order of the C files in fish | The build script of `pcre2-sys` compiles PCRE2 in the order that the file system lists the files. The same code then lands in another order | Sort them with a patch | S |
+| Order of the C files in fish | A patch sorts them. Two builds with opposite orders of the files were identical | Compare on F-Droid's server | S |
 | Build path, build ID and debug data in the terminal library | Paths are mapped, the build ID is off, and `:app` names the NDK that strips it. The release checks look for leftovers | Expected fixed. Compare | S |
 | Dependency list in the signing block | Turned off. The release checks reject it | Expected fixed | |
 | JDK version | CI uses 17; F-Droid defaults to a newer one | Same major version on both sides. The recipe installs 17 | S |
