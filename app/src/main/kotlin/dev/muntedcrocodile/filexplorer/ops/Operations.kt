@@ -757,10 +757,12 @@ object TransferJob : JobKind {
             val chosen = JSONObject(spec.toString()).apply { renumberVolumes() }
             val accepted = chosen.accepted(sources)
             val folder = chosen.acceptedFolder(dest)
-            if (folder != null && orMissing { targetFs.stat(dest) } == null) folder.missingFolder()
+            folder?.checkSavedFolder(targetFs)
             val plan = plan(sources, accepted, newContents = !spec.getBoolean("move"), newTime = true, ctx::checkpoint)
             ctx.checkpoint()
             val items = plan.items()
+            // Again, because planning many items takes time. A lost folder or server pauses the job, as with a saved plan.
+            folder?.checkSavedFolder(targetFs)
             val directory = Operations.checkDestination(items.filter { it.parent == null }.map { it.source }, dest, spec.newNames(), ctx::checkpoint, targetFs)
             if (folder?.matches(directory, childrenChanged = true) == false) folder.otherFolder()
             if (items.any { aliases(it.source, directory) }) invalid("Cannot transfer a folder into itself")

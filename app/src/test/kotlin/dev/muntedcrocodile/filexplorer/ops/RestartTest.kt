@@ -7,6 +7,7 @@ import dev.muntedcrocodile.filexplorer.archive.loc
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
+import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.fs.storageVolume
@@ -73,6 +74,7 @@ class RestartTest {
         private val scanned = HashMap<Long, Pair<Long, Long>>()
         var looks = 0
         var onLook: (Int) -> Unit = {}
+        var onLookAt: (Path) -> Unit = {}
         var onRead: (Path) -> Unit = {}
 
         override fun volume(location: Location): String? {
@@ -91,6 +93,7 @@ class RestartTest {
         override fun stat(location: Location): Entry {
             alive()
             onLook(++looks)
+            onLookAt(Path.of((location as Location.Local).path))
             return look(location)
         }
         fun look(location: Location): Entry {
@@ -112,7 +115,12 @@ class RestartTest {
     }
 
     private inner class Server : SftpLikeFs(id = "server") {
-        override fun stat(location: Location): Entry { alive(); return super.stat(location) }
+        var offline = false
+        override fun stat(location: Location): Entry {
+            alive()
+            if (offline) throw FsException(FsError.DISCONNECTED, "Offline")
+            return super.stat(location)
+        }
         override fun delete(location: Location) { alive(); super.delete(location) }
         override fun rename(location: Location, newName: String): Location.Remote { alive(); return super.rename(location, newName) }
         override fun openInput(location: Location, offset: Long) =
@@ -491,6 +499,43 @@ class RestartTest {
             assertEquals(0, removed)
         }
     }
+
+    private fun pausesAndGoesOn(remote: Boolean, prompt: String, lose: (Case) -> Unit, back: (Case) -> Unit) {
+        // Lost before the job starts, or while it plans.
+        for (move in listOf(false, true)) for (planning in listOf(false, true)) {
+            val case = case(move, remote)
+            val chosen = Case(case.dir, case.from, case.to, case.pasted())
+            val job = FakeJobContext(recovered = true)
+            var lost = false
+            // Only the plan looks at the second item.
+            if (planning) phone.onLookAt = { if (!lost && it == case.from.resolve("b")) { lost = true; lose(case) } } else lose(case)
+            val failure = assertThrows(FsException::class.java) { run(chosen, job) }
+            phone.onLookAt = {}
+            val pause = failure.cause as? InvalidCheckpoint
+            assertTrue("move $move, planning $planning: ${failure.userMessage}", pause != null && pause.prompt.startsWith(prompt))
+            assertEquals(planning, lost)
+            for (n in listOf("a", "b")) assertEquals("text $n", Files.readString(case.from.resolve(n)))
+            assertEquals(0, removed)
+            assertTrue(job.results.isEmpty())
+            back(case)
+            assertEquals(emptyList<Path>(), Files.list(case.to).use { it.toList() })
+            run(chosen, job)
+            assertTrue("${job.results}", job.results.size >= 2 && job.results.all { it.outcome == ItemOutcome.DONE })
+            for (n in listOf("a", "b")) assertEquals("text $n", Files.readString(case.to.resolve(n)))
+        }
+    }
+
+    @Test fun aJobWithoutAPlanPausesIfAFileLiesWhereItsFolderWas() =
+        pausesAndGoesOn(remote = false, "The folder to is not the one this job used before.",
+            lose = { Files.move(it.to, it.dir.resolve("away")); write(it.to, "a file") },
+            back = {
+                assertEquals("a file", Files.readString(it.to))
+                Files.delete(it.to)
+                Files.move(it.dir.resolve("away"), it.to)
+            })
+
+    @Test fun aJobWithoutAPlanPausesWhileItsServerIsOffline() =
+        pausesAndGoesOn(remote = true, "The server can't be reached.", lose = { server.offline = true }, back = { server.offline = false })
 
     /**
      * The job accepts a new change time when it has already run for long. Right after its last look at
