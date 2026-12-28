@@ -8,6 +8,11 @@ from another storage app.
 
 ## [Unreleased]
 
+### Changed
+
+- The app's fish is now built with its C files in a fixed order, so two builds of the same version
+  give the same program. fish itself works as before.
+
 ### Fixed
 
 - In a tab with a shell, "Waiting for the shell prompt" could stay after you tapped a folder that you
