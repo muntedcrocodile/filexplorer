@@ -34,7 +34,9 @@ class UpdateApp(LinuxApp):
             job["rescanned"] = set()
             if self.reads(job) in ("copy", "replace", "move", "kept") and not same:         # the scan comes after the first job was resumed
                 job["rescanned"] = {path.name for path, *_ in [each for each in job["plan"] if each and each[0].is_file()][-LATE:]}
-                self.late_paths |= {f"{path.parent.name}/{path.name}" for path, *_ in job["plan"] if path.name in job["rescanned"]}
+                self.late_paths |= {f"{folder}/{name}" for name in job["rescanned"] for folder in (self.reads(job), *["replaced"] * (self.reads(job) == "replace"))}
+                if self.reads(job) == "replace" and self.bad("a Replace keeps an older file that did not change"):
+                    job["rescanned"].add(job["plan"][0][0].name)
         self.at_the_break("restart/move", "a file is lost at the restart")
 
     @staticmethod

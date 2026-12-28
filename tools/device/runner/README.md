@@ -271,8 +271,8 @@ the number of the storage changes too. Nobody changed the files, so a job that w
    When the media scan does not come then, the runner gives the last 20 files, which still wait, another change time with `touch`. Their contents and dates stay.
    The other three jobs go on after the scan: the step `T-times` waits for it, for 3 minutes at most.
 
-All 100 files of each job must arrive, and no job may refuse a file or pause again. Only the copy that replaces files may leave some of them: those whose change time
-differs, when the job says to start them again. Both versions must still be there then, and the runner does what the job says.
+All 100 files of each job must arrive, and no job may refuse a file or pause again. Only the copy that replaces files may leave some of them: those whose older version
+has another change time now, when the job says to start them again. Both versions must still be there then, and the runner does what the job says.
 
 When no file that waits has another time, the step `T-times` or `T-at-once` is "not tested", and the good end of the jobs proves nothing about this. Then do all
 three again. `restart-times.txt` names every file that differs.

@@ -204,6 +204,7 @@ def restart_before(run):
             state["jobs"][kind] = {"created": created, "planned": times, "line": run_line(run, kind)}
             notes.append(f"{WHAT[kind]}: storage {', '.join(numbers)}, planned {(created - max(times.values())) / 1000:.1f} s after the last change; "
                          f"{len(differing(times, shown))} of {len(shown)} change times differ already now")
+        state["older"] = change_times(run, TARGET["replace"][1])       # the job never read these, so their times decide whether it may replace them
         state |= {"boot": run.phone.shell(BOOT).strip(), "storage": run.phone.shell(STORAGE).strip()}
         run.phone.force_stop()
         (run.folder / STATE).write_text(json.dumps(state))
@@ -322,8 +323,8 @@ def ends(run, kind, state, notes):
     kept = whole(run, kind, source, target)
     failed = {} if line.startswith("Completed ·") else failures(run, title)
     if kind == "replace" and failed and set(failed) == set(kept) and all(AGAIN.search(words) for words in failed.values()):
-        now = change_times(run, f"restart/{kind}")
-        if same := sorted(set(kept) - set(differing(state["jobs"][kind]["planned"], now))):
+        now = change_times(run, folder)
+        if same := sorted(set(kept) - set(differing(state["older"], {name: now[name] for name in kept}))):
             raise StepFailed(f"{line}: not replaced, although nothing about them changed: {', '.join(same[:20])}")
         notes.append(f"{len(failed)} files were not replaced and have both versions. The job says: {failed[min(failed)]}")
         run.world.put(place, folder, {**want, **{name: older[name] for name in kept}})
@@ -389,7 +390,7 @@ def restart_after(run):
         if run_line(run, AT_ONCE).startswith("Paused"):
             resume(run, title_of(run, AT_ONCE))
         ends(run, AT_ONCE, state, notes)
-    with run.step("T-times", "After the media scan: files of each job that waits have another change time than it noted, or the test proves nothing", alone=True) as notes:
+    with run.step("T-times", "After the media scan: files of each job that waits have another change time than before, or the test proves nothing", alone=True) as notes:
         wait_for_scan(run, state, notes)
     for kind in LATER:
         with run.step(f"T-{kind}-resumed", f"Resume: all {FILES} files of the {WHAT[kind]} are there, and none was refused", alone=True) as notes:
@@ -404,7 +405,8 @@ def wait_for_scan(run, state, notes):
     while True:
         lines, waiting, found = [], {}, {}
         for kind in WHAT:
-            old, now = state["jobs"][kind]["planned"], change_times(run, f"restart/{kind}")
+            # Of the job that replaces files, the older ones count.
+            old, now = (state["older"], change_times(run, TARGET[kind][1])) if kind == "replace" else (state["jobs"][kind]["planned"], change_times(run, f"restart/{kind}"))
             there, want = run.world.part(*TARGET[kind]), hashes(files_of(kind)) if kind == "replace" else {}
             done = {name for name in there if kind != "replace" or there[name] == want.get(name)}
             found[kind] = differing(old, now)

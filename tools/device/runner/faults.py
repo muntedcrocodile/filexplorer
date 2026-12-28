@@ -441,6 +441,7 @@ FAULTS = {
     "a copy waits for ever when the number of the storage changed": ("restart-after", "T-copy-resumed", False),
     "a Replace loses an older file": ("restart-after", "T-replace-resumed", True),
     "a Replace keeps an older file silently": ("restart-after", "T-replace-resumed", False),
+    "a Replace keeps an older file that did not change": ("restart-after", "T-replace-resumed", False),
     "a Replace does not say how to go on": ("restart-after", "T-replace-resumed", False),
     "no change time differs after the update": ("unfinished-after", "J-times", False, "no change time differs after the restart"),
     "the newer version refuses files with a later change time": ("unfinished-after", "J-resumed", False),
