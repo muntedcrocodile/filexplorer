@@ -19,10 +19,10 @@ Repo: https://github.com/muntedcrocodile/filexplorer.git
 # Binaries: https://github.com/muntedcrocodile/filexplorer/releases/download/v%v/filexplorer-arm64-v8a.apk
 
 Builds:
-  # Replace the commit with the full hash of the tag v0.2.1.
-  - versionName: 0.2.1
-    versionCode: 201000
-    commit: '0000000000000000000000000000000000000000'
+  # The commit of the tag v1.0.0.
+  - versionName: 1.0.0
+    versionCode: 1000000
+    commit: 'ee8ebec83db6562ccd5dbb6a4329daedfe07de84'
     subdir: app
     sudo:
       # JDK 17 matches our CI. Debian 13 only ships 21 and 25, so it comes from Debian 12.
@@ -53,5 +53,5 @@ Builds:
 
 AutoUpdateMode: Version
 UpdateCheckMode: Tags ^v\d+\.\d+\.\d+$
-CurrentVersion: 0.2.1
-CurrentVersionCode: 201000
+CurrentVersion: 1.0.0
+CurrentVersionCode: 1000000
