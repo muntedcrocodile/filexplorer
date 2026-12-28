@@ -749,7 +749,7 @@ class App:
             if not line or not line.startswith("Paused"):
                 paused = None     # it can say Paused for a moment after a tap on Resume
             elif d.clock() - (paused := paused or d.clock()) > WAITS:
-                raise ScreenError(f"nobody paused the job, but it waits: {line}")
+                raise ScreenError(f"nobody paused the job, but it waits: {line}; {self.current(screen, title) or 'without a word'}")
             return line if line and line.startswith(FINISHED) else None
         return d.until(ended, f"the job {title!r} to end", seconds)
 

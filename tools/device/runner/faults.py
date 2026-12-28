@@ -429,11 +429,22 @@ FAULTS = {
     "the app has no icon": ("look", "Q7-icon", False),
     "a cut-off Replace stays aside in the dark": ("cut-off", "M11-sftp-dark", False),
     "the record of a job misses files": ("restart-before", "T-record", False),
-    "nobody restarts the phone": ("restart-after", "T-restarted", False),
+    "nobody restarts the phone": ("restart-after", "T-at-once", False),
     "a file is lost at the restart": ("restart-after", "T-restarted", True),
     "no change time differs after the restart": ("restart-after", "T-times", False),
     "a copy refuses files with a later change time": ("restart-after", "T-copy-resumed", False),
     "a move refuses files with a later change time": ("restart-after", "T-move-resumed", False),
+    "a file is lost when a job goes on": ("restart-after", "T-copy-resumed", True),
+    "a file is refused because its time changed while the job ran": ("restart-after", "T-upload-ended", False),
+    "the job that goes on at once pauses again": ("restart-after", "T-at-once", False),
+    "a move pauses again after the restart": ("restart-after", "T-move-resumed", False),
+    "a copy waits for ever when the number of the storage changed": ("restart-after", "T-copy-resumed", False),
+    "a Replace loses an older file": ("restart-after", "T-replace-resumed", True),
+    "a Replace keeps an older file silently": ("restart-after", "T-replace-resumed", False),
+    "a Replace does not say how to go on": ("restart-after", "T-replace-resumed", False),
+    "no change time differs after the update": ("unfinished-after", "J-times", False, "no change time differs after the restart"),
+    "the newer version refuses files with a later change time": ("unfinished-after", "J-resumed", False),
+    "the paused copy pauses again after the update": ("unfinished-after", "J-resumed", False),
     "the update removes the app's data": ("unfinished-after", "J-same", False),
     "the newer version deletes both files of the Replace": ("unfinished-after", "J-there", True),
     "the newer version forgets the cut-off Replace": ("unfinished-after", "J-replaced", False),
@@ -453,4 +464,12 @@ FAULTS = {
     "Cancel waits until the archive is read": ("large", "H-open-cancel", False),
     "the app reads on after Cancel": ("large", "H-open-cancel", False),
     "Back does nothing while an archive opens": ("large", "H-open-cancel", False),
+}
+
+# What can also happen with a good app: the section that must pass all the same
+FINE = {
+    "the media scan comes while the job runs": "restart-after",
+    "a Replace takes files with a later change time": "restart-after",
+    "the number of the storage stays": "restart-after",
+    "the phone is not restarted after the update": "unfinished-after",
 }

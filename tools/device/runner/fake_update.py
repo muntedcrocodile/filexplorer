@@ -15,7 +15,7 @@ SLOW = 40                      # looks until the app has read the large TAR
 class UpdateApp(LinuxApp):
     def __init__(self, *args):
         super().__init__(*args)
-        self.boot, self.later, self.late_paths = "boot-1", False, set()
+        self.boot, self.late_paths = "boot-1", set()
         self.reading, self.listing, self.spent, self.limit_told = 0, None, 0, False
 
     # A restart of the phone, and an update
@@ -29,14 +29,57 @@ class UpdateApp(LinuxApp):
         self.stop()
         if not self.bad("nobody restarts the phone"):
             self.boot = "boot-2"
-        self.later = not self.bad("no change time differs after the restart")
+        same = self.bad("no change time differs after the restart")
         for job in self.jobs:
-            waiting = [each for each in job["plan"] if each and each[0].is_file() and "/restart/" in str(each[0])][-LATE:]
-            self.late_paths |= {path.name for path, *_ in waiting}
-            for path, *_ in waiting:
-                if job["verb"] == "Copy" and self.bad("a copy refuses files with a later change time") or job["verb"] == "Move" and self.bad("a move refuses files with a later change time"):
-                    job["accepted"][str(path)] = None
+            job["late"] = set()
+            if self.kind(job) in ("copy", "replace", "move", "kept") and not same:         # the scan comes after the first job was resumed
+                job["late"] = {path.name for path, *_ in [each for each in job["plan"] if each and each[0].is_file()][-LATE:]}
+                self.late_paths |= {f"{path.parent.name}/{path.name}" for path, *_ in job["plan"] if path.name in job["late"]}
         self.at_the_break("restart/move", "a file is lost at the restart")
+
+    @staticmethod
+    def kind(job):
+        """The last part of the folder that the job reads."""
+        return job.get("from", "").rpartition("/")[2]
+
+    def tick(self):
+        super().tick()
+        for job in self.jobs:
+            if job["status"] == "Running" and "late" in job:
+                for kind, fault in (("upload", "the job that goes on at once pauses again"), ("move", "a move pauses again after the restart"), ("copy", "a copy waits for ever when the number of the storage changed"), ("kept", "the paused copy pauses again after the update")):
+                    if self.kind(job) == kind and self.bad(fault):
+                        job["status"] = "Paused"
+        if self.reading:
+            self.reading -= 1
+        if self.listing:
+            self.listing[1] -= 1
+            if self.listing[1] <= 0:
+                self.listing = None
+
+    REFUSES = {"copy": "a copy refuses files with a later change time", "move": "a move refuses files with a later change time", "kept": "the newer version refuses files with a later change time"}
+
+    def other_now(self, job, path):
+        if path.name in job.get("late", ()) and self.kind(job) in self.REFUSES and self.bad(self.REFUSES[self.kind(job)]):
+            return True
+        changed = "late" in job and self.kind(job) == "upload" and path.stat().st_ctime_ns // 1_000_000 != dict(job["noted"])[path.name]
+        return changed and self.bad("a file is refused because its time changed while the job ran") or super().other_now(job, path)
+
+    def advance(self, job):
+        source, target, name = job["plan"][0] if job["plan"] else (None, None, None)
+        if name in job.get("late", ()) and not job["part"]:
+            if self.kind(job) == "copy" and self.bad("a file is lost when a job goes on"):
+                source.unlink()
+                return self.next(job, name)
+            if self.kind(job) == "replace" and not self.bad("a Replace takes files with a later change time"):
+                if self.bad("a Replace loses an older file"):
+                    self.real(target).unlink()
+                if self.bad("a Replace keeps an older file silently"):
+                    return self.next(job, name)
+                job["failed"] = job.get("failed", 0) + 1
+                advice = "" if self.bad("a Replace does not say how to go on") else " Start this item again."
+                job["results"].append(("Failed", name, f"{name} may have changed since you chose Replace, so it was not replaced.{advice} Source kept."))
+                return self.next(job, None)
+        return super().advance(job)
 
     def newer(self):
         """The newer version is installed over an older one that left jobs."""
@@ -54,6 +97,8 @@ class UpdateApp(LinuxApp):
             if job.get("phase") and self.bad("the newer version deletes both files of the Replace"):
                 for path in self.files(job)[1:4]:
                     path.unlink(missing_ok=True)
+        if not self.bad("the phone is not restarted after the update"):
+            self.restart_phone()
 
     def at_the_break(self, folder, fault):
         files = sorted((self.root / "sdcard/FileXplorerFixtures/test-work/auto" / folder).glob("*"))
@@ -63,11 +108,14 @@ class UpdateApp(LinuxApp):
     def run_typed(self):
         if "/../jobs/*.json" in self.typed and "cat " in self.typed and any("noted" in job for job in self.jobs):
             folder = self.home.parent / "jobs"
+            for old in folder.glob("noted-*.json"):
+                old.unlink()
             for number, job in enumerate(job for job in self.jobs if "noted" in job):
-                plan = [{"location": {"k": "local", "path": f"{job['from']}/{name}"}, "name": name, "type": "FILE", "changed": changed} for name, changed in job["noted"]]
+                plan = [{"location": {"k": "local", "path": f"{job['from']}/{name}"}, "name": name, "type": "FILE", "device": 113, "changed": changed} for name, changed in job["noted"]]
                 if self.bad("the record of a job misses files"):
                     plan.pop()
-                first = {"status": "QUEUED", "title": job["title"], "created": max(changed for _, changed in job["noted"]) + 12_000}
+                first = {"status": "QUEUED", "title": job["title"], "created": max(changed for _, changed in job["noted"]) + 12_000,
+                         "results": [{"name": name, "outcome": outcome.upper(), "message": note} for outcome, name, note in job["results"]]}
                 lines = ['["FXJ",3]', *(f"00000000 00000000 {json.dumps(each)}" for each in (first, {"changes": [[["plan"], plan]]}, {"status": "PAUSED"}))]
                 (folder / f"noted-{number}.json").write_text("\n".join(lines) + "\n")
         return super().run_typed()
@@ -93,15 +141,6 @@ class UpdateApp(LinuxApp):
                 self.listing = [before, SLOW]
             return None
         return super().open(path, folder)
-
-    def tick(self):
-        super().tick()
-        if self.reading:
-            self.reading -= 1
-        if self.listing:
-            self.listing[1] -= 1
-            if self.listing[1] <= 0:
-                self.listing = None
 
     def draw_explore(self):
         if self.listing:
@@ -194,6 +233,8 @@ class UpdateApp(LinuxApp):
     def shell(self, command, stdin=None):
         if command == "cat /proc/sys/kernel/random/boot_id":
             return 0, f"{self.boot}\n"
+        if command == "stat -c %d /storage/emulated/0":
+            return 0, "113\n" if self.boot == "boot-1" or self.bad("the number of the storage stays") else "108\n"
         if command.startswith("df -k"):
             free = 6 if self.bad("the phone has little room") else 200
             return 0, f"Filesystem 1K-blocks Used Available Use% Mounted on\n/dev/fuse 999999999 1 {free * 1024 * 1024} 1% /storage/emulated\n"
@@ -205,11 +246,15 @@ class UpdateApp(LinuxApp):
         if command.startswith("dumpsys meminfo") and self.bad("the phone does not tell the memory"):
             return 1, ""
         code, output = super().shell(command, stdin)
-        if command.endswith(STAT) and self.later:
+        if command.endswith(STAT):
+            folder = command.partition(" && ")[0].rpartition("/")[2].rstrip("'")
+            late = set(self.late_paths)
+            if folder == "upload" and self.boot != "boot-1" and self.running and (job := next(each for each in self.jobs if self.kind(each) == folder))["plan"] and self.bad("the media scan comes while the job runs"):
+                late |= {f"{folder}/{name}" for name, _ in job["noted"]} if job["done"] > 30 else set()
             lines = []
             for line in output.splitlines():
                 time, _, name = line.partition("|")
-                if name in self.late_paths:
+                if f"{folder}/{name}" in late:
                     time = re.sub(r"\.(\d{3})", lambda found: f".{(int(found[1]) + 10) % 1000:03}", time)
                 lines.append(f"{time}|{name}")
             output = "\n".join(lines) + "\n"

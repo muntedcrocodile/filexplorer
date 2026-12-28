@@ -3,6 +3,7 @@
 
 The older version leaves a paused copy, and a Replace on a server that a force-stop cut off while the older file was aside.
 Somebody installs the newer version over it, which then has to read both jobs and bring them to an end.
+Somebody can also restart the phone after that. Then the change times of the files differ from those that the older version noted.
 """
 import json
 import shutil
@@ -12,12 +13,14 @@ from phone import SHOWN_WORK, WORK
 from steps_connections import ensure, server_folder
 from steps_cut_off import ASIDE, CUT, HIDDEN, RESTORED, older_files, phase_of, settled, still_there, told_right
 from steps_release import SMALL_FILES, done_of, small_files
-from steps_restart import resume, run_line_of
+from steps_restart import BOOT, RECORDS, SCAN, STORAGE, change_times, differing, planned, restarted, resume, run_line_of, uptime
+from steps_restore import terminal_text
 from steps_transfers import Side, goes_on, hashes, only_new, put, world_check_first
 from world import FilesLost, StepFailed
 
 STATE = "unfinished.json"
 APP_STATE = "app-state-before.txt"
+TIMES = "unfinished-times.txt"
 UNFINISHED_FILES = (STATE, APP_STATE)
 SAME = ("uid", "firstInstallTime", "dataDir", "signer", "allFilesAccess")
 TRIES = 3                      # the phase can last only milliseconds
@@ -109,15 +112,34 @@ def unfinished_before(run):
         run.world.known |= {("sftp", path) for path in leftovers(now)}
         run.world.expected["sftp"].update({path: now[path] for path in leftovers(now)})
         run.world.check("the paused copy")
+    with run.step("J-record", "The change times and the number of the storage that the copy noted, from the app's own record") as notes:
+        app.page("Explore")
+        _, times, numbers = planned(terminal_text(run, RECORDS, "jobs"), title, "/kept", SMALL_FILES)
+        notes.append(f"storage {', '.join(numbers)}")
     with run.step("J-replace", "A Replace on SFTP, cut off by a force-stop while the older file is aside. The app stays closed") as notes:
         state = leave_replace(run, notes)
         notes.append(run.helper("app-state.sh", "snapshot", "before").splitlines()[-1])
-        (run.folder / STATE).write_text(json.dumps({"copy": line, "replace": state}))
-        run.report.fact("Unfinished jobs", "Now install the new build over this one with `adb install -r`, don't open the app, then run unfinished-after with --before and this folder.")
+        (run.folder / STATE).write_text(json.dumps({"copy": line, "replace": state, "planned": times, "boot": run.phone.shell(BOOT).strip(), "storage": run.phone.shell(STORAGE).strip()}))
+        run.report.fact("Unfinished jobs", "Now install the new build over this one with `adb install -r`, don't open the app, restart the phone if the test asks for it, then run unfinished-after with --before and this folder.")
 
 
 def read_state(path):
     return dict(line.split("=", 1) for line in path.read_text().splitlines() if "=" in line)
+
+
+def wait_for_other_times(run, old, copied, notes):
+    end = run.device.clock() + SCAN
+    while True:
+        now = change_times(run, "kept")
+        other = differing(old, now)
+        waiting = [name for name in other if name not in copied]
+        if waiting or run.device.clock() > end:
+            break
+        run.device.pause(5)
+    notes.append(f"{len(other)} of {len(now)} files differ, {len(waiting)} of them still wait, {uptime(run):.0f} s after the start of the phone")
+    (run.folder / TIMES).write_text("\n".join([f"differ {len(waiting)}", *(f"{name} planned {old[name]} now {now[name]}" for name in other)]) + "\n")
+    if not waiting:
+        raise Unclear("not tested: no file that waits had another change time. Do it again with new files")
 
 
 def unfinished_after(run):
@@ -146,6 +168,12 @@ def unfinished_after(run):
         for path in leftovers(run.world.expected["sftp"]):
             if path.startswith("kept/"):
                 del run.world.expected["sftp"][path]       # its unfinished part goes when the copy goes on
+    if run.phone.shell(BOOT).strip() == state["boot"]:
+        run.report.fact("Restart", "the phone was not restarted between the update and Resume")
+    else:
+        with run.step("J-times", "The phone was restarted too: files that the paused copy did not take yet have another change time than it noted", alone=True) as notes:
+            notes.append(restarted(run, state))
+            wait_for_other_times(run, state["planned"], copied, notes)
     with run.step("J-replaced", "The newer version ends the Replace: the original or the new file is complete under its name", alone=True) as notes:
         run.replacing = lambda: still_there(settled(run, "sftp", folder), old, new)
         line = goes_on(run, replace_title(run, folder), notes)

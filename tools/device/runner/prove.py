@@ -38,7 +38,7 @@ from fake_restore import looks_kept
 from fake_update import UpdateApp
 from fake_dav_folders import rounds_problem
 from fake_look import OTHERS
-from faults import FAULTS
+from faults import FAULTS, FINE
 from frame import Run
 from painted import crop
 from phone import WORK, Phone, Refused, check_command, check_write
@@ -57,7 +57,7 @@ steps_thumbnails.MANY = 1500      # the stand-in reads the folder again for ever
 # What was on the phone before the run, below the work folder. The run must stop, and leave it there.
 THERE = {"an earlier run left its folder": "load/client_key", "an earlier data copy is still on the phone": "appdata/appdata.tar"}
 # Small numbers for the large files. The stand-in reads and compares every byte at each look.
-steps_restart.LARGE = {"copy": 900_000, "move": 30_000}
+steps_restart.LARGE = {"copy": 900_000, "replace": 900_000, "move": 30_000, "upload": 900_000}
 steps_large.FILES, steps_large.FOLDERS, steps_large.GIB = 600, 20, 1 << 20
 LIMIT = 900                       # seconds of real time for one fault; far more than it needs, because the machine may be busy
 
@@ -795,6 +795,13 @@ def good_run(sections, answer="text", short=False):
     return problems, len(report.steps)
 
 
+def with_fine(what):
+    """Something that a good app or phone does only sometimes. Every step must pass."""
+    report, app, left, _, _ = quietly(FINE[what], what)
+    return [f"{step['step']}: {step['result']}: {step['note'][:300]}" for step in report.steps if step["result"] != PASS] \
+        + ([] if app.used else ["it never happened"]) + [f"left: {path}" for path in left[:5]]
+
+
 def with_fault(fault):
     sections, step, stops, *same = FAULTS[fault]
 
@@ -1050,6 +1057,7 @@ def prove(helpers=None, sections=None, names=None, jobs=4):
         good = [(group, pool.submit(good_run, group)) for group in groups]
         repeated = [] if names else [name for name in sections if name in REPEATED.values()]
         fewer = [(group, pool.submit(good_run, group, short=True)) for group in ([name for name in repeated if name != "release"], [name for name in repeated if name == "release"]) if group]
+        fine = [] if names else [(what, pool.submit(with_fine, what)) for what, section in FINE.items() if section in sections]
         waiting = [(fault, pool.submit(with_fault, fault)) for fault in faults]
         for group, result in good:
             problems, steps = result.result()
@@ -1061,6 +1069,8 @@ def prove(helpers=None, sections=None, names=None, jobs=4):
                                  "the end of update-before alone leaves what update-after needs", "the runner keeps what somebody still needs",
                                  "a run ends with one reason when the test servers are gone for good"), more):
             tell(what, result.result())
+        for what, result in fine:
+            tell(f"a good app passes when {what}", result.result())
         for fault, result in waiting:
             tell(f"{fault} -> {FAULTS[fault][1]}", [problem] if (problem := result.result()) else [])
     finally:

@@ -50,7 +50,7 @@ from steps_grid import grid                              # noqa: E402
 from steps_grid_servers import grid_servers              # noqa: E402
 from steps_linux import linux                            # noqa: E402
 from steps_look import look                              # noqa: E402
-from steps_restart import RESTART_FILES, restart_after, restart_before  # noqa: E402
+from steps_restart import RESTART_FILES, restart_after, restart_before, resume_at_once  # noqa: E402
 from steps_unfinished import UNFINISHED_FILES, unfinished_after, unfinished_before  # noqa: E402
 from steps_smoke import smoke                            # noqa: E402
 from steps_terminal import terminal                      # noqa: E402
@@ -86,8 +86,8 @@ SECTIONS = {
     "datacopy": (data_copy, "a full copy of the app's own data, which must exist before the app is uninstalled", False, False),
     "update-before": (update_before, "fill a fresh installation of the older release with things to keep", True, True),
     "update-after": (update_after, "after the newer release was installed over it: everything is still there", True, False),
-    "restart-before": (restart_before, "a copy and a move of 300 files each, paused, before somebody restarts the phone", True, True),
-    "restart-after": (restart_after, "after the restart: which change times differ now, and Resume finishes both jobs", True, False),
+    "restart-before": (restart_before, "three copies and a move of 100 files each, paused, before somebody restarts the phone", True, True),
+    "restart-after": (restart_after, "after the restart: Resume finishes all four jobs, although change times differ", True, False),
     "unfinished-before": (unfinished_before, "on an older version: a paused copy, and a Replace on a server that is cut off and left", True, True),
     "unfinished-after": (unfinished_after, "after the newer version was installed over it: both jobs come to their end, and no file is lost", True, False),
     "large": (large, "archives with 10,000 files, and with more than 8 GiB of contents: open, extract, cancel, memory", True, True),
@@ -337,10 +337,16 @@ def play(run, parsed, chosen):
         report.write()
         return                    # not our phone, so not even a teardown
     try:
+        early = chosen == ["restart-after"] and not old and not failed      # its first job goes on before the media scan comes, and runs through the next steps
+        if early:
+            undo.append("route")
+            with run.step("start-early", "The route to the test servers is up at once"):
+                run.helper("remote-route-up.sh")
+            resume_at_once(run)
         with run.step("start-identity", "The phone, its OS and the installed app") as notes:
             run.phone.check_ready()
             notes.append(run.helper("identity.sh", "auto", *([str(parsed.apk)] if parsed.apk else [])).splitlines()[-1])
-            if chosen != ["restore"]:            # whose written steps say when the app is closed
+            if chosen != ["restore"] and not early:            # whose written steps say when the app is closed
                 run.phone.force_stop()
                 run.helper("app-processes.sh", "start", "none")
         apk = installed_apk(run)
@@ -354,9 +360,11 @@ def play(run, parsed, chosen):
         write_state(run, apk, asked)
         needs_servers = any(SECTIONS[name][2] for name in covers)
         if needs_servers:
-            undo.append("route")
+            if not early:
+                undo.append("route")
             with run.step("start-route", "The route to the test servers is up"):
-                run.helper("remote-route-up.sh")
+                if not early:
+                    run.helper("remote-route-up.sh")
                 run.helper("remote-route-check.sh", "up")
             with run.step("start-clean", "Nothing of an earlier run is left, and all other files are listed") as notes:
                 left = [name for name, server in run.servers.items() if run.checker.exists(server, "auto")]

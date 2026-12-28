@@ -260,16 +260,22 @@ switches the screen on a minute later. The original must be back then, without a
 
 ## A restart of the phone
 
-Android can show a change time for a file that was just written which is a little earlier than the one it has saved. The saved one shows
-after a restart. A job that was planned before the restart must still take the file.
+At the first start after a file was made, Android's media scan gives the file a new change time once, half a minute or more after the start. At some restarts
+the number of the storage changes too. Nobody changed the files, so a job that was planned before the restart must still come to its end.
 
-1. `--sections restart-before` writes 300 new files for a copy on the phone and 300 for a move to SFTP, waits 10 seconds, and pauses both jobs after
-   some files. It takes the change times that the jobs noted from the app's own record, through the app's terminal.
-2. Restart the phone and unlock it. The runner refuses to restart a phone. Don't open the app. The program that drives the phone may need a new session.
-3. `--sections restart-after --before FOLDER` reads the change times **before** it opens the app, and then taps Resume. All 300 files of both jobs must arrive.
+1. `--sections restart-before` writes 100 new files for each of four jobs: a copy on the phone, a copy on the phone that replaces older files, a move to SFTP and
+   a copy to SFTP. It pauses each one after some files. It takes the change times and the number of the storage that the jobs noted from the app's own record,
+   through the app's terminal.
+2. Restart the phone, and unlock it if it has a lock. The runner refuses to restart a phone. Don't open the app. The program that drives the phone may need a new session.
+3. `--sections restart-after --before FOLDER`, as soon as the phone answers. Its first step resumes the copy to SFTP, so that the change times differ while the job runs.
+   When the media scan does not come then, the runner gives the last 20 files, which still wait, another change time with `touch`. Their contents and dates stay.
+   The other three jobs go on after the scan: the step `T-times` waits for it, for 3 minutes at most.
 
-When no file that was left has another time, the step `T-times` is "not tested", and the good end of the jobs proves nothing about this. Then do all
-three again. `restart-times.txt` names every file that differs, and by how much its time changed.
+All 100 files of each job must arrive, and no job may refuse a file or pause again. Only the copy that replaces files may leave some of them: those whose change time
+differs, when the job says to start them again. Both versions must still be there then, and the runner does what the job says.
+
+When no file that waits has another time, the step `T-times` or `T-at-once` is "not tested", and the good end of the jobs proves nothing about this. Then do all
+three again. `restart-times.txt` names every file that differs.
 
 ## Jobs that an older version left unfinished
 
@@ -277,6 +283,9 @@ three again. `restart-times.txt` names every file that differs, and by how much 
 the older file was aside. The app stays closed. Install the newer version over it with `adb install -r`; the version code may be the same. Then
 `--sections unfinished-after --before FOLDER` opens the app for the first time. The Replace must end by itself with the original or the new file
 under its name. The paused copy must wait, and then finish.
+
+The phone can also be restarted after the installation. The runner sees it, waits until files that the copy did not take yet have another change time, and only then
+opens the app (`J-times`).
 
 ## Large archives
 
