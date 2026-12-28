@@ -32,13 +32,13 @@ class UpdateApp(LinuxApp):
         same = self.bad("no change time differs after the restart")
         for job in self.jobs:
             job["rescanned"] = set()
-            if self.kind(job) in ("copy", "replace", "move", "kept") and not same:         # the scan comes after the first job was resumed
+            if self.reads(job) in ("copy", "replace", "move", "kept") and not same:         # the scan comes after the first job was resumed
                 job["rescanned"] = {path.name for path, *_ in [each for each in job["plan"] if each and each[0].is_file()][-LATE:]}
                 self.late_paths |= {f"{path.parent.name}/{path.name}" for path, *_ in job["plan"] if path.name in job["rescanned"]}
         self.at_the_break("restart/move", "a file is lost at the restart")
 
     @staticmethod
-    def kind(job):
+    def reads(job):
         """The last part of the folder that the job reads."""
         return job.get("from", "").rpartition("/")[2]
 
@@ -47,7 +47,7 @@ class UpdateApp(LinuxApp):
         for job in self.jobs:
             if job["status"] == "Running" and "rescanned" in job:
                 for kind, fault in (("upload", "the job that goes on at once pauses again"), ("move", "a move pauses again after the restart"), ("copy", "a copy waits for ever when the number of the storage changed"), ("kept", "the paused copy pauses again after the update")):
-                    if self.kind(job) == kind and self.bad(fault):
+                    if self.reads(job) == kind and self.bad(fault):
                         job["status"] = "Paused"
         if self.reading:
             self.reading -= 1
@@ -59,18 +59,18 @@ class UpdateApp(LinuxApp):
     REFUSES = {"copy": "a copy refuses files with a later change time", "move": "a move refuses files with a later change time", "kept": "the newer version refuses files with a later change time"}
 
     def other_now(self, job, path):
-        if path.name in job.get("rescanned", ()) and self.kind(job) in self.REFUSES and self.bad(self.REFUSES[self.kind(job)]):
+        if path.name in job.get("rescanned", ()) and self.reads(job) in self.REFUSES and self.bad(self.REFUSES[self.reads(job)]):
             return True
-        changed = "rescanned" in job and self.kind(job) == "upload" and path.stat().st_ctime_ns // 1_000_000 != dict(job["noted"])[path.name]
+        changed = "rescanned" in job and self.reads(job) == "upload" and path.stat().st_ctime_ns // 1_000_000 != dict(job["noted"])[path.name]
         return changed and self.bad("a file is refused because its time changed while the job ran") or super().other_now(job, path)
 
     def advance(self, job):
         source, target, name = job["plan"][0] if job.get("rescanned") and job["plan"] else (None, None, None)
         if name in job.get("rescanned", ()) and not job["part"]:
-            if self.kind(job) == "copy" and self.bad("a file is lost when a job goes on"):
+            if self.reads(job) == "copy" and self.bad("a file is lost when a job goes on"):
                 source.unlink()
                 return self.next(job, name)
-            if self.kind(job) == "replace" and not self.bad("a Replace takes files with a later change time"):
+            if self.reads(job) == "replace" and not self.bad("a Replace takes files with a later change time"):
                 if self.bad("a Replace loses an older file"):
                     self.real(target).unlink()
                 if self.bad("a Replace keeps an older file silently"):
@@ -249,7 +249,7 @@ class UpdateApp(LinuxApp):
         if command.endswith(STAT):
             folder = command.partition(" && ")[0].rpartition("/")[2].rstrip("'")
             late = set(self.late_paths)
-            if folder == "upload" and self.boot != "boot-1" and self.running and (job := next(each for each in self.jobs if self.kind(each) == folder))["plan"] and self.bad("the media scan comes while the job runs"):
+            if folder == "upload" and self.boot != "boot-1" and self.running and (job := next(each for each in self.jobs if self.reads(each) == folder))["plan"] and self.bad("the media scan comes while the job runs"):
                 late |= {f"{folder}/{name}" for name, _ in job["noted"]} if job["done"] > 30 else set()
             lines = []
             for line in output.splitlines():
