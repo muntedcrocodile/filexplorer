@@ -135,6 +135,7 @@ and encrypted history/transcripts remain outstanding.
 
 - Use the internal text viewer/editor and external Android apps for non-text formats via temporary URI grants.
 - Stage remote/archive/provider content when local bytes are needed, provide a clearable configurable cache, and obtain consent before large downloads. Measure and tune cache thresholds.
+- Delete a copy taken out of an encrypted archive when no tab, reader, job or noted item uses it, and leftovers at the next start. Delete the copies of a connection's archives with the connection. Clear the local shells' temporary folders only while none of their programs runs, and never through a link.
 - Bulk offline synchronization and a bundled media/PDF player are outside v1.
 
 ## Remote trust and privacy

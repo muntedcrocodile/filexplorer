@@ -7,6 +7,7 @@ import android.os.Looper
 import android.util.Log
 import android.widget.Toast
 import dev.muntedcrocodile.filexplorer.fs.shortErrorText
+import java.io.File
 import java.io.IOException
 import kotlin.concurrent.thread
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -38,6 +39,12 @@ interface ShellSession {
     fun close()
 }
 
+/**
+ * A shell can't start in a folder that is gone, such as one in the cleared temporary folder, and
+ * Restart would try the same one again.
+ */
+internal fun firstExisting(vararg folders: String): String? = folders.firstOrNull { File(it).isDirectory }
+
 internal open class LocalShellSession(
     private val context: Context,
     override val id: String,
@@ -45,6 +52,8 @@ internal open class LocalShellSession(
     private val shells: List<LocalShell> = LocalShell.ALL,
     private val onLifecycleChanged: () -> Unit,
     val kind: ShellKind = ShellKind.ANDROID,
+    /** Where the tab's first shell of any kind started. */
+    private val firstDir: String = startDir,
 ) : ShellSession {
 
     override val terminal = TerminalSession()
@@ -80,7 +89,7 @@ internal open class LocalShellSession(
     /** True while a shell process is running. */
     val isAlive: Boolean get() = transport != null
 
-    /** True while the system for the shell is being unpacked. */
+    /** True while the system for the shell is being unpacked, and until that ends also after [close]. */
     val isPreparing: Boolean get() = preparing
 
     private val terminalListener = object : TerminalSession.Listener {
@@ -109,7 +118,7 @@ internal open class LocalShellSession(
 
     private fun run(dir: String, env: ShellEnvironment) {
         paths = env.paths
-        val t = connect(env, dir) {
+        val t = connect(env, firstExisting(dir, startDir, firstDir) ?: File(context.filesDir, "home").path) {
             reported = true
             if (it is ShellProtocol.Message.Idle) prompted = true
             directory.handle(env.paths?.outside(it) ?: it)

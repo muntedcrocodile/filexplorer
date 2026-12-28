@@ -62,12 +62,13 @@ internal object ShellFiles {
         env["SHELL"] = shell.absolutePath
         env["PATH"] = "/system/bin:/system/xbin"
         env["LANG"] = "C.UTF-8"
-        env["TMPDIR"] = dir(context.cacheDir).absolutePath
+        env["TMPDIR"] = dir(ShellTemp.android(context.cacheDir)).absolutePath
         return env
     }
 
     fun dir(f: File): File {
-        if (!f.isDirectory && !f.mkdirs()) throw IOException("cannot create $f")
+        // Another thread, such as the warm-up, can create it at the same time.
+        if (!f.isDirectory && !f.mkdirs() && !f.isDirectory) throw IOException("cannot create $f")
         return f
     }
 

@@ -55,17 +55,19 @@ internal object Linux : ShellSystem {
         // Not in the system folder: a link that the user puts there could lead anywhere.
         val names = nameServers(context)
         val zone = timeZone(context)
-        val scratch = ShellFiles.dir(File(context.cacheDir, "proot"))
-        val memory = ShellFiles.dir(File(context.cacheDir, "shm"))
+        val scratch = ShellFiles.dir(ShellTemp.proot(context.cacheDir))
+        val memory = ShellFiles.dir(ShellTemp.memory(context.cacheDir))
+        // The app clears this folder. The one inside the system would keep its files.
+        val temporary = ShellFiles.dir(ShellTemp.linux(context.cacheDir))
         ShellFiles.writeOnce(File(home, INSTALL_SCRIPT), context.assets.open("filexplorer-terminal/$INSTALL_SCRIPT").use { it.readBytes() }, context.cacheDir)
 
-        val shared = listOf(home, File(context.filesDir, "fish"), File(context.filesDir, "terminfo"), libraries, File("/storage")) +
+        val shared = listOf(home, File(context.filesDir, "fish"), File(context.filesDir, "terminfo"), libraries, File("/storage"), temporary) +
             (ANDROID_FOLDERS + listOf("/dev", "/proc", "/sys")).map(::File).filter { it.isDirectory }
-        val paths = LinuxPaths(root, shared, mapOf("/sdcard" to SDCARD))
+        val paths = LinuxPaths(root, shared, mapOf("/sdcard" to SDCARD, "/tmp" to temporary.path))
         val argv = mutableListOf(proot.path, "-0", "--link2symlink", "--kill-on-exit", "-r", root.path)
         for (folder in shared) argv += listOf("-b", folder.path)
         if (File(LINKER_CONFIG).isFile) argv += listOf("-b", LINKER_CONFIG)
-        argv += listOf("-b", "$SDCARD:/sdcard", "-b", "${names.path}:/etc/resolv.conf", "-b", "${memory.path}:/dev/shm")
+        argv += listOf("-b", "$SDCARD:/sdcard", "-b", "${names.path}:/etc/resolv.conf", "-b", "${memory.path}:/dev/shm", "-b", "${temporary.path}:/tmp")
         argv += listOf("-b", "${zone.path}:/etc/localtime")
 
         val env = LinkedHashMap<String, String>()

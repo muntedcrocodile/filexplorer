@@ -285,6 +285,10 @@ class LinuxFilesTest {
         assertEquals("/storage/emulated/0/Music", paths.outside("/sdcard/Music"))
         assertEquals("/data/app/linux/v1/sdcardx", paths.outside("/sdcardx"))
         for (hidden in listOf("/", "/data/app/homework", "/data/app/linux/v10", "/system")) assertNull(hidden, paths.inside(hidden))
+        // As for the temporary folder: the app's folder keeps its own path too, and "/tmp" is another name of it.
+        val temporary = LinuxPaths(File("/data/app/linux/v1"), listOf(File("/data/cache/t")), mapOf("/tmp" to "/data/cache/t"))
+        assertEquals("/data/cache/t/a", temporary.outside("/tmp/a"))
+        assertEquals("/data/cache/t/a", temporary.inside("/data/cache/t/a"))
         val id = ShellProtocol.Message.CdOk(3, "/etc")
         assertEquals(ShellProtocol.Message.CdOk(3, "/data/app/linux/v1/etc"), paths.outside(id))
     }

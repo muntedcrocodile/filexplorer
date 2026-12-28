@@ -2008,6 +2008,8 @@ public final class TerminalEmulator {
                 break;
             case 52: // Manipulate Selection Data. Skip the optional first selection parameter(s).
                 int startIndex = textParameter.indexOf(";") + 1;
+                // FileXplorer: a request to read the clipboard. Never answer, and do not decode it to an empty text.
+                if (textParameter.startsWith("?", startIndex)) break;
                 try {
                     String clipboardText = new String(Base64.decode(textParameter.substring(startIndex), 0), StandardCharsets.UTF_8);
                     mSession.onCopyTextToClipboard(clipboardText);

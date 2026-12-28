@@ -21,17 +21,17 @@ The app is excluded from Android's cloud backup and device-to-device transfer.
 | **Editor save records:** details needed to recover an interrupted save | Until the save is finished, restored or discarded | **Settings** → Editor → Recovery drafts → Discard, on the interrupted save |
 | **Copies made for other apps.** Sharing a file, or opening it in another app, makes a full copy first. Only files from document providers are passed on directly | At least one hour, then removed at a later share or open. At most 512 MiB | **Settings** → Cache → Clear cache, after that hour |
 | **Thumbnails:** small pictures made from your files | Oldest removed first, at most 64 MiB | **Settings** → Cache → Clear cache |
-| **Copies of archives** from servers and document providers, and of archives inside other archives, made so they can be read. An archive taken out of an encrypted archive is stored without that encryption | Oldest removed first, at most 4 GiB. Copies that an unfinished job needs stay until it ends | **Settings** → Cache → Clear, beside archive copies. Finish or cancel unfinished jobs first |
+| **Copies of archives** from servers and document providers, and of archives inside other archives, made so they can be read. An archive taken out of an encrypted archive is stored without that encryption | Oldest removed first, at most 4 GiB. A copy taken out of an encrypted archive is removed when no tab, viewer, job or copied or cut item uses it any more, at the latest at the next start of the app. Copies from a server are removed when you delete its connection. Copies that an unfinished job or copied or cut items need stay until then | **Settings** → Cache → Clear, beside archive copies. Finish or cancel unfinished jobs first |
 | **Terminal history:** the commands you type in a local terminal, with the time, the folder, how long they ran and whether they worked. Commands that start with a space are not saved | Until you delete it | In the terminal: `rm -rf ~/.atuin ~/.local/share/fish/fish_history`, then close the terminal |
 | **Shell home folder:** anything you or your commands put there, such as settings | Until you delete it | Delete the files |
 | **The Linux system:** its programs, and those you install in it | Until a new version of the app replaces the system | **Settings** → Cache → Remove. Your home folder and the history stay |
-| **Temporary files** from terminal commands, thumbnails and archive jobs, and a list of which connections have thumbnails | Usually removed after use. Files left by terminal commands stay | **Clear cache** in Android's settings |
+| **Temporary files** from terminal commands, thumbnails and archive jobs, and a list of which connections have thumbnails | Usually removed after use. The temporary folders of the terminal, also `/tmp` and `/dev/shm` of the Linux terminal, are cleared when the last local shell and its programs have ended, or at the next start of the app. Files that commands of version 0.2.1 or earlier left stay | **Clear cache** in Android's settings |
 | **Settings:** view, editor, copy and move, and terminal settings, and whether notifications were requested | Until you change them | Clear the app's storage |
 
-Deleting a connection also deletes its saved password or key and its thumbnails.
-Everything else from that server stays until it expires or you clear it as shown above:
-archive copies, copies made for other apps, drafts, save records, tabs, bookmarks and job
-records.
+Deleting a connection also deletes its saved password or key, its thumbnails and the copies
+of its archives. A copy that an unfinished job or copied or cut items still use goes when they
+end. Everything else from that server stays until it expires or you clear it as shown above:
+copies made for other apps, drafts, save records, tabs, bookmarks and job records.
 
 **Clear storage** in Android's settings, or uninstalling the app, removes all of it.
 Files in shared storage and on servers stay where they are.
@@ -107,9 +107,10 @@ Three things reach the network outside those connections:
 
 - When you share a file or open it in another app, that app gets temporary, read-only
   access to that file and nothing else. It can keep its own copy.
-- Text you copy goes to Android's clipboard. Programs in the terminal can write to it. The
-  terminal ignores requests to read it, so programs on an SSH server cannot. Commands you
-  run on the phone have the app's own access, which may include the clipboard.
+- Text you copy goes to Android's clipboard. Programs in the terminal can write to it, also
+  programs on an SSH server, but only while their terminal is on screen, and the app tells you
+  when they do. The terminal ignores requests to read it, so programs on an SSH server cannot.
+  Commands you run on the phone have the app's own access, which may include the clipboard.
 - Job notifications show job titles, and can show file names and error messages. Android's
   settings decide whether they appear on the lock screen.
 
