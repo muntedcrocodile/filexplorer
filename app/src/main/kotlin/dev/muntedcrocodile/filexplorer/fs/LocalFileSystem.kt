@@ -64,6 +64,8 @@ object LocalFileSystem : FileSystem {
     override fun parent(location: Location): Location? = parentPath(path(location))?.let { Location.Local(it) }
     override fun child(dir: Location, name: String) = Location.Local(joinPath(path(dir), name))
 
+    override fun volume(location: Location) = storageVolume(path(location))
+
     private enum class PublicationMode { RENAME_OR_LINK, COPY, UNSUPPORTED }
     private val publicationSupport = ConcurrentHashMap<Long, PublicationMode>()
 
@@ -422,6 +424,11 @@ private fun checkLinked(from: String, to: String, before: Entry, stat: (String) 
         }
     }
 }
+
+private val STORAGE_VOLUME = Regex("(/storage/(?:emulated/[0-9]+|(?!(?:emulated|self)(?:/|$))[^/]+))(?:/.*)?", RegexOption.DOT_MATCHES_ALL)
+
+/** Shared storage of one Android user, or a card or drive, whose folder is named after its ID. */
+internal fun storageVolume(path: String): String? = STORAGE_VOLUME.matchEntire(path)?.groupValues?.get(1)
 
 internal data class Reservation(val device: Long, val inode: Long, val directory: Boolean) {
     fun matches(e: Entry) = e.device == device && e.inode == inode &&
