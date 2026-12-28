@@ -99,6 +99,9 @@ def crate_notices(source, env, spec, target):
         for path in sorted(Path(package['manifest_path']).parent.iterdir()):
             if path.is_file() and path.name.upper().startswith(('LICENSE', 'LICENCE', 'COPYING', 'NOTICE')):
                 texts.setdefault(path.read_text(errors='replace').strip(), []).append(label)
+    names.append(f'Rust standard library {RUST}: MIT OR Apache-2.0, and the licences of its packages below')
+    for label, text in fetch_rust.library_notices(target):
+        texts.setdefault(text, []).append(label)
     blocks = [f'{"=" * 78}\n{", ".join(sorted(set(users)))}\n\n{text}\n' for text, users in texts.items()]
     return 'Rust crates in this program\n\n' + '\n'.join(names) + '\n\n' + '\n'.join(blocks)
 
@@ -172,6 +175,7 @@ def build(name):
     (assets / f'notices/{name}-crates.txt').write_text(crate_notices(source, env, spec, ANDROID))
     lines = [f'Packaged {name}, changed for FileXplorer. Build recipe: shell-runtime/tools/build_fish.py, Rust {RUST}.']
     lines += [f'Source: {ARCHIVES[a][0][0]} sha256 {ARCHIVES[a][1]}' for a in spec['archives']]
+    lines += [f'Source: {urls[0]} sha256 {digest}' for urls, digest in fetch_rust.SOURCES.values()]
     lines += [f'Patch: shell-runtime/patches/{p} sha256 {base.sha(PATCHES / p)}'
               for patches in spec['patches'].values() for p in patches]
     (assets / f'notices/{name}-sources.txt').write_text('\n'.join(lines) + '\n')
@@ -196,7 +200,7 @@ def build_host(folder, names):
 
 def main(args):
     if args == ['--fetch']:
-        for archives in (ARCHIVES, fetch_rust.ARCHIVES):
+        for archives in (ARCHIVES, fetch_rust.ARCHIVES, fetch_rust.SOURCES):
             for name in archives:
                 base.fetch(name, archives)
     elif len(args) >= 2 and args[0] == '--host' and set(args[2:]) <= set(PROGRAMS):

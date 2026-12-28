@@ -4,7 +4,7 @@
 
   fetch_rust.py             install into build/rust and print the folder. build_fish.py does this itself.
 """
-import json, shutil, subprocess, sys, tempfile
+import json, shutil, subprocess, sys, tarfile, tempfile
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -24,6 +24,11 @@ HASHES = {
 }
 ARCHIVES = {f'{name}.tar.xz': ((f'https://static.rust-lang.org/dist/{DATE}/{name}.tar.xz',), digest)
             for name, digest in HASHES.items()}
+
+# The source of the standard library, with the packages that it uses. Programs contain it, but no build needs it.
+SOURCE = f'rust-src-{VERSION}.tar.xz'
+SOURCES = {SOURCE: ((f'https://static.rust-lang.org/dist/{DATE}/{SOURCE}',),
+                    '7fa2b6310c255785f6567c5745b38a7c75070703f777d0c8c53a867019b31128')}
 
 
 def install():
@@ -45,6 +50,20 @@ def install():
             raise SystemExit(f'Rust {VERSION} is needed, this is {found}')
         (out / 'complete').write_text(stamp)
     return out
+
+
+def library_notices(target):
+    """The licence texts of the standard library and of the packages in it. Yields names and texts."""
+    libraries = (base.BUILD / 'rust/lib/rustlib' / target / 'lib').glob('lib*.rlib')
+    linked = {path.name[3:].rsplit('-', 1)[0].replace('_', '-') for path in libraries}
+    with tarfile.open(base.fetch(SOURCE, SOURCES)) as archive:
+        for member in sorted((m for m in archive if m.isfile()), key=lambda m: m.name):
+            folder, _, name = member.name.rpartition('/')
+            package = folder.rpartition('/library/vendor/')[2]
+            wanted = folder.count('/') == 0 or package.rpartition('-')[0].replace('_', '-') in linked
+            if wanted and name.upper().startswith(('LICENSE', 'COPYRIGHT', 'COPYING', 'NOTICE')):
+                label = f'Rust standard library {VERSION}' + (f', {package}' if folder.count('/') else '')
+                yield label, archive.extractfile(member).read().decode('utf-8', 'replace').strip()
 
 
 if __name__ == '__main__':

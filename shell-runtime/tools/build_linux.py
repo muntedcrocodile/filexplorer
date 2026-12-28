@@ -31,7 +31,8 @@ HOST_IMAGE = f'alpine-minirootfs-{ALPINE}-x86_64.tar.gz'
 ARCHIVES = {
     PROOT: ((f'https://github.com/termux/proot/archive/{PROOT_COMMIT}.tar.gz',),
             '06910966d9435c7ca8b4e12d17f7064adedb8128f693249a3e5cf83d7f28f130'),
-    TALLOC: (('https://www.samba.org/ftp/talloc/talloc-2.6.0.tar.gz',),
+    TALLOC: (('https://www.samba.org/ftp/talloc/talloc-2.6.0.tar.gz',
+              f'{build_image.DISTFILES}/talloc-2.6.0.tar.gz'),
              '26e4cfaaf37ef924b453079fcc08ef5deb612caf6579b11fe29ebedd6f60d93d'),
     HOST_IMAGE: ((f'https://dl-cdn.alpinelinux.org/alpine/{build_image.BRANCH}/releases/x86_64/{HOST_IMAGE}',),
                  'b1382140c8e6c1b83d2aa7a1e2f1ea96d049110e9e75f79ea64af63ec0fa5a53'),
@@ -168,7 +169,7 @@ def notices(folder, work, packages):
 
 def recipe():
     files = [Path(__file__), Path(base.__file__), Path(build_image.__file__), PATCH, *sorted(NATIVE.iterdir())]
-    return hashlib.sha256(json.dumps([base.sha(p) for p in files]).encode()).hexdigest()
+    return hashlib.sha256(json.dumps([build_image.recipe(), *(base.sha(p) for p in files)]).encode()).hexdigest()
 
 
 def build():

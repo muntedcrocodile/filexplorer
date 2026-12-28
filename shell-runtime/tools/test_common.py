@@ -1,14 +1,18 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
+import contextlib
 import hashlib
 import io
+import json
 from pathlib import Path
 import subprocess
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
 
 import authored_terminfo as authored
 import build_fish
+import build_image
 import build_linux
 import build_terminfo
 import collect_sources
@@ -93,13 +97,32 @@ class SourcesTest(unittest.TestCase):
         urls = ('https://example.invalid/old', 'https://example.invalid/pub')
         archives = {'archive': (urls, hashlib.sha256(b'approved').hexdigest())}
         with tempfile.TemporaryDirectory() as temp, patch.object(common, 'CACHE', Path(temp)), \
-                patch('urllib.request.urlopen', side_effect=[io.BytesIO(b'wrong'), io.BytesIO(b'approved'),
-                                                            OSError(), io.BytesIO(b'wrong')]):
+                patch('time.sleep'), contextlib.redirect_stderr(io.StringIO()) as told, \
+                patch('urllib.request.urlopen', side_effect=[io.BytesIO(b'wrong'), OSError('too slow'), io.BytesIO(b'approved'),
+                                                            *(each for _ in range(3) for each in (OSError(), io.BytesIO(b'wrong')))]):
             self.assertEqual(b'approved', common.fetch('archive', archives).read_bytes())
             (Path(temp) / 'archive').unlink()
             with self.assertRaises(SystemExit):
                 common.fetch('archive', archives)
             self.assertFalse((Path(temp) / 'archive').exists())
+            self.assertIn('https://example.invalid/pub: OSError(\'too slow\')', told.getvalue())
+
+    def test_a_recipe_comes_from_the_mirror_too(self):
+        def packed(folder):
+            data = io.BytesIO()
+            with tarfile.open(fileobj=data, mode='w:gz') as archive:
+                for file in (f'{folder}/main/musl/APKBUILD', f'{folder}/main/other/APKBUILD'):
+                    member = tarfile.TarInfo(file)
+                    member.size = 4
+                    archive.addfile(member, io.BytesIO(b'text'))
+            return io.BytesIO(data.getvalue())
+        files = {'APKBUILD': b'text'}
+        pin = hashlib.sha256(json.dumps({'APKBUILD': hashlib.sha256(b'text').hexdigest()}).encode()).hexdigest()
+        with tempfile.TemporaryDirectory() as temp, patch.object(common, 'CACHE', Path(temp)), patch('time.sleep'), \
+                patch.dict(build_image.RECIPES, musl=pin), contextlib.redirect_stderr(io.StringIO()), \
+                patch('urllib.request.urlopen', side_effect=[OSError(), packed('aports')]) as opened:
+            self.assertEqual(files, build_image.recipe_files('musl'))
+            self.assertIn('github.com', opened.call_args.args[0])
 
     def test_the_terminal_description_is_the_reviewed_one(self):
         self.assertEqual(authored.SOURCE_SHA, common.sha(authored.verify_source()))
@@ -116,6 +139,8 @@ class SourcesTest(unittest.TestCase):
             self.assertEqual(before, [recipe() for recipe in recipes])
             with patch.object(common, '__file__', build_fish.__file__):
                 self.assertTrue(all(a != b for a, b in zip(before, [recipe() for recipe in recipes])))
+            with patch.object(build_image, 'recipe', return_value='another image'):
+                self.assertNotEqual(before[3], build_linux.recipe())
 
 
 if __name__ == '__main__':

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """What the build scripts of the terminal's programs share: places, pinned downloads, the log and the check
 whether a finished folder is still the one that a recipe made."""
-import hashlib, json, os, shutil, subprocess, tarfile, tempfile, urllib.request
+import hashlib, http.client, json, os, shutil, subprocess, sys, tarfile, tempfile, time, urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -33,15 +33,19 @@ def fetch(name, archives=ARCHIVES):
         return path
     with tempfile.TemporaryDirectory(dir=CACHE) as temp:
         candidate = Path(temp) / name
-        for url in urls:
-            try:
-                with urllib.request.urlopen(url, timeout=60) as src, candidate.open('wb') as dest:
-                    shutil.copyfileobj(src, dest)
-            except OSError:
-                continue
-            if sha(candidate) == digest:
-                candidate.replace(path)
-                return path
+        for attempt in range(3):
+            time.sleep(20 * attempt)
+            for url in urls:
+                try:
+                    with urllib.request.urlopen(url, timeout=60) as src, candidate.open('wb') as dest:
+                        shutil.copyfileobj(src, dest)
+                except (OSError, http.client.HTTPException) as error:
+                    print(f'{url}: {error!r}', file=sys.stderr)
+                    continue
+                if (found := sha(candidate)) == digest:
+                    candidate.replace(path)
+                    return path
+                print(f'{url}: wrong SHA-256 {found}', file=sys.stderr)
     raise SystemExit(f'{name}: no mirror provided the pinned SHA-256')
 
 

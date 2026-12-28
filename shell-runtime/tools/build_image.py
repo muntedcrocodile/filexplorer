@@ -13,7 +13,7 @@ packages keep Alpine's names and versions, so that "apk add" can install more fr
 An interrupted build goes on with the step that was cut off.
 Needs gcc, make, perl, patch, bash and fakeroot on this machine.
 """
-import glob, hashlib, io, json, os, re, shutil, subprocess, sys, tarfile, time, urllib.request
+import glob, hashlib, http.client, io, json, os, re, shutil, subprocess, sys, tarfile, time, urllib.request
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -35,7 +35,7 @@ ARCHIVES = {
     f'musl-{MUSL}.tar.gz': ((f'https://musl.libc.org/releases/musl-{MUSL}.tar.gz',
                              f'{DISTFILES}/musl-{MUSL}.tar.gz'),
                             'd585fd3b613c66151fc3249e8ed44f77020cb5e6c1e635a616d3f9f82460512a'),
-    f'zlib-{ZLIB}.tar.gz': ((f'https://zlib.net/zlib-{ZLIB}.tar.gz', f'https://zlib.net/fossils/zlib-{ZLIB}.tar.gz'),
+    f'zlib-{ZLIB}.tar.gz': ((f'https://zlib.net/zlib-{ZLIB}.tar.gz', f'{DISTFILES}/zlib-{ZLIB}.tar.gz'),
                             '02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584'),
     f'openssl-{OPENSSL}.tar.gz': ((f'https://www.openssl.org/source/openssl-{OPENSSL}.tar.gz',
                                    f'https://github.com/openssl/openssl/releases/download/openssl-{OPENSSL}/openssl-{OPENSSL}.tar.gz'),
@@ -87,15 +87,17 @@ def recipe_path(name):
 def recipe_files(name):
     """The files of Alpine's recipe for a package: names and contents."""
     path = recipe_path(name)
-    url = f'https://gitlab.alpinelinux.org/alpine/aports/-/archive/{APORTS}/aports-{APORTS}.tar.gz?path=main/{name}'
+    urls = (f'https://gitlab.alpinelinux.org/alpine/aports/-/archive/{APORTS}/aports-{APORTS}.tar.gz?path=main/{name}',
+            f'https://codeload.github.com/alpinelinux/aports/tar.gz/{APORTS}')  # the mirror packs all recipes
     for attempt in range(4):
+        url = urls[attempt % 2]
         if not path.is_file():
             base.CACHE.mkdir(parents=True, exist_ok=True)
             try:
                 with urllib.request.urlopen(url, timeout=60) as source:
                     content = source.read()
-            except OSError as error:  # the server is sometimes too slow
-                print(f'{name}: {error}', file=sys.stderr)
+            except (OSError, http.client.HTTPException) as error:  # the server is sometimes too slow
+                print(f'{url}: {error!r}', file=sys.stderr)
                 time.sleep(20 * attempt)
                 continue
             part = path.with_name(path.name + '.part')
@@ -105,7 +107,7 @@ def recipe_files(name):
         try:
             with tarfile.open(path) as archive:
                 for member in archive:
-                    if member.isfile():
+                    if member.isfile() and member.name.split('/', 1)[1].startswith(f'main/{name}/'):
                         files[member.name.split('/', 3)[3]] = archive.extractfile(member).read()
         except (tarfile.TarError, EOFError, IndexError):
             files = {}
@@ -476,7 +478,7 @@ STEPS = ['toolchain', 'musl', 'zlib', 'openssl', 'busybox', 'hosttools', 'apk', 
 
 
 def recipe():
-    files = [Path(__file__), Path(base.__file__), Path(authored.__file__), authored.verify_source(), base.NDK / 'source.properties']
+    files = [Path(__file__), Path(base.__file__), Path(authored.__file__), authored.verify_source(), authored.LOCK, base.NDK / 'source.properties']
     return hashlib.sha256(json.dumps([base.sha(p) for p in files]).encode()).hexdigest()
 
 

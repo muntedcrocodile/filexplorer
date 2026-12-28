@@ -4,17 +4,20 @@
 
   collect_sources.py FILE.tar
 
-The file holds the pinned original archives, Alpine's package recipes, every Rust crate for Android that
-the lock files of fish and atuin name, and shell-runtime with our patches and build scripts, as it is in
-the commit that is checked out. Two runs give the same bytes. The Android SDK is not needed. The Rust
-compiler is not in it: it is a tool, and its own archives are pinned in fetch_rust.py.
+The file holds the pinned original archives, the files of Alpine's package recipes that the build uses and
+checks, every Rust crate for Android that the lock files of fish and atuin name, the source of Rust's
+standard library, and shell-runtime with our patches and build scripts, as it is in the commit that is
+checked out. Two runs give the same bytes. The Android SDK is not needed.
+The compilers are not in it: they are tools, pinned in fetch_rust.py and by the version of the Android NDK.
+The helper functions that clang adds to C programs (compiler-rt) come with the NDK. Their licence, Apache
+2.0 with the LLVM exception, asks for neither their source nor a notice in compiled programs.
 """
 import io, os, shutil, subprocess, sys, tarfile
 from pathlib import Path
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import build_fish, build_image, build_linux  # noqa: E401,E402
+import build_fish, build_image, build_linux, fetch_rust  # noqa: E401,E402
 import common as base  # noqa: E402
 
 
@@ -57,13 +60,14 @@ def main(target):
     own = committed(base.ROOT, 'shell-runtime')
     build_image.fetch_all()
     files = {}
-    for archives in (base.ARCHIVES, build_fish.ARCHIVES, build_image.ARCHIVES, build_linux.ARCHIVES):
+    for archives in (base.ARCHIVES, build_fish.ARCHIVES, fetch_rust.SOURCES, build_image.ARCHIVES, build_linux.ARCHIVES):
         for name in archives:
             if name != build_linux.HOST_IMAGE:  # only for tests
                 files[f'archives/{name}'] = base.fetch(name, archives)
     for name in build_image.RECIPES:
-        path = build_image.recipe_path(name)
-        files[f'archives/{path.name}'] = path
+        # Not the archive as it was downloaded: only the contents of these files are checked.
+        for file, content in build_image.recipe_files(name).items():
+            own[f'aports-{build_image.APORTS[:12]}/main/{name}/{file}'] = content, False
     work = base.BUILD / 'sources-work'
     if work.exists():
         shutil.rmtree(work)
