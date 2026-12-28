@@ -3,13 +3,14 @@ package dev.muntedcrocodile.filexplorer.archive
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.LinearProgressIndicator
@@ -27,6 +28,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -117,7 +119,7 @@ private fun Chip(label: String, selected: Boolean, onClick: () -> Unit) {
         modifier = Modifier
             .background(if (selected) Fx.selection else Color.Transparent, RoundedCornerShape(4.dp))
             .border(1.dp, if (selected) Fx.focus else Fx.border, RoundedCornerShape(4.dp))
-            .clickable(onClick = onClick)
+            .selectable(selected, role = Role.RadioButton, onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 6.dp),
     )
 }
@@ -202,15 +204,21 @@ fun ArchiveJobPasswordHost() {
 /**
  * Discloses and, once the user agrees, performs the local copy described by [request]
  * (from [ArchiveStaging.needed] or [ArchiveErrors.stagingNeeded]). When nested archives need
- * further copies, each is asked for in turn. [onReady] is called when the archive can be opened.
+ * further copies, each is asked for in turn. When the archive around it needs a password first, it is asked
+ * for too, and stored if [canSubmit] is still true. [onReady] is called when the archive can be opened.
  */
 @Composable
-fun StagingConsentDialog(request: ArchiveStaging.Request, onReady: () -> Unit, onDismiss: () -> Unit) {
+fun StagingConsentDialog(
+    request: ArchiveStaging.Request, onReady: () -> Unit, onDismiss: () -> Unit, canSubmit: () -> Boolean = { true },
+) {
     var current by remember { mutableStateOf(request) }
     var copying by remember { mutableStateOf(false) }
     var copied by remember { mutableStateOf(0L) }
     var error by remember { mutableStateOf<String?>(null) }
     var job by remember { mutableStateOf<Job?>(null) }
+    // The names in a ZIP can be listed without its password, so this can be the first read that needs it.
+    var locked by remember { mutableStateOf<PasswordNeeded?>(null) }
+    val tab = request.owner?.takeIf { it.startsWith("tab:") }?.removePrefix("tab:")
     // Cancel takes the place of the copy button while copying, and the next copy's button takes it back.
     val asked = remember(current, copying) { Any() }
     val answers = remember { PromptGuard<Any>() }
@@ -230,10 +238,7 @@ fun StagingConsentDialog(request: ArchiveStaging.Request, onReady: () -> Unit, o
                         ?.takeIf { it.container != current.container }
                 }
                 val next = withContext(Dispatchers.IO) {
-                    val owner = request.owner
-                    if (owner != null && owner.startsWith("tab:")) {
-                        ArchivePasswords.withTab(owner.removePrefix("tab:")) { copyAndCheck() }
-                    } else copyAndCheck()
+                    if (tab != null) ArchivePasswords.withTab(tab) { copyAndCheck() } else copyAndCheck()
                 }
                 copying = false
                 if (next == null) onReady() else current = next
@@ -242,12 +247,19 @@ fun StagingConsentDialog(request: ArchiveStaging.Request, onReady: () -> Unit, o
                 throw e
             } catch (e: Throwable) {
                 copying = false
-                error = ArchiveErrors.passwordNeeded(e)?.let { "${visibleName(it.container.name)} is password protected; open it and enter the password first" }
-                    ?: messageOf(e)
+                locked = ArchiveErrors.passwordNeeded(e).takeIf { tab != null }
+                if (locked == null) error = messageOf(e)
             }
         }
     }
 
+    locked?.let { needed ->
+        ArchivePasswordDialog(needed.container, needed.wrongPassword, { locked = null }, tab, canSubmit) {
+            locked = null
+            start()
+        }
+        return
+    }
     FxDialog(
         title = "Copy ${visibleName(current.name)} to open it?",
         onDismiss = ::cancel,
@@ -523,7 +535,7 @@ fun CreateArchiveDialog(
         Line(if (sources.size == 1) visibleName(sources[0].name) else "${sources.size} items")
         Muted("In: ${visibleName(destinationDir.display)}")
         Field(name, { name = it }, "File name")
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(Modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             ArchiveFormat.creatable.forEach { f -> Chip(f.label, f == format) { choose(f) } }
         }
         if (format == ArchiveFormat.ZIP) {

@@ -138,6 +138,11 @@ from another storage app.
   they don't belong to. The line with the cursor keeps the text to the right of the cursor.
 - With the phone on its side and large text, dialogs scroll as a whole, so that you can read every
   question and reach its buttons. Before, the text between title and buttons could be out of reach.
+- With the phone on its side and the keyboard open, you can scroll to the buttons of a dialog such as
+  **Rename**. Before, they were behind the keyboard.
+- An archive inside a password-protected ZIP asks for the password when it needs it. Before, it said
+  to enter the password first, and there was no way to do that.
+- A screen reader says which format is chosen when you create an archive.
 - A second tap on a bookmark of a place closes the list of its tabs.
 - A copy setting that was damaged in storage is reported instead of silently turned off.
 - The labels of the bottom bar no longer touch each other with large text.
