@@ -20,6 +20,9 @@ SHOWN = {WRITING: "while the new file is written", WHOLE: "after it is written, 
          ASIDE: "while the older file is moved aside", INSTALLED: "with the new file in place, and the older one still aside"}
 HIDDEN = re.compile(r"\.fx-(?:stage|backup)-[0-9A-Za-z-]+")
 RESTORED = re.compile(r"Restored big\.bin|The original should be back")
+LOST, PAUSED, STOPPED = HOWS = ("lost", "paused", "stop")
+HOW = {LOST: "a lost connection that comes back while the job waits", PAUSED: "a lost connection that comes back only after the job has paused", STOPPED: "a force-stop"}
+OFFER = "choose Resume to put the old file back"
 
 
 def phase_of(there, old, new):
@@ -71,15 +74,13 @@ def wrong_advice(results, there, old, new):
     return wrong
 
 
-def told_right(line, results, there, old, new, between=False):
-    """Whether what the job says is what the server has: a complete file under its own name, and every hidden file named.
-    The name may be missing only when the connection was lost [between] moving the older file aside and publishing the new one."""
+def told_right(line, results, there, old, new):
+    """Whether what the job says is what the server has: a complete file under its own name, and every hidden file named."""
     still_there(there, old, new)
     if "big.bin" not in there:
-        if not between:
-            raise StepFailed("neither file has its own name big.bin, although the Replace was not cut off between the two renames by a lost connection")
         if gone := [what for what, value in (("the original", old), ("the new file", new)) if value not in there.values()]:
             raise StepFailed(f"big.bin is missing, and {gone[0]} is not complete on the server")
+        raise StepFailed("neither file has its own name big.bin, although the server could be reached again")
     failed, named = [each for each in results if each.startswith("Failed")], {"big.bin", *HIDDEN.findall(" ".join(results))}
     if strange := sorted(path for path in there if path != "big.bin" and not HIDDEN.fullmatch(path)):
         raise StepFailed(f"nobody made these files: {', '.join(strange)}")
@@ -134,7 +135,7 @@ def cut_off_replace(run, name, how, far, folder, aim, notes, advice):
     try:
         still = run.stall_at(run.checker.moment(run.servers[name], f"auto/{folder}", aim, size), replace)
         # Now no byte moves. The runner's own look at the server has to wait too.
-        if still and how == "stop":
+        if still and how == STOPPED:
             run.phone.force_stop()
             run.helper("remote-route-stall.sh", "end")
             still = False
@@ -145,10 +146,16 @@ def cut_off_replace(run, name, how, far, folder, aim, notes, advice):
             down = True
             run.helper("remote-route-down.sh")      # ends the connections, and what was on its way is lost
             still = False
-            line = app.finish(title, seconds=180)
+            line, words = app.without_server(title, until_paused=how == PAUSED)
+            notes.append(f"without the server: {line}; {words}")
+            if line.startswith("Paused") and OFFER not in words:
+                raise StepFailed(f"the job paused without telling what Resume does: {words}")
             run.helper("remote-route-up.sh")
             down = False
-            far.now, there = None, None             # the tab lost its connection
+            far.now, there = None, None             # the tab lost its connection, and the runner could not look either
+            if line.startswith("Paused"):
+                d.tap("Resume", which=0)
+            line = app.finish(title, seconds=300)
         else:
             there, line = {"big.bin": new}, app.finish(title, seconds=300)
     finally:
@@ -159,16 +166,18 @@ def cut_off_replace(run, name, how, far, folder, aim, notes, advice):
             run.helper("remote-route-up.sh")
     results = app.results()
     end = settled(run, name, folder)
-    hit = phase_of(end if there is None else there, old, new)
+    restored = any(RESTORED.search(each) for each in results)
+    # Once the app has put the older file back, only its words tell that it was aside. The files must fit them, see told_right.
+    hit = phase_of(there, old, new) if there is not None else ASIDE if restored else phase_of(end, old, new)
     kinds = {old: "the original", new: "the new file"}
     left = ", ".join(f"{path} ({kinds.get(value, 'incomplete')})" for path, value in sorted(end.items()))
     said = " / ".join(" ".join(each.split()) for each in results)
     notes.append(f"{SHOWN[hit] if hit else 'not cut off in time'}: {line}; {said}; on the server: {left}")
-    # After a force-stop the app has looked at the files itself. Only an unfinished write or an old file that is still aside is left for the user.
-    if leftovers(end) and (there is None or hit == WRITING or any(path.startswith(".fx-backup-") for path in end)):
+    # Once the app has put the old file back, only the new one is left, under the name that the result gives.
+    unsure = there is None and not restored
+    if leftovers(end) and (unsure or hit == WRITING or any(path.startswith(".fx-backup-") for path in end)):
         advice.append((SHOWN[hit], wrong_advice(results, end, old, new), said))        # also when the files are not right
-    # The last request may still arrive after the cut: from "whole" the older file can move aside, but nothing takes the name away again.
-    told_right(line, results, end, old, new, between=how == "lost" and there is None and hit == ASIDE and aim in (WHOLE, ASIDE))
+    told_right(line, results, end, old, new)
     run.replacing = None
     # The files that the job named may stay for now.
     world.drop(name, folder)
@@ -215,15 +224,15 @@ def tell_advice(run, name, how, advice):
 
 
 def cut_each_phase(run, name, how, advice):
-    """By a lost connection or by a force-stop."""
-    what, world, server = "a lost connection" if how == "lost" else "a force-stop", run.world, run.servers[name]
-    with run.step(f"M11-{name}-{how}", f"A Replace on {name}, cut off by {what} in each phase: the original or the new file is complete under its name") as notes:
+    """By a lost connection or by a force-stop. The wait until the job pauses is long, so that is done only while the older file is aside."""
+    what, world, server, phases = HOW[how], run.world, run.servers[name], (ASIDE,) if how == PAUSED else PHASES
+    with run.step(f"M11-{name}-{how}", f"A Replace on {name}, cut off by {what} {'while the older file is aside' if how == PAUSED else 'in each phase'}: the original or the new file is complete under its name") as notes:
         server_folder(run, name)
         if "cut/new/big.bin" not in world.expected["phone"]:
             put(run, "cut/new", {})
             run.phone.make_big(f"{WORK}/cut/new/big.bin", CUT)
             world.expected["phone"].update(only_new(world.expected["phone"], run.phone.tree(), "cut/new/big.bin"))
-        far, missed, tops = Side(run, 2, name, f"{server.address}/auto"), PHASES, []
+        far, missed, tops = Side(run, 2, name, f"{server.address}/auto"), phases, []
         for more in ("", "-2"):               # a phase that was missed gets a second try, with files of its own
             if missed:
                 tops.append(f"cut-{name}-{how}{more}")
@@ -252,5 +261,5 @@ def cut_off(run):
                 delete_auto(run, name, notes)
         run.watch(*names)
     for name in names:            # each is a part of its own, so that one that fails, or a run that is cut off, costs no other
-        for how in ("lost", "stop"):
+        for how in HOWS:
             run.part(lambda name=name, how=how: cut_replaces(run, name, how), f"M11-{name}-{how}", f"M11-{name}-{how}-text")

@@ -8,6 +8,15 @@ from another storage app.
 
 ## [Unreleased]
 
+### Changed
+
+- If the connection to a server is lost while a copy or move replaces a file there, the job now
+  reconnects and puts the old file back under its name. It tries for about two minutes, then it
+  pauses, and **Resume** tries again. Before, you had to rename a hidden file by hand.
+- On servers that can replace files when they rename one, such as SFTPGo, the old file is no longer
+  put back after a lost connection or a restart, because the new file could still arrive and replace
+  it. Both files stay, and the job's result names them and says which is the old one.
+
 ### Fixed
 
 - A copy or move from shared storage could refuse files with "Source changed before copying. Source

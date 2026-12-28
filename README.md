@@ -126,9 +126,13 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
   `.fxpart-`. Once the job has ended, its failed items name these files. Check every
   hidden file before you delete it. It may be the only copy.
 - If the connection to a server is lost while a file there is being replaced, there may be no file
-  with the normal name. The old and the new file are then both on the server under hidden names. The
-  job's result names both, and says which is the old one and which the new one. Turn on **Show hidden
-  entries** in **Settings**, check them, and rename the one you want to keep.
+  with the normal name for a while. The old and the new file are then both on the server under hidden
+  names. FileXplorer tries for about two minutes to reconnect and put the old file back. Then the job
+  pauses, and **Resume** tries again. The new file keeps its hidden name, which the job's result tells.
+- FileXplorer doesn't put the old file back if another file has taken its name, if the old file was
+  changed, or if the server can replace files when it renames one, as SFTPGo does. An archive job doesn't
+  put it back either. The job's result names both files and says which is the old one. Turn on **Show
+  hidden entries** in **Settings**, check them, and rename the one you want to keep.
 - Some WebDAV servers give neither a file's size in the folder list nor its length when it is
   downloaded. If the connection breaks there, that can look like the end of the file. The copy is then
   too short, and a move can delete the original. If the list shows no sizes on your server, copy
