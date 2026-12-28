@@ -145,9 +145,9 @@ the number of looks and taps that the section makes in `--prove`, at 0.87 second
 | `smoke` | 51 | Counted; measured 55 |
 | `release` | 55 | Counted |
 | `update-before`, `update-after` | 15, 27 | Counted; without the time to install |
-| `restart-before`, `restart-after` | 10, 10 | Guess; without the restart |
-| `unfinished-before`, `unfinished-after` | 9, 6 | Guess; without the time to install |
-| `large` | 25 | Guess; it depends on the speed of the phone's storage |
+| `restart-before`, `restart-after` | 6, 16 | Counted; without the restart |
+| `unfinished-before`, `unfinished-after` | 6, 7 | Counted; without the time to install |
+| `large` | 35 | Counted; it depends on the speed of the phone's storage |
 | `datacopy`, `restore`, `lan` | 10 each | Guess; only when they are needed |
 
 `archives` depends on the link more than the others. In the run of 100 minutes, with `FX_ROUTE_MB=3`, the steps on the phone alone took 25, as in a run before. The other 75 went to the servers:

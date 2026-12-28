@@ -200,7 +200,7 @@ class UpdateApp(LinuxApp):
         if command.startswith("cat /proc/") and command.endswith("/stat"):
             ticks = int(self.clock() * (90 if self.spent else 2))
             return 0, f"{self.pid} (d.e filexplorer) S {' '.join(['1'] * 10)} {ticks} 0 0 0\n"
-        if command.startswith("am start -a ") or command.startswith("grep -E 'MemTotal"):
+        if command in steps_large.OTHERS or command.startswith("grep -E 'MemTotal"):
             return 0, "MemTotal: 8000000 kB\nMemAvailable: 3000000 kB\n90\n"
         if command.startswith("dumpsys meminfo") and self.bad("the phone does not tell the memory"):
             return 1, ""
