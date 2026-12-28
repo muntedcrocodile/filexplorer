@@ -267,14 +267,6 @@ def _(sh, root):
     assert b'Welcome' not in sh.output and b'fish:' not in sh.output and b'rror' not in sh.output, sh.output
 
 
-@case('what is typed before the first prompt runs once')
-def _(sh, root):
-    sh.type('echo early-(math 1 + 1) >>typed-early\r')
-    prompt_ready(sh)
-    sh.run('echo later-(math 1 + 1)', rb'later-2')
-    assert (sh.start / "typed-early").read_text() == 'early-2\n'
-
-
 @case('idle prompt: folder changes, prompt is redrawn, nothing is typed')
 def _(sh, root):
     prompt_ready(sh)

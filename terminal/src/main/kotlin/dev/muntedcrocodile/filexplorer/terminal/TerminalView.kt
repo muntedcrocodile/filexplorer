@@ -116,7 +116,7 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
         scrollRemainder = 0f
     }
 
-    private val listener = object : TerminalViewListener({ session?.takesInput == true }) {
+    private val listener = object : TerminalViewListener({ session?.isRunning == true }) {
         override fun onScreenUpdated() = this@TerminalView.onScreenUpdated()
         override fun onCopyToClipboard(text: String) = copyToClipboard(text)
         // The input connection, the selection and what the screen reader has read belong to the old emulator.
@@ -131,10 +131,8 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
             resetInput(false)
             invalidate()
         }
-        override fun onInputKept() = resetInput()
         override fun onStarted() {
             stopFling()
-            inputConnection?.composition?.commit() // a word begun while the program was being prepared
             resetInput()
             modifiers?.clear()
             clearSelection()
@@ -625,7 +623,7 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
         info.isClickable = true
         info.addAction(AccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, "show keyboard"))
         info.addAction(AccessibilityAction(R.id.terminal_show_keyboard, "Show keyboard"))
-        if (session?.takesInput == true) info.addAction(AccessibilityAction(R.id.terminal_paste, "Paste"))
+        if (session?.isRunning == true) info.addAction(AccessibilityAction(R.id.terminal_paste, "Paste"))
         val scroll = scrollRange(emu)
         info.isScrollable = scroll.back || scroll.forward
         if (scroll.back) info.addAction(AccessibilityAction.ACTION_SCROLL_BACKWARD)
@@ -649,7 +647,7 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
         when (action) {
             AccessibilityNodeInfo.ACTION_CLICK, R.id.terminal_show_keyboard -> { showKeyboard(); return true }
             R.id.terminal_paste -> {
-                if (session?.takesInput != true || clipboard()?.hasPrimaryClip() != true) return false
+                if (session?.isRunning != true || clipboard()?.hasPrimaryClip() != true) return false
                 pasteFromClipboard()
                 return true
             }
@@ -728,7 +726,7 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
     /** Sends already-encoded input to the program (used by keys and the extra-key strip). */
     fun sendInput(text: String) {
         val s = session ?: return
-        if (text.isEmpty() || !s.takesInput) return
+        if (text.isEmpty() || !s.isRunning) return
         scrollToBottom()
         announcer?.onInput(text)
         hurryAnnouncement()
@@ -788,7 +786,7 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
     private inner class TerminalInputConnection : BaseInputConnection(this@TerminalView, true) {
         private val generation = emulator
         private fun active() = inputConnection === this && generation === emulator &&
-            isAttachedToWindow && hasFocus() && hasWindowFocus() && session?.takesInput == true
+            isAttachedToWindow && hasFocus() && hasWindowFocus() && session?.isRunning == true
 
         val composition = TerminalComposition(
             active = ::active,

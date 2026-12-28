@@ -144,7 +144,8 @@ internal open class LocalShellSession(
     /** Away from the main thread, because the system may have to be unpacked, or is being removed. */
     private fun enter(system: ShellSystem, dir: String, choice: LocalShell) {
         preparing = true
-        terminal.keepInput()
+        // Nothing takes input yet, so the screen says why. The line goes when the shell runs.
+        terminal.printNotice("Starting Linux…")
         _exitCode.value = null
         // A folder that the user opens now is kept until the shell is ready.
         directory.start()
@@ -155,7 +156,7 @@ internal open class LocalShellSession(
             val env = try {
                 // After an installation or update of the app or a removal of the system.
                 if (!system.ready(context)) onMain {
-                    if (!closed) terminal.printNotice("\n[Preparing Linux. This takes a moment, and later starts are fast.]\n")
+                    if (!closed) terminal.printNotice("$CLEAR_LINE\n[Preparing Linux. This takes a moment, and later starts are fast.]\n")
                 }
                 system.enter(context)
                 entered = true
@@ -167,12 +168,12 @@ internal open class LocalShellSession(
             }
             onMain {
                 preparing = false
+                if (!closed) terminal.printNotice(CLEAR_LINE)
                 if (entered && !closed && env != null) {
                     this.system = system
                     notice?.let(terminal::printNotice)
                     run(dir, env)
                 } else {
-                    terminal.dropInput()
                     if (entered) system.leave(context)
                     if (closed) onLifecycleChanged() else cannotStart(dir, choice, failure ?: IOException("no system"))
                 }
@@ -267,6 +268,7 @@ internal open class LocalShellSession(
 
     companion object {
         const val CLOSED = -2
+        private const val CLEAR_LINE = "\r\u001b[K"
         private const val START_LIMIT_MS = 15_000L
         private const val TAG = "FXTerminal"
     }

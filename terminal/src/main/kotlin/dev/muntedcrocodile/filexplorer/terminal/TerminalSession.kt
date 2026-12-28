@@ -9,7 +9,6 @@ import com.termux.terminal.TerminalEmulator
 import com.termux.terminal.TerminalOutput
 import com.termux.terminal.TerminalSessionClient
 import com.termux.terminal.restoreScrollback
-import java.io.ByteArrayOutputStream
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -35,8 +34,6 @@ class TerminalSession(columns: Int = 80, rows: Int = 24, private val transcriptR
         /** A program asked (OSC 52) to put [text] on the clipboard. */
         fun onCopyToClipboard(text: String) {}
         fun onStarted() {}
-        /** From now on, input is kept for a program that starts soon. */
-        fun onInputKept() {}
         /** [emulator] failed and was replaced while the program keeps running. */
         fun onEmulatorReplaced() {}
         fun onExit(code: Int) {}
@@ -55,14 +52,9 @@ class TerminalSession(columns: Int = 80, rows: Int = 24, private val transcriptR
         private set
     val isRunning: Boolean get() = transport != null
 
-    /** What was typed since [keepInput], for the next program. */
-    private var early: ByteArrayOutputStream? = null
-    /** True if input reaches a program, now or as soon as it starts. */
-    val takesInput: Boolean get() = transport != null || early != null
-
     private val terminalOutput = object : TerminalOutput() {
         override fun write(data: ByteArray, offset: Int, count: Int) {
-            send(data, offset, count)
+            transport?.write(data, offset, count)
         }
         override fun titleChanged(oldTitle: String?, newTitle: String?) { listeners.forEach { it.onTitleChanged(newTitle) } }
         override fun onCopyTextToClipboard(text: String) { listeners.forEach { it.onCopyToClipboard(text) } }
@@ -135,10 +127,6 @@ class TerminalSession(columns: Int = 80, rows: Int = 24, private val transcriptR
                 })
             },
         )
-        early?.toByteArray()?.let {
-            early = null
-            if (it.isNotEmpty()) newTransport.write(it, 0, it.size)
-        }
     }
 
     /** Feeds queued output into the emulator; returns true if more remains. */
@@ -196,22 +184,9 @@ class TerminalSession(columns: Int = 80, rows: Int = 24, private val transcriptR
         }
     }
 
-    /** While the next program is being prepared, keeps input for it. [attach] then hands it over. */
-    fun keepInput() {
-        early = ByteArrayOutputStream()
-        listeners.forEach { it.onInputKept() }
-    }
-
-    /** Forgets what [keepInput] kept, because that program will not start. */
-    fun dropInput() { early = null }
-
-    private fun send(bytes: ByteArray, offset: Int, length: Int) {
-        early?.write(bytes, offset, length) ?: transport?.write(bytes, offset, length)
-    }
-
     /** Sends raw bytes to the running program. */
     fun write(bytes: ByteArray, offset: Int = 0, length: Int = bytes.size) {
-        send(bytes, offset, length)
+        transport?.write(bytes, offset, length)
     }
 
     fun write(text: String) {
@@ -221,7 +196,7 @@ class TerminalSession(columns: Int = 80, rows: Int = 24, private val transcriptR
 
     /** Pastes text: strips ESC/C1 controls, maps newlines to CR, brackets it if the program enabled bracketed paste. */
     fun paste(text: String) {
-        if (takesInput) emulator.paste(text)
+        if (transport != null) emulator.paste(text)
     }
 
     /** Resizes the emulator and the program's window. */

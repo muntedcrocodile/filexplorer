@@ -58,7 +58,6 @@ class LocalShellSessionTest {
     ) {
         private val actions = LinkedBlockingQueue<() -> Unit>()
         var exit: ((Int) -> Unit)? = null
-        val typed = StringBuilder()
 
         init {
             TerminalSession::class.java.methods.single { it.name.startsWith("setPost") }.invoke(terminal, { r: Runnable -> r.run() })
@@ -72,10 +71,6 @@ class LocalShellSessionTest {
                     onReport(ShellProtocol.Message.Idle)
                     exit = onExit
                 }
-                override fun write(bytes: ByteArray, offset: Int, length: Int) {
-                    assertNotNull("not started yet", exit)
-                    typed.append(String(bytes, offset, length))
-                }
             }
     }
 
@@ -84,11 +79,13 @@ class LocalShellSessionTest {
         val session = InSystem(counted, File("requests"))
         session.startIfNeeded()
         assertTrue(session.isPreparing)
+        assertTrue("Starting Linux…" in session.terminal.emulator.screen.transcriptText)
         session.requestCd("/opened/meanwhile")
         assertEquals("/opened/meanwhile", session.pendingCd.value)
         session.turn()
         assertTrue(session.isAlive)
         assertEquals(1, counted.users)
+        assertFalse("Starting Linux…" in session.terminal.emulator.screen.transcriptText)
         assertTrue("[Something is missing]" in session.terminal.emulator.screen.transcriptText)
         session.exit!!(0)
         assertEquals(0, counted.users)
@@ -105,30 +102,6 @@ class LocalShellSessionTest {
         failing.turn()
         assertEquals(-1, failing.exitCode.value)
         assertEquals(0, counted.users)
-    }
-
-    @Test fun whatIsTypedWhileLinuxIsPreparedGoesToItsShell() {
-        val counted = Counted()
-        val session = InSystem(counted, null)
-        session.startIfNeeded()
-        session.terminal.write("ls ")
-        session.terminal.paste("/tmp")
-        assertEquals("", session.typed.toString())
-        session.turn()
-        session.terminal.write("\r")
-        assertEquals("ls /tmp\r", session.typed.toString())
-        session.exit!!(0)
-
-        counted.fails = true
-        session.restart()
-        session.terminal.write("rm old\r")
-        session.turn()
-        assertFalse(session.terminal.takesInput)
-        counted.fails = false
-        session.restart()
-        session.turn()
-        assertEquals("a later shell must not run it", "ls /tmp\r", session.typed.toString())
-        session.exit!!(0)
     }
 
     @Test fun aShellWithoutRequestsHasNoFolderSync() {
