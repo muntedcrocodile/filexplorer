@@ -60,24 +60,19 @@ asset directory contains `Apache-2.0.txt` and `wcwidth-LICENSE.txt`.
 
 ## Packaged shell
 
-`shell-runtime/tools/build_zsh.py` builds unmodified zsh 5.9.2 for Android.
-The arm64 release includes static modules zsh/main, zsh/zle, zsh/zleparameter,
-zsh/parameter, zsh/system, zsh/complete, zsh/compctl, zsh/datetime, zsh/stat
-and zsh/files.
-The executable links the wide-character terminfo library from ncurses 6.6
-statically. The APK includes the upstream licences and source archive URLs,
-checksums and module list under `filexplorer-shell/notices/`. Additional
-source file notices are in `notices/zsh-source-notices.txt`.
+[ADR-0029](../docs/adr/0029-package-fish-atuin-and-a-small-linux.md) lists the packaged programs and
+explains the licence decision. Each has its licence texts and sources in the APK:
+
+| Program | Licence | Changed by |
+|---|---|---|
+| fish 4.10.0 | GPL-2.0-only and others | `shell-runtime/patches/fish-*.patch` |
+| atuin 18.29.0 | MIT | `atuin-*.patch`, `ratatui-image-*.patch` |
+| PRoot 5.1.107.105 with talloc 2.6.0 | GPL-2.0-or-later, LGPL-3.0-or-later | `proot-*.patch` |
+| Linux system: musl, zlib, OpenSSL, BusyBox, apk-tools and Alpine's base files | see `filexplorer-linux/notices/SOURCES.txt` | patches of Alpine Linux |
 
 The single xterm-256color entry is original data from
 `shell-runtime/terminfo/filexplorer-xterm-256color.terminfo`
 (Copyright 2026 FileXplorer contributors, Apache-2.0). The source and compiled
-hashes are in `shell-runtime/terminfo/selection.json`. The same entry supplies
-the packaged terminfo file and the compiled fallback. The name supports
+hashes are in `shell-runtime/terminfo/selection.json`. The name supports
 lookup interoperability. It implies neither use of the historical entry
 nor full xterm compatibility.
-
-FileXplorer starts the installer-extracted `libfilexplorer_zsh.so` on a PTY.
-The PTY code closes unwanted inherited descriptors individually before exec.
-The app supplies `filexplorer-terminal/zshrc` as `.zshrc` for directory sync
-over two pipes using standard chpwd, precmd and zle -F hooks.

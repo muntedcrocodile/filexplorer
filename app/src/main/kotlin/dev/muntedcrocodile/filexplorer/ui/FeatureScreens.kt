@@ -7,7 +7,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -64,10 +63,15 @@ object FeatureScreens {
         location is Location.Remote && Remote.store.matches(location) &&
             Remote.shellAvailability(location.connectionId) != false
 
+    /** The folder of the local shell that the terminal page shows for this location, or null if it shows none. */
+    @Composable
+    internal fun localShellDirectory(location: Location): String? =
+        if (unavailable(location) || terminalAvailable(location)) null else Integration.shellDirectory(location).first
+
     /** One-line shell status for the tabs drawer. */
     fun terminalState(tabId: String): String? {
         val s = TerminalRegistry.get(tabId) ?: return null
-        return if (s.exitCode.value != null) "Shell exited" else "Shell in " + (s.cwd.value ?: "?")
+        return if (s.exitCode.value != null) "Shell exited" else s.cwd.value?.let { "Shell in $it" } ?: "Shell open"
     }
 
     /** [low]: the terminal needs what little height there is. */
@@ -98,8 +102,7 @@ object FeatureScreens {
             }
             return
         }
-        TerminalPane(tabId, dir, onCwdChanged = {}, modifier = Modifier.fillMaxSize(), low = low)
-        SideEffect { TerminalRegistry.get(tabId)?.let { observe(it, tabId) } }
+        TerminalPane(tabId, dir, onCwdChanged = {}, modifier = Modifier.fillMaxSize(), low = low, onShown = { observe(it, tabId) })
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)

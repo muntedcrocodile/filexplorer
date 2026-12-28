@@ -25,5 +25,6 @@ A superseded record is kept to show what changed.
 | [0024](0024-commit-the-release-version.md) | Commit the release version | Proposed |
 | [0025](0025-let-a-cancelled-worker-roll-back.md) | Let a cancelled worker roll back before the job ends | Accepted |
 | [0028](0028-note-items-and-paste-instead-of-choosing-a-destination.md) | Note items and paste them, instead of choosing a destination in a dialog | Accepted |
+| [0029](0029-package-fish-atuin-and-a-small-linux.md) | Package fish, atuin and a small Linux for the local terminal | Proposed |
 
 Numbers 0015, 0016 and 0019 were never used. No records are missing.

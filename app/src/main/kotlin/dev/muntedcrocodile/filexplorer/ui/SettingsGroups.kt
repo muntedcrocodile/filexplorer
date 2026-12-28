@@ -12,7 +12,7 @@ internal enum class SettingsGroup(val title: String, val about: String) {
     VIEW("View", "Sizes, time, sorting, listing, presets"),
     EDITOR("Editor", "Edit limit, recovery drafts"),
     COPY_AND_MOVE("Copy and move", "Modification times, permissions, verifying copies"),
-    CACHE("Cache", "Copies for other apps, thumbnails, archives"),
+    CACHE("Cache", "Copies for other apps, thumbnails, archives, the Linux system"),
     REMOTE("Remote", "Servers: SFTP, SMB, WebDAV"),
     ABOUT("About", "Version and licences"),
     /** The page shows [accessSummary] instead. */

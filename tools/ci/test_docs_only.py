@@ -20,7 +20,7 @@ class PathsTest(unittest.TestCase):
 
     def test_everything_else(self):
         for path in [b'terminal/src/main/assets/terminal-notices/PROVENANCE.md',
-                     b'app/src/main/assets/notices/zsh-source-notices.txt',
+                     b'app/src/main/assets/notices/index.json',
                      b'app/src/test/resources/fixtures/archive/README.md',
                      b'test-fixtures/protocols/README.md', b'app/EDITOR.md', b'app/docs/a.md',
                      b'.github/workflows/main-apk.yml', b'tools/ci/docs_only.py', b'gradle.properties',

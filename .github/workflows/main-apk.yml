@@ -50,30 +50,24 @@ jobs:
     # Skip only on a definite answer: if the changes job fails, run.
     if: ${{ !cancelled() && !(needs.changes.result == 'success' && needs.changes.outputs.docs_only == 'true') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - uses: ./tools/ci/setup
         with:
-          abi: arm64-v8a
+          programs: arm64-v8a
       - name: Test release checks and shell bundle validation
         run: |
           python3 -m unittest discover -s tools/ci -p 'test_*.py'
           python3 -m unittest discover -s shell-runtime/tools -p 'test_*.py'
       - name: Prepare host PTY and JNI tests
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y zsh
           command -v cc
           test -f "$JAVA_HOME/include/jni.h"
       - name: Unit tests
-        env:
-          FX_HOST_ZSH: /usr/bin/zsh
-        run: |
-          ./gradlew --no-daemon --dependency-verification strict -Porg.gradle.dependency.verification.console=verbose --no-build-cache --stacktrace :app:testDebugUnitTest :terminal:testDebugUnitTest
-          python3 tools/ci/require_tests.py terminal/build/test-results/testDebugUnitTest ZshIntegrationAssetTest
+        run: ./gradlew --no-daemon --dependency-verification strict -Porg.gradle.dependency.verification.console=verbose --no-build-cache --stacktrace :app:testDebugUnitTest :terminal:testDebugUnitTest
       - name: Build debug APK (pull requests and manual runs)
         if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
         run: ./gradlew --no-daemon --dependency-verification strict -Porg.gradle.dependency.verification.console=verbose --stacktrace :app:assembleDebug
@@ -117,20 +111,18 @@ jobs:
     # Skip only on a definite answer: if the changes job fails, run.
     if: ${{ !cancelled() && !(needs.changes.result == 'success' && needs.changes.outputs.docs_only == 'true') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 100
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - uses: ./tools/ci/setup
         with:
-          abi: arm64-v8a
-      - name: Build pinned host shell and exercise directory sync on a real PTY
+          programs: host
+      - name: Test the Linux system of the terminal on this machine
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y libncurses-dev
-          python3 tools/ci/build_host_zsh.py "$RUNNER_TEMP/zsh"
-          timeout 180 python3 terminal/tools/zsh_sync_host_test.py --zsh "$RUNNER_TEMP/zsh"
+          timeout 300 python3 terminal/tools/linux_stop_host_test.py shell-runtime/build/host/linux
+          timeout 600 python3 terminal/tools/restore_programs_host_test.py --linux shell-runtime/build/host/linux
       - name: Start and check disposable protocol fixtures
         working-directory: test-fixtures/protocols
         run: |
@@ -139,14 +131,18 @@ jobs:
           ./fixture.sh up
           ./fixture.sh smoke
       - name: Run remote and shell integration tests without skips
+        # These tests need no program for Android, so the last line leaves out their long build, and the
+        # check of their licences, which the build job does.
         env:
           FILEXPLORER_REMOTE_FIXTURES: ${{ github.workspace }}/test-fixtures/protocols/.state
-          FX_HOST_ZSH: ${{ runner.temp }}/zsh
+          FX_HOST_FISH: ${{ github.workspace }}/shell-runtime/build/host/fish
         run: |
           ./gradlew --no-daemon --dependency-verification strict -Porg.gradle.dependency.verification.console=verbose --no-build-cache :app:testDebugUnitTest --tests '*.RemoteFixtureTest' \
-            :terminal:testDebugUnitTest --tests '*.ZshIntegrationAssetTest'
+            :terminal:testDebugUnitTest --tests '*.FishIntegrationAssetTest' \
+            -x :shell-runtime:buildTerminfo -x :shell-runtime:buildPackagedFish -x :shell-runtime:buildPackagedLinux \
+            -x :app:verifyRuntimeLicences
           python3 tools/ci/require_tests.py app/build/test-results/testDebugUnitTest RemoteFixtureTest
-          python3 tools/ci/require_tests.py terminal/build/test-results/testDebugUnitTest ZshIntegrationAssetTest
+          python3 tools/ci/require_tests.py terminal/build/test-results/testDebugUnitTest FishIntegrationAssetTest
       - name: Print failed test details
         # Artifact storage may be unavailable; keep failure messages in the log.
         if: failure()
@@ -164,7 +160,7 @@ jobs:
     # Skip only on a definite answer: if the changes job fails, run.
     if: ${{ !cancelled() && !(needs.changes.result == 'success' && needs.changes.outputs.docs_only == 'true') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 50
+    timeout-minutes: 90
     steps:
       - name: Free runner disk for the emulator
         # The NDK/CMake/Gradle build leaves too little room for the AVD userdata image.
@@ -179,7 +175,7 @@ jobs:
           persist-credentials: false
       - uses: ./tools/ci/setup
         with:
-          abi: x86_64
+          programs: x86_64
       - name: Build R8-minified emulator APK and instrumentation
         run: |
           ./gradlew --no-daemon --dependency-verification strict -Porg.gradle.dependency.verification.console=verbose -PfilexplorerSmoke=true :app:assembleSmoke :app:assembleSmokeAndroidTest
@@ -313,17 +309,33 @@ jobs:
     # Runs Gradle and every build dependency, so it gets no secret and no environment.
     needs: version
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 120
     outputs:
       apk_sha256: ${{ steps.verify.outputs.apk_sha256 }}
+      sources_sha256: ${{ steps.sources.outputs.sha256 }}
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - name: Look for the ncurses source in our own release
+        # A step of its own, so that no script of the build gets the token.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p shell-runtime/build/downloads
+          gh release download build-sources-v1 --repo "$GITHUB_REPOSITORY" --dir shell-runtime/build/downloads \
+            --pattern 'ncurses-6.6.tar.gz' || echo 'Trying pinned upstream mirrors'
+      - name: Pack the source of the terminal's programs
+        # Before anything is built, so that no build dependency can change it.
+        id: sources
+        run: |
+          python3 shell-runtime/tools/collect_sources.py "$RUNNER_TEMP/filexplorer-terminal-sources.tar"
+          sum="$(sha256sum < "$RUNNER_TEMP/filexplorer-terminal-sources.tar")"
+          echo "sha256=${sum%% *}" >> "$GITHUB_OUTPUT"
       - uses: ./tools/ci/setup
         with:
-          abi: arm64-v8a
+          programs: arm64-v8a
           # Code from an earlier run could wait in a cache and end up in the signed APK.
           cache: 'false'
       - name: Build unsigned release APK
@@ -333,8 +345,10 @@ jobs:
         env:
           FILEXPLORER_VERSION_CODE: ${{ needs.version.outputs.version_code }}
           FILEXPLORER_VERSION_NAME: ${{ needs.version.outputs.version_name }}
-        run: bash tools/ci/verify-release.sh "$RUNNER_TEMP/unsigned"
-      - name: Hand over the unsigned APK
+        run: |
+          bash tools/ci/verify-release.sh "$RUNNER_TEMP/unsigned"
+          mv "$RUNNER_TEMP/filexplorer-terminal-sources.tar" "$RUNNER_TEMP/unsigned/"
+      - name: Hand over the unsigned APK and the source
         id: upload
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -526,7 +540,7 @@ jobs:
             echo '::error::The build job gave no valid artifact ID.'
             exit 1
           fi
-      - name: Fetch the unsigned APK to compare with
+      - name: Fetch the unsigned APK to compare with, and the source
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.release_build.outputs.artifact_id }}
@@ -548,6 +562,7 @@ jobs:
           unzip -q "$archive" -d "$RUNNER_TEMP/build-tools"
       - name: Verify the signature and contents
         env:
+          SOURCES_SHA256: ${{ needs.release_build.outputs.sources_sha256 }}
           UNSIGNED_SHA256: ${{ needs.release_build.outputs.apk_sha256 }}
           SIGNED_SHA256: ${{ needs.sign.outputs.apk_sha256 }}
         run: bash tools/ci/verify-signed-release.sh "$RUNNER_TEMP/unsigned" "$RUNNER_TEMP/signed" "$RUNNER_TEMP/build-tools/android-16/lib/apksigner.jar"

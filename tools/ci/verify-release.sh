@@ -33,11 +33,15 @@ with zipfile.ZipFile(sys.argv[1]) as archive:
 libs = [n for n in names if n.startswith('lib/') and n.endswith('.so')]
 if not libs or any(not n.startswith('lib/arm64-v8a/') for n in libs):
     raise SystemExit('Unexpected release ABI')
-for required in ['lib/arm64-v8a/libfilexplorer_zsh.so', 'lib/arm64-v8a/libfilexplorer_pty.so',
-                 'assets/filexplorer-shell/terminfo/x/xterm-256color', 'assets/filexplorer-shell/notices/zsh-LICENCE.txt',
-                 'assets/filexplorer-shell/notices/ncurses-COPYING.txt', 'assets/filexplorer-shell/notices/SOURCES.txt']:
-    if required not in names:
-        raise SystemExit('Missing packaged shell component: ' + required)
+required = ['lib/arm64-v8a/libfilexplorer_' + name + '.so' for name in ('pty', 'fish', 'atuin', 'proot', 'proot_loader')]
+required += ['assets/' + name for name in (
+    'filexplorer-shell/terminfo/x/xterm-256color', 'filexplorer-terminal/filexplorer.fish', 'filexplorer-atuin/atuin.fish',
+    'filexplorer-linux/system.tar', 'filexplorer-linux/version', 'filexplorer-linux/notices/SOURCES.txt',
+    'filexplorer-linux/notices/system-licences.txt', 'filexplorer-linux/notices/proot-COPYING.txt',
+    'filexplorer-fish/notices/fish-licence.txt', 'filexplorer-atuin/notices/atuin-licence.txt')]
+for name in required:
+    if name not in names:
+        raise SystemExit('Missing packaged shell component: ' + name)
 PY
 cp -- "$apk" "$output/filexplorer-arm64-v8a-unsigned.apk"
 sum="$(sha256sum < "$output/filexplorer-arm64-v8a-unsigned.apk")"

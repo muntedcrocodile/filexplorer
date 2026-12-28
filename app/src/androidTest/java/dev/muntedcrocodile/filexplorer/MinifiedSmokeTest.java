@@ -112,7 +112,7 @@ public final class MinifiedSmokeTest {
         await("1 found", false);
         click("Close"); // The search screen's.
         click("Terminal");
-        // Only the running zsh reports cwd on the PTY side channel.
+        // Only the running fish reports cwd on the PTY side channel.
         await(folder.getCanonicalPath(), true);
     }
 

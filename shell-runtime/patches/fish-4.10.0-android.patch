@@ -1,0 +1,46 @@
+Build fish 4.10.0 for Android. SPDX-License-Identifier: GPL-2.0-only
+Changed for FileXplorer on 2026-12-26: Android's libc has no confstr() and no MNT_LOCAL, and an
+app has no fish installation around the binary.
+
+--- a/src/env/config_paths.rs
++++ b/src/env/config_paths.rs
+@@ -106,6 +106,13 @@
+             return default_layout(None);
+         };
+ 
++        // An app has no fish installation or build tree around it. Returning here also keeps the
++        // build machine's paths out of the binary.
++        #[cfg(target_os = "android")]
++        if true {
++            return default_layout(Some(exec_path_parent));
++        }
++
+         let workspace_root = workspace_root();
+         // TODO(MSRV>=1.88): feature(let_chains)
+         if cfg!(using_cmake) && exec_path_parent.ends_with("bin") && {
+--- a/src/env/environment.rs
++++ b/src/env/environment.rs
+@@ -556,6 +556,12 @@
+     }
+ }
+ 
++/// Android's libc has no confstr(_CS_PATH). The platform's tools live in one fixed folder.
++#[cfg(target_os = "android")]
++pub(crate) static FALLBACK_PATH: LazyLock<&[WString]> =
++    LazyLock::new(|| Box::leak(vec![L!("/system/bin").to_owned()].into_boxed_slice()));
++
++#[cfg(not(target_os = "android"))]
+ pub(crate) static FALLBACK_PATH: LazyLock<&[WString]> = LazyLock::new(|| {
+     // _CS_PATH: colon-separated paths to find POSIX utilities. Same as USER_CS_PATH.
+     let cs_path = libc::_CS_PATH;
+--- a/src/path.rs
++++ b/src/path.rs
+@@ -662,7 +662,7 @@
+         } else {
+             let narrow = wcs2zstring(path);
+             cfg_if! {
+-                if #[cfg(any(target_os = "linux", cygwin))] {
++                if #[cfg(any(target_os = "linux", target_os = "android", cygwin))] {
+                     use nix::sys::statfs::statfs;
+                     let Ok(buf) = statfs(narrow.as_c_str()) else {
+                         return DirRemoteness::Unknown;

@@ -39,14 +39,14 @@ class TestPrintFailures(unittest.TestCase):
     def test_failure_prints_class_name_message_and_body(self):
         self.write('terminal/build/test-results/testDebugUnitTest/TEST-dev.Example.xml', suite(
             case('passes'),
-            case('hostZshProtocol', '<failure message=' + quoteattr('probe log\nline two') +
+            case('hostFishProtocol', '<failure message=' + quoteattr('probe log\nline two') +
                  ' type="java.lang.AssertionError">java.lang.AssertionError: probe log\n'
-                 '\tat dev.Example.hostZshProtocol(Example.kt:44)</failure>')))
+                 '\tat dev.Example.hostFishProtocol(Example.kt:44)</failure>')))
         status, text = run(self.root)
         self.assertEqual(status, 0)
-        self.assertIn('FAILURE: dev.Example > hostZshProtocol', text)
+        self.assertIn('FAILURE: dev.Example > hostFishProtocol', text)
         self.assertIn('probe log\nline two', text)
-        self.assertIn('at dev.Example.hostZshProtocol(Example.kt:44)', text)
+        self.assertIn('at dev.Example.hostFishProtocol(Example.kt:44)', text)
         self.assertNotIn('passes', text)
         self.assertIn('1 failed or errored test case(s)', text)
 

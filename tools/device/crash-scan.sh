@@ -19,7 +19,7 @@ short=${FX_PACKAGE: -15}      # the kernel keeps the last 15 characters of the p
 short=${short//./\\.}
 end='([^A-Za-z0-9_.]|$)'      # other installed packages share this package's prefix
 bad="Process: $name$end|ANR in $name$end|am_(crash|anr): .*[,\[]$name$end"
-bad+="|Fatal signal .*\($short\)|>>> .*($name|libfilexplorer_[a-z]+\.so).* <<<|>>> -?zsh .*<<<"
+bad+="|Fatal signal .*\($short\)|>>> .*($name|libfilexplorer_[a-z]+\.so).* <<<|>>> -?(fish|sh) .*<<<"
 info="(am_kill|am_proc_died|am_low_memory|lowmemorykiller).*$name$end|(FXTerminal|FXJobs|FXWorkspace|FXEditor)"
 
 found=$(grep -HnE -- "$bad" "$log" "$crash" || [[ $? -eq 1 ]]) || die 'the logs could not be searched'

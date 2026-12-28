@@ -1,0 +1,35 @@
+Build atuin 18.29.0 for FileXplorer. SPDX-License-Identifier: MIT
+Changed for FileXplorer on 2026-12-26: no TLS, because sync is not built and nothing else in this build
+goes online, and a patched ratatui-image (see ratatui-image-12.0.0-android.patch).
+
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -5717,8 +5717,6 @@
+ [[package]]
+ name = "ratatui-image"
+ version = "12.0.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "0be0d5b279af3c6d1b269feeaa9a8faddb36a85944c6881b0b509a103e6953d7"
+ dependencies = [
+  "base64-simd",
+  "flate2",
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -132,7 +132,7 @@
+ ratatui = "0.30"
+ ref-cast = "1"
+ regex = "1"
+-reqwest = { version = "0.13", default-features = false, features = ["json", "native-tls", "stream", "gzip", "zstd"] }
++reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "gzip", "zstd"] }
+ reqwest-middleware = "0.5"
+ rmcp = { version = "3", default-features = false, features = ["server", "transport-io", "schemars", "client", "transport-streamable-http-client-reqwest", "reqwest-native-tls"] }
+ rmp = "0.8"
+@@ -280,6 +280,8 @@
+ # git URL because git-sourced patches break crates.io publishing. Drop this
+ # once the change is upstreamed and released.
+ axoasset = { path = "vendor/axoasset" }
++# Android has no POSIX shared memory. build_fish.py puts the patched copy here.
++ratatui-image = { path = "vendor/ratatui-image" }
+ 
+ [workspace.lints.clippy]
+ as_ptr_cast_mut = "warn"

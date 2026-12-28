@@ -1,7 +1,7 @@
 # Terminal
 
-Interactive terminal for FileXplorer: a real PTY running the packaged zsh
-(`:shell-runtime`), the vendored Termux emulator/renderer (see `THIRD_PARTY.md`), and
+Interactive terminal for FileXplorer: a real PTY running the packaged fish,
+in Android or in a small Linux (`:shell-runtime`), the vendored Termux emulator/renderer (see `THIRD_PARTY.md`), and
 Android views. Typing goes straight to the program; there is no command field.
 
 ## Layers
@@ -16,7 +16,7 @@ Android views. Typing goes straight to the program; there is no command field.
 | `TerminalView` | `:terminal` | Renderer, pinch-zoom font (persisted), drag/fling/wheel scrollback (wheel/arrow events for full-screen programs), long-press selection + floating Copy/Paste/Select all, Ctrl+Shift+C/V, Shift+Insert. IME: committed text is sent and the editor emptied (never duplicated); uncommitted composition stays hidden and is cancelled on focus loss, detach or a new binding. Hardware keys via Termux `KeyHandler` (Ctrl, left Alt = Meta, right Alt = AltGr, dead keys). |
 | `ScreenText`, `OutputAnnouncer` | `:terminal` | Screen readers: the view's node carries the visible text with wrapped lines joined and concealed text left blank, reading by character, word and line, transcript scrolling (full-screen programs are scrolled with the extra keys), and Show keyboard, Paste and Copy visible text actions. While touch exploration is on, new lines on the normal screen are announced at most once a second and 300 characters at a time. Output that arrives while another window has focus, such as the notification shade, is announced when focus returns. After a key or a paste, a change to the command line is announced too: a recalled or completed command, or deleted text. Plain typing is announced once, when the line is finished. Not announced: lines that a program rewrites, lists drawn below the cursor, cursor movement and full-screen programs. Everything is read from the emulator's screen, so input without echo is never spoken; only the number of typed characters is kept, to recognise their echo. |
 | `ExtraKeysView`, `ModifierLatch` | `:terminal` | Two rows: `ESC / - HOME ↑ END PGUP` / `TAB CTRL ALT ← ↓ → PGDN`. Non-focusable keys (focus and IME stay on the terminal). CTRL/ALT: tap = next key, long press = lock. Arrows/pages repeat. Encoded for the current cursor/keypad mode. Labels stay on one line and shrink to fit at large font sizes. |
-| `ShellProtocol`, `ZshIntegration`, `assets/filexplorer-terminal/zshrc` | `:terminal` | Directory sync, below. |
+| `ShellProtocol`, `FishIntegration`, `assets/filexplorer-terminal/filexplorer.fish` | `:terminal` | Directory sync, below. |
 | `ShellSession`, `TerminalRegistry`, `TerminalService`, `TerminalPane` | `:app`, package `dev.muntedcrocodile.filexplorer.terminal` | Process-level session ownership, foreground service, Compose entry point. |
 
 ## SSH sessions
@@ -29,48 +29,51 @@ with an inner PTY remains outstanding.
 
 ## Local directory synchronisation
 
-[ADR-0012](../docs/adr/0012-rebuild-the-application-layer.md) retains packaged
-zsh and uses standard hooks in unmodified upstream zsh.
+Directory changes never inject keystrokes.
 
-Directory changes never inject keystrokes. The app copies the shipped zshrc to
-`$ZDOTDIR/.zshrc` at launch. The two pipes use NUL-framed records (`ShellProtocol`).
+### fish
 
-* The shell reopens fd 3 (requests) and fd 4 (reports) with `sysopen -o cloexec`
-  through `/proc/self/fd`, then closes both original descriptors unconditionally.
-  Only successful setup of both private ends and the ZLE watcher enables
-  `ready 1`. EOF or an unsupported version disables sync and clears pending
-  requests. Shell startup and optional sync readiness are separate.
-* The primary shell reports `cwd <path>` from `chpwd` and `precmd`, plus
-  `idle` and `busy` around commands. Subshells cannot report directory changes.
-* A single writer orders accepted typing and requests. The input queue holds
-  up to 256 KiB and 2,048 input entries, plus one reserved directory-request
-  slot of up to 4,096 bytes. A bracketed paste is one input entry. A strip key,
-  hardware Enter or editor action and the IME word it finishes share one
-  entry. Ctrl/Alt apply only to the key, never to that word. A full queue
-  rejects the new submission with a visible warning. One queued directory
-  request can be replaced, with the replacement placed after preceding input.
-  A request must fit a single atomic Linux pipe write (4,096 bytes). Failed writes report an error.
-* `zle -F -w` reads `cd <id> <path>` and drains superseded records. Only the
-  idle primary prompt with empty `BUFFER` and `PREBUFFER`, no key prefix in
-  progress, zero tty `PENDING` and zero `KEYS_QUEUED_COUNT` can apply `builtin cd`.
-  The outer reader uses `_fx_primary`, an alias for the user's `main` bindings,
-  or `vicmd` in vi command mode. Named-command prompts and incremental searches
-  defer requests, including during redraws. The `zle-isearch-update` and
-  `zle-isearch-exit` hooks track searches even when the search string is empty.
-  Results are `cdok`, `cderr` or `cdskip` (superseded or cancelled by the user's
-  own directory change).
+fish gets its folder through a private channel ([ADR-0029](../docs/adr/0029-package-fish-atuin-and-a-small-linux.md)).
+The app writes a request into a private file and sends SIGURG to the shell. fish handles the signal
+between two keys, never within one. `filexplorer.fish` reads the newest request and applies it only
+if the prompt is idle, the line is empty and no key sequence is half typed. The patch
+`fish-4.10.0-input-idle.patch` adds that test to `commandline`. Reports go over fd 4 in the format below.
 
-On Linux, `PtyHostTest` builds the production JNI bridge with the host C compiler
-and runs it in a bounded JVM. `ZshIntegrationAssetTest` runs the PTY protocol
-suite with `FX_HOST_ZSH` or an installed `/usr/bin/zsh`. For the packaged module
-selection, build host zsh 5.9.2 with the same static modules as shell-runtime. The
-harness starts zsh with `-d` (NO_GLOBAL_RCS) so a distro zsh, like the packaged
-build, skips global startup files such as `/etc/zsh/zshrc`; the global `zshenv` is
-still read.
+In Linux the shell sees other paths. `LinuxPaths` translates them in both directions, and a folder
+that Linux cannot see is refused.
 
 ```bash
-python3 terminal/tools/zsh_sync_host_test.py --zsh /path/to/host/zsh
-FX_HOST_ZSH=/path/to/host/zsh ./gradlew :terminal:testDebugUnitTest --tests '*ZshIntegrationAssetTest'
+python3 shell-runtime/tools/build_fish.py --host /tmp/fish
+python3 terminal/tools/fish_sync_host_test.py --fish /tmp/fish/fish --atuin /tmp/fish/atuin
+python3 shell-runtime/tools/build_linux.py --host /tmp/linux
+python3 terminal/tools/fish_sync_host_test.py --fish /tmp/fish/fish --atuin /tmp/fish/atuin --linux /tmp/linux
+python3 terminal/tools/linux_stop_host_test.py /tmp/linux
+python3 terminal/tools/restore_programs_host_test.py --linux /tmp/linux
+```
+
+### Protocol and input
+
+Reports use NUL-framed records (`ShellProtocol`).
+
+* Our patch of fish keeps fd 3 and 4 from the programs started in the shell. EOF or an unsupported version disables sync. Shell startup and sync readiness are separate.
+* The shell reports `cwd <path>`, plus `idle` and `busy` around commands. While another program or
+  shell runs in it, also after `exec`, the app sees `busy` and leaves the folder alone.
+* The input queue holds up to 256 KiB and 2,048 entries. A bracketed paste is one input entry. A strip key,
+  hardware Enter or editor action and the IME word it finishes share one
+  entry. Ctrl/Alt apply only to the key, never to that word. A full queue
+  rejects the new submission with a visible warning.
+* A newer request replaces one that still waits. The answers are `cdok`, `cderr` or `cdskip`
+  (replaced, or cancelled by the user's own directory change).
+
+If fish cannot start, the app starts Android's `/system/bin/sh`, or BusyBox's `sh` in Linux, without
+sync and without the history search.
+
+On Linux, `PtyHostTest` builds the production JNI bridge with the host C compiler
+and runs it in a bounded JVM. `FishIntegrationAssetTest` runs the fish suite if
+`FX_HOST_FISH` names the folder that `build_fish.py --host` wrote:
+
+```bash
+FX_HOST_FISH=/tmp/fish ./gradlew :terminal:testDebugUnitTest --tests '*FishIntegrationAssetTest'
 ```
 
 Android policy, job cleanup on force-stop and vendor kernel behaviour require
@@ -78,13 +81,17 @@ device checks. User-space deadlines cannot recover an uninterruptible kernel cal
 
 ## Shell environment
 
-`HOME=files/home`, `ZDOTDIR=files/zsh`, `TERM=xterm-256color`, `TERMINFO=files/terminfo`
-(copied from `filexplorer-shell/terminfo`), `COLORTERM=truecolor`, `SHELL`=packaged
-executable, `PATH=/system/bin:/system/xbin`, `LANG=C.UTF-8`, `TMPDIR`=cache dir, plus the
-inherited app environment (`ANDROID_*`, `BOOTCLASSPATH`, …) so toybox/`am`/`pm` work.
-argv `-zsh -i` (login, interactive). History: in memory only (`HISTSIZE=5000`, no
-`HISTFILE`); persistence is opt-in future work (`_fx_history_setup` hook). Completion:
-builtin compctl defaults, no `compinit`. Personal settings: `$HOME/.zshrc`.
+fish: `HOME=files/home`, `XDG_DATA_DIRS=files/fish/share` with `filexplorer.fish`, which is written
+again at each start, and `files/fish/bin` first in `PATH`. Personal settings:
+`~/.config/fish/config.fish` and `~/.config/atuin/config.toml`. History: `~/.atuin/data`.
+
+Both shells: `TERM=xterm-256color`, `TERMINFO=files/terminfo` (copied from `filexplorer-shell/terminfo`),
+`COLORTERM=truecolor`, `LANG=C.UTF-8`, `TMPDIR`=cache dir, plus the inherited app environment
+(`ANDROID_*`, `BOOTCLASSPATH`, …) so toybox/`am`/`pm` work.
+
+The search of atuin on Up and Ctrl-R, and the command `history`, also show what other shells ran
+meanwhile. Without atuin, Up and Ctrl-R use the history of fish, like the suggestions while you type: the
+one that the shell read at its start.
 
 ## Logging
 
@@ -92,7 +99,7 @@ Tag `FXTerminal`; failures only. Terminal content, typed input and the directori
 
 ## Device coverage
 
-A smoke test of a build from 2026-12-20 on an Android phone confirmed zsh startup and
+A smoke test of a build from 2026-12-20 on an Android phone confirmed the startup of the earlier shell, zsh, and
 command execution, with no runaway process observed after exit or force-stop. It
 also exposed a duplicate prompt. Later builds still need device checks for
 prompt layout, IME and restart behavior, directory sync, and guardian cleanup

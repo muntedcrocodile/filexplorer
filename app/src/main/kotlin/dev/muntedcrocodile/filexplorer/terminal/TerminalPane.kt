@@ -4,6 +4,9 @@ package dev.muntedcrocodile.filexplorer.terminal
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.graphics.Rect
+import android.view.MotionEvent
+import android.view.TouchDelegate
 import android.widget.LinearLayout
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -11,6 +14,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -18,41 +22,48 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
-import androidx.core.view.doOnLayout
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.view.doOnLayout
+import androidx.core.view.isVisible
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import dev.muntedcrocodile.filexplorer.NotificationPermission
 import dev.muntedcrocodile.filexplorer.fs.visibleName
+import dev.muntedcrocodile.filexplorer.ui.AppState
+import dev.muntedcrocodile.filexplorer.ui.Fx
+import kotlin.math.roundToInt
 import kotlinx.coroutines.flow.filterNotNull
 
 private val Bg = Color(TerminalTheme.BG)
-private val Panel2 = Color(TerminalTheme.PANEL2)
-private val Fg = Color(TerminalTheme.FG)
-private val Muted = Color(TerminalTheme.MUTED)
 private val Border = Color(TerminalTheme.BORDER)
 private val Warn = Color(TerminalTheme.WARN)
 private val Danger = Color(TerminalTheme.DANGER)
@@ -65,30 +76,28 @@ private val Danger = Color(TerminalTheme.DANGER)
  * [startDir] is only used when the tab has no shell yet. To follow explorer navigation
  * call `TerminalRegistry.get(tabId)?.requestCd(dir)`; [onCwdChanged] reports every
  * directory the shell confirms (including the current one when the pane is shown).
- * [low]: there is little height, so the line with the folder is left out.
+ * [low]: there is little height, so the line with the folder is left out. The sign of the shell is then in
+ * the corner, and a key opens the menu that the bottom bar opens otherwise.
  */
 @Composable
-fun TerminalPane(tabId: String, startDir: String, onCwdChanged: (String) -> Unit, modifier: Modifier = Modifier, low: Boolean = false) {
+fun TerminalPane(tabId: String, startDir: String, onCwdChanged: (String) -> Unit, modifier: Modifier = Modifier, low: Boolean = false, onShown: (ShellSession) -> Unit = {}) {
     val context = LocalContext.current
-    var session by remember(tabId) { mutableStateOf(TerminalRegistry.getOrStart(context, tabId, startDir)) }
+    var session by remember(tabId, TerminalRegistry.kind(tabId)) { mutableStateOf(TerminalRegistry.getOrStart(context, tabId, startDir)) }
+    val kind = TerminalRegistry.kind(tabId)
     val cwd by session.cwd.collectAsState()
     val pending by session.pendingCd.collectAsState()
     val exitCode by session.exitCode.collectAsState()
     val cdError by session.lastCdError.collectAsState()
     val latestOnCwd by rememberUpdatedState(onCwdChanged)
+    SideEffect { onShown(session) }
     LaunchedEffect(session) { session.cwd.filterNotNull().collect { latestOnCwd(it) } }
     RequestNotificationPermissionOnce()
 
     Column(modifier.background(Bg).imePadding()) {
-        if (!low) Row(
-            Modifier.fillMaxWidth().background(Panel2).padding(horizontal = 8.dp, vertical = 3.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                visibleName(cwd ?: if (exitCode != null) "Shell stopped" else if (cdError != null) startDir else "Starting shell…"), color = Muted, fontSize = 10.sp, fontFamily = FontFamily.Monospace,
-                maxLines = 1, overflow = TextOverflow.StartEllipsis, modifier = Modifier.weight(1f),
-            )
-        }
+        if (low) ShellMarker(kind) else FolderLine(
+            visibleName(cwd ?: if (exitCode != null) "Shell stopped" else if (cdError != null) startDir else "Starting shell…"),
+            kind, onChoose = { TerminalRegistry.choose(context, tabId, it, startDir) },
+        )
         pending?.let { Banner("Waiting for an idle prompt to cd to ${visibleName(it)} — typing still goes to the running program", Warn) }
         cdError?.let { Banner("Directory sync failed: ${visibleName(it)}", Danger) }
         exitCode?.let { code ->
@@ -106,7 +115,7 @@ fun TerminalPane(tabId: String, startDir: String, onCwdChanged: (String) -> Unit
             )
         }
         val bound = session
-        TerminalArea(Modifier.weight(1f).fillMaxWidth()) { workspace ->
+        TerminalArea(Modifier.weight(1f).fillMaxWidth(), kind.takeIf { low }, menu = { ShellMenu(tabId, startDir) }) { workspace ->
             workspace.bind(bound.terminal)
             workspace.terminal.doOnLayout {
                 if (workspace.terminal.session === bound.terminal) bound.startIfNeeded()
@@ -117,10 +126,36 @@ fun TerminalPane(tabId: String, startDir: String, onCwdChanged: (String) -> Unit
 
 /** The terminal and its keys, with as many rows of keys as the height allows. */
 @Composable
-internal fun TerminalArea(modifier: Modifier, update: (TerminalWorkspace) -> Unit) = BoxWithConstraints(modifier) {
+internal fun TerminalArea(
+    modifier: Modifier, corner: ShellKind? = null, menu: @Composable () -> Unit = {}, update: (TerminalWorkspace) -> Unit,
+) = BoxWithConstraints(modifier) {
     val height = constraints.maxHeight
-    AndroidView(factory = { TerminalWorkspace(it) }, update = { it.fit(height); update(it) }, modifier = Modifier.fillMaxSize())
+    val density = LocalDensity.current
+    var rows by remember { mutableIntStateOf(0) }
+    val room = when { corner == null -> 0.dp; rows > 0 -> 36.dp; else -> 76.dp }
+    AndroidView(factory = { TerminalWorkspace(it) }, update = {
+        it.onRows = { count -> rows = count }
+        it.keepFree(with(density) { room.roundToPx() })
+        it.keys.showMenuKey(corner?.let { kind -> menuKeyLabel(kind) }) { AppState.shellMenu = true }
+        it.fit(height)
+        update(it)
+    }, modifier = Modifier.fillMaxSize())
+    if (corner == null) return@BoxWithConstraints
+    Row(Modifier.align(Alignment.TopEnd)) {
+        ShellSign(corner, if (rows > 0) Modifier.size(36.dp, 28.dp) else Modifier.size(28.dp, 48.dp))
+        if (rows == 0) Box(
+            Modifier.size(48.dp).clickable(role = Role.Button) { AppState.shellMenu = true }
+                .semantics { contentDescription = menuKeyLabel(corner) },
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(ExtraKeysView.MENU_KEY, color = Fx.accentText, fontSize = 11.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, modifier = Modifier.clearAndSetSemantics {})
+            menu()
+        }
+    }
+    if (rows > 0) Box(Modifier.align(Alignment.BottomEnd).size(48.dp)) { menu() }
 }
+
+private fun menuKeyLabel(kind: ShellKind) = "Shell: ${kind.label}"
 
 /** Rows of keys that fit into [height] beside the text. Reading the terminal comes first. */
 internal fun keyRows(height: Int, textHeight: (lines: Int) -> Int, keysHeight: (rows: Int) -> Int): Int = when {
@@ -182,12 +217,45 @@ internal class TerminalWorkspace(context: Context) : LinearLayout(context) {
         terminal.attach(session)
     }
 
+    /** Hears how many rows of keys show. */
+    var onRows: (Int) -> Unit = {}
+
     private var fitted = 0
 
     fun fit(height: Int) {
         fitted = height
         keys.rows = keyRows(height, terminal::heightOf, keys::heightOf)
+        onRows(keys.rows)
     }
+
+    /** Leaves [width] pixels at the end of the text free. */
+    fun keepFree(width: Int) {
+        val params = terminal.layoutParams as LayoutParams
+        if (params.marginEnd == width) return
+        params.marginEnd = width
+        terminal.layoutParams = params
+    }
+
+    /** The key for the menu also takes touches in the free space just above it, up to 48 dp. Keys and text keep their own. */
+    override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+        super.onLayout(changed, l, t, r, b)
+        val key = keys.menuKey?.takeIf { keys.rows == 1 && it.isVisible }
+        reach.setEmpty()
+        if (key != null) {
+            key.getDrawingRect(reach)
+            offsetDescendantRectToMyCoords(key, reach)
+            reach.left = maxOf(reach.left, terminal.right)
+            reach.right = width
+            reach.bottom = height
+            reach.top = height - (48 * resources.displayMetrics.density).roundToInt()
+        }
+        touchDelegate = key?.let { TouchDelegate(reach, it) }
+    }
+
+    private val reach = Rect()
+
+    override fun onInterceptTouchEvent(event: MotionEvent): Boolean =
+        event.actionMasked == MotionEvent.ACTION_DOWN && reach.contains(event.x.toInt(), event.y.toInt())
 
     /**
      * The terminal always gets some height, if need be outside the visible part. Android takes the focus away

@@ -29,6 +29,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
@@ -49,15 +50,20 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.disabled
+import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.muntedcrocodile.filexplorer.jobs.JobManager
+import dev.muntedcrocodile.filexplorer.terminal.ShellMenu
+import dev.muntedcrocodile.filexplorer.terminal.TerminalRegistry
+import dev.muntedcrocodile.filexplorer.terminal.tint
 import dev.muntedcrocodile.filexplorer.workspace.SaveStatus
 import dev.muntedcrocodile.filexplorer.workspace.Tab
 import dev.muntedcrocodile.filexplorer.workspace.Workspace
@@ -228,12 +234,17 @@ private fun BottomBar(shortcuts: PageShortcuts, visible: Boolean, reachable: () 
     val tab = ws.activeTab
     val (shellDir, reason) = tab?.let { Integration.shellDirectory(it.location) } ?: (null to "No tab open")
     val terminalAvailable = shellDir != null || (tab != null && !unavailable(tab.location) && FeatureScreens.terminalAvailable(tab.location))
+    // Where a local shell shows, a press on Terminal opens the menu with Android and Linux.
+    val menuDir = tab?.let { FeatureScreens.localShellDirectory(it.location) }.takeIf { AppState.page == Page.TERMINAL }
+    LaunchedEffect(menuDir == null, tab?.id) { AppState.shellMenu = false }
     // The one list of items. A shortcut's number is the item's position in it.
     val items = listOf(
         BarItem("☰", "Tabs (${ws.tabs.size})", null, onPress = onTabs),
         BarItem("▤", "Explore", AppState.page == Page.EXPLORE) { AppState.page = Page.EXPLORE },
         BarItem(">_", "Terminal", AppState.page == Page.TERMINAL, terminalAvailable,
-            disabledReason = reason) { AppState.page = Page.TERMINAL },
+            disabledReason = reason, shell = if (menuDir != null && tab != null) TerminalRegistry.kind(tab.id) else null) {
+            if (menuDir != null) AppState.shellMenu = true else AppState.page = Page.TERMINAL
+        },
         BarItem(if (waiting) "!" else "⇅", if (activeJobs > 0) "Jobs $activeJobs" else "Jobs", AppState.page == Page.JOBS,
             highlight = waiting) { AppState.page = Page.JOBS; answerConflict() },
         BarItem("⚙\uFE0E", "Settings", AppState.page == Page.SETTINGS) { AppState.page = Page.SETTINGS },
@@ -242,7 +253,12 @@ private fun BottomBar(shortcuts: PageShortcuts, visible: Boolean, reachable: () 
     DisposableEffect(shortcuts) { onDispose { shortcuts.bar = null } }
     if (!visible) return // The shortcuts still work.
     Row(Modifier.fillMaxWidth().background(Fx.panel).selectableGroup().padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-        items.forEach { NavItem(it, Modifier.weight(1f)) }
+        items.forEach {
+            Box(Modifier.weight(1f)) {
+                NavItem(it, Modifier.fillMaxWidth())
+                if (tab != null && menuDir != null && it.shell != null) ShellMenu(tab.id, menuDir)
+            }
+        }
     }
 }
 
@@ -251,7 +267,7 @@ private fun NavItem(item: BarItem, modifier: Modifier) {
     val color = when {
         !item.enabled -> Fx.border
         item.highlight -> Fx.warn
-        item.selected == true -> Fx.accent
+        item.selected == true -> item.shell?.tint ?: Fx.accent
         else -> Fx.muted
     }
     val pressable = if (item.selected == null) Modifier.clickable(role = Role.Button, onClick = item::press)
@@ -259,6 +275,10 @@ private fun NavItem(item: BarItem, modifier: Modifier) {
     Column(modifier.then(pressable).semantics {
         contentDescription = navDescription(item.label, needsChoice = item.highlight, item.enabled, item.disabledReason)
         if (!item.enabled) disabled()
+        item.shell?.let {
+            stateDescription = "${it.label} shell"
+            onClick("Choose Android or Linux") { item.press(); true }
+        }
     }.padding(vertical = 4.dp), horizontalAlignment = Alignment.CenterHorizontally) {
         Text(item.glyph, color = color, fontSize = 15.sp, fontWeight = FontWeight.Bold)
         Text(item.label, color = color, fontSize = 9.sp, autoSize = navLabelAutoSize(LocalDensity.current.fontScale),

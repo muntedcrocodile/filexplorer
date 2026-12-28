@@ -2,10 +2,13 @@
 package dev.muntedcrocodile.filexplorer.terminal
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import android.widget.Toast
 import dev.muntedcrocodile.filexplorer.fs.shortErrorText
 import java.io.IOException
+import kotlin.concurrent.thread
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -35,15 +38,20 @@ interface ShellSession {
     fun close()
 }
 
-internal class LocalShellSession(
+internal open class LocalShellSession(
     private val context: Context,
     override val id: String,
     private val startDir: String,
+    private val shells: List<LocalShell> = LocalShell.ALL,
     private val onLifecycleChanged: () -> Unit,
+    val kind: ShellKind = ShellKind.ANDROID,
 ) : ShellSession {
 
     override val terminal = TerminalSession()
-    private val directory = LocalDirectorySync { id, path -> transport?.requestCd(id, path) == true }
+    private val directory = LocalDirectorySync { id, path ->
+        val shown = paths.let { if (it == null) path else it.inside(path) }
+        shown != null && transport?.requestCd(id, shown) == true
+    }
     private val _exitCode = MutableStateFlow<Int?>(null)
     override val exitCode = _exitCode.asStateFlow()
     override val cwd = directory.cwd
@@ -54,10 +62,26 @@ internal class LocalShellSession(
     private var transport: LocalPtyTransport? = null
     private var initial = true
     private var restartRequested = false
+    private var preparing = false
+    /** The system that the running shell uses, until its last process has ended. */
+    private var system: ShellSystem? = null
     private var closed = false
+    @Volatile private var paths: LinuxPaths? = null
+    private val main by lazy { Handler(Looper.getMainLooper()) }
+
+    /** The shell that runs or was tried last. */
+    private var shell = shells.first()
+    /** True once the shell has shown a prompt, so what ends it later is no failed start. */
+    @Volatile private var prompted = false
+    /** True once the shell has read the app's startup file. */
+    @Volatile private var reported = false
+    private var tooSlow = false
 
     /** True while a shell process is running. */
     val isAlive: Boolean get() = transport != null
+
+    /** True while the system for the shell is being unpacked. */
+    val isPreparing: Boolean get() = preparing
 
     private val terminalListener = object : TerminalSession.Listener {
         override fun onExit(code: Int) = onShellExit(code)
@@ -73,36 +97,123 @@ internal class LocalShellSession(
         start(startDir)
     }
 
-    private fun start(dir: String) {
-        val env = try {
-            ShellEnvironment.prepare(context)
+    private fun start(dir: String, choice: LocalShell = shells.first()) {
+        shell = choice
+        choice.system?.let { return enter(it, dir, choice) }
+        run(dir, try {
+            choice.prepare(context)
         } catch (e: IOException) {
-            Log.e(TAG, "cannot start shell: ${e.message}")
-            terminal.printNotice("\n[The local shell could not start. ${shortErrorText(e)}. Use Restart to try again.]\n")
-            _exitCode.value = -1
-            onLifecycleChanged()
-            return
+            return cannotStart(dir, choice, e)
+        })
+    }
+
+    private fun run(dir: String, env: ShellEnvironment) {
+        paths = env.paths
+        val t = connect(env, dir) {
+            reported = true
+            if (it is ShellProtocol.Message.Idle) prompted = true
+            directory.handle(env.paths?.outside(it) ?: it)
         }
-        val t = LocalPtyTransport(
-            env.executable.absolutePath, env.argv, env.environment, dir, withSideChannel = true,
-            onReport = directory::handle,
+        transport = t
+        prompted = false
+        reported = false
+        tooSlow = false
+        _exitCode.value = null
+        directory.start()
+        if (env.requestFile == null) directory.unavailable()
+        terminal.attach(t)
+        onLifecycleChanged()
+        if (nextShell() != null) main.postDelayed({
+            // The startup file reports before the user's config.fish runs, so silence means a hang.
+            if (transport === t && !reported && !closed) {
+                tooSlow = true
+                terminal.close()
+            }
+        }, START_LIMIT_MS)
+    }
+
+    private fun cannotStart(dir: String, choice: LocalShell, e: IOException) {
+        Log.e(TAG, "cannot start ${choice.name}: ${e.message}")
+        if (startNext(dir)) return
+        directory.stop()
+        terminal.printNotice("\n[The local shell could not start. ${shortErrorText(e)}. Use Restart to try again.]\n")
+        _exitCode.value = -1
+        onLifecycleChanged()
+    }
+
+    /** Away from the main thread, because the system may have to be unpacked, or is being removed. */
+    private fun enter(system: ShellSystem, dir: String, choice: LocalShell) {
+        preparing = true
+        // Nothing takes input yet, so the screen says why. The text is short enough for one line, which goes when the shell runs.
+        terminal.printNotice("Starting Linux…")
+        _exitCode.value = null
+        // A folder that the user opens now is kept until the shell is ready.
+        directory.start()
+        thread(name = "linux-prepare") {
+            var entered = false
+            var notice: String? = null
+            var failure: IOException? = null
+            val env = try {
+                // After an installation or update of the app or a removal of the system.
+                if (!system.ready(context)) onMain {
+                    if (!closed) terminal.printNotice("${CLEAR_LINE}Preparing Linux…")
+                }
+                system.enter(context)
+                entered = true
+                notice = system.notice(context)
+                choice.prepare(context)
+            } catch (e: IOException) {
+                failure = e
+                null
+            }
+            onMain {
+                preparing = false
+                if (!closed) terminal.printNotice(CLEAR_LINE)
+                if (entered && !closed && env != null) {
+                    this.system = system
+                    notice?.let(terminal::printNotice)
+                    run(dir, env)
+                } else {
+                    if (entered) system.leave(context)
+                    if (closed) onLifecycleChanged() else cannotStart(dir, choice, failure ?: IOException("no system"))
+                }
+            }
+        }
+    }
+
+    protected open fun onMain(action: () -> Unit) {
+        main.post(action)
+    }
+
+    protected open fun connect(env: ShellEnvironment, dir: String, onReport: (ShellProtocol.Message) -> Unit) =
+        LocalPtyTransport(
+            env.executable.absolutePath, env.argv(dir), env.environment, dir, withSideChannel = env.requestFile != null,
+            requestFile = env.requestFile,
+            onReport = onReport,
             onSyncLost = directory::unavailable,
             onRequestFailed = { directory.resolve(it, "Could not deliver directory request") },
             onInputRejected = {
                 Toast.makeText(context, "Terminal input full. Input discarded.", Toast.LENGTH_SHORT).show()
             },
         )
-        transport = t
-        _exitCode.value = null
-        directory.start()
-        terminal.attach(t)
-        onLifecycleChanged()
+
+    private fun nextShell() = shells.getOrNull(shells.indexOf(shell) + 1)
+
+    /** Falls back to the next shell and says so. Returns false if there is none. */
+    private fun startNext(dir: String): Boolean {
+        val next = nextShell() ?: return false
+        terminal.printNotice("\n[${shell.name} could not start. This is ${next.name} instead.]\n")
+        start(dir, next)
+        return true
     }
 
-    override fun requestCd(path: String) = directory.requestCd(path)
+    override fun requestCd(path: String) {
+        if (paths.let { it != null && it.inside(path) == null }) directory.refuse("Linux cannot see this folder")
+        else directory.requestCd(path)
+    }
 
     override fun restart() {
-        if (closed) return
+        if (closed || preparing) return
         if (transport != null) {
             restartRequested = true
             terminal.close()
@@ -116,6 +227,8 @@ internal class LocalShellSession(
         val failure = transport?.startupFailure
         val ioFailure = transport?.ioFailure
         transport = null
+        system?.leave(context)
+        system = null
         directory.stop()
         if (closed) {
             terminal.removeListener(terminalListener)
@@ -127,6 +240,10 @@ internal class LocalShellSession(
             terminal.printNotice("\n[Shell restarted]\n")
             start(cwd.value ?: startDir)
             return
+        }
+        if (ioFailure == null && !prompted && (code != 0 || tooSlow)) {
+            Log.w(TAG, "${shell.name} ended before its first prompt: status $code, ${failure ?: "started"}, too slow: $tooSlow")
+            if (startNext(cwd.value ?: startDir)) return
         }
         // Both name the failed system call, never a path.
         if (ioFailure != null) Log.w(TAG, "terminal I/O failed: ${ioFailure.message}")
@@ -151,6 +268,8 @@ internal class LocalShellSession(
 
     companion object {
         const val CLOSED = -2
+        private const val CLEAR_LINE = "\r\u001b[K"
+        private const val START_LIMIT_MS = 15_000L
         private const val TAG = "FXTerminal"
     }
 }
@@ -210,7 +329,11 @@ internal class LocalDirectorySync(private val deliver: (Long, String) -> Boolean
         }
         if (!_syncAvailable.value) return
         when (message) {
-            is ShellProtocol.Message.Cwd -> _cwd.value = message.path
+            is ShellProtocol.Message.Cwd -> {
+                _cwd.value = message.path
+                // The user went elsewhere, so an older failure says nothing about this folder.
+                _lastCdError.value = null
+            }
             is ShellProtocol.Message.CdOk -> {
                 _cwd.value = message.path
                 resolve(message.id, error = null)
@@ -247,11 +370,22 @@ internal class LocalDirectorySync(private val deliver: (Long, String) -> Boolean
                 _lastCdError.value = "Shell directory sync is unavailable"
                 return
             }
-            if (_pendingCd.value == path || (_pendingCd.value == null && _cwd.value == path)) return
+            if (_pendingCd.value == path) return
+            if (_pendingCd.value == null && _cwd.value == path) {
+                _lastCdError.value = null
+                return
+            }
             pendingId = nextRequestId++
             _pendingCd.value = path
             if (_syncAvailable.value) sendRequest(pendingId, path)
         }
+    }
+
+    /** For a request that cannot even be sent. */
+    fun refuse(reason: String) = synchronized(lock) {
+        pendingId = 0
+        _pendingCd.value = null
+        _lastCdError.value = reason
     }
 
     private fun sendRequest(id: Long, path: String) {
