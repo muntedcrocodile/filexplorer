@@ -10,17 +10,39 @@ from another storage app.
 
 ### Changed
 
+- Extracting an archive with thousands of files is much faster. Each file took longer than the one
+  before.
+- When Compress makes an archive with so many files that the app may be unable to open it again, the
+  job's result says so.
 - If the connection to a server is lost while a copy or move replaces a file there, the job now
   reconnects and puts the old file back under its name. It tries for about two minutes, then it
   pauses, and **Resume** tries again. Before, you had to rename a hidden file by hand.
 - On servers that can replace files when they rename one, such as SFTPGo, the old file is no longer
   put back after a lost connection or a restart, because the new file could still arrive and replace
   it. Both files stay, and the job's result names them and says which is the old one.
+- The app's fish is now built with its C files in a fixed order, so two builds of the same version
+  give the same program. fish itself works as before.
 
 ### Fixed
 
+- Archives with many files open and extract. Until now about 3,000 files in a ZIP, 4,500 in a 7z and
+  5,500 in a TAR were safe. On most phones you can now open a ZIP with about 25,000 files and a 7z or
+  TAR with about 50,000, and extract about 14,000 at once. For more, extract the archive in parts.
+- Archives whose contents are larger than 8 GiB open, and extract after you raise the limit in the
+  extract dialog. The message now says so.
+- **Cancel** stops reading an archive within about a second, also while the app still makes the list of
+  its files or passes over a large file. Leaving the folder or closing the tab stops the opening of
+  an archive. Before, the reading went on unseen until its end.
 - A copy or move from shared storage could refuse files with "Source changed before copying. Source
   kept.", although nobody had changed them, above all when it was resumed after a restart.
+- In a tab with a shell, "Waiting for the shell prompt" could stay after you tapped a folder that you
+  may not open. It now ends by itself, and a message says why the shell did not go there.
+- Turning the phone or changing the font size could overwrite the last line of output in the terminal,
+  or show the first line of a long command twice. In fish this no longer happens,
+  but after several quick changes a line can still show twice.
+- With a large font, the phone on its side and the keyboard open, the menu for Android and Linux hid
+  its last line. What each shell does now stands beside its name there.
+- The `>_` key is red while Linux is chosen, like the Terminal button. It was always green.
 
 ## [1.0.0] - 2026-12-28
 

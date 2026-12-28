@@ -42,10 +42,11 @@ internal fun tabState(active: Boolean, split: Boolean): String? = if (split && !
 
 /**
  * Shown when the explorer waited for the shell to go to [path] and the shell did not. It does not say
- * where the explorer is: a `cd` typed meanwhile moves both.
+ * where the explorer is: a `cd` typed meanwhile moves both. [reason] is the shell's, which can start with the path.
  */
-internal fun shellStayedMessage(path: String?) = "The shell did not change to " +
-    (path?.let { "\"${visibleName(it)}\"" } ?: "the new location") + "."
+internal fun shellStayedMessage(path: String?, reason: String? = null) = "The shell did not change to " +
+    (path?.let { "\"${visibleName(it)}\"" } ?: "the new location") +
+    (reason?.let { ": " + visibleName(it.removePrefix("$path: ")) } ?: "") + "."
 
 /**
  * Lets a bottom-bar label shrink rather than be cut once the user's font is larger than the default.

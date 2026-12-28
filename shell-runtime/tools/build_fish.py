@@ -28,10 +28,14 @@ ABI = base.ABI
 RUST, HOST, ANDROID = fetch_rust.VERSION, fetch_rust.HOST, base.TARGET
 PREFIX = '/nonexistent/filexplorer'  # compiled into fish as the place of an installation; never exists
 
-FISH, ATUIN, RATATUI = 'fish-4.10.0.tar.xz', 'atuin-18.29.0.tar.gz', 'ratatui-image-12.0.0.crate'
+FISH, PCRE2 = 'fish-4.10.0.tar.xz', 'rust-pcre2-0.2.9.tar.gz'
+ATUIN, RATATUI = 'atuin-18.29.0.tar.gz', 'ratatui-image-12.0.0.crate'
 ARCHIVES = {
     FISH: (('https://github.com/fish-shell/fish-shell/releases/download/4.10.0/fish-4.10.0.tar.xz',),
            'bb9e3147840f6160f0e45c495981ae78409e699df1f99df81f93f0b408482e98'),
+    # The commit of the tag 0.2.9-utf32, which the lock file of fish names.
+    PCRE2: (('https://github.com/fish-shell/rust-pcre2/archive/85b7afba1a9d9bd445779800e5bcafeb732e4421.tar.gz',),
+            'b5bb6d49f8e779d6a54778229d45c4213d56bfabb264481744d8e1b42dbb4dec'),
     ATUIN: (('https://github.com/atuinsh/atuin/archive/refs/tags/v18.29.0.tar.gz',),
             '8688193356c2651dde7985453f0bcb6fa7969750454977264ee1976dedbd85a0'),
     RATATUI: (('https://static.crates.io/crates/ratatui-image/ratatui-image-12.0.0.crate',),
@@ -39,7 +43,9 @@ ARCHIVES = {
 }
 PROGRAMS = {
     'fish': dict(
-        archives=[FISH], patches={'.': ['fish-4.10.0-android.patch', 'fish-4.10.0-input-idle.patch']},
+        archives=[FISH, PCRE2], patches={'.': ['fish-4.10.0-android.patch', 'fish-4.10.0-input-idle.patch',
+                                               'fish-4.10.0-build-order.patch'],
+                                         'vendor/rust-pcre2': ['rust-pcre2-0.2.9-build-order.patch']},
         cargo=['-p', 'fish', '--no-default-features'], profile='release', licence='COPYING'),
     'atuin': dict(
         archives=[ATUIN, RATATUI], patches={'.': ['atuin-18.29.0-filexplorer.patch'],
@@ -111,6 +117,7 @@ def unpack_source(name, source):
     spec = PROGRAMS[name]
     base.unpack(base.fetch(spec['archives'][0], ARCHIVES), source)
     for archive in spec['archives'][1:]:
+        (source / 'vendor').mkdir(exist_ok=True)
         base.unpack(base.fetch(archive, ARCHIVES), source / 'vendor' / archive.rsplit('-', 1)[0])
     for folder, patches in spec['patches'].items():
         for patch in patches:

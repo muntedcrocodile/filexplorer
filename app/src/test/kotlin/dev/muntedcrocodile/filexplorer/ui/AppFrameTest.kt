@@ -88,6 +88,8 @@ class AppFrameTest {
 
     @Test fun rejectedShellNamesTheLocation() {
         assertEquals("The shell did not change to \"/data/a\".", shellStayedMessage("/data/a"))
+        assertEquals("The shell did not change to \"/data/a\": permission denied.", shellStayedMessage("/data/a", "/data/a: permission denied"))
+        assertEquals("The shell did not change to \"/data/a\": Linux cannot see this folder.", shellStayedMessage("/data/a", "Linux cannot see this folder"))
     }
 
     @Test fun oneMessageNamesEveryEndedShell() {

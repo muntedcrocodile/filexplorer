@@ -7,6 +7,10 @@ import java.io.File
 import java.io.IOException
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -72,7 +76,7 @@ class LocalShellSessionTest {
         fun turn() = actions.poll(20, TimeUnit.SECONDS)!!()
         override fun onMain(action: () -> Unit) { actions += action }
         override fun connect(env: ShellEnvironment, dir: String, onReport: (ShellProtocol.Message) -> Unit) =
-            object : LocalPtyTransport(env.executable.path, env.argv, env.environment, dir) {
+            object : LocalPtyTransport(env.executable.path, env.argv, env.environment, dir, withSideChannel = env.requestFile != null) {
                 override fun start(cols: Int, rows: Int, onOutput: (ByteArray, Int) -> Unit, onExit: (Int) -> Unit) {
                     onReport(ShellProtocol.Message.Idle)
                     startedIn += dir
@@ -330,6 +334,28 @@ class LocalShellSessionTest {
             assertEquals(listOf("fish"), session.started)
             assertNotNull(session.exitCode.value)
         }
+    }
+
+    /** The shell refuses faster than the main thread looks, and stays in the same folder. */
+    @Test fun aRefusalBetweenTwoLooksIsSeenWithItsReason() = runBlocking {
+        val session = InSystem(Counted(), File("requests"))
+        session.startIfNeeded()
+        session.turn()
+        session.report(ShellProtocol.Message.Ready(ShellProtocol.VERSION))
+        session.report(ShellProtocol.Message.Cwd("/a"))
+        var looks = 0
+        var seen: String? = null
+        val looking = launch { session.changes().collect { looks++; seen = session.lastCdError.value } }
+        delay(100)
+        val before = looks
+        assertTrue(before > 0)
+        session.requestCd("/locked")
+        assertEquals("/locked", session.pendingCd.value)
+        session.report(ShellProtocol.Message.CdError(1, "/locked", "denied"))
+        assertNull(session.pendingCd.value)
+        withTimeout(5000) { while (looks == before) delay(5) }
+        assertEquals("/locked: permission denied", seen)
+        looking.cancel()
     }
 
     private val sent = mutableListOf<String>()

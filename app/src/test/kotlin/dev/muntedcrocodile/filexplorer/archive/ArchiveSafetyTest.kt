@@ -4,6 +4,7 @@ package dev.muntedcrocodile.filexplorer.archive
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.FileSystem
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
+import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
@@ -91,6 +92,7 @@ class ArchiveSafetyTest {
         val base = FakeJobContext()
         // JobQueue's saveState throws when the journal commit fails.
         val ctx = object : JobContext by base {
+            override fun saveState(vararg paths: List<String>) = saveState()
             override fun saveState() {
                 if (state.optJSONObject("pending")?.has("published") == true) {
                     throw java.util.concurrent.CancellationException("Job checkpoint failed")
@@ -109,6 +111,7 @@ class ArchiveSafetyTest {
         val first = FakeJobContext(onConflict = { _, _ -> ConflictDecision(ConflictChoice.KEEP_BOTH) })
         var snapshot: JSONObject? = null
         extract(object : JobContext by first {
+            override fun saveState(vararg paths: List<String>) = saveState()
             override fun saveState() {
                 val pending = state.optJSONObject("pending") ?: return
                 if (pending.has("sealed") && !pending.has("published")) snapshot = JSONObject(state.toString())
@@ -240,6 +243,7 @@ class ArchiveSafetyTest {
         val first = FakeJobContext(onConflict = { _, _ -> ConflictDecision(ConflictChoice.KEEP_BOTH) })
         var sealed: JSONObject? = null
         val interrupted = object : JobContext by first {
+            override fun saveState(vararg paths: List<String>) = saveState()
             override fun saveState() {
                 val intent = state.optJSONObject("pending") ?: return
                 if (intent.has("sealed") && !intent.has("published")) sealed = JSONObject(state.toString())
@@ -257,7 +261,7 @@ class ArchiveSafetyTest {
     @Test fun metadataSkippedDataRatioAndRawEntryBudgets() {
         fun blocked(block: () -> Unit) = assertEquals(FsError.INVALID, assertThrows(FsException::class.java) { block() }.error)
         blocked { ArchiveBudget(maxBytes = 8).stream(ByteArray(9).inputStream()).skip(9) }
-        blocked { ArchiveBudget(indexBytes = 1024).path("x".repeat(500)) }
+        blocked { ArchiveBudget(indexBytes = 512).member(RawMember(0, "x".repeat(500), EntryType.FILE, 1, 1)) }
         blocked { ArchiveBudget().path("x/".repeat(65)) }
         TarFixtures.write(tar) { it.file("../unsafe", byteArrayOf()); it.file("./", byteArrayOf()) }
         blocked { runBlocking { ExtractJob.run(spec.put("maxEntries", 1), FakeJobContext()) } }
@@ -279,7 +283,7 @@ class ArchiveSafetyTest {
                 output.closeEntry()
             }
         }
-        for (budget in listOf(ArchiveBudget(maxEntries = 2), ArchiveBudget(indexBytes = 4096))) {
+        for (budget in listOf(ArchiveBudget(maxEntries = 2), ArchiveBudget(indexBytes = 2048))) {
             assertEquals(FsError.INVALID, assertThrows(FsException::class.java) {
                 ArchiveReader.open(zip.toFile(), ArchiveFormat.ZIP, zip.loc(), null, budget).close()
             }.error)

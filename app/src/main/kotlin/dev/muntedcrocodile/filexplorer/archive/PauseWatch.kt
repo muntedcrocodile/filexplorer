@@ -8,6 +8,8 @@ import java.io.IOException
 
 /** Counts the pauses that were long enough for a server to drop a stream that stayed open. */
 internal class PauseWatch(private val ctx: JobContext) : JobContext by ctx {
+    val changes get() = ctx as? ChangedSaves
+
     var pauses = 0
         private set
 

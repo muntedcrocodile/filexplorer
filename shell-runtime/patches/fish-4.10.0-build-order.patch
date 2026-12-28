@@ -1,0 +1,35 @@
+Build fish 4.10.0 from the same source twice with the same result. SPDX-License-Identifier: GPL-2.0-only
+Changed for FileXplorer on 2026-12-28: a patched pcre2-sys (see rust-pcre2-0.2.9-build-order.patch).
+
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -953,7 +953,6 @@
+ [[package]]
+ name = "pcre2"
+ version = "0.2.9"
+-source = "git+https://github.com/fish-shell/rust-pcre2?tag=0.2.9-utf32#85b7afba1a9d9bd445779800e5bcafeb732e4421"
+ dependencies = [
+  "libc",
+  "log",
+@@ -963,7 +962,6 @@
+ [[package]]
+ name = "pcre2-sys"
+ version = "0.2.9"
+-source = "git+https://github.com/fish-shell/rust-pcre2?tag=0.2.9-utf32#85b7afba1a9d9bd445779800e5bcafeb732e4421"
+ dependencies = [
+  "cc",
+  "libc",
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -217,6 +217,11 @@
+ # The following features are auto-detected by the build-script and should not be enabled manually.
+ tsan = []
+ 
++# build_fish.py puts the patched copy here, which compiles its C files in a fixed order.
++[patch."https://github.com/fish-shell/rust-pcre2"]
++pcre2 = { path = "vendor/rust-pcre2" }
++pcre2-sys = { path = "vendor/rust-pcre2/pcre2-sys" }
++
+ [workspace.lints]
+ rust.unknown_lints = { level = "allow", priority = -1 }
+ rust.unstable_name_collisions = "allow"

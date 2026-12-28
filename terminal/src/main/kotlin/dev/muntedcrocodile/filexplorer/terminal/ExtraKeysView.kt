@@ -76,18 +76,18 @@ class ExtraKeysView @JvmOverloads constructor(context: Context, attrs: Attribute
     var menuKey: TextView? = null
         private set
 
-    /** Shows the key for a menu of the app, read to screen readers as [description], or takes it away with null. */
-    fun showMenuKey(description: String?, onTap: () -> Unit) {
+    /** Shows the key for a menu of the app in [color], read to screen readers as [description], or takes it away with null. */
+    fun showMenuKey(description: String?, color: Int, onTap: () -> Unit) {
         if (description == null) {
             menuKey?.visibility = GONE
             return
         }
         val key = menuKey ?: plainKey(MENU_KEY).apply {
             setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
-            setTextColor(TerminalTheme.ACCENT_TEXT)
             (getChildAt(childCount - 1) as LinearLayout).addView(this, keyParams())
         }.also { menuKey = it }
         key.visibility = VISIBLE
+        key.setTextColor(color)
         key.contentDescription = description
         key.setOnClickListener { it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP); onTap() }
     }
