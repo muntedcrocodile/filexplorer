@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.ContextWrapper
 import dev.muntedcrocodile.filexplorer.terminal.ShellKind.ANDROID
 import dev.muntedcrocodile.filexplorer.terminal.ShellKind.LINUX
+import dev.muntedcrocodile.filexplorer.ui.Fx
 import dev.muntedcrocodile.filexplorer.ui.TEXT_CONTRAST
 import dev.muntedcrocodile.filexplorer.ui.assertContrast
 import dev.muntedcrocodile.filexplorer.ui.plainSurfaces
@@ -17,6 +18,12 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ShellSwitchTest {
+    @Test fun theKeyOfTheMenuShowsWhichShellIsChosen() {
+        assertEquals(Fx.accentText, ANDROID.keyTint)
+        assertEquals(LINUX.tint, LINUX.keyTint) // as on the Terminal button
+        for (kind in ShellKind.entries) assertContrast(TEXT_CONTRAST, kind.label, kind.keyTint, plainSurfaces)
+    }
+
     @Test fun rightIsAndroidAndLeftIsLinux() {
         assertEquals(ANDROID, swipeTarget(LINUX, 64f, 1000))
         assertEquals(LINUX, swipeTarget(ANDROID, -64f, 1000))

@@ -38,6 +38,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -115,7 +116,7 @@ fun TerminalPane(tabId: String, startDir: String, onCwdChanged: (String) -> Unit
             )
         }
         val bound = session
-        TerminalArea(Modifier.weight(1f).fillMaxWidth(), kind.takeIf { low }, menu = { ShellMenu(tabId, startDir) }) { workspace ->
+        TerminalArea(Modifier.weight(1f).fillMaxWidth(), kind.takeIf { low }, menu = { ShellMenu(tabId, startDir, low) }) { workspace ->
             workspace.bind(bound.terminal)
             workspace.terminal.doOnLayout {
                 if (workspace.terminal.session === bound.terminal) bound.startIfNeeded()
@@ -136,7 +137,7 @@ internal fun TerminalArea(
     AndroidView(factory = { TerminalWorkspace(it) }, update = {
         it.onRows = { count -> rows = count }
         it.keepFree(with(density) { room.roundToPx() })
-        it.keys.showMenuKey(corner?.let { kind -> menuKeyLabel(kind) }) { AppState.shellMenu = true }
+        it.keys.showMenuKey(corner?.let { kind -> menuKeyLabel(kind) }, (corner ?: ShellKind.ANDROID).keyTint.toArgb()) { AppState.shellMenu = true }
         it.fit(height)
         update(it)
     }, modifier = Modifier.fillMaxSize())
@@ -148,7 +149,7 @@ internal fun TerminalArea(
                 .semantics { contentDescription = menuKeyLabel(corner) },
             contentAlignment = Alignment.Center,
         ) {
-            Text(ExtraKeysView.MENU_KEY, color = Fx.accentText, fontSize = 11.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, modifier = Modifier.clearAndSetSemantics {})
+            Text(ExtraKeysView.MENU_KEY, color = corner.keyTint, fontSize = 11.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, modifier = Modifier.clearAndSetSemantics {})
             menu()
         }
     }
