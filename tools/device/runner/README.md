@@ -145,7 +145,7 @@ the number of looks and taps that the section makes in `--prove`, at 0.87 second
 | `smoke` | 51 | Counted; measured 55 |
 | `release` | 55 | Counted |
 | `update-before`, `update-after` | 15, 27 | Counted; without the time to install |
-| `restart-before`, `restart-after` | 9, 19 | Counted; without the restart |
+| `restart-before`, `restart-last`, `restart-after` | 14, 3, 40 | Partly measured; without the restart |
 | `unfinished-before`, `unfinished-after` | 7, 7 | Counted; without the time to install, and without a restart |
 | `large` | 35 | Counted; it depends on the speed of the phone's storage |
 | `datacopy`, `restore`, `lan` | 10 each | Guess; only when they are needed |
@@ -265,17 +265,29 @@ the number of the storage changes too. Nobody changed the files, so a job that w
 
 1. `--sections restart-before` writes 100 new files for each of four jobs: a copy on the phone, a copy on the phone that replaces older files, a move to SFTP and
    a copy to SFTP. It pauses each one after some files. It takes the change times and the number of the storage that the jobs noted from the app's own record,
-   through the app's terminal.
-2. Restart the phone, and unlock it if it has a lock. The runner refuses to restart a phone. Don't open the app. The program that drives the phone may need a new session.
-3. `--sections restart-after --before FOLDER`, as soon as the phone answers. Its first step resumes the copy to SFTP, so that the change times differ while the job runs.
-   When the media scan does not come then, the runner gives the last 20 files, which still wait, another change time with `touch`. Their contents and dates stay.
-   The other three jobs go on after the scan: the step `T-times` waits for it, for 3 minutes at most.
+   through the app's terminal. Then it copies a file of 4 GiB over an older one, and pauses that job while the older file has only its hidden backup name:
+   the app reads the new file back then. This needs 30 GiB of free space; with less, only these steps are "not tested".
+2. `--sections restart-last --before FOLDER` starts the same copy with a file of 8 GiB. When the older file is aside, it prints `RESTART THE PHONE NOW` and ends without
+   touching the phone again. Restart the phone at that moment, with a program that waits for these words. The runner refuses to restart a phone.
+   Then copy `running.json` from its evidence into the folder of step 1. Look whether `big/cut-running-1` in the work folder still has a `.fx-backup-` file. If not, the
+   restart was too late: play step 2 again. Without step 2, `T-cut-running` is "not tested".
+3. Unlock the phone if it has a lock, and don't open the app. The program that drives the phone may need a new session.
+4. `--sections restart-after --before FOLDER`, as soon as the phone answers, with the folder of step 1. It first lists the large files as the restart left them. Then it resumes
+   the copy to SFTP, so that the change times differ while the job runs. When the media scan does not come then, the runner gives the last 20 files, which still wait,
+   another change time with `touch`. Their contents and dates stay. The other jobs go on after the scan: the step `T-times` waits for it, for 3 minutes at most.
 
-All 100 files of each job must arrive, and no job may refuse a file or pause again. Only the copy that replaces files may leave some of them: those whose older version
-has another change time now, when the job says to start them again. Both versions must still be there then, and the runner does what the job says.
+All 100 files of each job must arrive, and no job may refuse a file or pause again. The copy that replaces files is different:
+
+- It asks again, because an answer for all files does not outlive the app. The step `T-question` compares the question with the files, and puts it off with Decide later. The plain copy
+  must come to its end meanwhile. One answer for all then has to be enough.
+- It may leave files whose older version has another change time now, when the job says to start them again. Both versions must still be there, and the runner then does what the job says.
+- It may leave the one file that the pause cut off while the older version was aside. The job must name the hidden file that is the older version.
+
+After a large copy that was cut off, the older file, the new one and the source must all be complete, and the job must name the places. `cut-paused.txt`, `cut-running.txt` and
+`restart-not-replaced.txt` have every file and the job's words. An older file that is nowhere is a lost file.
 
 When no file that waits has another time, the step `T-times` or `T-at-once` is "not tested", and the good end of the jobs proves nothing about this. Then do all
-three again. `restart-times.txt` names every file that differs.
+again. `restart-times.txt` names every file that differs.
 
 ## Jobs that an older version left unfinished
 

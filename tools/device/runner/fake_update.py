@@ -4,6 +4,8 @@ import json
 import re
 
 import steps_large
+import uuid
+
 from fake_app import LOCAL
 from fake_linux import LinuxApp
 
@@ -16,6 +18,7 @@ class UpdateApp(LinuxApp):
     def __init__(self, *args):
         super().__init__(*args)
         self.boot, self.late_paths = "boot-1", set()
+        self.next_fault = None        # the fault that begins only with the second of a pair
         self.reading, self.listing, self.spent, self.limit_told = 0, None, 0, False
 
     # A restart of the phone, and an update
@@ -25,18 +28,29 @@ class UpdateApp(LinuxApp):
         self.jobs[0]["noted"] = [(name, path.stat().st_ctime_ns // 1_000_000) for path, _, name in self.jobs[0]["plan"] if verb != "Delete" and path.is_file()]
         self.jobs[0]["from"] = self.here
 
+    def stop(self):
+        super().stop()
+        for job in self.jobs:
+            if job["status"] == "Paused" and job.get("phase") and "/big/cut-" in job["title"]:
+                job["stopped"] = True
+
     def restart_phone(self):
         self.stop()
         if not self.bad("nobody restarts the phone"):
             self.boot = "boot-2"
         same = self.bad("no change time differs after the restart")
         for job in self.jobs:
-            job["rescanned"] = set()
+            job["rescanned"], job["rest"], job["answers"] = set(), None, 0      # the answer for all conflicts was only in memory
+            if job.get("phase") == "installed" and "/cut-running-" in job["title"] and self.bad("the phone restarts too late for the running Replace"):
+                self.files(job)[3].unlink()
+                job.update(phase=None, plan=[], done=1, status="Completed", results=[("Done", "big.bin", None)])
+            elif job.get("phase") and self.bad("the older large file is lost at the restart"):
+                self.files(job)[3].unlink()
             if self.reads(job) in ("copy", "replace", "move", "kept") and not same:         # the scan comes after the first job was resumed
                 job["rescanned"] = {path.name for path, *_ in [each for each in job["plan"] if each and each[0].is_file()][-LATE:]}
                 self.late_paths |= {f"{folder}/{name}" for name in job["rescanned"] for folder in (self.reads(job), *["replaced"] * (self.reads(job) == "replace"))}
                 if self.reads(job) == "replace" and self.bad("a Replace keeps an older file that did not change"):
-                    job["rescanned"].add(job["plan"][0][0].name)
+                    job["rescanned"].add(job["plan"][1][0].name)
         self.at_the_break("restart/move", "a file is lost at the restart")
 
     @staticmethod
@@ -47,7 +61,11 @@ class UpdateApp(LinuxApp):
     def tick(self):
         super().tick()
         for job in self.jobs:
+            if job["status"] == "Paused" and self.running and "rescanned" not in job and "aside" not in job and self.reads(job) == "replace" and job["plan"]:
+                self.cuts_off(job)
             if job["status"] == "Running" and "rescanned" in job:
+                if self.reads(job) == "copy" and any(each["status"].startswith("Waiting") for each in self.jobs) and self.bad("the plain copy waits for the question of the other job"):
+                    job["status"] = "Paused"
                 for kind, fault in (("upload", "the job that goes on at once pauses again"), ("move", "a move pauses again after the restart"), ("copy", "a copy waits for ever when the number of the storage changed"), ("kept", "the paused copy pauses again after the update")):
                     if self.reads(job) == kind and self.bad(fault):
                         job["status"] = "Paused"
@@ -60,6 +78,68 @@ class UpdateApp(LinuxApp):
 
     REFUSES = {"copy": "a copy refuses files with a later change time", "move": "a move refuses files with a later change time", "kept": "the newer version refuses files with a later change time"}
 
+    def new_tab(self):
+        super().new_tab()
+        self.dead.discard(len(self.tabs) - 1)
+
+    def cuts_off(self, job):
+        """The pause comes while the older version of the first file that waits is aside."""
+        source, target, name = job["plan"][0]
+        goal, ids = self.real(target), [f".fx-{kind}-{uuid.UUID(int=900)}" for kind in ("stage", "backup")]
+        job["aside"] = (name, *ids)
+        job["part"] = None
+        if self.next_fault == "a pause cuts no file off":
+            job["aside"] = None
+            return
+        if job.get("stage"):
+            goal.with_name(job["stage"]).unlink(missing_ok=True)
+        goal.rename(goal.with_name(ids[1]))
+        goal.write_bytes(source.read_bytes())
+
+    def interrupted(self, job, name, stage, backup):
+        named = "" if self.bad("the job does not name the older version of a cut-off file") else f", {backup}"
+        old = "" if not named else f" The old file may still be {backup}. It is hidden. To see it, turn on Show hidden entries in Settings. If {name} is missing, rename it to {name}."
+        job["results"].append(("Failed", name, f"Interrupted publication. Check {name}, {stage}{named}.{old} Source kept."))
+        job["failed"] = job.get("failed", 0) + 1
+        self.next(job, None)
+
+    def replace_on_server(self, job):
+        super().replace_on_server(job)
+        if job.get("phase") == "aside" and "/test-work/" in job["title"]:          # on the phone both renames follow at once
+            super().replace_on_server(job)
+            if self.bad("the older file is never seen aside, before the restart"):
+                return super().replace_on_server(job)
+        if job.get("phase") == "installed" and "/test-work/" in job["title"]:       # on the phone the app reads the new file back now, and that takes a while
+            job["reads"] = job.get("reads", 0) + 1
+            if job["reads"] == 1 and job["plan"]:
+                job["holds"] = 12
+
+    def goes_back(self, job):
+        if job["phase"] != "installed" or "/test-work/" not in job["title"]:
+            return super().goes_back(job)
+        source, goal, stage, backup, name = self.files(job)
+        job["phase"] = None
+        if self.bad("the app deletes the older large file when it goes on"):
+            backup.unlink()
+        if self.bad("the app cuts the new large file short"):
+            goal.write_bytes(goal.read_bytes()[:-1])
+        if self.bad("a large Replace is silent about the older file"):
+            return self.next(job, name)
+        return self.interrupted(job, name, stage.name, backup.name)
+
+    def draw_question(self, job):
+        super().draw_question(job)
+        if self.reads(job) != "replace":
+            return
+        if self.bad("Decide later answers the question of a resumed copy"):
+            next(node for node in self.nodes if node["label"] == "Decide later")["act"] = lambda: job.update(question=None, status="Running", answer="Replace", rest="Replace")
+        source, target, _ = job["plan"][0]
+        for node in self.nodes:
+            if node["label"].startswith("Existing:"):
+                node["label"] = f"Existing: {self.real(target).stat().st_size} B · modified today"
+            elif node["label"].startswith("Incoming:"):
+                node["label"] = f"Incoming: {0 if self.bad('the question tells a wrong size') else source.stat().st_size} B · modified today"
+
     def other_now(self, job, path):
         if path.name in job.get("rescanned", ()) and self.reads(job) in self.REFUSES and self.bad(self.REFUSES[self.reads(job)]):
             return True
@@ -67,7 +147,37 @@ class UpdateApp(LinuxApp):
         return changed and self.bad("a file is refused because its time changed while the job ran") or super().other_now(job, path)
 
     def advance(self, job):
+        """A copy on the phone needs no route to the servers."""
+        kept = self.stalled, self.away
+        if "/test-work/" in job["title"] and "/big/cut-" in job["title"]:
+            self.stalled = self.away = False
+        try:
+            return self.step(job)
+        finally:
+            self.stalled, self.away = kept
+
+    def step(self, job):
+        if job.get("holds") and job["plan"]:
+            job["holds"] -= 1
+            return None
         source, target, name = job["plan"][0] if job.get("rescanned") and job["plan"] else (None, None, None)
+        if name and self.reads(job) == "replace" and not job["rest"] and job.get("answer") is None and self.real(target).exists() and not (job.get("aside") and name == job["aside"][0]):
+            job.update(question=(name, target, False), status="Waiting for your choice")
+            return None
+        if job.get("aside") and name == job["aside"][0] and "rescanned" in job:
+            _, stage, backup = job["aside"]
+            if self.bad("the older version of a cut-off file is lost when the job goes on"):
+                self.real(target).with_name(backup).unlink()
+            job["aside"] = None
+            if self.bad("a cut-off file ends as if nothing was left over"):
+                return self.next(job, name)
+            return self.interrupted(job, name, stage, backup)
+        if name and self.reads(job) == "replace" and job["rest"] and job["done"] > 60 and not job["answers"]:
+            job["answers"] = 1
+            if self.bad("the job asks a second time after an answer for all"):
+                job["rest"] = None
+            elif self.bad("a file that was not cut off says that it was"):
+                return self.interrupted(job, name, ".fx-stage-" + "0" * 36, ".fx-backup-" + "0" * 36)
         if name in job.get("rescanned", ()) and not job["part"]:
             if self.reads(job) == "copy" and self.bad("a file is lost when a job goes on"):
                 source.unlink()
@@ -235,6 +345,13 @@ class UpdateApp(LinuxApp):
     def shell(self, command, stdin=None):
         if command == "cat /proc/sys/kernel/random/boot_id":
             return 0, f"{self.boot}\n"
+        if "for each in .fx-backup-*; do [ -e" in command:
+            folder = self.real(LOCAL + command.split("'")[1].removeprefix("/sdcard"))
+            for _ in range(400):
+                self.tick()
+                if any(folder.glob(".fx-backup-*")):
+                    return 0, "".join(f"{path.stat().st_size}|./{path.name}\n" for path in folder.iterdir())
+            return 0, "over\n"
         if command == "stat -c %d /storage/emulated/0":
             return 0, "113\n" if self.boot == "boot-1" or self.bad("the number of the storage stays") else "108\n"
         if command.startswith("df -k"):

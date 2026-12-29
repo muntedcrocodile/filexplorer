@@ -50,7 +50,7 @@ from steps_grid import grid                              # noqa: E402
 from steps_grid_servers import grid_servers              # noqa: E402
 from steps_linux import linux                            # noqa: E402
 from steps_look import look                              # noqa: E402
-from steps_restart import RESTART_FILES, restart_after, restart_before, resume_at_once  # noqa: E402
+from steps_restart import RESTART_FILES, restart_after, restart_before, restart_last, resume_at_once  # noqa: E402
 from steps_unfinished import UNFINISHED_FILES, unfinished_after, unfinished_before  # noqa: E402
 from steps_smoke import smoke                            # noqa: E402
 from steps_terminal import terminal                      # noqa: E402
@@ -87,6 +87,7 @@ SECTIONS = {
     "update-before": (update_before, "fill a fresh installation of the older release with things to keep", True, True),
     "update-after": (update_after, "after the newer release was installed over it: everything is still there", True, False),
     "restart-before": (restart_before, "three copies and a move of 100 files each, paused, before somebody restarts the phone", True, True),
+    "restart-last": (restart_last, "the last thing before that restart: a large Replace runs, and the runner says when to restart", False, False),
     "restart-after": (restart_after, "after the restart: Resume finishes all four jobs, although change times differ", True, False),
     "unfinished-before": (unfinished_before, "on an older version: a paused copy, and a Replace on a server that is cut off and left", True, True),
     "unfinished-after": (unfinished_after, "after the newer version was installed over it: both jobs come to their end, and no file is lost", True, False),
@@ -98,9 +99,9 @@ SECTIONS = {
 }
 QUIET = ("restore", "lan")     # no picture is taken and no screen is kept
 # After somebody did something in between: (the section before, the files of its evidence that the second one needs)
-PAIRS = {"update-after": ("update-before", BEFORE_FILES), "restart-after": ("restart-before", RESTART_FILES),
+PAIRS = {"restart-last": ("restart-before", RESTART_FILES), "update-after": ("update-before", BEFORE_FILES), "restart-after": ("restart-before", RESTART_FILES),
          "unfinished-after": ("unfinished-before", UNFINISHED_FILES)}
-FIRSTS = [first for first, _ in PAIRS.values()]
+FIRSTS = list(dict.fromkeys(first for first, _ in PAIRS.values()))
 CLOSED = ("tests", "restart-after", "unfinished-after")   # the app must not be opened before the section does it
 ALONE = ("datacopy", *PAIRS, *FIRSTS, "large", *QUIET)   # each needs its own installation, a break after it, or much room
 RELEASE = ("smoke", "release")   # only for the release build. They may be together with others, but nobody gets them without asking
@@ -320,6 +321,8 @@ def play(run, parsed, chosen):
         first = json.loads((baseline / OUTSIDE).read_text())
         write_whole(run.folder / OUTSIDE, json.dumps(first))
     report.sections |= {name: "to do" for name in chosen}
+    if chosen == ["restart-last"]:
+        return last_before_restart(run)
     if run.short:
         report.fact("Left out with --short", LEFT_OUT)
     same = kept_state(old or failed)["apk"] if old or failed else None        # the APK that this run must have too
@@ -408,6 +411,23 @@ def play(run, parsed, chosen):
         for each in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             signal.signal(each, signal.SIG_IGN)      # the teardown is short, and must finish
         teardown(run, undo, before, lost or run.lost, stopped, gone)
+
+
+def last_before_restart(run):
+    """No teardown: the job has to run while the phone restarts, and the phone is gone after that. Only when the moment does not come, the app is stopped."""
+    run.report.mark("restart-last", "started")
+    try:
+        with run.step("start-session", "agent-device drives the phone"):
+            run.app.start(relaunch=True)
+        restart_last(run)
+    except (SectionOver, FilesLost, Refused):
+        with contextlib.suppress(Unclear, OSError, subprocess.SubprocessError):
+            run.phone.force_stop()
+    except Unclear as reason:
+        run.report.add("T-running", "A large Replace that still runs at the restart", UNCLEAR, reason)
+    run.report.mark("restart-last", "done")
+    run.report.over = True
+    run.report.write()
 
 
 def write_state(run, apk, asked):

@@ -30,7 +30,7 @@ GROUPS = {"View": "Sizes, time, sorting, listing, presets", "Editor": "Edit limi
 
 def quick_tree(command):
     """The same answer as the command of checks.tree_command, without a new process. None for other commands."""
-    found = re.match(r"cd '([^']*)' && find \. -type f -exec sha256sum", command)
+    found = re.match(r"cd '([^']*)' && find \.(?: -path '\./([^']*)' -prune -o)? -type f -exec sha256sum", command)
     if not found:
         return None
     folder, lines = Path(found[1]), []
@@ -38,6 +38,8 @@ def quick_tree(command):
         return "\nEND 1\n"
     for path in folder.rglob("*"):
         name = path.relative_to(folder)
+        if found[2] and Path(found[2]) in (name, *name.parents):
+            continue
         if path.is_symlink() or not (path.is_dir() or path.is_file()):
             lines.append(f"o ./{name}")
         else:

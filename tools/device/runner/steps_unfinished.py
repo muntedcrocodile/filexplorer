@@ -195,7 +195,7 @@ def unfinished_after(run):
         app.start_of(title)
         run_line_of(run, title)
         resume(run, title)
-        line = app.finish(title, seconds=900)
+        line = app.finish(title, seconds=1800)
         run.world.put("sftp", "kept", want)
         world_check_first(run, line, notes, 0, "the resumed copy")
         if done_of(line) != (SMALL_FILES, SMALL_FILES):

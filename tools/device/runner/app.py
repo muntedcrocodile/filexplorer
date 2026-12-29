@@ -722,12 +722,17 @@ class App:
         if not screen.has("Clear finished") and (found := screen.matching(r"Jobs( \d+)?")):
             self.device.press_at(*screen.find(found[-1][0], which=-1).middle, leaves=True)      # see page()
 
-    def finish(self, title, answer=None, seconds=300, picture=None):
-        """Follow a job on the Jobs page until it ends. Gives its status line. A job that waits never ends."""
+    def finish(self, title, answer=None, seconds=300, picture=None, later=False):
+        """Follow a job on the Jobs page until it ends. Gives its status line. A job that waits never ends.
+        With [later], the question of another job waits, and stays unanswered."""
         d, offered, paused = self.device, None, None
 
         def ended(screen):
             nonlocal offered, paused
+            if later and screen.matching(r'"(.+)" already exists'):
+                d.pause(1)
+                d.tap("Decide later")
+                return None
             if screen.matching(r'"(.+)" already exists'):
                 if answer is None:
                     raise ScreenError("the job asks about a file that should not exist yet")
@@ -736,7 +741,7 @@ class App:
             if not screen.has("Clear finished"):
                 self.to_jobs(screen)
                 return None
-            if screen.has("Answer…"):
+            if screen.has("Answer…") and not later:
                 # The question mostly opens by itself a moment later, over this button.
                 offered = offered or d.clock()
                 if d.clock() - offered > 3:

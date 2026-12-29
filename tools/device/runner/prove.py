@@ -28,6 +28,7 @@ import pictures
 import run as runner
 import steps_large
 import steps_restart
+import steps_restart_cut
 import steps_thumbnails
 from app import App
 from checks import Unclear
@@ -58,6 +59,7 @@ steps_thumbnails.MANY = 1500      # the stand-in reads the folder again for ever
 THERE = {"an earlier run left its folder": "load/client_key", "an earlier data copy is still on the phone": "appdata/appdata.tar"}
 # Small numbers for the large files. The stand-in reads and compares every byte at each look.
 steps_restart.LARGE = {"copy": 900_000, "replace": 900_000, "move": 30_000, "upload": 900_000}
+steps_restart_cut.SIZES = {"paused": 200, "running": 200}
 steps_large.FILES, steps_large.FOLDERS, steps_large.GIB = 600, 20, 1 << 20
 LIMIT = 900                       # seconds of real time for one fault; far more than it needs, because the machine may be busy
 
@@ -296,7 +298,9 @@ def play(sections, fault=None, clean=False, answer="text", short=False):
             app.install(Path(temporary) / "restored.json")
             app.unasked = False           # the restored app has asked before
         app.old = sections in ("update-before", "update-after")        # filled in version 0.2.x
-        for chosen in (runner.PAIRS[sections][0], sections) if sections in runner.PAIRS else (sections,):
+        app.next_fault = fault
+        three = ("restart-before", "restart-last", "restart-after")
+        for chosen in three if sections == three[2] else (runner.PAIRS[sections][0], sections) if sections in runner.PAIRS else (sections,):
             folder = Path(temporary) / chosen.partition(",")[0]
             (folder / "pictures").mkdir(parents=True)
             if chosen == sections:
@@ -305,10 +309,14 @@ def play(sections, fault=None, clean=False, answer="text", short=False):
                 earlier = root / "sdcard/FileXplorerFixtures/test-work/auto" / THERE[fault]
                 earlier.parent.mkdir(parents=True)
                 earlier.write_text("earlier")
-            if chosen in runner.PAIRS:            # what somebody does between the two
+            if chosen in runner.PAIRS and chosen != "restart-last":            # what somebody does between the two
                 {"update-after": app.update, "restart-after": app.restart_phone, "unfinished-after": app.newer}[chosen]()
             report = one_run(app, keys, folder, everything, chosen, clean and not before, before, short=short)
-            before = folder
+            if chosen == "restart-last":
+                (folder / "running.json").exists() and shutil.copy(folder / "running.json", before)
+                app.used |= {fault} if fault == "a pause cuts no file off" else set()
+            else:
+                before = folder
         left = sorted(str(path.relative_to(root)) for path in root.rglob("*") if "auto" in path.parts)
         files = [path for path in folder.rglob("*") if path.is_file()]
         written = "\n".join(path.read_text(errors="replace") for path in files)
@@ -782,7 +790,7 @@ def good_run(sections, answer="text", short=False):
     problems = [f"{step['step']}: {step['result']}: {step['note']}" for step in report.steps if step["result"] != PASS]
     played = {step["step"] for step in report.steps}
     problems += [f"{step} is {'played with' if short else 'missing without'} --short" for step, section in REPEATED.items() if section in sections and (step in played) == short]
-    if sections[0] not in runner.FIRSTS:         # which leaves its files for the second of the pair
+    if sections[0] not in (*runner.FIRSTS, "restart-last"):         # which leaves its files for the second of the pair
         problems += [f"left: {path}" for path in left[:5]]
     if sections == ["datacopy"] and not report.facts["Data copy"].startswith(SAFE):
         problems.append("the results do not say that the data copy is complete")
