@@ -17,8 +17,8 @@ from world import FilesLost, StepFailed
 
 BIG = "big"                    # the folder of these files. The other steps don't read it, because that takes minutes
 NAME = "big.bin"
-SIZES = {"paused": 4096, "running": 8192}      # MB. The restart takes seconds to stop the app, so that file is larger
-NEEDS = 30                     # GiB of free space
+SIZES = {"paused": 6144, "running": 8192}      # MB. The restart takes seconds to stop the app, so that file is larger
+NEEDS = 32                     # GiB of free space
 TRIES = 3
 WAIT = 900                     # seconds until the older file is aside
 RUNNING = "running.json"

@@ -265,8 +265,8 @@ the number of the storage changes too. Nobody changed the files, so a job that w
 
 1. `--sections restart-before` writes 100 new files for each of four jobs: a copy on the phone, a copy on the phone that replaces older files, a move to SFTP and
    a copy to SFTP. It pauses each one after some files. It takes the change times and the number of the storage that the jobs noted from the app's own record,
-   through the app's terminal. Then it copies a file of 4 GiB over an older one, and pauses that job while the older file has only its hidden backup name:
-   the app reads the new file back then. This needs 30 GiB of free space; with less, only these steps are "not tested".
+   through the app's terminal. Then it copies a file of 6 GiB over an older one, and pauses that job while the older file has only its hidden backup name:
+   the app reads the new file back then. This needs 32 GiB of free space; with less, only these steps are "not tested".
 2. `--sections restart-last --before FOLDER` starts the same copy with a file of 8 GiB. When the older file is aside, it prints `RESTART THE PHONE NOW` and ends without
    touching the phone again. Restart the phone at that moment, with a program that waits for these words. The runner refuses to restart a phone.
    Then copy `running.json` from its evidence into the folder of step 1. Look whether `big/cut-running-1` in the work folder still has a `.fx-backup-` file. If not, the
