@@ -27,6 +27,8 @@ object TerminalRegistry {
     // Hold closing sessions (and the service) until the transport has reaped its supervisor. One that
     // is still being prepared uses the temporary folder, so it is held too.
     private val retiring = mutableSetOf<LocalShellSession>()
+    /** The terminal that the user sees. */
+    private var onScreen: Key? = null
     private var appContext: Context? = null
     internal var temp: ShellTemp? = null // tests replace this and [create]
     internal var create: (Context, String, String, ShellKind, String, () -> Unit) -> LocalShellSession =
@@ -121,15 +123,36 @@ object TerminalRegistry {
         changed()
     }
 
-    internal fun restartClosed(context: Context, tabId: String, startDir: String): ShellSession {
+    /** Starts the shell that the tab shows again. A closed session never runs again, so a new one takes its place. */
+    internal fun restart(context: Context, tabId: String, startDir: String): ShellSession {
         checkMain()
         val key = Key(tabId, kind(tabId))
-        sessions[key]?.takeIf { it.exitCode.value == LocalShellSession.CLOSED }?.let {
-            sessions.remove(key)
-            retire(it)
-            changed()
-        }
+        val closed = sessions[key]?.takeIf { it.exitCode.value == LocalShellSession.CLOSED }
+            ?: return getOrStart(context, tabId, startDir).also { it.restart() }
+        sessions.remove(key)
+        retire(closed)
+        changed()
         return getOrStart(context, tabId, startDir)
+    }
+
+    /**
+     * Call it when the tab's terminal comes on screen. A shell that ended before is started again, once.
+     * One that could not start stays, so that the user can read why.
+     */
+    internal fun entered(context: Context, tabId: String, startDir: String): ShellSession {
+        checkMain()
+        val key = Key(tabId, kind(tabId))
+        val wasOnScreen = onScreen == key
+        onScreen = key
+        val exitCode = sessions[key]?.exitCode?.value
+        return if (wasOnScreen || exitCode == null || exitCode == LocalShellSession.NOT_STARTED) getOrStart(context, tabId, startDir)
+        else restart(context, tabId, startDir)
+    }
+
+    /** Call it when the terminal leaves the screen. [recreating]: Android only replaces the Activity, and the terminal is back at once. */
+    internal fun left(recreating: Boolean) {
+        checkMain()
+        if (!recreating) onScreen = null
     }
 
     private fun retire(session: LocalShellSession) {

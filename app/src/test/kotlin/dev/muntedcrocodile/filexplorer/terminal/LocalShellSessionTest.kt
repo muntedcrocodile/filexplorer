@@ -29,7 +29,7 @@ class LocalShellSessionTest {
             recreated.startIfNeeded()
             assertEquals(LocalShellSession.CLOSED, recreated.exitCode.value)
             assertNull(TerminalRegistry.get(tab))
-            val restarted = TerminalRegistry.restartClosed(context, tab, "/")
+            val restarted = TerminalRegistry.restart(context, tab, "/")
             assertNotSame(initial, restarted)
             assertSame(restarted, mount())
             assertNull(restarted.exitCode.value)
@@ -168,6 +168,122 @@ class LocalShellSessionTest {
             session.turn()
             session.exit!!(0)
             assertEquals(listOf(first.path, "home"), session.startedIn.map { if (it == first.path) it else File(it).name })
+            TerminalRegistry.close("tab")
+        }
+    }
+
+    /** Runs [block] with a shell on the screen. Its function shows a tab's terminal, as the pane does. */
+    private fun withShellOnScreen(
+        block: (shell: InSystem, enter: (String) -> InSystem, choose: (ShellKind) -> Unit) -> Unit,
+    ) = withRegistry(null) { context, made ->
+        val enter = { tab: String -> (TerminalRegistry.entered(context, tab, "/") as InSystem).also { it.startIfNeeded() } }
+        try {
+            block(enter("tab").also { it.turn() }, enter) { TerminalRegistry.choose(context, "tab", it, "/") }
+        } finally {
+            leave()
+            TerminalRegistry.close("tab")
+            TerminalRegistry.close("other")
+            made.filter { it.isAlive }.forEach { it.exit!!(0) } // the registry counts them until then
+        }
+    }
+
+    private fun leave() = TerminalRegistry.left(recreating = false)
+
+    @Test fun aShellThatExitedStartsAgainInItsLastFolderWhenItsTerminalComesOnScreen() {
+        val last = java.nio.file.Files.createTempDirectory("shell-last").toFile()
+        withShellOnScreen { shell, enter, _ ->
+            shell.report(ShellProtocol.Message.Ready(ShellProtocol.VERSION))
+            shell.report(ShellProtocol.Message.Cwd(last.path))
+            shell.terminal.printNotice("old output")
+            shell.exit!!(0)
+            leave()
+            assertSame(shell, enter("tab"))
+            assertNull(shell.exitCode.value) // so there is no banner
+            shell.turn()
+            assertEquals(listOf("/", last.path), shell.startedIn)
+            assertTrue("old output" in shell.terminal.emulator.screen.transcriptText)
+            // It runs now, and is left alone.
+            leave()
+            assertSame(shell, enter("tab"))
+            assertEquals(2, shell.startedIn.size)
+        }
+        last.delete()
+    }
+
+    @Test fun aClosedShellIsReplacedWhenItsTerminalComesOnScreen() = withShellOnScreen { shell, enter, _ ->
+        TerminalRegistry.closeAll()
+        leave()
+        val next = enter("tab")
+        assertNotSame(shell, next)
+        assertNull(next.exitCode.value)
+        next.turn()
+        assertEquals(listOf("/"), next.startedIn)
+    }
+
+    @Test fun onlyTheTabAndTheKindThatComeOnScreenGetANewShell() = withShellOnScreen { shell, enter, choose ->
+        shell.exit!!(0)
+        leave()
+        enter("other").turn()
+        assertEquals(0, shell.exitCode.value)
+        leave()
+        enter("tab").turn()
+        assertEquals(2, shell.startedIn.size)
+        shell.exit!!(0)
+        leave()
+        val (shown, hidden) = ShellKind.entries.sortedBy { it != TerminalRegistry.kind("tab") }
+        choose(hidden)
+        assertNotSame(shell, enter("tab").also { it.turn() })
+        assertEquals(0, shell.exitCode.value)
+        leave()
+        choose(shown)
+        assertSame(shell, enter("tab"))
+        shell.turn()
+        assertEquals(3, shell.startedIn.size)
+    }
+
+    @Test fun aShellThatEndsOnScreenStaysEndedAlsoInARecreatedActivity() = withShellOnScreen { shell, enter, _ ->
+        fun stays(code: Int) {
+            TerminalRegistry.left(recreating = true)
+            assertSame(shell, enter("tab"))
+            assertEquals(code, shell.exitCode.value)
+            assertEquals(1, shell.startedIn.size)
+        }
+        shell.exit!!(3)
+        stays(3)
+        TerminalRegistry.closeAll()
+        stays(LocalShellSession.CLOSED)
+    }
+
+    @Test fun aShellThatEndsAtOnceStartsOnceEachTimeItsTerminalComesOnScreen() = withShellOnScreen { shell, enter, _ ->
+        shell.exit!!(1)
+        for (starts in 2..3) {
+            leave()
+            enter("tab").turn()
+            shell.exit!!(1)
+            assertEquals(1, shell.exitCode.value)
+            assertFalse(shell.isPreparing)
+            assertEquals(starts, shell.startedIn.size)
+        }
+    }
+
+    @Test fun aShellThatCouldNotStartWaitsForTheUser() = withRegistry(null) { context, made ->
+        try {
+            TerminalRegistry.entered(context, "tab", "/")
+            val shell = made.single()
+            shell.counted.fails = true
+            shell.startIfNeeded()
+            shell.turn()
+            shell.counted.fails = false
+            leave()
+            assertSame(shell, TerminalRegistry.entered(context, "tab", "/"))
+            assertEquals(LocalShellSession.NOT_STARTED, shell.exitCode.value)
+            assertFalse(shell.isPreparing)
+            assertSame(shell, TerminalRegistry.restart(context, "tab", "/"))
+            shell.turn()
+            assertEquals(listOf("/"), shell.startedIn)
+            shell.exit!!(0)
+        } finally {
+            leave()
             TerminalRegistry.close("tab")
         }
     }

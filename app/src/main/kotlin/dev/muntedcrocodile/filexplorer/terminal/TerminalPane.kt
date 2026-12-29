@@ -8,6 +8,7 @@ import android.graphics.Rect
 import android.view.MotionEvent
 import android.view.TouchDelegate
 import android.widget.LinearLayout
+import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -55,6 +56,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.doOnLayout
 import androidx.core.view.isVisible
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import dev.muntedcrocodile.filexplorer.NotificationPermission
@@ -74,7 +76,7 @@ private val Danger = Color(TerminalTheme.DANGER)
  * extra-key strip sits above the soft keyboard. The shell is owned by [TerminalRegistry]
  * and survives this composable and its Activity.
  *
- * [startDir] is only used when the tab has no shell yet. To follow explorer navigation
+ * [startDir] is only used when the tab has no shell yet or its shell was closed. To follow explorer navigation
  * call `TerminalRegistry.get(tabId)?.requestCd(dir)`; [onCwdChanged] reports every
  * directory the shell confirms (including the current one when the pane is shown).
  * [low]: there is little height, so the line with the folder is left out. The sign of the shell is then in
@@ -87,9 +89,22 @@ fun TerminalPane(tabId: String, startDir: String, onCwdChanged: (String) -> Unit
     val kind = TerminalRegistry.kind(tabId)
     val cwd by session.cwd.collectAsState()
     val pending by session.pendingCd.collectAsState()
-    val exitCode by session.exitCode.collectAsState()
+    val lastExit by session.exitCode.collectAsState()
     val cdError by session.lastCdError.collectAsState()
     val latestOnCwd by rememberUpdatedState(onCwdChanged)
+    val latestStartDir by rememberUpdatedState(startDir)
+    val activity = LocalActivity.current
+    // False until a shell that ended before has been started again, so that its end does not flash up.
+    var entered by remember(tabId, kind) { mutableStateOf(false) }
+    val exitCode = lastExit.takeIf { entered }
+    LifecycleStartEffect(tabId, kind) {
+        session = TerminalRegistry.entered(context, tabId, latestStartDir)
+        entered = true
+        onStopOrDispose {
+            entered = false
+            TerminalRegistry.left(recreating = activity?.isChangingConfigurations == true)
+        }
+    }
     SideEffect { onShown(session) }
     LaunchedEffect(session) { session.cwd.filterNotNull().collect { latestOnCwd(it) } }
     RequestNotificationPermissionOnce()
@@ -105,14 +120,10 @@ fun TerminalPane(tabId: String, startDir: String, onCwdChanged: (String) -> Unit
             Banner(
                 when (code) {
                     LocalShellSession.CLOSED -> "Shell closed"
-                    -1 -> "The shell could not be started"
+                    LocalShellSession.NOT_STARTED -> "The shell could not be started"
                     else -> "Shell exited with status $code"
                 },
-                Warn, action = "Restart", onAction = {
-                    if (code == LocalShellSession.CLOSED) {
-                        session = TerminalRegistry.restartClosed(context, tabId, startDir)
-                    } else session.restart()
-                },
+                Warn, action = "Restart", onAction = { session = TerminalRegistry.restart(context, tabId, startDir) },
             )
         }
         val bound = session

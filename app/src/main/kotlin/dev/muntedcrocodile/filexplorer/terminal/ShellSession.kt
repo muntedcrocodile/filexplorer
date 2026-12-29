@@ -157,7 +157,7 @@ internal open class LocalShellSession(
         if (startNext(dir)) return
         directory.stop()
         terminal.printNotice("\n[The local shell could not start. ${shortErrorText(e)}. Use Restart to try again.]\n")
-        _exitCode.value = -1
+        _exitCode.value = NOT_STARTED
         onLifecycleChanged()
     }
 
@@ -288,6 +288,7 @@ internal open class LocalShellSession(
 
     companion object {
         const val CLOSED = -2
+        const val NOT_STARTED = -1
         private const val CLEAR_LINE = "\r\u001b[K"
         private const val START_LIMIT_MS = 15_000L
         private const val TAG = "FXTerminal"
