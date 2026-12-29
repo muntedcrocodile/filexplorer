@@ -46,6 +46,7 @@ class LocalShellSessionTest {
         var users = 0
         var fails = false
         var ready = true
+        var paths: LinuxPaths? = null
         override fun ready(context: Context) = ready
         override fun enter(context: Context) { if (fails) throw IOException("no space") else users++ }
         override fun leave(context: Context) { users-- }
@@ -61,7 +62,7 @@ class LocalShellSessionTest {
         ContextWrapper(null), "tab", start,
         listOf(object : LocalShell("fish in Linux") {
             override val system get() = counted
-            override fun prepare(context: Context) = ShellEnvironment(File("fish"), listOf("fish"), emptyMap(), requests)
+            override fun prepare(context: Context) = ShellEnvironment(File("fish"), listOf("fish"), emptyMap(), requests, counted.paths)
         }), changed, ShellKind.LINUX, first,
     ) {
         private val actions = LinkedBlockingQueue<() -> Unit>()
@@ -164,7 +165,7 @@ class LocalShellSessionTest {
             session.turn()
             session.exit!!(0)
             assertTrue(first.delete())
-            session.restart()
+            session.restart(first.path)
             session.turn()
             session.exit!!(0)
             assertEquals(listOf(first.path, "home"), session.startedIn.map { if (it == first.path) it else File(it).name })
@@ -176,7 +177,7 @@ class LocalShellSessionTest {
     private fun withShellOnScreen(
         block: (shell: InSystem, enter: (String) -> InSystem, choose: (ShellKind) -> Unit) -> Unit,
     ) = withRegistry(null) { context, made ->
-        val enter = { tab: String -> (TerminalRegistry.entered(context, tab, "/") as InSystem).also { it.startIfNeeded() } }
+        val enter = { tab: String -> (TerminalRegistry.entered(context, tab, tabFolder) as InSystem).also { it.startIfNeeded() } }
         try {
             block(enter("tab").also { it.turn() }, enter) { TerminalRegistry.choose(context, "tab", it, "/") }
         } finally {
@@ -189,11 +190,15 @@ class LocalShellSessionTest {
 
     private fun leave() = TerminalRegistry.left(recreating = false)
 
-    @Test fun aShellThatExitedStartsAgainInItsLastFolderWhenItsTerminalComesOnScreen() {
+    // The folder of the file list, which the pane passes on.
+    private var tabFolder = "/"
+
+    @Test fun aShellThatExitedStartsAgainWhereItWasWhenItsTerminalComesOnScreen() {
         val last = java.nio.file.Files.createTempDirectory("shell-last").toFile()
         withShellOnScreen { shell, enter, _ ->
             shell.report(ShellProtocol.Message.Ready(ShellProtocol.VERSION))
             shell.report(ShellProtocol.Message.Cwd(last.path))
+            tabFolder = last.path // the file list follows the shell
             shell.terminal.printNotice("old output")
             shell.exit!!(0)
             leave()
@@ -210,7 +215,49 @@ class LocalShellSessionTest {
         last.delete()
     }
 
-    @Test fun aClosedShellIsReplacedWhenItsTerminalComesOnScreen() = withShellOnScreen { shell, enter, _ ->
+    @Test fun aNewShellStartsInTheFolderThatTheUserOpenedMeanwhile() {
+        val (last, opened) = List(2) { java.nio.file.Files.createTempDirectory("shell-folder").toFile() }
+        withShellOnScreen { shell, enter, _ ->
+            shell.report(ShellProtocol.Message.Ready(ShellProtocol.VERSION))
+            shell.report(ShellProtocol.Message.Cwd(last.path))
+            shell.exit!!(0)
+            leave()
+            tabFolder = opened.path
+            enter("tab").turn()
+            assertEquals(listOf("/", opened.path), shell.startedIn)
+            TerminalRegistry.closeAll()
+            shell.exit!!(0)
+            leave()
+            val next = enter("tab")
+            next.turn()
+            assertEquals(listOf(opened.path), next.startedIn)
+        }
+        last.delete()
+        opened.delete()
+    }
+
+    @Test fun aNewShellStartsInItsLastFolderIfItCannotStartInTheTabs() {
+        val (last, opened) = List(2) { java.nio.file.Files.createTempDirectory("shell-folder").toFile() }
+        val session = InSystem(Counted().apply { paths = LinuxPaths(File("/no/system"), listOf(last)) }, File("requests"), last.path, "/")
+        fun startIn(folder: File) {
+            session.restart(folder.path)
+            session.turn()
+            session.report(ShellProtocol.Message.Ready(ShellProtocol.VERSION))
+            session.report(ShellProtocol.Message.Cwd(File(last, "inner").path))
+            session.exit!!(0)
+        }
+        assertTrue(File(last, "inner").mkdir())
+        startIn(last)
+        startIn(opened) // only Android sees it
+        session.counted.paths = null
+        startIn(opened)
+        assertTrue(opened.delete())
+        startIn(opened) // gone
+        assertEquals(listOf(last.path, "$last/inner", opened.path, "$last/inner"), session.startedIn)
+        last.deleteRecursively()
+    }
+
+    @Test fun aClosedShellIsReplacedWhenItsTerminalComesOnScreen()= withShellOnScreen { shell, enter, _ ->
         TerminalRegistry.closeAll()
         leave()
         val next = enter("tab")
@@ -300,11 +347,11 @@ class LocalShellSessionTest {
         session.startIfNeeded()
         runIn(gone)
         session.exit!!(0)
-        session.restart()
+        session.restart(gone.path)
         runIn(gone)
         assertTrue(gone.delete())
         session.exit!!(0)
-        session.restart()
+        session.restart(gone.path)
         session.turn()
         session.exit!!(0)
         assertEquals(listOf(first.path, gone.path, first.path), session.startedIn)
@@ -327,7 +374,7 @@ class LocalShellSessionTest {
         session.exit!!(0)
         assertEquals(0, counted.users)
 
-        session.restart()
+        session.restart("/")
         session.close()
         session.turn()
         assertFalse("a closed session must not start", session.isAlive)
@@ -365,7 +412,7 @@ class LocalShellSessionTest {
             session.terminal.printNotice((1..100).joinToString("") { "line $it\n" })
             session.exit!!(0)
             val before = session.lines()
-            session.restart()
+            session.restart("/")
             if (first) session.turn()
             session.turn()
             assertTrue(session.isAlive)

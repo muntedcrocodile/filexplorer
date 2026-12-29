@@ -8,6 +8,13 @@ from another storage app.
 
 ## [Unreleased]
 
+### Changed
+
+- If the shell on the phone has ended, by `exit` or by **End local shells**, opening its terminal
+  again starts a new one in the folder of the file list. Before, you had to tap **Restart**, which
+  used the last folder of the shell, also if you had opened another one since. That button now does
+  the same, and still shows if the shell ends while you look at it or could not be started.
+
 ## [1.0.1] - 2026-12-29
 
 Updating from 1.0.0 or 0.2.1 keeps your settings, connections, drafts and home folder. Linux in the terminal
@@ -31,9 +38,6 @@ is the same as in 1.0.0.
   it. Both files stay, and the job's result names them and says which is the old one.
 - The app's fish is now built with its C files in a fixed order, so two builds of the same version
   give the same program. fish itself works as before.
-- If the shell on the phone has ended, by `exit` or by **End local shells**, opening its terminal
-  again starts a new one in the last folder. Before, you had to tap **Restart**. That button still
-  shows if the shell ends while you look at it, or if it could not be started.
 
 ### Fixed
 

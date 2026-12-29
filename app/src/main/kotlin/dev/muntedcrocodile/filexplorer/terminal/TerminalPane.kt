@@ -76,7 +76,7 @@ private val Danger = Color(TerminalTheme.DANGER)
  * extra-key strip sits above the soft keyboard. The shell is owned by [TerminalRegistry]
  * and survives this composable and its Activity.
  *
- * [startDir] is only used when the tab has no shell yet or its shell was closed. To follow explorer navigation
+ * [startDir] is where a new shell starts, the first one or one after an end. To follow explorer navigation
  * call `TerminalRegistry.get(tabId)?.requestCd(dir)`; [onCwdChanged] reports every
  * directory the shell confirms (including the current one when the pane is shown).
  * [low]: there is little height, so the line with the folder is left out. The sign of the shell is then in

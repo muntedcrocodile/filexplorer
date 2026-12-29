@@ -123,12 +123,12 @@ object TerminalRegistry {
         changed()
     }
 
-    /** Starts the shell that the tab shows again. A closed session never runs again, so a new one takes its place. */
+    /** Starts the shell that the tab shows again, in the folder of the tab. A closed session never runs again, so a new one takes its place. */
     internal fun restart(context: Context, tabId: String, startDir: String): ShellSession {
         checkMain()
         val key = Key(tabId, kind(tabId))
         val closed = sessions[key]?.takeIf { it.exitCode.value == LocalShellSession.CLOSED }
-            ?: return getOrStart(context, tabId, startDir).also { it.restart() }
+            ?: return getOrStart(context, tabId, startDir).also { it.restart(startDir) }
         sessions.remove(key)
         retire(closed)
         changed()
