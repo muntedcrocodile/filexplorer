@@ -18,6 +18,7 @@ REMOVED = "The saved connection was removed."
 NOT_LISTED = "Could not list this folder"
 WAITS_FOR_SERVER = "Connection lost. Trying to put the old"
 WAITS = 20                # seconds after which a paused job surely waits for somebody
+UNREACHABLE = "The server can't be reached. Choose Resume when it can be reached again."
 DRAWER = r"(Places|Bookmarks)(, .*)?|\+ New tab|\d+\. .+"       # one of these is always there while the tabs list is open
 PASTE = r"Paste(, \d+ waiting)?"        # the button while it can be used
 WAITING = r"(Copied|Cut) (.+) from (.+)"             # the line above the bar, until the first Paste
@@ -37,6 +38,13 @@ class Refusal(ScreenError):
 
 def quoted(names):
     return f'"{names[0].rstrip("/")}"' if len(names) == 1 else f"{len(names)} items"
+
+
+class JobWaits(ScreenError):
+    """A job stands at Paused, and nobody paused it. [words] is what the app says below the status line."""
+    def __init__(self, line, words):
+        super().__init__(f"nobody paused the job, but it waits: {line}; {words or 'without a word'}")
+        self.words = " ".join((words or "").split())
 
 
 class App:
@@ -754,7 +762,7 @@ class App:
             if not line or not line.startswith("Paused"):
                 paused = None     # it can say Paused for a moment after a tap on Resume
             elif d.clock() - (paused := paused or d.clock()) > WAITS:
-                raise ScreenError(f"nobody paused the job, but it waits: {line}; {self.current(screen, title) or 'without a word'}")
+                raise JobWaits(line, self.current(screen, title))
             return line if line and line.startswith(FINISHED) else None
         return d.until(ended, f"the job {title!r} to end", seconds)
 

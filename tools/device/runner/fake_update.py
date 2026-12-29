@@ -6,6 +6,7 @@ import re
 import steps_large
 import uuid
 
+from app import UNREACHABLE
 from fake_app import LOCAL
 from fake_linux import LinuxApp
 
@@ -157,6 +158,13 @@ class UpdateApp(LinuxApp):
             self.stalled, self.away = kept
 
     def step(self, job):
+        if job.get("resumed_then") == "pauses":
+            job["status"] = "Paused"
+            return None
+        if job.pop("resumed_then", None) == "loses":
+            for path in self.files(job)[2:4]:
+                path.unlink()
+            return self.over(job, "big.bin", "Restored big.bin after interrupted publication. Source kept.")
         if job.get("holds") and job["plan"]:
             job["holds"] -= 1
             return None
@@ -209,8 +217,19 @@ class UpdateApp(LinuxApp):
             if job.get("phase") and self.bad("the newer version deletes both files of the Replace"):
                 for path in self.files(job)[1:4]:
                     path.unlink(missing_ok=True)
+            if job.get("phase"):
+                self.unreachable(job)
         if not self.bad("the phone is not restarted after the update"):
             self.restart_phone()
+
+    def unreachable(self, job):
+        """The app tried before the network was there. The job waits until somebody taps Resume."""
+        if self.bad("the cut-off Replace pauses with other words"):
+            job.update(status="Paused", working="The file changed. Choose Resume to go on.")
+        for fault, then in (("the cut-off Replace waits for the server until Resume", None), ("the cut-off Replace pauses again after Resume", "pauses"),
+                            ("the cut-off Replace loses both files after Resume", "loses")):
+            if self.bad(fault):
+                job.update(status="Paused", working=UNREACHABLE, resumed_then=then)
 
     def at_the_break(self, folder, fault):
         files = sorted((self.root / "sdcard/FileXplorerFixtures/test-work/auto" / folder).glob("*"))

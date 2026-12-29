@@ -5,9 +5,11 @@ The older version leaves a paused copy, and a Replace on a server that a force-s
 Somebody installs the newer version over it, which then has to read both jobs and bring them to an end.
 Somebody can also restart the phone after that. Then the change times of the files differ from those that the older version noted.
 """
+import contextlib
 import json
 import shutil
 
+from app import UNREACHABLE, JobWaits
 from checks import Unclear, leftovers
 from phone import SHOWN_WORK, WORK
 from steps_connections import ensure, server_folder
@@ -142,6 +144,27 @@ def wait_for_other_times(run, old, copied, notes):
         raise Unclear("not tested: no file that waits had another change time. Do it again with new files")
 
 
+def on_server(run, there, folder, old, new):
+    """Every file in this folder: its name, its size, and which file it is."""
+    which = {old: "the old file", new: "the new file"}
+    size = lambda name: run.checker.size(run.servers["sftp"], f"auto/{folder}/{name}")
+    return "; ".join(f"{name}, {size(name)} bytes, {which.get(value, 'neither file')}" for name, value in sorted(there.items())) or "nothing"
+
+
+def ends_replace(run, title, notes):
+    """The Replace goes on by itself. Only when the app says that the server can't be reached, Resume is tapped, once: the script saw the server before."""
+    try:
+        line = goes_on(run, title, notes)
+        notes.append("it went on by itself")
+        return line
+    except JobWaits as waits:
+        if waits.words != UNREACHABLE:
+            raise
+        notes.append(f'it stood at "{waits.words}", and Resume was tapped once')
+    resume(run, title)
+    return run.app.finish(title, seconds=900)
+
+
 def unfinished_after(run):
     app = run.app
     state = json.loads((run.before / STATE).read_text())
@@ -176,9 +199,17 @@ def unfinished_after(run):
             wait_for_other_times(run, state["planned"], copied, notes)
     with run.step("J-replaced", "The newer version ends the Replace: the original or the new file is complete under its name", alone=True) as notes:
         run.replacing = lambda: still_there(settled(run, "sftp", folder), old, new)
-        line = goes_on(run, replace_title(run, folder), notes)
-        results, there = app.results(), settled(run, "sftp", folder)
-        notes += [line, " / ".join(" ".join(each.split()) for each in results), f"on the server: {', '.join(sorted(there))}"]
+        source = run.phone.tree().get("cut/new/big.bin", "missing")
+        notes += [f"SHA-256 of the old file {old}, of the new file {new}, of the source on the phone {source}", f"on the server before: {on_server(run, there, folder, old, new)}"]
+        try:
+            line = ends_replace(run, replace_title(run, folder), notes)
+            results = app.results()
+            notes += [line, " / ".join(" ".join(each.split()) for each in results)]
+        finally:
+            with contextlib.suppress(Exception):          # what went wrong before is the news
+                there = settled(run, "sftp", folder)
+                notes.append(f"on the server after: {on_server(run, there, folder, old, new)}")
+        there = settled(run, "sftp", folder)
         told_right(line, results, there, old, new)
         run.replacing = None
         if not (there["big.bin"] == new or any(RESTORED.search(each) for each in results)):

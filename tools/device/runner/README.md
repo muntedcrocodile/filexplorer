@@ -294,7 +294,7 @@ again. `restart-times.txt` names every file that differs.
 `--sections unfinished-before` runs on the older version. It leaves a paused copy of 300 files to SFTP, and a Replace on SFTP that a force-stop cut off while
 the older file was aside. The app stays closed. Install the newer version over it with `adb install -r`; the version code may be the same. Then
 `--sections unfinished-after --before FOLDER` opens the app for the first time. The Replace must end by itself with the original or the new file
-under its name. The paused copy must wait, and then finish.
+under its name. Only when it stands at "The server can't be reached. Choose Resume when it can be reached again.", the runner taps Resume, once; `J-replaced` says which way it went. The paused copy must wait, and then finish.
 
 The phone can also be restarted after the installation. The runner sees it, waits until files that the copy did not take yet have another change time, and only then
 opens the app (`J-times`).

@@ -463,6 +463,9 @@ FAULTS = {
     "the update removes the app's data": ("unfinished-after", "J-same", False),
     "the newer version deletes both files of the Replace": ("unfinished-after", "J-there", True),
     "the newer version forgets the cut-off Replace": ("unfinished-after", "J-replaced", False),
+    "the cut-off Replace pauses with other words": ("unfinished-after", "J-replaced", False),
+    "the cut-off Replace pauses again after Resume": ("unfinished-after", "J-replaced", False),
+    "the cut-off Replace loses both files after Resume": ("unfinished-after", "J-replaced", True),
     "the newer version starts the paused copy by itself": ("unfinished-after", "J-waited", False),
     "the newer version forgets a file of the paused copy": ("unfinished-after", "J-waited", False),
     "one of many files is wrong": ("large", "H-zip", False),
@@ -488,4 +491,5 @@ FINE = {
     "the number of the storage stays": "restart-after",
     "a pause cuts no file off": "restart-after",
     "the phone is not restarted after the update": "unfinished-after",
+    "the cut-off Replace waits for the server until Resume": "unfinished-after",
 }
