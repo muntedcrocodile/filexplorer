@@ -10,11 +10,13 @@ or later, on 64-bit ARM phones and tablets. Get it with [Obtainium or as an APK]
 
 Keep backups of files that matter, and read the [known limits](#known-limits) first.
 
-File jobs, archives, the editor, the terminal and Linux were tested on one 64-bit ARM phone with
-Android 17, on a userdebug build of LineageOS, not the maker's own system. Test servers: OpenSSH, Samba
-and Apache (WebDAV); for SFTPGo and rclone only connecting and opening a file. The update from 0.2.1
-was tested with builds signed with a test key. On GrapheneOS only the terminal with fish and Linux was
-tried, with an earlier test build. Not tried: TalkBack and other phones.
+Version 1.0.0 was tested on one 64-bit ARM phone with its file jobs, archives, the editor, the
+terminal and Linux. It ran Android 17, on a userdebug build of LineageOS, not the maker's own
+system. Test servers: OpenSSH, Samba and Apache (WebDAV); for SFTPGo and rclone only connecting and
+opening a file. The update from 0.2.1 was tested with builds signed with a test key. On GrapheneOS
+only the terminal with fish and Linux was tried, with an earlier test build. Not tried: TalkBack and
+other phones. The [notes of 1.0.1](docs/releases/v1.0.1.md) say what was tested again for that
+version.
 
 <!--
 Screenshots: remove this comment's markers once the files exist.
@@ -133,6 +135,8 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
   changed, or if the server can replace files when it renames one, as SFTPGo does. An archive job doesn't
   put it back either. The job's result names both files and says which is the old one. Turn on **Show
   hidden entries** in **Settings**, check them, and rename the one you want to keep.
+- On an SFTP server without hard links, another program that saves a file under the same name at the very
+  moment the old file is put back can still lose that file.
 - Some WebDAV servers give neither a file's size in the folder list nor its length when it is
   downloaded. If the connection breaks there, that can look like the end of the file. The copy is then
   too short, and a move can delete the original. If the list shows no sizes on your server, copy
@@ -177,10 +181,13 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
 - An interrupted copy cannot carry on from the middle of a file. The app starts that file
   again or reports it as failed, and keeps the original.
 - After a restart, Android can give storage and new files other internal values, although nobody
-  changed them. A copy or move goes on, but these then have to be started again. Nothing is lost:
-  - A delete job keeps the files that are left.
-  - Creating or extracting an archive can fail. What was already extracted stays.
+  changed them. A copy or move goes on, with these limits. Nothing is lost:
+  - A delete job keeps the files that are left. Start it again.
+  - Creating or extracting an archive can fail. What was already extracted stays. Start it again.
   - A file that a copy or move was to replace can stay as it was. The result says so.
+  - If the restart cuts off the upload of a file to a server, or the replacement of a file, the job
+    does not finish that file. The result names the files that are left and where they are.
+  - The job asks again what to do with files that already exist, even if you chose an answer for all.
   - The editor can say that a file has changed when you open an unsaved draft.
 - If you choose **Replace** while moving a file from a server or a folder-picker folder, the
   original is kept. The job's results say so.
