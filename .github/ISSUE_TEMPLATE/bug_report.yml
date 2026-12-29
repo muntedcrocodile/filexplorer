@@ -13,7 +13,7 @@ body:
     attributes:
       label: App version
       description: Open Settings → About → About & licences (in 0.2.1, View → About & licences). Give the whole line, including the number in brackets.
-      placeholder: "FileXplorer 1.0.0 (1000000)"
+      placeholder: "FileXplorer 1.0.1 (1001000)"
     validations:
       required: true
   - type: input

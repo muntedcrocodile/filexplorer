@@ -8,6 +8,15 @@ from another storage app.
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-29
+
+Updating from 1.0.0 or 0.2.1 keeps your settings, connections, drafts and home folder. Linux in the terminal
+is the same as in 1.0.0.
+
+### Security
+
+- A specially made archive could crash 1.0.0 when you opened it. No file is lost by that.
+
 ### Changed
 
 - Extracting an archive with thousands of files is much faster. Each file took longer than the one
@@ -15,8 +24,8 @@ from another storage app.
 - When Compress makes an archive with so many files that the app may be unable to open it again, the
   job's result says so.
 - If the connection to a server is lost while a copy or move replaces a file there, the job now
-  reconnects and puts the old file back under its name. It tries for about two minutes, then it
-  pauses, and **Resume** tries again. Before, you had to rename a hidden file by hand.
+  reconnects and puts the old file back under its name where that is safe. It tries for about two
+  minutes, then it pauses, and **Resume** tries again. Before, you had to rename a hidden file by hand.
 - On servers that can replace files when they rename one, such as SFTPGo, the old file is no longer
   put back after a lost connection or a restart, because the new file could still arrive and replace
   it. Both files stay, and the job's result names them and says which is the old one.
@@ -30,9 +39,9 @@ from another storage app.
   TAR with about 50,000, and extract about 14,000 at once. For more, extract the archive in parts.
 - Archives whose contents are larger than 8 GiB open, and extract after you raise the limit in the
   extract dialog. The message now says so.
-- **Cancel** stops reading an archive within about a second, also while the app still makes the list of
-  its files or passes over a large file. Leaving the folder or closing the tab stops the opening of
-  an archive. Before, the reading went on unseen until its end.
+- **Cancel** usually stops reading an archive within about a second, also while the app still makes the list of
+  its files or passes over a large file. Leaving the folder, or closing or changing the
+  tab, stops the opening of an archive. Before, the reading went on unseen until its end.
 - A copy or move goes on after a restart of the phone. Before, it could refuse all remaining files
   with "Source changed before copying. Source kept.", or pause with "Recovery uncertain" after every
   **Resume**, although nobody had changed anything. This also works for jobs that 1.0.0 started, that
@@ -383,6 +392,7 @@ development builds, never in a released version.
 - SSH terminals do not follow the file list, and Android may end them in the background. The
   local shell does not save its history.
 
-[Unreleased]: https://github.com/muntedcrocodile/filexplorer/compare/v1.0.0...main
+[Unreleased]: https://github.com/muntedcrocodile/filexplorer/compare/v1.0.1...main
+[1.0.1]: https://github.com/muntedcrocodile/filexplorer/releases/tag/v1.0.1
 [1.0.0]: https://github.com/muntedcrocodile/filexplorer/releases/tag/v1.0.0
 [0.2.1]: https://github.com/muntedcrocodile/filexplorer/releases/tag/v0.2.1
