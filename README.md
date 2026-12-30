@@ -59,9 +59,9 @@ Screenshots: remove this comment's markers once the files exist.
   password-protected ZIP and 7z. Create ZIP (optionally with AES-256 encryption), TAR,
   TAR.GZ and TAR.XZ.
 - **Text editor.** Syntax highlighting, find and replace with regular expressions, go to
-  line, undo and redo. It keeps the file's encoding and line endings, saves drafts, and
-  notices when the file changes elsewhere. Very large and binary files open in read-only
-  text and hex viewers.
+  line, undo and redo. It keeps the encoding and line endings of text it can open, saves drafts,
+  and notices when the file changes elsewhere. Large files can open read-only. Binary files and
+  some older text encodings open in the hex viewer, where you cannot choose an encoding.
 - **Search.** Find files by name, type, size, age or the UTF-8 text inside them.
 - **File details.** Change permissions, create links, and see inode, device and block
   information where the storage provides it.
