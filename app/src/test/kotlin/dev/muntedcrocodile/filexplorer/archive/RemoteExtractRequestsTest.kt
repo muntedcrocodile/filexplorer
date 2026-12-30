@@ -535,6 +535,8 @@ class RemoteExtractRequestsTest {
         assertEquals(emptySet<String>(), server.memory.contents().keys)
         assertEquals(ItemOutcome.FAILED, job.results.single { it.name == "file" }.outcome)
         assertEquals(1, stages(server))
+        assertEquals(1, job.state.getInt("failed"))
+        assertTrue(job.results.last().message.orEmpty().contains("1 failed"))
         assertNamed(server, job)
     }
 

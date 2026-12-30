@@ -17,6 +17,8 @@ from another storage app.
 
 ### Fixed
 
+- Extract counts a file only once when its upload fails and a partial file may still appear on the
+  server.
 - A copy or move waits for the source storage to reconnect if it goes away before the job has a
   plan.
 - "Do this for all conflicts in this job" still holds when the job goes on after the app was closed or

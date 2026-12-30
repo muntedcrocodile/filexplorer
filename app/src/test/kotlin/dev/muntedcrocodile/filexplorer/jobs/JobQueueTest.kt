@@ -339,6 +339,25 @@ class JobQueueTest {
     private suspend fun JobQueue.end(id: String) =
         jobs.first { list -> list.any { it.id == id && it.status.finished } }.single { it.id == id }
 
+    @Test fun extractionCountsMembersEvenWhenAnUploadHasAnotherResult() = runBlocking {
+        withTimeout(30_000) {
+            val q = queue(name = ExtractJob.kind) { ctx ->
+                ctx.commit(ItemResult(".fxpart-1", ItemOutcome.FAILED, "Check stage .fxpart-1"))
+                ctx.state.put("failed", 1).put("skipped", 0)
+                ctx.commit(ItemResult("file", ItemOutcome.FAILED, "Upload broken"))
+            }
+            val id = q.submit(ExtractJob.kind, "Extract", JSONObject())
+            starts.receive().promoted()
+            val end = q.end(id)
+            assertEquals(JobStatus.COMPLETED_WITH_ISSUES, end.status)
+            assertEquals(1, end.failedItems)
+            assertEquals(listOf(".fxpart-1", "file"), end.results.map { it.name })
+            val reloaded = queue(name = ExtractJob.kind) { error("Already finished") }
+            reloaded.loaded.first { it }
+            assertEquals(1, reloaded.jobs.value.single().failedItems)
+        }
+    }
+
     @Test fun copyOfAFolderThatCannotBeReadDoesNotComplete() = runBlocking {
         withTimeout(30000) {
             val root = temp.newFolder()
