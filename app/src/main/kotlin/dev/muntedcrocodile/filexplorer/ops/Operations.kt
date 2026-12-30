@@ -2559,6 +2559,7 @@ private class TransferRun(
         if (src.type == EntryType.FILE) {
             if (src.size != null && final.size != null && src.size != final.size)
                 invalid("Published byte count does not match. Source kept.")
+            if (recovering) final = withOwnMetadata(item, final)
             if (verify || recovering) {
                 final = verifyBytes(item, final)
                 notes.add("SHA-256 verified")
@@ -2606,6 +2607,22 @@ private class TransferRun(
             val entry = receipt.optJSONObject(key) ?: continue
             if (destination.location is Location.Document) receipt.put(key, entry.place()) else receipt.remove(key)
         }
+    }
+
+    /**
+     * A job that stopped after [metadata], but before it saved the result, finds its copy on a server with the
+     * time and mode of the source. The caller must read the contents, which alone prove the copy.
+     */
+    private fun withOwnMetadata(item: Item, final: Entry): Entry {
+        if (final.location !is Location.Remote) return final
+        val now = fs.stat(final.location)
+        fun Long?.seconds() = this?.div(1000) // SFTP has no more
+        val ownTime = now.modified == final.modified ||
+            spec.optBoolean("preserveTime", true) && now.modified.seconds() == item.source.modified.seconds()
+        val ownMode = now.mode == final.mode ||
+            spec.optBoolean("preserveMode", true) && now.mode?.and(0xfff) == item.source.mode?.and(0xfff)
+        val own = final.copy(modified = now.modified, mode = now.mode, smbWriteTime = now.smbWriteTime, smbChangeTime = now.smbChangeTime)
+        return if (ownTime && ownMode && own.matches(now)) own else final
     }
 
     private fun metadata(item: Item, target: Entry): String? {
