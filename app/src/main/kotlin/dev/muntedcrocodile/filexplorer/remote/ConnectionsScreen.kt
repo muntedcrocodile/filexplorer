@@ -602,7 +602,7 @@ private fun ConnectionEditor(editor: ConnectionForm, onDone: () -> Unit) {
             CheckRow("Remember password and key on this device (encrypted)", c.saveSecrets, Modifier.fillMaxWidth()) { c = c.copy(saveSecrets = it) }
             Text(
                 if (c.saveSecrets) "Saved with a key that never leaves this device. Not included in backups."
-                else "Asked once each time the app starts, and kept only in memory.",
+                else "FileXplorer asks when it needs to sign in. It keeps the password or key in memory until the app stops.",
                 style = MaterialTheme.typography.bodySmall, color = Fx.muted,
             )
 

@@ -17,6 +17,7 @@ from another storage app.
 
 ### Fixed
 
+- The connection form explains when FileXplorer asks for a password or key with **Remember** off.
 - The editor now says that whole-word search uses ASCII word boundaries.
 - Search inside an archive now explains how to find text in an encrypted file.
 - Search now explains that a server can send more than the first 8 MiB checked in each file.
