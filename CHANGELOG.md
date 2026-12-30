@@ -17,6 +17,7 @@ from another storage app.
 
 ### Fixed
 
+- A cancelled upload now names the empty file that may have reserved its name on an SFTP server.
 - After an interrupted Replace on this device, the job no longer asks you to check a temporary file
   that has already been renamed.
 - Extract counts a file only once when its upload fails and a partial file may still appear on the
