@@ -15,6 +15,7 @@ import dev.muntedcrocodile.filexplorer.jobs.ConflictChoice
 import dev.muntedcrocodile.filexplorer.jobs.ConflictDecision
 import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
 import dev.muntedcrocodile.filexplorer.jobs.JobContext
+import dev.muntedcrocodile.filexplorer.ops.Operations
 import dev.muntedcrocodile.filexplorer.ops.TransferJob
 import dev.muntedcrocodile.filexplorer.ops.TransferTestFs
 import dev.muntedcrocodile.filexplorer.remote.Connection
@@ -300,6 +301,23 @@ class RemoteExtractRequestsTest {
     @Test fun sftpExtractAsksForEachFolderOnlyBeforeAChange() {
         limit("SFTP /a", 59, perFile(Protocol.SFTP, "/a") { s, n -> extract(s, n) })
         limit("SFTP /a/b/c/d", 80, perFile(Protocol.SFTP, "/a/b/c/d") { s, n -> extract(s, n) })
+    }
+
+    @Test fun aWindowsNameRefusalIdentifiesTheAffectedItem() {
+        val server = server(Protocol.SMB, "/a")
+        val bad = "report:1.txt"
+        FileSystems.register(TransferTestFs(root))
+        val sources = listOf("ok", bad).map { Files.createFile(root.resolve(it)).loc() }
+        val refusal = runCatching {
+            runBlocking { Operations.checkDestination(sources.map { FileSystems.of(it).stat(it) }, server.dest) }
+        }.exceptionOrNull() as FsException
+        assertEquals(FsError.INVALID, refusal.error)
+        assertTrue(refusal.userMessage, bad in refusal.userMessage)
+        val tar = root.resolve("bad.tar")
+        TarFixtures.write(tar) { it.file(bad, byteArrayOf(1)) }
+        val error = runCatching { runBlocking { ExtractJob.run(spec(tar, server), FakeJobContext()) } }.exceptionOrNull() as FsException
+        assertEquals(FsError.INVALID, error.error)
+        assertTrue(error.userMessage, bad in error.userMessage)
     }
 
     @Test fun smbExtractAsksForEachFolderOnlyBeforeAChange() {
