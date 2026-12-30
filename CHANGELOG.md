@@ -17,6 +17,7 @@ from another storage app.
 
 ### Fixed
 
+- After an interrupted replacement, Jobs explains which copies to keep while you check them.
 - Opening a symbolic link over SFTP now suggests opening the file it points to.
 - The connection form explains when FileXplorer asks for a password or key with **Remember** off.
 - The editor now says that whole-word search uses ASCII word boundaries.

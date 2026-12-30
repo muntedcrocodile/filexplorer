@@ -2066,7 +2066,7 @@ private class TransferRun(
 
     /** As [Leftovers.aside]. A lost connection can leave the empty file that claimed the name on some servers. */
     private fun aside(name: String, old: String, new: String?, final: Entry?) = Leftovers.aside(name, old, new) +
-        if (final?.type == EntryType.FILE && final.size == 0L) " If $name is empty, delete it first." else ""
+        if (final?.type == EntryType.FILE && final.size == 0L) " Keep $name and the hidden copies until you know which ones you need." else ""
 
     /** What a replacement has at its three names. */
     private data class Look(val backup: Entry?, val final: Entry?, val stage: Entry?)

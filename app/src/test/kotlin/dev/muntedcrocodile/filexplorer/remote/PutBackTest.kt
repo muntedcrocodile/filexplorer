@@ -349,12 +349,12 @@ class PutBackTest {
         }
     }
 
-    @Test fun anEmptyPlaceholderIsExplained() {
+    @Test fun aFileAtTheNormalNameIsKeptAlongsideHiddenCopies() {
         val server = server(Kind.SFTPGO, 2 to Fate.LOST)
         val run = server.run()
         assertEquals(hash(ByteArray(0)), server.name())
         assertTrue(run.message, "The old file may be ${run.hidden("backup")}, the new one ${run.hidden("stageName")}. Both are hidden. $SHOW " +
-            "If file is missing, rename one of them to file. If file is empty, delete it first." in run.message)
+            "If file is missing, rename one of them to file. Keep file and the hidden copies until you know which ones you need." in run.message)
     }
 
     /** The new file's own RENAME arrives late, after somebody removed the placeholder. The old file must not be in its way. */
