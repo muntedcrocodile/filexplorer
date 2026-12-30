@@ -37,6 +37,18 @@ progress, and optionally one `result` and a `changes` array. Absent optional
 progress fields clear their previous values. The initial snapshot retains
 identity, creation time and specification.
 
+`conflictChoice` stands beside the status in every record once the user has answered
+a conflict for the whole job, as `REPLACE`, `SKIP` or `KEEP_BOTH`. The write that closes
+the question adds it, and the worker uses the answer only after that write is synced.
+So a choice that could not be saved, or whose record is torn, is unknown after a restart
+and the job asks again. The same goes for a record without the field, such as one from
+1.0.1, and for a value that this version cannot use. The choice belongs to one job and is never
+copied to another. It only answers the question: an item is still checked before it is
+replaced, and an uncertain recovery still waits for Resume.
+
+1.0.1 ignores the field. It would open an unfinished job of a later version and ask
+again. Its own records leave the field out, so a later version then asks too.
+
 A change is `[path,value]` for assignment or `[path]` for removal. Paths are
 nonempty arrays of literal object keys and zero-based array indices. Array
 growth appends at the current length and removals proceed from the tail.
