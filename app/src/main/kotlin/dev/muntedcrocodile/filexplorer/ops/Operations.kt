@@ -2054,7 +2054,7 @@ private class TransferRun(
                 registerFolder(item, dir, folder)
             }
             EntryType.FILE, EntryType.SYMLINK -> publish(item, dir, name, replace)
-            else -> item.record(Outcome.SKIPPED, "Special file not copied")
+            else -> item.record(Outcome.FAILED, "Special file not copied")
         }
     }
 

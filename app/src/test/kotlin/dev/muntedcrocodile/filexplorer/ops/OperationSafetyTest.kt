@@ -5,6 +5,7 @@ import dev.muntedcrocodile.filexplorer.archive.FakeJobContext
 import dev.muntedcrocodile.filexplorer.archive.TestEnv
 import dev.muntedcrocodile.filexplorer.archive.loc
 import dev.muntedcrocodile.filexplorer.fs.Entry
+import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FileSystem
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.FsError
@@ -88,6 +89,19 @@ class OperationSafetyTest {
         assertThrows(FsException::class.java) { runBlocking { Operations.checkDestination(listOf(fs.stat(file.loc())), alias.loc()) } }
         assertTrue(job.conflicts.isEmpty())
         assertEquals("source", Files.readString(file))
+    }
+
+    @Test fun specialFilesAreNotCountedAsAChosenSkip() {
+        val pipe = Files.createFile(source.resolve("pipe"))
+        FileSystems.register(object : TransferTestFs(root) {
+            override fun stat(location: Location) = super.stat(location).let {
+                if (location == pipe.loc()) it.copy(type = EntryType.OTHER) else it
+            }
+        })
+        runBlocking { TransferJob.run(transfer(source, move = false), job) }
+        assertEquals(ItemOutcome.FAILED, job.results.single { it.name == "source/pipe" }.outcome)
+        assertEquals("source", Files.readString(dest.resolve("source/file")))
+        assertTrue(Files.exists(pipe))
     }
 
     @Test fun failedNestedDirectorySyncKeepsEveryDescendantSource() {
