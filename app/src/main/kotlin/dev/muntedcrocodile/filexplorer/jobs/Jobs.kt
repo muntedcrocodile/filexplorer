@@ -762,7 +762,7 @@ internal class JobQueue(
 
     private fun launch(task: Task, kind: JobKind) {
         val ctx = ContextImpl(task)
-        val remote = RemoteCancellation()
+        val remote = RemoteCancellation(job = true)
         task.remote = remote
         task.leftoversReported = false
         task.leftNames = null

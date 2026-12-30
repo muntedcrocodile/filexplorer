@@ -37,6 +37,7 @@ internal suspend fun <T> withRemoteCancellation(cancellation: RemoteCancellation
 internal class RemoteCancellation(
     private val fence: Any = Any(),
     private val parent: RemoteCancellation? = null,
+    private val job: Boolean = false,
 ) {
     companion object {
         val local = ThreadLocal<RemoteCancellation>()
@@ -82,6 +83,9 @@ internal class RemoteCancellation(
 
     private val givenUp = ConcurrentHashMap<String, SignInGivenUp>()
     private val outermost: RemoteCancellation get() = generateSequence(this) { it.parent }.last()
+
+    /** Whether a job runs the operation. It can pause. */
+    val inJob: Boolean get() = outermost.job
 
     /** The whole operation asks no more about the connection with this [fingerprint], even where a failed call is tolerated. */
     fun giveUp(fingerprint: String, reason: SignInGivenUp) { outermost.givenUp[fingerprint] = reason }
