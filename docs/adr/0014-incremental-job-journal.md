@@ -49,11 +49,18 @@ replaced, and an uncertain recovery still waits for Resume.
 1.0.1 ignores the field. It would open an unfinished job of a later version and ask
 again. Its own records leave the field out, so a later version then asks too.
 
-There is one limit. The question shows one version of the existing file, and the worker replaces
-only that version. This check is in memory until the item's receipt is saved. Suppose the user
-answers "Replace" for all while the job is paused, another program then changes that file, and the
-app restarts before Resume. The job then finds the changed file, takes it as one more conflict and
-replaces it without asking. Without the restart it refuses.
+The question shows one version of the existing file, and the answer is for that version. `conflictSeen`
+is saved in the same write as `conflictChoice`. It holds two hashes of 32 hexadecimal digits: one of the
+item that the question was about, and one of the place, size, times, identity and validator of the
+existing file. For a folder it leaves out what changes with its contents. A restarted job that comes to
+the same item compares them. If the file is another version by now, the job asks about it again. The
+choice for all stays for every other item. If the user now answers for this file alone, the choice for
+all still holds for the rest. If the user answers for all, the new answer replaces the old one. A new
+change time alone, such as after Android has scanned the storage, also counts as another version.
+
+Other files that change before the job reaches them are replaced as the user chose for all, with or
+without a restart. A record with a choice but without `conflictSeen` uses the choice without this
+check. If `conflictSeen` cannot be read, the choice is not used and the job asks.
 
 The number of finished items is reported by the worker before it saves the result or the state of
 an item. Every record and every open question takes the progress reported last, so the count in the

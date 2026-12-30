@@ -87,6 +87,8 @@ data class JobSnapshot(
     val question: ConflictQuestion? = null,
     /** The user's answer for all further conflicts of this job. Without one, the job asks. */
     val conflictChoice: ConflictChoice? = null,
+    // The question that [conflictChoice] answered.
+    val conflictSeen: ConflictSeen? = null,
     val recovered: Boolean = false,
     /** Derived once from the immutable spec. Not part of the journal format. */
     val remoteBindings: List<Location.Remote> = emptyList(),
@@ -828,6 +830,7 @@ internal class JobQueue(
         override val state = JSONObject(task.record.state.toString())
         /** At first what an earlier run of this job saved. */
         private var defaultDecision = task.snapshot.conflictChoice?.let { ConflictDecision(it, applyToAll = true) }
+        private var seenBefore = task.snapshot.conflictSeen
         private var lastPersist = 0L
         private var lastPublish = 0L
 
@@ -991,7 +994,11 @@ internal class JobQueue(
 
         override suspend fun resolveConflict(existing: Entry, incomingName: String, incoming: Entry?): ConflictDecision {
             checkpoint()
-            defaultDecision?.let { return it }
+            val seen by lazy { ConflictSeen.of(existing, incomingName, incoming) }
+            // The answer from before a restart was for the version that the question showed.
+            val changed = seenBefore?.let { it.item == seen.item && it.version != seen.version } == true
+            if (seenBefore?.let { it == seen } == true) seenBefore = null
+            if (!changed) defaultDecision?.let { return it }
             val answer = CompletableDeferred<ConflictDecision>()
             onActive {
                 task.runnable.value = false
@@ -1009,12 +1016,14 @@ internal class JobQueue(
                 val paused = task.snapshot.status == JobStatus.PAUSED
                 // One write closes the question and keeps an answer for the rest of this job.
                 save(task.snapshot.copy(status = if (paused) JobStatus.PAUSED else JobStatus.QUEUED, question = null,
-                    conflictChoice = if (decision.applyToAll) decision.choice else null))
+                    conflictChoice = if (decision.applyToAll) decision.choice else task.snapshot.conflictChoice,
+                    conflictSeen = if (decision.applyToAll) seen else task.snapshot.conflictSeen))
                 schedule()
                 publish()
             }
             checkpoint()
             if (decision.applyToAll) defaultDecision = decision
+            seenBefore = null
             return decision
         }
 
@@ -1298,7 +1307,7 @@ internal class JobRecord(
             .put("itemsDone", itemsDone).put("itemsTotal", itemsTotal)
             .put("current", current).put("error", error)
             // 1.0.1 and earlier ignore it and ask again.
-            .put("conflictChoice", conflictChoice?.name)
+            .put("conflictChoice", conflictChoice?.name).put("conflictSeen", conflictSeen?.toString())
     }
 
     fun encode(): JSONObject = with(snapshot) {
@@ -1527,6 +1536,7 @@ internal class JobRecord(
             fun string(key: String) = if (rec.isNull(key)) null else rec.get(key) as String
             val status = JobStatus.valueOf(rec.get("status") as String)
             val cancelling = if (rec.has("cancelling")) rec.get("cancelling") as Boolean else false
+            val seen = ConflictSeen.parse(rec.opt("conflictSeen"))
             return base.copy(
                 status = status,
                 finished = number(rec, "finished"),
@@ -1536,7 +1546,9 @@ internal class JobRecord(
                 recovered = if (rec.has("recovered")) rec.get("recovered") as Boolean else false,
                 cancelling = cancelling, failing = cancelling && status == JobStatus.FAILED,
                 // A value this version can't use counts as none, so the job asks.
-                conflictChoice = ConflictChoice.entries.find { it != ConflictChoice.CANCEL && it.name == rec.opt("conflictChoice") },
+                conflictChoice = ConflictChoice.entries.find { it != ConflictChoice.CANCEL && it.name == rec.opt("conflictChoice") }
+                    ?.takeIf { seen != null || !rec.has("conflictSeen") },
+                conflictSeen = seen,
             )
         }
 

@@ -18,7 +18,8 @@ from another storage app.
 ### Fixed
 
 - "Do this for all conflicts in this job" still holds when the job goes on after the app was closed or
-  restarted. Before, the job asked again. A job that was started in 1.0.1 asks once more.
+  restarted. Before, the job asked again. It still asks again about the file of that question if the file
+  has changed since. A job that was started in 1.0.1 asks once more.
 - A job with many small files showed "0 items" for a long time, although files were already done. The
   count is now the number of finished items, also while the job waits for an answer, after a cancel and
   after a restart.
