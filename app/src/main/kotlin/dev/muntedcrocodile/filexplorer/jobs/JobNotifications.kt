@@ -105,7 +105,7 @@ internal fun CoroutineScope.watchStops(
         jobs.value
     }
     return launch {
-        var watch = JobWatch().next(asLoaded.await(), visible = true)
+        var watch = JobWatch().next(asLoaded.await().filterNot { it.pausedOnLoad }, visible = true)
         combine(jobs, visible) { list, seen -> list to seen }.collect { (list, seen) ->
             watch = watch.next(list, seen)
             onChange(list, watch.unseen, seen)

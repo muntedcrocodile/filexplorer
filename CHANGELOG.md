@@ -17,6 +17,8 @@ from another storage app.
 
 ### Fixed
 
+- If a job pauses for confirmation while the app restarts in the background, it now sends a
+  notification.
 - Content search names files it cannot search as UTF-8 text.
 - Search lists files that were only searched up to the size limit.
 - Search names files whose size or modification time it needs but cannot read.

@@ -90,6 +90,8 @@ data class JobSnapshot(
     // The question that [conflictChoice] answered.
     val conflictSeen: ConflictSeen? = null,
     val recovered: Boolean = false,
+    /** Recovery just paused a previously active job. Only used to initialise notifications. */
+    val pausedOnLoad: Boolean = false,
     /** Derived once from the immutable spec. Not part of the journal format. */
     val remoteBindings: List<Location.Remote> = emptyList(),
     /** How many [results] failed or were skipped, so that a screen need not count them. Not part of the journal format. */
@@ -401,7 +403,7 @@ internal class JobQueue(
             val confirmation = if (task.bindings.all(matches)) restart else withRemoteNote(restart)
             val paused = confirmation != null || s.status == JobStatus.PAUSED
             record.snapshot = s.copy(status = if (paused) JobStatus.PAUSED else JobStatus.QUEUED,
-                recovered = false, current = confirmation ?: s.current)
+                recovered = false, pausedOnLoad = paused && s.status != JobStatus.PAUSED, current = confirmation ?: s.current)
         }
         schedule()
         publish()

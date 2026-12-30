@@ -25,6 +25,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
@@ -691,6 +692,25 @@ class JobQueueTest {
             starts.receive().promoted()
             restarted.await(id, JobStatus.COMPLETED)
             assertEquals(1, runs.get())
+        }
+    }
+
+    @Test fun newlyPausedJobsAreReportedWhenRecoveryRunsInTheBackground() = runBlocking {
+        withTimeout(30_000) {
+            val journal = JobJournal(temp.root)
+            fun saved(status: JobStatus): String {
+                val id = UUID.randomUUID().toString()
+                journal.write(JobRecord(JobSnapshot(id, "ops.delete", "Delete", status)))
+                return id
+            }
+            val running = saved(JobStatus.RUNNING)
+            saved(JobStatus.PAUSED)
+            val queue = queue(name = "ops.delete") { error("Must confirm deletion") }
+            val seen = CompletableDeferred<Set<String>>()
+            val watcher = watchStops(queue.loaded, queue.jobs, flowOf(false)) { _, unseen, _ -> seen.complete(unseen) }
+            try {
+                assertEquals(setOf(running), seen.await())
+            } finally { watcher.cancel() }
         }
     }
 
