@@ -205,7 +205,8 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
   does not create, copy, save or rename files there, and says that no file was changed.
 - Changing only upper and lower case in a name, such as `Photo` to `photo`, takes two steps on shared
   storage and SD cards. If the app is stopped in between, the item keeps the name `photo (renaming)`.
-  Rename it again to the name you want.
+  Rename it again to the name you want. The stop can also leave an empty file or folder under `photo`
+  or `photo (renaming)`, beside your item. Look which of the two is empty, delete it, then rename again.
 - Android limits how long background transfers may run. A long job can pause until you
   open the app and resume it.
 - Without root, the app cannot see other apps' private data or change a local file's owner.

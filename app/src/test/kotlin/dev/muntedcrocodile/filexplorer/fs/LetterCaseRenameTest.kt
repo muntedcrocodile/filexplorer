@@ -29,6 +29,10 @@ class LetterCaseRenameTest {
         /** Runs before each call, with its number. */
         var before: (Int) -> Unit = {}
         var after: (Int) -> Unit = {}
+        /** Renames to these names report success and do nothing. */
+        var idle: Set<String> = emptySet()
+        /** Whether the first rename accepts another spelling of the same entry, and does nothing. */
+        var acceptsOwnName = false
         private var dead = false
         val history = mutableListOf(files.toMap())
         val asked = mutableListOf<String>()
@@ -54,7 +58,7 @@ class LetterCaseRenameTest {
         private fun put(from: String, to: String) {
             val source = find(from) ?: throw FsException(FsError.NOT_FOUND, "Not found: $from")
             val target = find(to)
-            if (target != null && files[target] == files[source]) return
+            if (name(to) in idle || target != null && files[target] == files[source]) return
             val inode = files.remove(source)!!
             if (target != null) files.remove(target)
             files[name(to)] = inode
@@ -67,6 +71,7 @@ class LetterCaseRenameTest {
         override fun noReplace(from: String, to: String) = call {
             asked += name(to)
             when {
+                acceptsOwnName && find(to) == find(from) -> 0
                 find(to) != null -> 17
                 !exclusive -> 22
                 else -> { put(from, to); 0 }
@@ -170,6 +175,66 @@ class LetterCaseRenameTest {
         assertTrue("$told", told.containsAll(listOf("still named", "has its old name", "is now named")))
     }
 
+    private fun assertRefused(storage: Storage, said: String, vararg left: Pair<String, Long>) {
+        val failure = assertThrows(FsException::class.java) { storage.respell() }
+        assertTrue(failure.userMessage, failure.userMessage.endsWith(said))
+        // A name that was reserved for the rename is free again.
+        assertEquals(mapOf(*left), storage.files)
+    }
+
+    @Test fun aDirectRenameThatDoesNothingIsNotTakenForDone() {
+        for (type in types) {
+            val storage = phone(type).apply { acceptsOwnName = true }
+            storage.respell()
+            assertEquals(mapOf(NEW to 1L), storage.files)
+        }
+        // Storage that is not known to ignore case gets no name in between.
+        assertRefused(Storage(false, OLD to 1L).apply { idle = setOf(NEW) }, "Check \"$OLD\" and \"$NEW\"", OLD to 1L)
+    }
+
+    @Test fun aFirstStepThatDoesNothingIsNotTakenForDone() {
+        for (type in types) for (exclusive in listOf(false, true)) {
+            val storage = Storage(true, OLD to 1L, exclusive = exclusive, type = type).apply { idle = setOf(middle(type)) }
+            assertRefused(storage, "is still named \"$OLD\"", OLD to 1L)
+        }
+    }
+
+    @Test fun aSecondStepThatDoesNothingIsNotTakenForDone() {
+        for (type in types) for (exclusive in listOf(false, true)) {
+            val storage = Storage(true, OLD to 1L, exclusive = exclusive, type = type).apply { idle = setOf(NEW) }
+            assertRefused(storage, "has its old name \"$OLD\" again", OLD to 1L)
+        }
+    }
+
+    @Test fun aWayBackThatDoesNothingIsNotTakenForDone() {
+        for (type in types) for (exclusive in listOf(false, true)) {
+            val storage = Storage(true, OLD to 1L, exclusive = exclusive, type = type).apply { idle = setOf(NEW, OLD) }
+            assertRefused(storage, "is now named \"${middle(type)}\"", middle(type) to 1L)
+        }
+    }
+
+    @Test fun aMiddleNameThatAnotherJobHoldsIsSkipped() {
+        val (first, second) = middleNames(NEW, false).take(2).toList()
+        for (exclusive in listOf(false, true)) {
+            val storage = Storage(true, OLD to 1L, exclusive = exclusive)
+            ReservedNames.hold("/d/$first") { storage.respell() }
+            assertEquals(mapOf(NEW to 1L), storage.files)
+            assertFalse(storage.history.any { first in it })
+            assertTrue(storage.history.any { it[second] == 1L })
+        }
+    }
+
+    @Test fun aHardLinkAtTheMiddleNameIsNotAFinishedMove() {
+        val (first, second) = middleNames(NEW, false).take(2).toList()
+        for (exclusive in listOf(false, true)) {
+            val storage = Storage(true, OLD to 1L, first to 1L, exclusive = exclusive)
+            storage.respell()
+            assertEquals(mapOf(NEW to 1L, first to 1L), storage.files)
+            val stuck = Storage(true, OLD to 1L, first to 1L, exclusive = exclusive).apply { idle = setOf(second) }
+            assertRefused(stuck, "is still named \"$OLD\"", OLD to 1L, first to 1L)
+        }
+    }
+
     @Test fun takenMiddleNamesAreSkipped() {
         val (first, second, third) = middleNames(NEW, false).take(3).toList()
         val storage = phone(EntryType.FILE, first.uppercase() to 2L, second to 3L)
@@ -183,15 +248,18 @@ class LetterCaseRenameTest {
         assertEquals(OLD, full.nameOfEntry())
     }
 
-    @Test fun middleNamesAreVisibleKeepTheEndingAndFit() {
+    @Test fun middleNamesAreHiddenOnlyWithTheItemKeepTheEndingAndFit() {
         fun first(name: String, directory: Boolean = false) = middleNames(name, directory).first()
         assertEquals("report (renaming).txt", first("report.txt"))
         assertEquals("report (renaming 2).txt", middleNames("report.txt", false).elementAt(1))
         assertEquals("my.folder (renaming)", first("my.folder", directory = true))
         assertEquals("readme (renaming)", first("readme"))
-        assertEquals("nomedia (renaming)", first(".nomedia"))
-        assertEquals("a (renaming).b", first(".a.b"))
-        assertEquals("item (renaming)", first("..."))
+        assertEquals(".nomedia (renaming)", first(".nomedia"))
+        assertEquals(".a (renaming).b", first(".a.b"))
+        assertEquals("... (renaming)", first("..."))
+        assertEquals("..txt (renaming)", first("..txt"))
+        assertEquals(" .txt (renaming)", first(" .txt"))
+        assertEquals("a. (renaming)", first("a."))
         for (name in listOf("x".repeat(251) + ".txt", "é".repeat(125) + ".txt", "😀".repeat(62) + ".txt", "a." + "y".repeat(253), "x".repeat(255))) {
             for (directory in listOf(false, true)) for (middle in middleNames(name, directory)) {
                 assertTrue(middle, middle.encodeToByteArray(throwOnInvalidSequence = true).size <= 255)
