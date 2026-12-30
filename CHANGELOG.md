@@ -17,6 +17,7 @@ from another storage app.
 
 ### Fixed
 
+- Search now explains that a server can send more than the first 8 MiB checked in each file.
 - The connection form keeps its settings when Android recreates the screen. Re-enter any unsaved
   password, private key or passphrase.
 - Screen readers can announce “Connecting…” as the connection row changes.

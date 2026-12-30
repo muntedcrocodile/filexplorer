@@ -75,8 +75,8 @@ on your phone. These features can also use the network.
 
 - **Thumbnails.** While you look at a server folder, the app reads the images, videos and
   PDFs on screen, up to 25 MiB each, on any network. You cannot turn this off.
-- **Searching file contents on a server.** The app downloads up to 8 MiB of each
-  file it checks.
+- **Searching file contents on a server.** The app checks the first 8 MiB of each file.
+  It can download more if the connection reads ahead.
 - **Open folders.** If a tab on screen shows a server folder, the app reconnects and
   reloads it when you open the app or return to it.
 - **Jobs.** Unfinished jobs may reconnect when the app starts again.

@@ -233,7 +233,8 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
   ask for the password twice when two of its parts open the server at the same time.
 - To make thumbnails, the app reads the images, videos and PDFs you scroll past in a
   server folder, up to 25 MiB each, on mobile data too. This cannot be turned off.
-- Searching file contents on a server downloads up to 8 MiB of each file it checks.
+- Content search checks the first 8 MiB of each file. The server can send more data if the
+  connection reads ahead.
 
 **Terminal**
 

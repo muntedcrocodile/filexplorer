@@ -129,6 +129,7 @@ class SearchSessionTest {
         ended(part, part, part, SearchEvent.Finished(3, 0, 0)) {
             assertEquals("Finished: 3 checked, 0 found, 3 large files searched only in their first 8 MiB", it.status)
         }
+        assertTrue(contentHint(true).contains("may read ahead"))
         for (remote in listOf(true, false)) assertTrue(contentHint(remote).endsWith("Only the first 8 MiB of each file is searched."))
         assertEquals(8L * 1024 * 1024, Search.CONTENT_LIMIT)
     }

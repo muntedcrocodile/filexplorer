@@ -287,7 +287,7 @@ internal fun cutShortText(files: Int): String = when (files) {
 }
 
 internal fun contentHint(remote: Boolean): String =
-    (if (remote) "Content search downloads each candidate file (up to ${Search.CONTENT_LIMIT_TEXT} each) from this location. " else "") +
+    (if (remote) "Content search downloads data from this location and may read ahead. " else "") +
         "Only the first ${Search.CONTENT_LIMIT_TEXT} of each file is searched."
 
 internal fun unsearchedPlaces(count: Int): String = if (count == 1) "1 place could not be searched" else "$count places could not be searched"
