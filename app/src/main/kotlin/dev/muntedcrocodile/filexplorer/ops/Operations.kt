@@ -1597,7 +1597,17 @@ private class TransferRun(
                 } else if (item.parent in skipped) {
                     skipped.add(item)
                     // Its folder failed after a restart, so nothing else would name what the item left.
-                    if (!outcomes.has(item.key)) item.withLeftFiles(null)?.let { item.record(Outcome.FAILED, it) }
+                    if (!outcomes.has(item.key)) {
+                        val left = item.withLeftFiles(null)
+                        val parent = requireNotNull(item.parent)
+                        // A successful native move already moved the whole tree.
+                        if (left != null) item.record(Outcome.FAILED, left)
+                        else when (outcomes.optString(parent.key)) {
+                            Outcome.SKIPPED.name -> item.record(Outcome.SKIPPED, "Skipped with ${parent.rel}")
+                            Outcome.FAILED.name, Outcome.CHANGED.name ->
+                                item.record(Outcome.FAILED, "Not copied because ${parent.rel} could not be copied")
+                        }
+                    }
                 }
                 else if (item.rel in legacy) restoreLegacy(item)
                 else if (!outcomes.has(item.key)) {

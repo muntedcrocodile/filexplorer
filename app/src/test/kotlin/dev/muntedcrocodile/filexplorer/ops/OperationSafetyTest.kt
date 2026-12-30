@@ -55,6 +55,32 @@ class OperationSafetyTest {
         }
     }
 
+    @Test fun aFailedOrSkippedFolderAccountsForItsChildrenAfterARestart() {
+        val nested = Files.createDirectory(source.resolve("nested"))
+        Files.writeString(nested.resolve("other"), "other")
+        for (skip in listOf(false, true)) {
+            if (skip) Files.createDirectory(dest.resolve("source"))
+            FileSystems.register(object : TransferTestFs(root) {
+                override fun createDirectory(dir: Location, name: String): Location =
+                    throw FsException(FsError.ACCESS_DENIED, "Cannot create folder")
+            })
+            val spec = transfer(source, move = false)
+            val first = FakeJobContext { _, _ -> ConflictDecision(ConflictChoice.SKIP) }
+            assertThrows(CancellationException::class.java) {
+                runBlocking { TransferJob.run(spec, stopAfterCommit(first)) }
+            }
+            val next = recovered(first)
+            runBlocking { TransferJob.run(spec, next) }
+            assertEquals(listOf("source", "source/file", "source/nested", "source/nested/other"), next.results.map { it.name }.sorted())
+            val outcome = if (skip) ItemOutcome.SKIPPED else ItemOutcome.FAILED
+            assertTrue(next.results.all { it.outcome == outcome && !it.message.isNullOrBlank() })
+            val replay = recovered(next)
+            runBlocking { TransferJob.run(spec, replay) }
+            assertEquals(next.results, replay.results)
+            assertEquals("other", Files.readString(nested.resolve("other")))
+        }
+    }
+
     @Test fun aliasesAreRejectedBeforeResolvingAConflict() {
         Files.createLink(dest.resolve("file"), file)
         assertThrows(FsException::class.java) { runBlocking { TransferJob.run(transfer(file), job) } }
