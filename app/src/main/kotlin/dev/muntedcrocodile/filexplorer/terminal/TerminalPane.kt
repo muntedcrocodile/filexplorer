@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.absolutePadding
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -40,6 +41,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -182,8 +184,8 @@ internal fun TerminalArea(
         // The menu opens at its key: the second one of the lower row on the right, the last one on the left.
         val before = with(density) { margin.toDp() }
         val key = ExtraKeysView.SIDE_KEY_DP.dp
-        Box(if (keys.side == KeySide.RIGHT) Modifier.align(Alignment.BottomEnd).padding(end = before + key * 3).size(key)
-            else Modifier.align(Alignment.BottomStart).padding(start = before + key * 4).size(key)) { menu() }
+        Box(if (keys.side == KeySide.RIGHT) Modifier.align(AbsoluteAlignment.BottomRight).absolutePadding(right = before + key * 3).size(key)
+            else Modifier.align(AbsoluteAlignment.BottomLeft).absolutePadding(left = before + key * 4).size(key)) { menu() }
         return@BoxWithConstraints
     }
     val rows = keys.rows
@@ -291,7 +293,8 @@ internal class TerminalWorkspace(context: Context) : LinearLayout(context) {
 
     /** Never takes the terminal out of the window: that would close the keyboard and end a selection. */
     private fun place(side: KeySide?, margin: Int) {
-        val terminalAt = if (side == KeySide.LEFT) 1 else 0
+        layoutDirection = directionBeside(side)
+        val terminalAt = terminalIndex(side)
         if (indexOfChild(terminal) != terminalAt) {
             removeView(keys)
             addView(keys, 1 - terminalAt)

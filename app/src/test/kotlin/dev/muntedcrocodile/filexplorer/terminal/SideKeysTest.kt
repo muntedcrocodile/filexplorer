@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.terminal
 
+import android.view.View
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -35,5 +36,16 @@ class SideKeysTest {
         assertEquals(KeySide.RIGHT, keySide(null))
         assertEquals(KeySide.RIGHT, keySide("TOP"))
         for (side in KeySide.entries) assertEquals(side, keySide(side.name))
+    }
+
+    @Test fun rightAndLeftStayTheSameInALanguageWrittenFromRightToLeft() {
+        for (language in listOf(View.LAYOUT_DIRECTION_LTR, View.LAYOUT_DIRECTION_RTL)) for (side in KeySide.entries) {
+            val children = if (terminalIndex(side) == 0) listOf("text", "keys") else listOf("keys", "text")
+            // As Android lays out a row: from the right if its direction, or the one it inherits, is right to left.
+            val direction = directionBeside(side).let { if (it == View.LAYOUT_DIRECTION_INHERIT) language else it }
+            val fromLeft = if (direction == View.LAYOUT_DIRECTION_RTL) children.reversed() else children
+            assertEquals("$side, $language", if (side == KeySide.RIGHT) "keys" else "text", fromLeft.last())
+        }
+        assertEquals("the strip follows the language", View.LAYOUT_DIRECTION_INHERIT, directionBeside(null))
     }
 }

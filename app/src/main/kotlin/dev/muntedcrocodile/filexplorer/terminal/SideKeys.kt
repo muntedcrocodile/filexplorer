@@ -2,6 +2,7 @@
 package dev.muntedcrocodile.filexplorer.terminal
 
 import android.content.Context
+import android.view.View
 
 // When the keys stand beside the terminal, and on which side, apart from the drawing in TerminalPane.kt.
 
@@ -38,3 +39,13 @@ internal fun keysFitBeside(width: Int, height: Int, keysWidth: Int, keysHeight: 
  * area and [safe] what the page already leaves free there, both from the edge. [least] is the margin without such an area.
  */
 internal fun keysMargin(gesture: Int, safe: Int, least: Int): Int = maxOf(gesture - safe, least)
+
+/** Where the terminal comes among the terminal and its keys, from the left with [directionBeside]. */
+internal fun terminalIndex(side: KeySide?): Int = if (side == KeySide.LEFT) 1 else 0
+
+/**
+ * The layout direction of the terminal with its keys on [side]. Left and right are meant as such, also in a language that
+ * is written from right to left, where Android would mirror them. The strip below the text follows the language.
+ */
+internal fun directionBeside(side: KeySide?): Int =
+    if (side == null) View.LAYOUT_DIRECTION_INHERIT else View.LAYOUT_DIRECTION_LTR
