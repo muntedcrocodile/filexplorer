@@ -205,6 +205,8 @@ interface JobKind {
     /** False for a job that only reads. */
     val changesFiles: Boolean get() = true
     suspend fun run(spec: JSONObject, ctx: JobContext)
+    /** A completed copy can still leave a move unfinished. Read only the saved state. */
+    fun hasIncompleteItems(state: JSONObject): Boolean = false
     /** Release job-scoped resources after the final worker exits, including cancellation before launch. */
     fun onTerminal(spec: JSONObject) = Unit
     /** As [onTerminal], for resources held under the job's own [id]. */
@@ -822,7 +824,8 @@ internal class JobQueue(
                     val error = cause.shown()
                     finish(task, JobStatus.FAILED, task.leftNames?.let { "${error.trimEnd('.')}. $it" } ?: error)
                 } else {
-                    val issues = task.snapshot.results.any { it.outcome == ItemOutcome.FAILED }
+                    val issues = task.snapshot.results.any { it.outcome == ItemOutcome.FAILED } ||
+                        kind.hasIncompleteItems(task.record.state)
                     finish(task, if (issues) JobStatus.COMPLETED_WITH_ISSUES else JobStatus.COMPLETED, null)
                 }
             }

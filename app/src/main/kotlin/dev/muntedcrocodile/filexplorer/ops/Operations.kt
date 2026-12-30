@@ -134,6 +134,7 @@ object Operations {
         items: List<Entry>, dest: Location, newNames: Boolean = false,
         checkpoint: suspend () -> Unit = { currentCoroutineContext().ensureActive() },
         fs: FileSystem = destinationFs(dest),
+        pauseIfOffline: Boolean = false,
     ): Entry {
         val directory = fs.stat(dest)
         if (directory.type != EntryType.DIRECTORY) invalid("Choose a folder, not a link to a folder")
@@ -151,8 +152,13 @@ object Operations {
             checkpoint()
             if (ancestors.any { aliases(item, it) }) invalid("Cannot transfer a folder into itself")
             if (newNames) continue
-            val parent = FileSystems.of(item.location).parent(item.location)
-            if (parent != null && aliases(FileSystems.of(parent).stat(parent), directory)) invalid(ALIAS)
+            val parent = try {
+                FileSystems.of(item.location).parent(item.location)?.let { FileSystems.of(it).stat(it) }
+            } catch (e: FsException) {
+                if (pauseIfOffline) item.location.checkSourceStorage(e)
+                throw e
+            }
+            if (parent != null && aliases(parent, directory)) invalid(ALIAS)
             if (child(fs, dest, item.name)?.let { aliases(item, it) } == true) invalid(ALIAS)
         }
         return directory
@@ -742,6 +748,11 @@ object ChecksumJob : JobKind {
 object TransferJob : JobKind {
     override val kind = "ops.transfer"
 
+    // The DONE receipt proves the copy was published. A retained source means the move was incomplete.
+    override fun hasIncompleteItems(state: JSONObject): Boolean = state.keys().asSequence().any {
+        it.startsWith("item") && state.optJSONObject(it)?.optString("phase") == "retained"
+    }
+
     override fun onEnded(id: String) = ArchiveAccess.release(id)
 
     override fun onEnded(job: JobSnapshot, state: JSONObject) = NotedItems.jobEnded(job.id, changedNothing(job, state))
@@ -790,7 +801,8 @@ object TransferJob : JobKind {
             val items = plan.items()
             // Again, because planning many items takes time. A lost folder or server pauses the job, as with a saved plan.
             folder?.checkSavedFolder(targetFs)
-            val directory = Operations.checkDestination(items.filter { it.parent == null }.map { it.source }, dest, spec.newNames(), ctx::checkpoint, targetFs)
+            val directory = Operations.checkDestination(items.filter { it.parent == null }.map { it.source },
+                dest, spec.newNames(), ctx::checkpoint, targetFs, pauseIfOffline = true)
             if (folder?.matches(directory, childrenChanged = true) == false) folder.otherFolder()
             if (items.any { aliases(it.source, directory) }) invalid("Cannot transfer a folder into itself")
             // Outcomes and done lists from the oldest journals lack identity. Carry them as exclusions only.
@@ -1634,9 +1646,8 @@ private class TransferRun(
             val published = move && item.source.type == EntryType.DIRECTORY && item.rel !in legacy &&
                 state.optJSONObject("item${item.key}")?.optString("phase") == "published"
             var unconfirmed: String? = null
-            val cannotRemoveSafely = published && item !in holdsKept &&
-                !item.fs.capabilities(item.source.location).emptyOnlyDelete
-            val removable = published && item !in holdsKept && !cannotRemoveSafely
+            val capabilities = if (published && item !in holdsKept) item.fs.capabilities(item.source.location) else null
+            val removable = capabilities?.emptyOnlyDelete == true
             val ambiguous = removable && item !in issues && try {
                 item.mayBeItsOwnDestination()
             } catch (e: FsException) {
@@ -1651,16 +1662,17 @@ private class TransferRun(
                     val dir = directories.getValue(item)
                     dir.checkDestinationFolder()
                     val note = when {
+                        item in holdsKept -> "It contains an item that was kept."
                         ambiguous -> "It and the destination folder are both empty and may be the same folder."
                         item.receipt().has("replace") -> "Merged into existing folder. Its metadata was kept."
                         item in issues -> "Folder metadata left unchanged because some children were not copied"
                         else -> metadata(item, dir)
                     }
-                    if (cannotRemoveSafely) {
-                        // As with any failed source removal, the published copy stays in place.
-                        item.record(Outcome.FAILED, listOfNotNull(
-                            "Source folder kept. This storage cannot guarantee that only an empty folder will be deleted", note,
-                        ).joinToString(". "))
+                    if (capabilities != null && !removable) {
+                        // A disconnected server reports no capabilities and supplies the reason in its note.
+                        val reason = capabilities.note?.takeIf { item.source.location is Location.Remote && !capabilities.write }
+                            ?: "This storage cannot guarantee that only an empty folder will be deleted"
+                        item.record(Outcome.FAILED, listOfNotNull("Source folder kept. $reason", note).joinToString(". "))
                     } else if (retain) item.retainFolder(note) else item.record(Outcome.DONE, note)
                 } catch (e: FsException) {
                     if (e.cause is InvalidCheckpoint) throw e

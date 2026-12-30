@@ -12,6 +12,7 @@ import dev.muntedcrocodile.filexplorer.fs.DirectoryReadException
 import dev.muntedcrocodile.filexplorer.fs.DirectoryReader
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
+import dev.muntedcrocodile.filexplorer.ops.SftpLikeFs
 import dev.muntedcrocodile.filexplorer.ops.TransferJob
 import dev.muntedcrocodile.filexplorer.ops.TransferTestFs
 import dev.muntedcrocodile.filexplorer.fs.EntryType
@@ -41,6 +42,7 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.io.IOException
+import java.nio.file.Files
 import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
@@ -339,6 +341,34 @@ class JobQueueTest {
 
     private suspend fun JobQueue.end(id: String) =
         jobs.first { list -> list.any { it.id == id && it.status.finished } }.single { it.id == id }
+
+    @Test fun aMoveThatKeepsTheOriginalAfterReplaceEndsWithProblems() = runBlocking {
+        withTimeout(30_000) {
+            val root = temp.newFolder().toPath()
+            val source = Files.createDirectory(root.resolve("folder"))
+            val dest = Files.createDirectory(root.resolve("to"))
+            val target = Files.createDirectory(dest.resolve("folder"))
+            Files.writeString(source.resolve("file"), "new")
+            Files.writeString(target.resolve("file"), "old")
+            FileSystems.register(TransferTestFs(root))
+            val server = SftpLikeFs().also(FileSystems::register)
+            val spec = JSONObject().put("sources", JSONArray().put(server.at(source).toJson()))
+                .put("dest", dest.loc().toJson()).put("move", true)
+            val q = JobQueue({ JobJournal(temp.root) }, mapOf(TransferJob.kind to TransferJob),
+                foreground, { error("No Android context") }, owner, matches = { true })
+            q.start()
+            val id = q.submit(TransferJob.kind, "Move", spec)
+            starts.receive().promoted()
+            val question = q.await(id, JobStatus.WAITING).question!!
+            question.answer.complete(ConflictDecision(ConflictChoice.REPLACE, applyToAll = true))
+            starts.receive().promoted()
+            val end = q.end(id)
+            assertEquals("new", Files.readString(target.resolve("file")))
+            assertEquals("new", Files.readString(source.resolve("file")))
+            assertTrue(end.results.any { it.name == "folder/file" && "Source kept" in it.message.orEmpty() })
+            assertEquals(JobStatus.COMPLETED_WITH_ISSUES, end.status)
+        }
+    }
 
     @Test fun extractionCountsMembersEvenWhenAnUploadHasAnotherResult() = runBlocking {
         withTimeout(30_000) {

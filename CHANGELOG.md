@@ -17,6 +17,8 @@ from another storage app.
 
 ### Fixed
 
+- A move that leaves the original in place after Replace now finishes with problems. If the
+  server disconnects while the job checks whether it can remove a folder, the job says so.
 - Copy and Move say whether the link target could not be read or the destination cannot create
   links.
 - Search names folders where it stopped at the depth limit.
