@@ -37,6 +37,9 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.FilterInputStream
+import java.io.FilterOutputStream
+import java.io.InputStream
 import java.io.OutputStream
 import java.nio.file.Files
 import java.nio.file.LinkOption
@@ -47,6 +50,7 @@ import java.nio.file.attribute.FileTime
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
 import kotlin.io.path.name
 
@@ -59,12 +63,30 @@ class CancelledSignInTest {
         root.toFile().deleteRecursively()
     }
 
-    /** A folder as a server. It ends its sessions at the look number [last] at whether it is alive, so between two requests. */
-    private inner class Server(val disk: Path, val last: Int) {
+    /** Where the server ends its sessions and forgets the password. */
+    private data class Cut(
+        /** At this look at whether a session is alive, so while no request is under way. 0 for a job that starts without a session. */
+        val between: Int = -1,
+        /** In place of this request, in the middle of what one session does. It and all later requests of the session fail. */
+        val inside: Int = -1,
+        /** Right after the time of this file was set. */
+        val afterTimeOf: String? = null,
+        /** In place of the first bytes of an upload. */
+        val upload: Boolean = false,
+    )
+
+    /** A folder as a server. */
+    private inner class Server(val disk: Path, val cut: Cut) {
         val store = ConnectionStore(disk.resolveSibling("profiles").toFile(), disk.resolveSibling("secrets").toFile(), null)
             .also { it.save(Connection("a", Protocol.SFTP, "Server", "host", username = "me")) }
         private val credentials = InteractiveCredentials(store)
+        /** Every deletion that the server carried out. */
+        val deleted = CopyOnWriteArrayList<String>()
+        @Volatile var wasCut = false
+            private set
         private var looks = 0
+        private var requests = 0
+        private var timeSet = false
         /** A job can use two at once. They all end together. */
         private val sessions = CopyOnWriteArrayList<Session>()
         val pool = SessionPool(store::get, credentials, scheduleReaper = false, opener = { c ->
@@ -82,17 +104,25 @@ class CancelledSignInTest {
 
         fun at(path: String) = Location.Remote("a", path, fingerprint = store.get("a")!!.fingerprint)
 
+        private fun end(broken: Boolean) {
+            wasCut = true
+            sessions.forEach { it.open = false; it.broken = broken }
+            store.forget("a", password = true)
+        }
+
         private inner class Session : ProtocolSession {
-            var open = true
+            @Volatile var open = true
+            @Volatile var broken = false
             init { sessions += this }
             override val alive: Boolean get() {
-                if (open && ++looks == last) {
-                    sessions.forEach { it.open = false }
-                    store.forget("a", password = true)
-                }
+                if (open && (++looks == cut.between || (timeSet && !wasCut))) end(broken = false)
                 return open
             }
-            private fun file(path: String) = disk.resolve(path.removePrefix("/"))
+            private fun request() {
+                if (++requests == cut.inside) end(broken = true)
+                if (broken) throw FsException(FsError.DISCONNECTED, "Connection lost")
+            }
+            private fun file(path: String): Path { request(); return disk.resolve(path.removePrefix("/")) }
             private fun look(path: String, file: Path): RemoteStat {
                 if (!Files.exists(file, LinkOption.NOFOLLOW_LINKS)) throw FsException(FsError.NOT_FOUND, "$path is missing")
                 val a = Files.readAttributes(file, BasicFileAttributes::class.java)
@@ -102,19 +132,29 @@ class CancelledSignInTest {
             override fun list(path: String) = Files.list(file(path)).use { all -> all.toList() }.sorted()
                 .map { look("${path.trimEnd('/')}/${it.name}", it) }
             override fun stat(path: String) = look(path, file(path))
-            override fun openInput(path: String, offset: Long) = Files.newInputStream(file(path)).also { it.skip(offset) }
-            override fun openOutput(path: String, append: Boolean): OutputStream =
-                Files.newOutputStream(file(path), StandardOpenOption.CREATE, if (append) StandardOpenOption.APPEND else StandardOpenOption.TRUNCATE_EXISTING)
+            override fun openInput(path: String, offset: Long): InputStream =
+                object : FilterInputStream(Files.newInputStream(file(path)).also { it.skip(offset) }) {
+                    override fun read(b: ByteArray, off: Int, len: Int): Int { request(); return super.read(b, off, len) }
+                }
+            override fun openOutput(path: String, append: Boolean): OutputStream = object : FilterOutputStream(Files.newOutputStream(
+                file(path), StandardOpenOption.CREATE, if (append) StandardOpenOption.APPEND else StandardOpenOption.TRUNCATE_EXISTING)) {
+                override fun write(b: ByteArray, off: Int, len: Int) {
+                    if (cut.upload && !wasCut) end(broken = true)
+                    request()
+                    out.write(b, off, len)
+                }
+            }
             override fun openStage(expected: RemoteStat) = openOutput(expected.path, append = false)
             override fun mkdir(path: String) { Files.createDirectory(file(path)) }
             override fun createFile(path: String) { Files.createFile(file(path)) }
-            override fun delete(path: String) = Files.delete(file(path))
-            override fun rename(from: String, to: String) { Files.move(file(from), file(to)) }
+            override fun delete(path: String) { Files.delete(file(path)); deleted += path }
+            override fun rename(from: String, to: String) { Files.move(file(from), disk.resolve(to.removePrefix("/"))) }
             override fun setModified(path: String, millis: Long): Boolean {
                 Files.setLastModifiedTime(file(path), FileTime.fromMillis(millis))
+                if (cut.afterTimeOf == path) timeSet = true
                 return true
             }
-            override fun setMode(path: String, mode: Int) = Unit
+            override fun setMode(path: String, mode: Int) { file(path) }
             override fun capabilities() = Capabilities(write = true, rename = true, chmod = true, setModified = true, nativeMove = true,
                 emptyOnlyDelete = true, publishNoReplace = true, recoverableReplace = true)
             override fun close() { open = false }
@@ -122,7 +162,13 @@ class CancelledSignInTest {
     }
 
     /** What a job left behind: the files with their contents, and its results. */
-    private data class End(val files: Map<String, String>, val results: List<ItemResult>)
+    private data class End(
+        val files: Map<String, String>, val results: List<ItemResult>, val status: JobStatus,
+        /** False if the job ended without a question after the cut. */
+        val asked: Boolean = true,
+        /** False if the cancelled question did not pause it. */
+        val paused: Boolean = true,
+    )
 
     private class Job(val kind: JobKind, val spec: JSONObject)
 
@@ -133,12 +179,14 @@ class CancelledSignInTest {
     }
 
     private fun files(vararg folders: Path) = folders.flatMap { folder ->
-        Files.walk(folder).use { it.toList() }.map { "${folder.name}/${folder.relativize(it)}" to it }
+        folder.toFile().walk().map { "${folder.name}/${it.relativeTo(folder.toFile())}" to it }.toList()
     }.associate { (name, at) ->
         name to when {
-            Files.isDirectory(at) -> "folder"
-            name.endsWith(".zip") -> "archive"
-            else -> Files.readString(at)
+            at.isDirectory -> "folder"
+            name.endsWith(".zip") -> ZipFile(at).use { zip ->
+                zip.entries().toList().joinToString { "${it.name}: ${zip.getInputStream(it).reader().readText()}" }
+            }
+            else -> at.readText(Charsets.ISO_8859_1)
         }
     }
 
@@ -153,27 +201,30 @@ class CancelledSignInTest {
         }
     }
 
-    /** Runs the job on fresh files. The session ends at [last], 0 for a job that starts without one. Null if the job ended before that. */
-    private fun run(last: Int, cancelJob: Boolean = false, reply: PromptAnswer = PromptAnswer.Cancel, make: suspend (Server, local: Path) -> Job): End? = runBlocking {
+    /** Runs the job on fresh files. Null if it ended before the cut, or with [cancelJob]. */
+    private fun run(
+        cut: Cut, cancelJob: Boolean = false, reply: PromptAnswer = PromptAnswer.Cancel,
+        whilePaused: (disk: Path) -> Unit = {}, make: suspend (Server, local: Path) -> Job,
+    ): End? = runBlocking {
         val here = Files.createTempDirectory(root, "run")
         val local = Files.createDirectory(here.resolve("local"))
         val disk = Files.createDirectory(here.resolve("disk"))
         for (side in listOf(local, disk)) {
             Files.createDirectories(side.resolve("from/folder"))
             Files.createDirectory(side.resolve("to"))
-            for (name in listOf("a", "folder/b", "z")) Files.writeString(side.resolve("from/$name"), "contents of $name")
-            Files.walk(side).use { all -> all.toList() }.forEach { Files.setLastModifiedTime(it, FileTime.fromMillis(1_600_000_000_000)) }
+            for (name in NAMES) Files.writeString(side.resolve("from/$name"), contents(side.name, name))
+            side.toFile().walk().toList().forEach { it.setLastModified(1_600_000_000_000) }
         }
         ZipOutputStream(Files.newOutputStream(local.resolve("in.zip"))).use { zip ->
-            for (name in listOf("a", "folder/b", "z")) { zip.putNextEntry(ZipEntry(name)); zip.write("contents of $name".toByteArray()) }
+            for (name in NAMES) { zip.putNextEntry(ZipEntry(name)); zip.write(contents("archive", name).toByteArray()) }
         }
-        val server = Server(disk, Int.MAX_VALUE)
+        val server = Server(disk, Cut())
         server.store.password("right")
         val job = withRemoteCancellation { make(server, local) }
         server.pool.shutdown()
         server.store.forget("a", password = true)
 
-        val target = Server(disk, last)
+        val target = Server(disk, cut)
         val owner = Executors.newSingleThreadExecutor()
         val foreground = object : JobForeground {
             override fun start(session: ForegroundSession) = session.promoted()
@@ -187,15 +238,19 @@ class CancelledSignInTest {
             await({ "the job is not listed" }) { queue.jobs.value.any { it.id == id } }
             fun now() = queue.jobs.value.single { it.id == id }
             fun settled() = question() != null || now().status.finished || now().status == JobStatus.PAUSED
-            if (last > 0) {
+            fun end(asked: Boolean = true, paused: Boolean = true) = End(files(local, disk), now().results, now().status, asked, paused).also {
+                assertEquals("$cut deleted twice", target.deleted.distinct(), target.deleted.toList())
+            }
+            if (cut.between != 0) {
                 await({ "no first question: ${now()}" }) { question() != null }
                 answer(question()!!, PromptAnswer.Text("right", false))
             }
             await({ "the job hangs: ${now()}" }, ::settled)
             val asked = question()
             if (asked == null) {
-                assertEquals("$last: ${now()}", JobStatus.COMPLETED, now().status)
-                return@runBlocking null
+                assertTrue("$cut: ${now()}", now().status.finished)
+                if (!target.wasCut) assertEquals("$cut: ${now()}", JobStatus.COMPLETED, now().status)
+                return@runBlocking if (target.wasCut) end(asked = false) else null
             }
             if (cancelJob) {
                 queue.cancel(id)
@@ -209,16 +264,19 @@ class CancelledSignInTest {
             }
             answer(asked, reply)
             await({ "the job hangs: ${now()}" }, ::settled)
-            assertEquals("$last: ${now()}", null, question())
-            assertEquals("$last: ${now()}", JobStatus.PAUSED, now().status)
-            assertEquals(if (reply == PromptAnswer.TimedOut) "Nobody answered the sign-in question in time. Choose Resume to be asked again."
+            assertEquals("$cut: ${now()}", null, question())
+            if (now().status.finished) return@runBlocking end(paused = false)
+            assertEquals("$cut: ${now()}", JobStatus.PAUSED, now().status)
+            assertEquals("$cut", if (reply == PromptAnswer.TimedOut) "Nobody answered the sign-in question in time. Choose Resume to be asked again."
                 else "Sign-in was cancelled. Choose Resume to sign in.", now().current)
             if (reply == PromptAnswer.TimedOut) {
                 Thread.sleep(200)
-                assertEquals("$last: it asked again by itself", null, question())
+                assertEquals("$cut: it asked again by itself", null, question())
                 assertEquals(JobStatus.PAUSED, now().status)
             }
-            assertTrue("$last: ${now().results}", now().results.all { it.outcome == ItemOutcome.DONE })
+            // Only an item whose request the lost connection broke may have failed by now.
+            if (cut.inside < 0) assertTrue("$cut: ${now().results}", now().results.all { it.outcome == ItemOutcome.DONE })
+            whilePaused(disk)
             queue.resume(id)
             var questions = 0
             await({ "the job hangs: ${now()}" }) {
@@ -227,11 +285,8 @@ class CancelledSignInTest {
                 if (now().status == JobStatus.PAUSED && "can't be confirmed on this server" in now().current.orEmpty()) queue.resume(id)
                 now().status.finished
             }
-            assertEquals("$last: ${now()}", 1, questions)
-            val failed = now().results.filter { it.outcome != ItemOutcome.DONE }
-            assertTrue("$last: $failed", failed.size <= 1 && failed.all { it.outcome == ItemOutcome.FAILED && INTERRUPTED.containsMatchIn(it.message.orEmpty()) })
-            assertEquals("$last: ${now()}", if (failed.isEmpty()) JobStatus.COMPLETED else JobStatus.COMPLETED_WITH_ISSUES, now().status)
-            End(files(local, disk), now().results)
+            assertEquals("$cut: ${now()}", 1, questions)
+            end()
         } finally {
             owner.shutdown()
             target.pool.shutdown()
@@ -243,33 +298,97 @@ class CancelledSignInTest {
         accept(c, snapshot(c).revision, snapshot(c).edit, Secrets(password = text), Secrets())
     }
 
-    /** Cancels the question at the start, and then between any two requests. The end is always the same. */
+    /** Why [end] differs from an undisturbed run. Only what a result names may differ. */
+    private fun cause(cut: Cut, expected: End, end: End): Cause {
+        if (end == expected) return Cause.NONE
+        // Usually an item that failed. A lost request for the time or mode of a folder only leaves a note.
+        val failed = end.results.filter { it.outcome != ItemOutcome.DONE }
+        val cause = (end.results - expected.results.toSet()).filter { it in failed || failed.isEmpty() }
+            .map { r -> Cause.entries.firstOrNull { it.message?.matches(r.message.orEmpty()) == true } }.distinct().singleOrNull()
+        assertTrue("$cut: ${end.results}", cause != null && (cause != Cause.LOST_REQUEST || cut.inside >= 0))
+        // The upload of the last item broke. After Resume the job could only report the same.
+        assertTrue("$cut did not pause: ${end.results}", end.paused || failed.isNotEmpty() && failed.all { "Connection lost. Check .fx-stage-" in it.message.orEmpty() })
+        val named = failed.map { it.name.substringAfterLast('/') }
+        val differ = (expected.files.keys + end.files.keys).filter { expected.files[it] != end.files[it] }
+            .filter { path -> path.split('/').none { it in named || it.startsWith(".fx") } }
+            // The folder of an item that stayed stays too.
+            .filterNot { path -> failed.any { it.name.startsWith(path.substringAfterLast('/') + "/") } }
+        assertEquals("$cut: $end", emptyList<String>(), differ)
+        return cause!!
+    }
+
+    /** Cancels the question at the start, and then wherever the server can end a session. */
     private fun everywhere(make: suspend (Server, local: Path) -> Job) {
-        val expected = run(0, make = make)!!
-        var last = 1
-        var interrupted = 0
-        while (true) {
-            val end = run(last, make = make) ?: break
-            if (end.results.all { it.outcome == ItemOutcome.DONE }) assertEquals("$last", expected, end)
-            else {
-                // The job names one file that it could not finish or confirm. Everything else is done, and no contents are lost.
-                interrupted++
-                val lost = expected.files.values.toSet() - end.files.values.toSet()
-                assertEquals("$last: ${end.files}", emptySet<String>(), lost)
+        val expected = run(Cut(between = 0), make = make)!!
+        assertEquals("${expected.results}", JobStatus.COMPLETED, expected.status)
+        for (at in listOf<(Int) -> Cut>({ Cut(between = it) }, { Cut(inside = it) })) {
+            var last = 1
+            val causes = sortedMapOf<String, Int>()
+            while (true) {
+                val end = run(at(last), make = make) ?: break
+                // Without a question only the lost connection is left, which other tests are about.
+                val what = if (!end.asked) "no question" else cause(at(last), expected, end).name + if (end.paused) "" else " without a pause"
+                causes.merge(what, 1, Int::plus)
+                last += STEP
             }
-            last++
+            println("Cancelled up to place ${last - 1}, ${if (at(0).inside == 0) "inside" else "between"}: $causes")
+            assertTrue("$last", last > 10)
+            run(at(last / 2), cancelJob = true, make = make)
+            for (place in 1 until last step maxOf(1, last / 8)) run(at(place), reply = PromptAnswer.TimedOut, make = make)
         }
-        println("Cancelled at ${last - 1} places, $interrupted during an upload")
-        assertTrue("$interrupted of $last", last > 10 && interrupted < last / 3)
-        run(0, cancelJob = true, make = make)
-        run(last / 2, cancelJob = true, make = make)
-        assertEquals(expected, run(0, reply = PromptAnswer.TimedOut, make = make))
-        for (at in 1 until last step maxOf(1, last / 8)) run(at, reply = PromptAnswer.TimedOut, make = make)
+        run(Cut(between = 0), cancelJob = true, make = make)
+        assertEquals(expected, run(Cut(between = 0), reply = PromptAnswer.TimedOut, make = make))
+    }
+
+    /** The upload breaks, the job wants to remove its partial file, and the question for that is cancelled. */
+    private fun duringAnUpload(make: suspend (Server, local: Path) -> Job) {
+        val expected = run(Cut(between = 0), make = make)!!
+        for (reply in listOf(PromptAnswer.Cancel, PromptAnswer.TimedOut)) assertEquals(expected, run(Cut(upload = true), reply = reply, make = make))
+    }
+
+    /** The server has the time, but the job could not save that. */
+    private fun afterTheTime(make: suspend (Server, local: Path) -> Job) {
+        val expected = run(Cut(between = 0), make = make)!!
+        for (file in NAMES) assertEquals(file, expected, run(Cut(afterTimeOf = "/to/$file"), make = make))
+        // For a copy this is the end, so that no later request would pause the job.
+        assertEquals("folder", expected, run(Cut(afterTimeOf = "/to/folder"), make = make))
+    }
+
+    /** The time of the source proves nothing about the contents, and any other time is an edit. */
+    @Test fun aCopyThatSomeoneElseChangedIsStillRefused() {
+        for ((time, said) in listOf(1_600_000_000_000 to "SHA-256 read-back did not match. Source kept.", 1_700_000_000_000 to "Item changed. Kept a")) {
+            val end = run(Cut(afterTimeOf = "/to/a"), whilePaused = { disk ->
+                val copy = disk.resolve("to/a")
+                Files.writeString(copy, Files.readString(copy).uppercase())
+                copy.toFile().setLastModified(time)
+            }) { server, local -> transfer(local.sources(), server.at("/to"), move = true) }!!
+            assertEquals(said, end.results.single { it.name == "a" }.message)
+            assertEquals(contents("local", "a"), end.files["local/from/a"])
+            assertEquals(contents("local", "a").uppercase(), end.files["disk/to/a"])
+        }
     }
 
     private companion object {
-        /** As after a restart inside an upload, the job does not trust or remove what the server may have (ADR-0013). */
-        val INTERRUPTED = Regex("Remote write unresolved\\. Check |upload of .* was interrupted and may still appear|^Item changed\\. Kept |^Interrupted folder creation\\. Check ")
+        val NAMES = listOf("a", "folder/b", "z")
+        /** No two are the same, also not in size. */
+        fun contents(side: String, name: String) = "contents of $name in $side" + "!".repeat(NAMES.indexOf(name))
+        /** Every place takes minutes, so set FX_EVERY_PLACE for that. */
+        val STEP = if (System.getenv("FX_EVERY_PLACE") == null) 5 else 1
+        const val ID = "[0-9a-f-]{36}"
+    }
+
+    /** Where a job does not end like an undisturbed one, as after a restart (ADR-0013). Each names what to check. */
+    private enum class Cause(val message: Regex? = null) {
+        NONE,
+        /** The job noted the name of a partial file, but not yet that the upload was complete. */
+        PARTIAL_FILE(Regex("Remote write unresolved\\. Check \\.fx-stage-$ID\\. Source kept\\.( Connection lost\\. Check \\.fx-stage-$ID\\.)?")),
+        /** The same for an archive or an extracted file. The job uploads it again, and only warns about the first try. */
+        ARCHIVE_UPLOAD(Regex("The upload of \\S+ was interrupted and may still appear on the server\\. Check stage \\.fxpart-$ID in \\S+\\.")),
+        /** The job asked for a new folder, but did not see it yet. */
+        NEW_FOLDER(Regex("Interrupted folder creation\\. Check folder before retrying\\.")),
+        /** Not the question but the lost connection failed a request. */
+        LOST_REQUEST(Regex("(Copied but could not remove the source\\. )?Connection lost(\\. Check \\.fx-stage-$ID\\.)?|Kept because a child could not be deleted" +
+            "|(Source folder kept\\. )?(mode|modification time) not preserved")),
     }
 
     private fun transfer(from: List<Location>, to: Location, move: Boolean) = Job(TransferJob, JSONObject()
@@ -296,4 +415,16 @@ class CancelledSignInTest {
     @Test fun extractAnArchive() = everywhere { server, local ->
         Job(ExtractJob, ExtractJob.spec(local.resolve("in.zip").loc(), null, server.at("/to"), null, null))
     }
+
+    @Test fun copyOneFileToTheServer() = everywhere { server, local -> transfer(local.sources().take(1), server.at("/to"), move = false) }
+
+    @Test fun createAnArchiveWhoseUploadBreaks() = duringAnUpload { server, local ->
+        Job(CreateJob, CreateJob.spec(local.sources(), server.at("/to"), "new.zip", ArchiveFormat.ZIP, null))
+    }
+    @Test fun extractAnArchiveWhoseUploadBreaks() = duringAnUpload { server, local ->
+        Job(ExtractJob, ExtractJob.spec(local.resolve("in.zip").loc(), null, server.at("/to"), null, null))
+    }
+
+    @Test fun copyWhoseTimeWasSet() = afterTheTime { server, local -> transfer(local.sources(), server.at("/to"), move = false) }
+    @Test fun moveWhoseTimeWasSet() = afterTheTime { server, local -> transfer(local.sources(), server.at("/to"), move = true) }
 }

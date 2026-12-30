@@ -35,8 +35,8 @@ from another storage app.
   still ask twice.
 - If you cancel the sign-in question of a copy, move, deletion, new archive or extraction, or don't answer
   it within 10 minutes, the job pauses and **Resume** asks again. Before, it failed or ended with problems.
-  If that happens in the middle of an upload, that file can still end as a problem after **Resume**. Its
-  source is kept.
+  If that happens in the middle of an upload, or while a folder is created on the server, that item can
+  still end as a problem after **Resume**. Its source is kept.
 
 ## [1.0.1] - 2026-12-29
 
