@@ -76,7 +76,6 @@ class LocalNetworkTest {
     @After fun reset() {
         LocalNetwork.missing = { false }
         LocalNetwork.connected = { false }
-        LocalNetwork.lookup = { InetAddress.getAllByName(it).toList() }
         LocalNetwork.hosts.set(0)
         LocalNetwork.question.value?.answer?.complete(false)
     }
@@ -106,8 +105,11 @@ class LocalNetworkTest {
             assertEquals(a, LocalNetwork.Reach.PERHAPS, LocalNetwork.reach(ip(a)))
         for (a in listOf("127.0.0.1", "127.8.8.8", "::1", "8.8.8.8", "172.32.0.1", "100.63.255.255", "100.128.0.1", "192.169.0.1", "2001:db8::1"))
             assertEquals(a, LocalNetwork.Reach.ELSEWHERE, LocalNetwork.reach(ip(a)))
-        // A public address on the phone's own network is local as well.
+        // Android counts every directly connected IPv6 network, but of IPv4 only the ranges above.
         LocalNetwork.connected = { true }
+        for (a in listOf("8.8.8.8", "172.32.0.1", "100.128.0.1", "192.169.0.1"))
+            assertEquals(a, LocalNetwork.Reach.ELSEWHERE, LocalNetwork.reach(ip(a)))
+        assertEquals(LocalNetwork.Reach.LOCAL, LocalNetwork.reach(ip("10.0.0.1")))
         assertEquals(LocalNetwork.Reach.LOCAL, LocalNetwork.reach(ip("2001:db8::1")))
         assertEquals(LocalNetwork.Reach.ELSEWHERE, LocalNetwork.reach(ip("127.0.0.1")))
     }
@@ -326,33 +328,35 @@ class LocalNetworkTest {
         assertNull(LocalNetwork.question.value)
     }
 
-    @Test fun resumeAsksOnceAndOnlyForAServerThatIsCertainlyLocal() = runBlocking<Unit> {
+    @Test fun resumeAsksOnlyForTheServerThatTheJobWaitsFor() = runBlocking<Unit> {
         val far = conn.copy(id = "far", host = "files.example.org")
-        val perhaps = conn.copy(id = "vpn", host = "10.0.0.1")
         val other = conn.copy(id = "other", host = "printer.local")
-        val addresses = mapOf(conn.host to lan, far.host to ip("8.8.8.8"), perhaps.host to ip("10.0.0.1"))
-        LocalNetwork.lookup = { listOf(addresses[it] ?: throw UnknownHostException(it)) }
+        val servers = listOf(far, other, conn)
+        val waits = LocalNetwork.pausedText(conn.host)
         // Without a screen to ask on, the job goes on and pauses again by itself.
-        assertTrue(LocalNetwork.mayResume(listOf(conn)))
+        assertTrue(LocalNetwork.mayResume(waits, servers))
         LocalNetwork.hosts.set(1)
-        assertTrue(LocalNetwork.mayResume(listOf(far, perhaps, conn.copy(host = "gone.example"))))
+        // Not paused for the permission: its work on a local server may be done already.
+        for (text in listOf(null, "Paused", "file.txt", LocalNetwork.pausedText(conn.host, "The server may be off.")))
+            assertTrue(LocalNetwork.mayResume(text, servers))
         assertNull(LocalNetwork.question.value)
-        suspend fun answer(allow: Boolean, vararg servers: Connection) = coroutineScope {
-            val result = async { LocalNetwork.mayResume(servers.toList()) }
+        suspend fun answer(allow: Boolean, text: String) = coroutineScope {
+            val result = async { LocalNetwork.mayResume(text, servers) }
             withTimeout(5000) {
                 val question = LocalNetwork.question.first { it != null }!!
+                assertEquals(conn.host, question.server)
                 // Another tap meanwhile gets no second question, and its job stays paused.
-                assertFalse(LocalNetwork.mayResume(listOf(other)))
+                assertFalse(LocalNetwork.mayResume(LocalNetwork.pausedText(other.host), servers))
                 assertSame(question, LocalNetwork.question.value)
                 if (allow) LocalNetwork.missing = { false }
                 question.answer.complete(allow)
                 result.await()
             }
         }
-        assertFalse(answer(false, far, conn, other))
+        assertFalse(answer(false, waits))
         assertNull(LocalNetwork.question.value)
-        assertTrue(answer(true, conn, other))
-        assertTrue(LocalNetwork.mayResume(listOf(other)))
+        assertTrue(answer(true, "$waits Could not restore /folder."))
+        assertTrue(LocalNetwork.mayResume(waits, servers))
     }
 
     @Test fun aTappedTabAsksOnlyIfTheServerIsCertainlyLocal() = runBlocking<Unit> {

@@ -86,8 +86,6 @@ internal object LocalNetwork {
     /** Whether a VPN may be on. It can carry even the addresses of the phone's own Wi-Fi network. */
     @Volatile var tunnelled: () -> Boolean = { interfaces().any { it.isPointToPoint } }
 
-    @Volatile var lookup: (String) -> List<InetAddress> = { InetAddress.getAllByName(it).toList() }
-
     /** How many [LocalNetworkPromptHost]s can show a question. */
     val hosts = AtomicInteger()
     private val _question = MutableStateFlow<Question?>(null)
@@ -116,7 +114,7 @@ internal object LocalNetwork {
         "To allow it, open the server from Connections, or open Android's settings for FileXplorer, " +
         "choose Permissions and allow Nearby devices."
 
-    /** Resume asks only for an address that is certainly local, like Retry. */
+    /** Resume asks only for an address that is certainly local, like Retry. [mayResume] looks for this text. */
     fun pausedText(host: String, maybe: String? = null) = "Paused. " + reason(host, maybe) + " " +
         if (maybe == null) "Choose Resume to allow it and go on." else "Open the server from Connections to allow it, then choose Resume."
 
@@ -138,7 +136,6 @@ internal object LocalNetwork {
     fun reach(address: InetAddress): Reach {
         if (address.isLoopbackAddress || address.isAnyLocalAddress) return Reach.ELSEWHERE
         if (address.isLinkLocalAddress || address.isMulticastAddress) return Reach.LOCAL
-        if (connected(address)) return if (tunnelled()) Reach.PERHAPS else Reach.LOCAL
         val bytes = address.address
         val first = bytes[0].toInt() and 0xff
         val listed = if (address is Inet4Address) {
@@ -146,6 +143,9 @@ internal object LocalNetwork {
         } else {
             (first and 0xfe) == 0xfc // fc00::/7. Android lists only directly connected IPv6 networks, so this is a guess.
         }
+        // Android's IPv4 ranges are fixed, so a network with public addresses is not local.
+        if (address is Inet4Address && !listed) return Reach.ELSEWHERE
+        if (connected(address)) return if (tunnelled()) Reach.PERHAPS else Reach.LOCAL
         return if (listed) Reach.PERHAPS else Reach.ELSEWHERE
     }
 
@@ -203,6 +203,18 @@ internal object LocalNetwork {
         return FsException(FsError.DISCONNECTED, refusedText(conn.host, maybe), pause)
     }
 
+    /**
+     * [e] as a pause if the missing permission is a reason for it, however deep a backend has put it,
+     * or null. The pause keeps the message of [e], which can name files.
+     */
+    fun pausing(e: FsException): FsException? {
+        if (e.cause is LocalNetworkPause) return e
+        val pause = causes(e).flatMap { t -> sequenceOf(t) + t.suppressedExceptions.asSequence().flatMap { causes(it) } }
+            .firstNotNullOfOrNull { it as? LocalNetworkPause } ?: return null
+        val named = LocalNetworkPause("${pause.prompt} ${e.userMessage.trimEnd('.')}.", pause.certain, pause.reason)
+        return FsException(FsError.DISCONNECTED, e.userMessage, named).apply { addSuppressed(e) }
+    }
+
     enum class Reply { ALLOWED, REFUSED, SILENT, INTERRUPTED }
 
     /**
@@ -228,20 +240,16 @@ internal object LocalNetwork {
     fun tapped(): CoroutineContext = asks.asContextElement(Asking.IF_CERTAIN)
 
     /**
-     * Asks for the servers of a paused job, right after the user tapped Resume. False if the user
-     * refused or is looking at another question. The job then stays paused.
+     * Asks right after the user tapped Resume, if the job's saved [text] says that it waits for the
+     * permission for one of its [servers]. False if the user refused or is looking at another
+     * question. The job then stays paused.
      */
-    suspend fun mayResume(servers: List<Connection>): Boolean = withContext(Dispatchers.IO) {
-        servers.distinctBy { it.host }.all { !missing() || hosts.get() == 0 || !certainlyLocal(it.host) || ask(it.host) }
+    suspend fun mayResume(text: String?, servers: List<Connection>): Boolean = withContext(Dispatchers.IO) {
+        val server = servers.firstOrNull { reason(it.host, null) in text.orEmpty() }
+        server == null || !missing() || hosts.get() == 0 || ask(server.host)
     }
 
     private fun isLocalName(host: String) = host.trimEnd('.').endsWith(".local", ignoreCase = true)
-
-    fun certainlyLocal(host: String): Boolean = isLocalName(host) || try {
-        lookup(host.removePrefix("[").removeSuffix("]")).let { found -> found.isNotEmpty() && found.all { reach(it) == Reach.LOCAL } }
-    } catch (_: IOException) {
-        false
-    }
 
     /** Runs [connect]. If the block stops it, asks where that is allowed and tries once more. */
     fun <T> connecting(conn: Connection, connect: () -> T): T = try {

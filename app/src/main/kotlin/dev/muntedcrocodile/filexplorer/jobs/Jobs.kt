@@ -249,11 +249,11 @@ object JobManager {
     fun pause(id: String) = queue.pause(id)
     fun resume(id: String) = queue.resume(id)
 
-    /** The user tapped Resume. Asks for access to the local network first if [job] needs it. */
+    /** The user tapped Resume. Asks for access to the local network first if [job] waits for it. */
     fun resumeTapped(job: JobSnapshot) {
         val servers = job.remoteBindings.mapNotNull { Remote.store.get(it.connectionId) }
         if (servers.isEmpty() || !LocalNetwork.missing()) return resume(job.id)
-        taps.launch { if (LocalNetwork.mayResume(servers)) resume(job.id) }
+        taps.launch { if (LocalNetwork.mayResume(job.current, servers)) resume(job.id) }
     }
     private val taps = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     fun cancel(id: String) = queue.cancel(id)

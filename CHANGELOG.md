@@ -16,7 +16,7 @@ from another storage app.
   the same, and still shows if the shell ends while you look at it or could not be started.
 - On Android 17 and later, FileXplorer asks for your permission before it connects to a server
   on your own network. It asks when you open or test such a connection in **Connections**, tap its
-  bookmark, tap **Retry** in its tab or tap **Resume** on a job that uses it, and never by itself.
+  bookmark, tap **Retry** in its tab or tap **Resume** on a job that waits for it, and never by itself.
   Without the permission, a job on such a server pauses and says why. After you allow it and tap
   **Resume**, the job goes on where it stopped. Terminal commands need the same permission to reach
   your own network, but do not ask for it.
