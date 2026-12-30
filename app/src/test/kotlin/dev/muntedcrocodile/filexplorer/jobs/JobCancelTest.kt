@@ -28,6 +28,7 @@ import dev.muntedcrocodile.filexplorer.remote.RemoteCredentials
 import dev.muntedcrocodile.filexplorer.remote.RemoteFileSystem
 import dev.muntedcrocodile.filexplorer.remote.RemoteStat
 import dev.muntedcrocodile.filexplorer.remote.SessionPool
+import dev.muntedcrocodile.filexplorer.remote.SmbSession
 import dev.muntedcrocodile.filexplorer.remote.TrustedHostKey
 import dev.muntedcrocodile.filexplorer.remote.WebDavCollections
 import dev.muntedcrocodile.filexplorer.remote.sftpCapabilities
@@ -302,13 +303,19 @@ class JobCancelTest {
         return id
     }
 
-    @Test fun cancellingAStalledDownloadExplainsTheInterruptedRead() = runBlocking {
+    @Test fun cancellingAStalledDownloadExplainsTheInterruptedRead() = cancelDownload { java.net.SocketException("Socket closed") }
+
+    @Test fun cancellingAStalledSmbDownloadExplainsTheInterruptedRead() = cancelDownload {
+        SmbSession.smbError("/dest/file", java.net.SocketException("Socket closed"))
+    }
+
+    private fun cancelDownload(failure: () -> Exception) = runBlocking {
         withTimeout(60_000) {
             val gate = Gate()
             val server = Server().apply {
                 put("file", "contents")
                 reading = { closed ->
-                    try { gate.hold(closed) } catch (e: FsException) { throw java.net.SocketException("Socket closed") }
+                    try { gate.hold(closed) } catch (e: FsException) { throw failure() }
                 }
             }
             val dest = temp.newFolder().toPath()

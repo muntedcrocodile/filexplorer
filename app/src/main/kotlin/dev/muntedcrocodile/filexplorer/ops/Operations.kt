@@ -2241,6 +2241,12 @@ private class TransferRun(
             if (verifying && stage.location is Location.Document) return stage.name
             return removeStage(item, stage)
         }
+        fun checkDownloadCancelled(failure: Exception) {
+            if (!publishing && src.location is Location.Remote && RemoteCancellation.current?.unwinding == true) {
+                val message = cleanup()?.let { withStage("Cancelled", it) } ?: "Cancelled"
+                throw FsException(FsError.CANCELLED, message, failure)
+            }
+        }
         /** The complete stage, if publication failed and may have left it. Null if [message] names it already. */
         fun leftStage(message: String?): String? {
             if (!publishing || receipt.optString("phase") !in setOf("publishing", "restoring")) return null
@@ -2417,6 +2423,7 @@ private class TransferRun(
             finish(item, final)
         } catch (failure: FsException) {
             if (failure.cause is InvalidCheckpoint) throw failure
+            if (failure.error == FsError.DISCONNECTED) checkDownloadCancelled(failure)
             // The publisher rethrows the source check's own failure only after putting the
             // original back. An unconfirmed rollback arrives wrapped. The stage is still ours.
             if (failure === rejected) publishing = false
@@ -2468,10 +2475,7 @@ private class TransferRun(
             watch.clean = !publishing && rejected == null && dir !is Location.Remote
             throw failure
         } catch (failure: IOException) {
-            if (!publishing && src.location is Location.Remote && RemoteCancellation.current?.unwinding == true) {
-                val message = cleanup()?.let { withStage("Cancelled", it) } ?: "Cancelled"
-                throw FsException(FsError.CANCELLED, message, failure)
-            }
+            checkDownloadCancelled(failure)
             val problem = if (!publishing && (dir is Location.Remote || src.location is Location.Remote))
                 IOException(errorText(failure, src.name, THE_SERVER), failure) else failure
             (cleanup() ?: leftStage(problem.message))?.let { throw IOException(withStage(problem.message, it), problem) }
