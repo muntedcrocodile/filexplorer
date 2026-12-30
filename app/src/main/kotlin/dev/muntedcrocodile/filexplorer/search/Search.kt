@@ -149,6 +149,7 @@ object Search {
                     bytesRead += result.read
                     // Skipped, never "no match": the summary counts it.
                     if (result.timedOut) emit(SearchEvent.Problem(e.location, TIMED_OUT))
+                    if (result.binary) emit(SearchEvent.Problem(e.location, "Could not search this file as UTF-8 text."))
                     if (result.truncated) emit(SearchEvent.CutShort(e.location))
                     val hit = result.hit ?: continue
                     if (++matches <= MAX_MATCHES) emit(SearchEvent.Match(e, childRel, dir, hit))
@@ -202,7 +203,7 @@ object Search {
     internal const val NAME_BUDGET_NANOS = 5_000_000_000L
 
     /** [truncated] when nothing was found up to the limit and the file goes on. */
-    internal data class Grep(val hit: String?, val read: Long, val timedOut: Boolean = false, val truncated: Boolean = false)
+    internal data class Grep(val hit: String?, val read: Long, val timedOut: Boolean = false, val truncated: Boolean = false, val binary: Boolean = false)
 
     /** Stop and time limits for one file or name, checked before and, through [Checked], inside each match. */
     internal class Guard(val isActive: () -> Boolean = { true }, val budgetNanos: Long = REGEX_BUDGET_NANOS) {
@@ -305,7 +306,7 @@ object Search {
                     if (n < 0) { eof = true; break }
                     for (k in start until start + n) {
                         if (read + (k - start) >= BINARY_PREFIX) break
-                        if (bytes.array()[k] == 0.toByte()) return Grep(null, read + n)
+                        if (bytes.array()[k] == 0.toByte()) return Grep(null, read + n, binary = true)
                     }
                     read += n
                     bytes.position(start + n)

@@ -108,6 +108,17 @@ class SearchRunTest {
         } finally { dir.deleteRecursively() }
     }
 
+    @Test fun contentSearchReportsAnExportItCannotReadAsText() {
+        val dir = tree()
+        try {
+            FileSystems.register(FailingReads(dir))
+            File(dir, "export.txt").writeText("needle", Charsets.UTF_16)
+            val query = SearchQuery(Location.Local(dir.path), "export", content = "needle")
+            val events = runBlocking { Search.run(query).toList() }
+            assertEquals(listOf("export.txt"), events.filterIsInstance<SearchEvent.Problem>().map { it.location.name })
+        } finally { dir.deleteRecursively() }
+    }
+
     @Test fun aReadThatFailsBecauseOfStopIsNotReported() {
         val dir = tree()
         try {

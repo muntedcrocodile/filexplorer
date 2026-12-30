@@ -17,6 +17,7 @@ from another storage app.
 
 ### Fixed
 
+- Content search names files it cannot search as UTF-8 text.
 - Search lists files that were only searched up to the size limit.
 - Search names files whose size or modification time it needs but cannot read.
 - Extract shows the full number of skipped files even when there are too many to list.
