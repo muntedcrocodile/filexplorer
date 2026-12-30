@@ -14,7 +14,7 @@ The app is excluded from Android's cloud backup and device-to-device transfer.
 | What | How long it is kept | How to clear it |
 |---|---|---|
 | **Connections:** name, address, user name, share or path, the server's accepted key fingerprint, and any certificate authority you add | Until you delete the connection | **Connections** → Delete |
-| **Saved passwords and keys** | Only if you tick **Remember**, until you delete the connection, change its server, or the server rejects them | Untick **Remember** and save, or delete the connection |
+| **Saved passwords and keys** | Only with **Remember**, until you turn it off, delete the connection or change servers. Some sign-in errors clear a saved field. A server refusing an SSH key leaves that key on your phone. | Untick **Remember** and save, or delete the connection |
 | **Tabs, folder history, bookmarks and view presets**, including the addresses of files and servers | History: up to 50 steps back and forward per tab. The rest until you remove it. Up to three older copies may be kept if the file could not be read | Close the tab, delete the preset, or hold the bookmark in the tabs list and choose Remove bookmark. For older copies, clear the app's storage |
 | **Job records:** file names, addresses and results | Until you clear them | **Jobs** → Clear finished, or Remove on one job |
 | **Editor drafts:** the full text of unsaved work | Until you save or discard it. A draft you chose not to restore stays until you discard it | **Settings** → Editor → Recovery drafts. For damaged drafts, clear the app's storage |
