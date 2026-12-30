@@ -2480,7 +2480,7 @@ private class TransferRun(
         } catch (failure: IOException) {
             checkDownloadCancelled(failure)
             val problem = if (!publishing && (dir is Location.Remote || src.location is Location.Remote))
-                IOException(errorText(failure, src.name, THE_SERVER), failure) else failure
+                IOException(errorText(failure, src.name, THE_SERVER.takeIf { dir is Location.Remote }), failure) else failure
             (cleanup() ?: leftStage(problem.message))?.let { throw IOException(withStage(problem.message, it), problem) }
             // A write to a server can still take effect after it was found missing (ADR-0013).
             watch.clean = !publishing && dir !is Location.Remote
