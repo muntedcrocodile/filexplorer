@@ -219,9 +219,8 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
 - Copying many small files to an SFTP server can take several seconds per file.
 - SFTP cannot rule out that another user on the server swaps part of a path between the
   app's check and its use of the file.
-- If the password of an SFTP connection is not saved, and a tab opens its folder and its
-  terminal at the same time, the app can ask for the password twice. The terminal then says
-  "Credentials changed. Sign in again." and "Could not connect". Tap **Reconnect**.
+- If a WebDAV server lets anyone open its top folder and its password is not saved, the app can
+  ask for the password twice when two of its parts open the server at the same time.
 - To make thumbnails, the app reads the images, videos and PDFs you scroll past in a
   server folder, up to 25 MiB each, on mobile data too. This cannot be turned off.
 - Searching file contents on a server downloads up to 8 MiB of each file it checks.
