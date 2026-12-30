@@ -47,6 +47,7 @@ import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 class LocalNetworkTest {
     @get:Rule val folder = TemporaryFolder()
@@ -377,12 +378,17 @@ class LocalNetworkTest {
             override fun start(session: ForegroundSession) = session.promoted()
             override fun stop(session: ForegroundSession) = Unit
         }
-        val pool = SessionPool({ conn }, InteractiveCredentials(ConnectionStore(folder.root, folder.root, null)),
-            scheduleReaper = false)
+        val credentials = InteractiveCredentials(ConnectionStore(folder.root, folder.root, null))
+        val sockets = SessionPool({ conn }, credentials, scheduleReaper = false)
+        // Nothing answers at the address, so an allowed connection ends here.
+        val pool = SessionPool({ conn }, credentials, scheduleReaper = false,
+            opener = { if (LocalNetwork.missing()) sockets.openSession(it) else throw FsException(FsError.NOT_FOUND, "Reached") })
+        val runs = AtomicInteger()
         val kind = object : JobKind {
             override val kind = "test"
             override suspend fun run(spec: JSONObject, ctx: JobContext) {
-                if (LocalNetwork.missing()) pool.use(root) {}
+                runs.incrementAndGet()
+                assertEquals("Reached", runCatching { pool.use(root) {} }.exceptionOrNull()?.message)
             }
         }
         try {
@@ -397,9 +403,11 @@ class LocalNetworkTest {
                 LocalNetwork.missing = { false }
                 queue.resume(id)
                 queue.jobs.first { list -> list.any { it.id == id && it.status == JobStatus.COMPLETED } }
+                assertEquals("It goes on and does not start over", 1, runs.get())
             }
         } finally {
             pool.shutdown()
+            sockets.shutdown()
             owner.shutdown()
             assertTrue(owner.awaitTermination(5, TimeUnit.SECONDS))
         }

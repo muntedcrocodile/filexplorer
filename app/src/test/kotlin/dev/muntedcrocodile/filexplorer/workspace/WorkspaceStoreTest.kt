@@ -54,7 +54,7 @@ class WorkspaceStoreTest {
                 failed(id)
             }
             withTimeout(10_000) {
-                val home = store.state.value.active!!
+                val home = store.openTab(a)
                 val restored = store.openTab(Location.Remote("lan", "/a"))
                 failed(restored)
                 store.refresh(restored); failed(restored)
