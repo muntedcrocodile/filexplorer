@@ -216,6 +216,9 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
 
 **Servers**
 
+- Very large server folders can fail to open or show only some entries. SFTP and SMB allow up
+  to 200,000 entries or 32 MB of listing text, whichever comes first. WebDAV limits the response
+  to 10,000 entries and 4 MiB. Split large folders on the server if necessary.
 - SMB needs version 3 and an account, not guest access. WebDAV needs HTTPS, and some
   changes also need the server to supply strong ETags.
 - If a server stops answering during an upload, **Cancel** can take about 30 seconds. The result names
