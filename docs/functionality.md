@@ -106,7 +106,7 @@ as refined by [ADR-0018](adr/0018-bind-identity-where-available-and-recheck-the-
 - Code/config editor with line numbers, syntax highlighting, literal/regex find and replace, go-to-line, undo/redo, encoding/newline controls, and explicit Save.
 - Edit local, provider-backed, and remote files; preserve encoding/newlines, retain recovery drafts, detect external changes, and never silently overwrite newer external edits.
 - Stage replacement and use atomic replacement where supported. Explicitly disclose backend limitations when saving cannot be atomic.
-- Binary files are read-only. Start with a configurable 16 MiB editing limit, stream larger files in a read-only viewer, and bound enormous-line handling.
+- Binary files are read-only. The edit limit starts at 16 MiB and can be changed in Settings. Larger text files open in a read-only viewer. Smaller files can also open read-only if memory is limited, a line is too long or there are too many lines.
 - Default to UTF-8; support UTF-16/BOM and a legacy-encoding selector. Preserve BOM, encoding, and newline style without automatic lossy decoding or normalization.
 
 ## Terminal
