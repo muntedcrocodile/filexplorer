@@ -491,6 +491,16 @@ class RemotePublicationTest {
         }
     }
 
+    @Test fun webDavCreatePointsToTheParentWhenTheServerCannotFindIt() {
+        for (code in listOf(404, 409, 410)) withServer({ Reply(code) }) { session ->
+            for (create in listOf(session::mkdir, session::createFile)) {
+                val error = assertThrows(FsException::class.java) { create("/parent/new") }
+                assertEquals(if (code == 409) FsError.IO else FsError.NOT_FOUND, error.error)
+                assertEquals("Check that the folder \"/parent\" still exists. Refresh and try again.", error.userMessage)
+            }
+        }
+    }
+
     @Test fun unauthenticatedCreateCanAnswerOneChallenge() {
         withServer({ req ->
             if (req.headers.getFirst("Authorization") == null)

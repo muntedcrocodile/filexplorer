@@ -33,7 +33,7 @@ from another storage app.
 - Cancelling a stalled download now explains why the transfer stopped.
 - When a document provider cannot finish saving a file, the message explains the storage problem.
 - **Test connection** now gives a plain error message if the test fails unexpectedly.
-- Creating a file or folder on a server now names the missing folder if it has gone away.
+- If a server folder disappears while you create an item, the message names the folder to check.
 - "Do this for all conflicts in this job" still holds when the job goes on after the app was closed or
   restarted. Before, the job asked again. It still asks again about the file of that question if the file
   has changed since. A job that was started in 1.0.1 asks once more.

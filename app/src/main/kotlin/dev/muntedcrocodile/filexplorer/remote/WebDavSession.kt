@@ -11,6 +11,7 @@ import dev.muntedcrocodile.filexplorer.fs.opaqueEntityTag
 import dev.muntedcrocodile.filexplorer.fs.sameValidator
 import dev.muntedcrocodile.filexplorer.fs.strongEntityTag
 import dev.muntedcrocodile.filexplorer.fs.validateName
+import dev.muntedcrocodile.filexplorer.fs.visibleName
 import dev.muntedcrocodile.filexplorer.fs.weakEntityTag
 import okhttp3.Call
 import okhttp3.ConnectionPool
@@ -699,7 +700,14 @@ class WebDavSession internal constructor(
             if (results.none { WebDavXml.samePath(it.encodedPath, target.encodedPath, target.encodedPath.endsWith('/')) }) {
                 throw FsException(FsError.IO, "WebDAV did not confirm $op for $path")
             }
-        } else if (!success(response.code)) throw statusError(response.code, path, op)
+        } else if (!success(response.code)) {
+            val error = statusError(response.code, path, op)
+            if ((createOnly || op == "MKCOL") && (error.error == FsError.NOT_FOUND || response.code == 409)) {
+                val parent = visibleName(RemotePaths.parent(path) ?: "/")
+                throw FsException(error.error, "Check that the folder \"$parent\" still exists. Refresh and try again.", error.cause)
+            }
+            throw error
+        }
     }
 
     override fun mkdir(path: String) {
