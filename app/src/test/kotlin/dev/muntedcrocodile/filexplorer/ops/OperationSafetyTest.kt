@@ -359,6 +359,53 @@ class OperationSafetyTest {
         assertTrue("$shown", shown.filter { it.third == "Checking second" }.all { it.first in 6..9 } && shown.all { it.first <= 9 })
     }
 
+    @Test fun theByteTotalNeverFallsDuringAMove() {
+        val folder = Files.createDirectory(source.resolve("folder"))
+        val inputs = listOf(file, Files.writeString(source.resolve("second"), "abc"), folder)
+        Files.writeString(folder.resolve("a"), "a".repeat(300_000))
+        Files.writeString(folder.resolve("b"), "b".repeat(200_000))
+        Files.writeString(dest.resolve("second"), "old")
+        val shown = mutableListOf<Pair<Long, String?>>()
+        val context = object : JobContext by job {
+            override fun progress(bytesDone: Long, bytesTotal: Long?, itemsDone: Int, itemsTotal: Int?, current: String?) {
+                shown += bytesDone to current
+            }
+        }
+        FileSystems.register(fs)
+        runBlocking { TransferJob.run(transfer(*inputs.toTypedArray()), context) }
+        assertTrue("${job.results}", job.results.all { it.outcome == ItemOutcome.DONE } && !Files.exists(folder))
+        assertTrue("$shown", shown.any { it.second == "Checking folder/a" })
+        assertEquals("$shown", shown.map { it.first }.sorted(), shown.map { it.first })
+        assertEquals("$shown", 500_009L, shown.last().first)
+    }
+
+    @Test fun aCopyWhoseSourceCouldNotBeRemovedStaysInTheByteTotalAfterARestart() {
+        val second = Files.writeString(source.resolve("second"), "abc")
+        FileSystems.register(object : TransferTestFs(root) {
+            override fun deleteObserved(expected: Entry) {
+                if (expected.name == "second") throw FsException(FsError.IO, "No answer")
+                super.deleteObserved(expected)
+            }
+        })
+        val spec = transfer(file, second)
+        val stopped = object : JobContext by job {
+            override fun commit(result: ItemResult, vararg paths: List<String>) {
+                job.commit(result)
+                if (result.outcome == ItemOutcome.FAILED) throw CancellationException()
+            }
+        }
+        assertThrows(CancellationException::class.java) { runBlocking { TransferJob.run(spec, stopped) } }
+        assertEquals("abc", Files.readString(dest.resolve("second")))
+        val shown = mutableListOf<Long>()
+        val next = object : JobContext by recovered() {
+            override fun progress(bytesDone: Long, bytesTotal: Long?, itemsDone: Int, itemsTotal: Int?, current: String?) {
+                shown += bytesDone
+            }
+        }
+        runBlocking { TransferJob.run(spec, next) }
+        assertEquals("$shown", setOf(9L), shown.toSet())
+    }
+
     @Test fun checksumRestoresCapturedLengthsAndCountsSkippedAndFailedInputs() {
         val second = Files.writeString(root.resolve("next"), "abc")
         val targets = listOf(file, second, source, root.resolve("missing"))

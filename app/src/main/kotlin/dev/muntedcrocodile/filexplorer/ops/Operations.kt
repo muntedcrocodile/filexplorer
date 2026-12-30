@@ -1351,15 +1351,24 @@ private class TransferRun(
         outcomes.has(item.key) || item.rel in legacy || (item.source.type == EntryType.DIRECTORY &&
             state.optJSONObject("item${item.key}")?.optString("phase") in setOf("published", "deleting", "deleted", "retained"))
     }.mapTo(HashSet()) { it.key }
-    private var bytes = plan.sumOf { if (outcomes.optString(it.key) == Outcome.DONE.name) it.bytes() else 0L }
+    /** Whether the copy is in place. A move can fail after that, when it removes the source. */
+    private fun Item.hasCopy() = when (outcomes.optString(key)) {
+        Outcome.DONE.name -> true
+        Outcome.FAILED.name -> state.optJSONObject("item$key")?.optString("phase") in setOf("published", "deleting")
+        else -> false
+    }
+    private var bytes = plan.sumOf { if (it.hasCopy()) it.bytes() else 0L }
+    // What is copied of the item in progress. It is not in [bytes] before the item is finished.
+    private var itemBytes = 0L
     private val count get() = finished.size
-    private fun progress(item: Item? = null, copied: Long = 0) =
-        job.progress(bytes + copied, if (itemOnly) null else total, count, plan.size, item?.rel)
+    private fun progress(item: Item? = null, label: String? = item?.rel) =
+        job.progress(bytes + itemBytes, if (itemOnly) null else total, count, plan.size, label)
 
     // Every item is counted here once, before its result is saved.
     private fun count(item: Item) {
         if (!finished.add(item.key)) return
-        if (outcomes.optString(item.key) == Outcome.DONE.name) bytes += item.bytes()
+        itemBytes = 0
+        if (item.hasCopy()) bytes += item.bytes()
         progress(item)
     }
 
@@ -1551,6 +1560,7 @@ private class TransferRun(
     suspend fun run() {
         for (item in plan) {
             job.checkpoint()
+            itemBytes = 0
             progress(item)
             try {
                 // Every missing item, including each descendant of a missing folder, gets a result.
@@ -2076,8 +2086,7 @@ private class TransferRun(
         var last: FsException? = null
         for (wait in PUT_BACK_WAITS) {
             if (wait > 0) {
-                job.progress(bytes, if (itemOnly) null else total, count, plan.size,
-                    "Connection lost. Trying to put the old $name back.")
+                progress(item, "Connection lost. Trying to put the old $name back.")
                 job.rest(wait * 1000L)
             }
             job.checkpoint()
@@ -2176,11 +2185,11 @@ private class TransferRun(
     /** Reading again is safe, so a read that died while the job was paused is repeated once. */
     private suspend fun sha256(item: Item, open: () -> InputStream): String {
         val watch = PauseWatch(job)
-        // Part of the whole job, like a copy. A copied item is in [bytes] already, and the file that is read can be
-        // longer than the one it is replaced by.
-        val before = bytes - if (outcomes.optString(item.key) == Outcome.DONE.name) item.bytes() else 0L
+        // Only a copied item is checked, so its bytes stay in the total. After a restart the first check brings them
+        // back. The file that is read can be longer than the one it is replaced by.
         val checking = { read: Long ->
-            job.progress(before + minOf(read, item.source.size ?: read), if (itemOnly) null else total, count, plan.size, "Checking ${item.rel}")
+            if (item.key !in finished) itemBytes = maxOf(itemBytes, minOf(read, item.source.size ?: read))
+            progress(item, "Checking ${item.rel}")
         }
         try {
             return Transfer.hex(open().use { Transfer.hash(it, "SHA-256", watch, checking) })
@@ -2283,7 +2292,10 @@ private class TransferRun(
                         fs.writeWithReceipt(path) { output ->
                             // The backend's blocking writer calls us synchronously on the IO worker.
                             copied = runBlocking(worker ?: kotlin.coroutines.EmptyCoroutineContext) {
-                                Transfer.copy(input, output, watch, digest) { progress(item, it) }
+                                Transfer.copy(input, output, watch, digest) {
+                                    itemBytes = it
+                                    progress(item)
+                                }
                             }
                         }
                     }

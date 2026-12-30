@@ -56,7 +56,9 @@ existing file. For a folder it leaves out what changes with its contents. A rest
 the same item compares them. If the file is another version by now, the job asks about it again. The
 choice for all stays for every other item. If the user now answers for this file alone, the choice for
 all still holds for the rest. If the user answers for all, the new answer replaces the old one. A new
-change time alone, such as after Android has scanned the storage, also counts as another version.
+change time alone, such as after Android has scanned the storage, also counts as another version. If a
+server gives no change time or validator, as with SFTP, an edit that keeps the size and the modification
+time is not noticed, so the job does not ask again.
 
 Other files that change before the job reaches them are replaced as the user chose for all, with or
 without a restart. A record with a choice but without `conflictSeen` uses the choice without this
