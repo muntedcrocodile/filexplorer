@@ -33,6 +33,9 @@ from another storage app.
   "Credentials changed. Sign in again." Cancelling the question now ends both. A job that waited
   for it pauses, and **Resume** signs in. A WebDAV server that lets anyone open its top folder can
   still ask twice.
+- If you cancel the sign-in question of a copy, move, deletion, new archive or extraction, the job pauses
+  and **Resume** asks again. Before, it failed or ended with problems. If you cancel in the middle of an
+  upload, that file can still end as a problem after **Resume**. Its source is kept.
 
 ## [1.0.1] - 2026-12-29
 

@@ -58,8 +58,8 @@ internal class SignIns {
 }
 
 /**
- * The sign-in that this one waited for was given up. A job pauses on this cause instead of failing,
- * because the question was not its own.
+ * The user cancelled the question, or the sign-in that this one waited for was given up. A job
+ * pauses on this cause instead of failing.
  */
 internal class SignInGivenUp(private val reason: String, val cancelled: Boolean) :
     InvalidCheckpoint("${reason.trimEnd('.')}. Choose Resume to sign in.") {

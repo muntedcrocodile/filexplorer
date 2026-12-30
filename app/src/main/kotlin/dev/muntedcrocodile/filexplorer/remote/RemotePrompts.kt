@@ -183,6 +183,8 @@ class InteractiveCredentials(private val store: ConnectionStore) : RemoteCredent
     private var proven = false
     /** The thread was interrupted during the question. The user has decided nothing. */
     private var interrupted = false
+    /** The user cancelled this sign-in's own question. */
+    private var decided = false
 
     private fun takeTurn(c: Connection) {
         if (turn != null) return
@@ -221,7 +223,7 @@ class InteractiveCredentials(private val store: ConnectionStore) : RemoteCredent
         val mine = turn ?: return
         turn = null
         val stopped = interrupted || runCatching { RemoteCancellation.current?.check() }.isFailure
-        val refusal = (failure as? FsException)?.takeIf { it.error == FsError.AUTH && it.cause !is SignInGivenUp && !stopped }
+        val refusal = (failure as? FsException)?.takeIf { it.error == FsError.AUTH && (decided || it.cause !is SignInGivenUp) && !stopped }
         store.signIns.finish(c, mine, SignIns.End(original?.revision ?: -1, refusal = refusal?.userMessage,
             cancelled = refusal != null && isSignInCancelled(refusal)))
     }
@@ -249,10 +251,16 @@ class InteractiveCredentials(private val store: ConnectionStore) : RemoteCredent
         turn = null
     }
 
-    private fun askText(make: (Long) -> RemotePrompt): PromptAnswer.Text {
+    private fun askText(c: Connection, make: (Long) -> RemotePrompt): PromptAnswer.Text {
         val answer = RemotePrompts.ask(make(RemotePrompts.nextId()))
         if (Thread.currentThread().isInterrupted) interrupted = true
-        return answer.typed()
+        try {
+            return answer.typed()
+        } catch (e: FsException) {
+            if (interrupted || !isSignInCancelled(e)) throw e
+            decided = true
+            throw givenUp(c, e.userMessage, cancelled = true)
+        }
     }
 
     /** The stored secret, or null to ask. Has the turn whenever the answer is not known to be right. */
@@ -268,21 +276,21 @@ class InteractiveCredentials(private val store: ConnectionStore) : RemoteCredent
 
     override fun password(c: Connection, retry: Boolean): String {
         known(c, retry) { it.password }?.let { return it }
-        val v = askText { RemotePrompt.Password(it, c.label, c.address, c.username, retry, canSave = true) }
+        val v = askText(c) { RemotePrompt.Password(it, c.label, c.address, c.username, retry, canSave = true) }
         stage(Secrets(password = v.value), v.save)
         return v.value
     }
 
     override fun privateKey(c: Connection, retry: Boolean): String {
         known(c, retry) { it.privateKey }?.let { return it }
-        val v = askText { RemotePrompt.PrivateKey(it, c.label, c.address, retry, canSave = true) }
+        val v = askText(c) { RemotePrompt.PrivateKey(it, c.label, c.address, retry, canSave = true) }
         stage(Secrets(privateKey = v.value), v.save)
         return v.value
     }
 
     override fun passphrase(c: Connection, retry: Boolean): String {
         known(c, retry) { it.passphrase }?.let { return it }
-        val v = askText { RemotePrompt.KeyPassphrase(it, c.label, c.address, retry, canSave = true) }
+        val v = askText(c) { RemotePrompt.KeyPassphrase(it, c.label, c.address, retry, canSave = true) }
         stage(Secrets(passphrase = v.value), v.save)
         return v.value
     }
