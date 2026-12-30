@@ -92,12 +92,28 @@ internal class RemoteCancellation(
     @Volatile var holds = 0
         private set
 
-    /** Waits until the user resumes the job that [pause] stops. False if nobody waits: then it is a failure. */
+    /**
+     * A step that the job's saved state already names, although nothing of it was sent yet. While the
+     * job waits, or if it has to start over, the state is as it was before the step.
+     */
+    class Unsent(val takeBack: () -> Unit, val restore: () -> Unit)
+    @Volatile var unsent: Unsent? = null
+
+    /**
+     * Waits until the user resumes the job that [pause] stops. False if nobody waits: then it is a
+     * failure. Only for a request that was not sent.
+     */
     fun waitedFor(pause: LocalNetworkPause): Boolean {
-        val wait = hold?.takeIf { holding && !cancelled } ?: return false
+        if (cancelled) return false
+        val step = unsent
+        unsent = null
+        step?.takeBack()
+        val wait = hold?.takeIf { holding } ?: return false
         if (!wait(pause.prompt)) return false
         holds++
         check()
+        step?.restore()
+        unsent = step
         return true
     }
 

@@ -25,6 +25,7 @@ import dev.muntedcrocodile.filexplorer.remote.LocalNetwork
 import dev.muntedcrocodile.filexplorer.remote.LocalNetworkBlocked
 import dev.muntedcrocodile.filexplorer.remote.Protocol
 import dev.muntedcrocodile.filexplorer.remote.WebDavCollections
+import dev.muntedcrocodile.filexplorer.remote.WebDavSession
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -70,12 +71,12 @@ class LocalNetworkPauseTest {
         queue.jobs.first { list -> list.any { it.id == id && status(it.status) } }.single { it.id == id }
 
     /** Runs the job into the pause, allows access, and resumes it. */
-    private fun pausedThenResumed(kind: String, spec: JSONObject): JobSnapshot = runBlocking {
+    private fun pausedThenResumed(kind: String, spec: JSONObject, names: () -> String? = { null }): JobSnapshot = runBlocking {
         withTimeout(10_000) {
             val id = queue.submit(kind, "Job", spec)
             val paused = ended(id) { it == JobStatus.PAUSED || it.finished }
             assertEquals(JobStatus.PAUSED, paused.status)
-            assertEquals(LocalNetwork.pausedText(conn.host), paused.current)
+            assertEquals(listOfNotNull(LocalNetwork.pausedText(conn.host), names()).joinToString(" "), paused.current)
             assertTrue(paused.results.isEmpty())
             allowed = true
             queue.resume(id)
@@ -85,7 +86,7 @@ class LocalNetworkPauseTest {
     }
 
     /** The server hides the folder under another name. Then the connection for the deletion itself is blocked. */
-    private inner class Server : FileSystem by JavaIoFileSystem, WebDavCollections {
+    private inner class Server(private val report: (Exception, String) -> Exception = { e, _ -> e }) : FileSystem by JavaIoFileSystem, WebDavCollections {
         val original = Location.Remote(UUID.randomUUID().toString(), "/folder")
         val folders = mutableSetOf(original.name)
         override fun handles(location: Location) = location is Location.Remote && location.connectionId == original.connectionId
@@ -100,7 +101,7 @@ class LocalNetworkPauseTest {
         override fun delete(location: Location, isolationName: String, expected: Entry) {
             folders.remove(original.name)
             folders.add(isolationName)
-            requirePermission()
+            try { requirePermission() } catch (e: FsException) { throw report(e, isolationName) }
         }
         override fun restoreCollection(original: Location.Remote, isolationName: String) {
             assertTrue(folders.remove(isolationName))
@@ -108,10 +109,20 @@ class LocalNetworkPauseTest {
         }
     }
 
-    @Test fun aPausedDeleteRestoresTheHiddenFolderAfterResume() {
-        val server = Server()
+    @Test fun aPausedDeleteRestoresTheHiddenFolderAfterResume() = restoredAfterResume(Server(), null)
+
+    @Test fun aPausedDeleteThatCouldNotRestoreTheFolderNamesItAndRestoresItAfterResume() {
+        var hidden = ""
+        restoredAfterResume(Server { e, name ->
+            hidden = name
+            val listing = FsException(FsError.IO, "The listing failed").apply { addSuppressed(e) }
+            FsException(FsError.IO, "Could not restore /folder. Check /$name", WebDavSession.RecoveryRequired(listing))
+        }) { "Could not restore /folder. Check /$hidden." }
+    }
+
+    private fun restoredAfterResume(server: Server, names: (() -> String)?) {
         FileSystems.register(server)
-        val job = pausedThenResumed(DeleteJob.kind, runBlocking { Operations.prepareDelete(listOf(server.stat(server.original))) })
+        val job = pausedThenResumed(DeleteJob.kind, runBlocking { Operations.prepareDelete(listOf(server.stat(server.original))) }) { names?.invoke() }
         assertEquals(job.current, JobStatus.COMPLETED_WITH_ISSUES, job.status)
         assertEquals(setOf(server.original.name), server.folders)
         val result = job.results.single()

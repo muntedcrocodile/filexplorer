@@ -475,13 +475,20 @@ object ExtractJob : JobKind {
         }
 
         private fun prepareRoot(): String {
-            if (state.has("rootPath")) return state.getString("rootPath").also { dest.directory(it) }
+            if (state.has("rootPath")) {
+                val path = state.getString("rootPath")
+                // Without a receipt the job stopped right after it made this folder on a server.
+                if (dest.knows(path) || dest.existing("", path) != null) return path.also { dest.ensure(it, create = false) }
+            }
             val name = spec.optString("newDirectory")
             val path = if (name.isEmpty() || dest.existing("", name) == null) name
                 else DestinationOps.freeName(fs, destination, name)
-            if (path.isNotEmpty()) dest.ensure(path, exclusive = true)
-            state.put("rootPath", path)
-            ctx.saveState()
+            fun save() {
+                state.put("rootPath", path)
+                ctx.saveState()
+            }
+            if (path.isNotEmpty()) dest.ensure(path, exclusive = true) { if (destination is Location.Remote) save() }
+            save()
             return path
         }
 

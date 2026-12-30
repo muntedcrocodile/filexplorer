@@ -101,6 +101,7 @@ class WebDavSession internal constructor(
         .addNetworkInterceptor { chain ->
             val request = chain.request()
             request.tag(Sent::class.java)?.value = true
+            if (request.method.isMutation()) RemoteCancellation.current?.unsent = null
             // An upload sends its headers first. TCP would hold back its contents until the server confirms them.
             chain.connection()?.socket()?.tcpNoDelay = true
             val response = chain.proceed(request)
