@@ -17,6 +17,7 @@ from another storage app.
 
 ### Fixed
 
+- Screen readers can announce “Connecting…” as the connection row changes.
 - **Edit limit** no longer accepts 0 MiB. If you entered 0 before, Settings shows the 64 KiB limit in use.
 - A failed server transfer now explains connection errors alongside any file names you need to check.
 - Cancelling a stalled download now explains why the transfer stopped.

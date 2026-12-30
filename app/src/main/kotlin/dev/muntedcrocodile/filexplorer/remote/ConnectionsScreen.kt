@@ -276,6 +276,7 @@ fun ConnectionsScreen(edit: String?, onOpen: (Location.Remote) -> Unit, onClose:
                 val connecting = opening == c.id
                 Row(
                     Modifier.fillMaxWidth().clickable(enabled = !connecting, onClickLabel = "Connect") { open(c) }
+                        .semantics { liveRegion = LiveRegionMode.Polite }
                         .padding(horizontal = 12.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -287,8 +288,7 @@ fun ConnectionsScreen(edit: String?, onOpen: (Location.Remote) -> Unit, onClose:
                         terminalNote(c, Remote.shellAvailability(c.id))?.let {
                             Text(it, style = MaterialTheme.typography.bodySmall, color = Fx.muted)
                         }
-                        if (connecting) Text("Connecting…", style = MaterialTheme.typography.bodySmall, color = Fx.focus,
-                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                        if (connecting) Text("Connecting…", style = MaterialTheme.typography.bodySmall, color = Fx.focus)
                     }
                     if (connecting) {
                         CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = Fx.focus)
