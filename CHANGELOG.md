@@ -17,6 +17,8 @@ from another storage app.
 
 ### Fixed
 
+- A move reports a problem if the storage cannot safely delete an empty source folder. The copy and
+  the source folder stay in place.
 - An incomplete folder listing now gives the reason when available and names up to five unreadable
   local entries.
 - A copy that leaves out a special file now finishes with problems.

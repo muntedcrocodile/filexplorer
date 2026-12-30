@@ -1634,8 +1634,9 @@ private class TransferRun(
             val published = move && item.source.type == EntryType.DIRECTORY && item.rel !in legacy &&
                 state.optJSONObject("item${item.key}")?.optString("phase") == "published"
             var unconfirmed: String? = null
-            val removable = published && item !in holdsKept &&
-                item.fs.capabilities(item.source.location).emptyOnlyDelete
+            val cannotRemoveSafely = published && item !in holdsKept &&
+                !item.fs.capabilities(item.source.location).emptyOnlyDelete
+            val removable = published && item !in holdsKept && !cannotRemoveSafely
             val ambiguous = removable && item !in issues && try {
                 item.mayBeItsOwnDestination()
             } catch (e: FsException) {
@@ -1655,7 +1656,12 @@ private class TransferRun(
                         item in issues -> "Folder metadata left unchanged because some children were not copied"
                         else -> metadata(item, dir)
                     }
-                    if (retain) item.retainFolder(note) else item.record(Outcome.DONE, note)
+                    if (cannotRemoveSafely) {
+                        // As with any failed source removal, the published copy stays in place.
+                        item.record(Outcome.FAILED, listOfNotNull(
+                            "Source folder kept. This storage cannot guarantee that only an empty folder will be deleted", note,
+                        ).joinToString(". "))
+                    } else if (retain) item.retainFolder(note) else item.record(Outcome.DONE, note)
                 } catch (e: FsException) {
                     if (e.cause is InvalidCheckpoint) throw e
                     item.record(Outcome.FAILED, e.userMessage)

@@ -771,6 +771,25 @@ class BackendTransferTest {
         assertEquals(0, provider.folderDeletes)
     }
 
+    @Test fun aMoveThatCannotSafelyRemoveAnEmptyFolderReportsWhy() {
+        val provider = Provider()
+        FileSystems.register(provider)
+        FileSystems.register(TransferTestFs(root))
+        val spec = JSONObject().put("sources", JSONArray().put(dir.toJson())).put("dest", root.loc().toJson())
+            .put("move", true)
+        val first = FakeJobContext()
+        runBlocking { TransferJob.run(spec, first) }
+        val result = first.results.single()
+        assertEquals(ItemOutcome.FAILED, result.outcome)
+        assertTrue(result.message.orEmpty(), "empty" in result.message.orEmpty())
+        val next = FakeJobContext(recovered = true, state = JSONObject(first.state.toString()))
+        next.results.addAll(first.results)
+        runBlocking { TransferJob.run(spec, next) }
+        assertEquals(first.results, next.results)
+        assertEquals(0, provider.folderDeletes)
+        assertTrue(Files.isDirectory(root.resolve("folder")))
+    }
+
     @Test fun copyMoveKeepsTheSafFolderEvenAfterDeletingItsVerifiedChild() {
         val provider = Provider()
         provider.bytes[doc("child")] = "verified".toByteArray()
@@ -783,7 +802,8 @@ class BackendTransferTest {
         assertEquals("verified", Files.readString(root.resolve("folder/child")))
         assertTrue(provider.bytes.isEmpty())
         assertEquals(0, provider.folderDeletes)
-        assertEquals("retained", job.state.getJSONObject("item0").getString("phase"))
+        assertEquals("published", job.state.getJSONObject("item0").getString("phase"))
+        assertEquals(ItemOutcome.FAILED, job.results.last().outcome)
         assertTrue(job.results.last().message!!.contains("Source folder kept"))
         val next = FakeJobContext(recovered = true, state = job.state)
         next.results.addAll(job.results)
