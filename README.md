@@ -181,8 +181,9 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
 - An interrupted copy cannot carry on from the middle of a file. The app starts that file
   again or reports it as failed, and keeps the original.
 - After a restart, Android can give storage and new files other internal values, although nobody
-  changed them. A copy or move goes on, with these limits. Nothing is lost:
-  - A delete job keeps the files that are left. Start it again.
+  changed them. Check unfinished jobs in **Jobs** after a restart.
+  - A deletion waits for you to choose **Resume** to confirm the remaining work. If the job
+    asks for a new confirmation, select the remaining files and confirm again.
   - Creating or extracting an archive can fail. What was already extracted stays. Start it again.
   - A file that a copy or move was to replace can stay as it was. The result says so.
   - If the restart cuts off the upload of a file to a server, or the replacement of a file, the job
