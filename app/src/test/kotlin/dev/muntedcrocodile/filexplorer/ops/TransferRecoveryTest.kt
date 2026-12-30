@@ -455,7 +455,8 @@ class TransferRecoveryTest {
                 if (current == "changed" && bytesDone > 0) Files.setLastModifiedTime(changed, FileTime.fromMillis(1000))
             }
         }
-        val saved = interruptAfter(spec, first, 2)
+        val saved = interruptAfter(spec, first, 3)
+        assertEquals("SKIPPED", saved.state.getJSONObject("outcomes").getString("1"))
         assertEquals("CHANGED", saved.state.getJSONObject("outcomes").getString("2"))
 
         resume(spec, saved)
@@ -520,7 +521,7 @@ class TransferRecoveryTest {
         assertEquals("keep", Files.readString(dest.resolve("Photos (1)/old")))
     }
 
-    @Test fun missingLegacyDestinationReportsOneFailureAndKeepsSubtree() {
+    @Test fun missingLegacyDestinationReportsTheSubtreeAndKeepsIt() {
         Files.createDirectory(source.resolve("Photos"))
         Files.writeString(source.resolve("Photos/new"), "pending")
         Files.createDirectory(dest.resolve("Photos"))
@@ -528,8 +529,8 @@ class TransferRecoveryTest {
             .put("renamed", JSONObject().put("Photos", "Photos (1)"))
 
         val results = resume(move("Photos"), Snapshot(legacy))
-        assertEquals("Photos", results.single().name)
-        assertEquals(ItemOutcome.FAILED, results.single().outcome)
+        assertEquals(listOf("Photos", "Photos/new"), results.map { it.name })
+        assertTrue(results.all { it.outcome == ItemOutcome.FAILED })
         Files.createDirectory(dest.resolve("Photos (1)"))
         assertEquals(results, resume(move("Photos"), Snapshot(legacy, results)))
         assertEquals("pending", Files.readString(source.resolve("Photos/new")))
