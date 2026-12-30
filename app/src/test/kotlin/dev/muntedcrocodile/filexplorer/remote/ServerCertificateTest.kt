@@ -152,7 +152,8 @@ class ServerCertificateTest {
     private val notTheOne = "The server's certificate comes from an authority that this phone does not know, and not from the one $field. " +
         "Check that you added the right certificate there."
     private val selfSigned = "The server uses a certificate that it signed itself, so nobody else confirms who it is. " +
-        "If this is your server, copy the certificate from it and add it $field."
+        "If it is your server, take the certificate from the server itself, otherwise from whoever runs it. " +
+        "Compare its fingerprint there before you add it $field."
     private val notLogged = "The server's certificate is not in the public logs that Android requires, so Android refuses it. " +
         "Whoever runs the server must get a new certificate from a public authority."
 

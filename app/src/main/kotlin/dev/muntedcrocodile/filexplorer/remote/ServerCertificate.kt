@@ -28,7 +28,8 @@ internal enum class CertificateProblem {
         NOT_LOGGED -> "The server's certificate is not in the public logs that Android requires, so Android refuses it. " +
             "Whoever runs the server must get a new certificate from a public authority."
         SELF_SIGNED -> "The server uses a certificate that it signed itself, so nobody else confirms who it is. " +
-            "If this is your server, copy the certificate from it and add it $FIELD."
+            "If it is your server, take the certificate from the server itself, otherwise from whoever runs it. " +
+            "Compare its fingerprint there before you add it $FIELD."
         UNKNOWN_ISSUER -> "The server's certificate comes from an authority that this phone does not know" +
             if (ownAuthority) ", and not from the one $FIELD. Check that you added the right certificate there."
             else ". If it is your own authority, add its certificate $FIELD. If it is a public one, the server may not send its full certificate chain."
