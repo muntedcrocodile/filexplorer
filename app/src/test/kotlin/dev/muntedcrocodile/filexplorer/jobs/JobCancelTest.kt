@@ -327,6 +327,21 @@ class JobCancelTest {
         }
     }
 
+    @Test fun anInterruptedUploadNamesTheStageAndExplainsTheConnectionLoss() = runBlocking {
+        withTimeout(60_000) {
+            val server = Server().apply { wrote = { _, _ -> throw java.net.SocketException("raw") } }
+            val q = queue(Journal(temp.newFolder()), transfer())
+            val file = source()
+            val id = q.submit(listOf(file), server.dir)
+            val job = q.jobs.first { list -> list.any { it.id == id && it.status.finished } }.single { it.id == id }
+            val message = job.results.single().message!!
+            assertTrue(message, "Source kept" in message && ".fx-stage-" in message)
+            assertTrue(message, "The connection to the server was lost" in message)
+            assertFalse(message, "raw" in message)
+            assertEquals("new contents", Files.readString(file))
+        }
+    }
+
     @Test fun remoteCancelBetweenBackupAndInstallPutsTheOriginalBack() = runBlocking {
         withTimeout(120_000) {
             val server = Server().apply { put("a.txt", "original") }

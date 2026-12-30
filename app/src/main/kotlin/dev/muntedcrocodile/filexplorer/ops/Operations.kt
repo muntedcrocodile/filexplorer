@@ -17,6 +17,8 @@ import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.fs.ReservedNames
+import dev.muntedcrocodile.filexplorer.fs.THE_SERVER
+import dev.muntedcrocodile.filexplorer.fs.errorText
 import dev.muntedcrocodile.filexplorer.fs.joinPath
 import dev.muntedcrocodile.filexplorer.fs.primaryStorage
 import dev.muntedcrocodile.filexplorer.fs.sameFolderValidator
@@ -2470,10 +2472,12 @@ private class TransferRun(
                 val message = cleanup()?.let { withStage("Cancelled", it) } ?: "Cancelled"
                 throw FsException(FsError.CANCELLED, message, failure)
             }
-            (cleanup() ?: leftStage(failure.message))?.let { throw IOException(withStage(failure.message, it), failure) }
+            val problem = if (!publishing && (dir is Location.Remote || src.location is Location.Remote))
+                IOException(errorText(failure, src.name, THE_SERVER), failure) else failure
+            (cleanup() ?: leftStage(problem.message))?.let { throw IOException(withStage(problem.message, it), problem) }
             // A write to a server can still take effect after it was found missing (ADR-0013).
             watch.clean = !publishing && dir !is Location.Remote
-            throw failure
+            throw problem
         } finally {
             cleanup()
         }

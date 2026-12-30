@@ -17,6 +17,7 @@ from another storage app.
 
 ### Fixed
 
+- A failed server transfer now explains connection errors alongside any file names you need to check.
 - Cancelling a stalled download now explains why the transfer stopped.
 - When a document provider cannot finish saving a file, the message explains the storage problem.
 - **Test connection** now gives a plain error message if the test fails unexpectedly.
