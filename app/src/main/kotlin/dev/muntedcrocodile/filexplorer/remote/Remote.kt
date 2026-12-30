@@ -35,14 +35,17 @@ object Remote {
     }
 
     /** Wires the feature with an explicit store/credentials (host tests). Does not register with [FileSystems]. */
-    fun init(store: ConnectionStore, credentials: RemoteCredentials = InteractiveCredentials(store)) {
+    fun init(
+        store: ConnectionStore, credentials: RemoteCredentials = InteractiveCredentials(store),
+        pool: SessionPool = SessionPool(store::get, credentials),
+    ) {
         this.store = store
         this.credentials = credentials
-        pool = SessionPool(store::get, credentials)
+        this.pool = pool
         fileSystem = RemoteFileSystem(pool)
         store.onChanged = { old, new ->
             val id = (old ?: new)?.id
-            if (id != null && (new == null || old == null || needsReconnect(old, new))) {
+            if (id != null && (new == null || old == null || old.sessionGeneration !== new.sessionGeneration)) {
                 if (old != null) pool.invalidate(old)
                 shell.remove(id)
             }
