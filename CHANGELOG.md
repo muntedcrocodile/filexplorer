@@ -17,6 +17,7 @@ from another storage app.
 
 ### Fixed
 
+- Search names folders where it stopped at the depth limit.
 - When a Windows share rejects a file name, Paste and Extract now say which name it rejected.
 - If a job pauses for confirmation while the app restarts in the background, it now sends a
   notification.

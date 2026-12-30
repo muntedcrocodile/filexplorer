@@ -40,6 +40,17 @@ class SearchRunTest {
         }
     }
 
+    @Test fun theDepthLimitNamesTheFolderThatWasNotSearched() {
+        val dir = tree()
+        try {
+            FileSystems.register(FailingReads(dir))
+            val query = SearchQuery(Location.Local(dir.path), "d.txt", maxDepth = 1)
+            val events = runBlocking { Search.run(query).toList() }
+            assertEquals(listOf("sub"), events.filterIsInstance<SearchEvent.Problem>().map { it.location.name })
+            assertEquals(0, events.filterIsInstance<SearchEvent.Finished>().single().matches)
+        } finally { dir.deleteRecursively() }
+    }
+
     private fun tree(): File = Files.createTempDirectory("search-run").toFile().apply {
         for (name in listOf("a.txt", "bad.txt", "c.txt", "sub/d.txt")) File(this, name).apply { parentFile!!.mkdirs(); writeText("needle\n") }
     }

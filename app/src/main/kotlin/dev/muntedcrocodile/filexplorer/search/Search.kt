@@ -119,7 +119,10 @@ object Search {
                 if (visited % 200 == 0) emit(SearchEvent.Progress(visited, dir.display, matches))
                 if (!q.includeHidden && e.isHidden) continue
                 val childRel = if (rel.isEmpty()) e.name else "$rel/${e.name}"
-                if (e.type == EntryType.DIRECTORY && depth + 1 < q.maxDepth) queue.add(Triple(e.location, childRel, depth + 1))
+                if (e.type == EntryType.DIRECTORY) {
+                    if (depth + 1 < q.maxDepth) queue.add(Triple(e.location, childRel, depth + 1))
+                    else emit(SearchEvent.Problem(e.location, "Search stopped here at the limit of ${q.maxDepth} levels."))
+                }
                 // Metadata first: it is cheap, and an excluded entry must not count as skipped.
                 if (!passesFilters(e, q)) continue
                 val named = try { match.matches(e.name, Guard({ coroutine.isActive }, nameBudgetNanos)) } catch (_: Guard.Timeout) {
