@@ -44,6 +44,7 @@ import dev.muntedcrocodile.filexplorer.remote.SftpChecks
 import dev.muntedcrocodile.filexplorer.remote.WebDavCollections
 import dev.muntedcrocodile.filexplorer.remote.WebDavSession
 import dev.muntedcrocodile.filexplorer.remote.lostConnection
+import dev.muntedcrocodile.filexplorer.remote.signInGivenUp
 import dev.muntedcrocodile.filexplorer.remote.webDavDeletePrefix
 import dev.muntedcrocodile.filexplorer.remote.webDavIsolationName
 import java.io.File
@@ -561,7 +562,7 @@ private fun Item.reconcileDelete(isolation: JSONObject?): ItemResult {
         dav.restoreCollection(original, name)
         return ItemResult(rel, ItemOutcome.FAILED, "Deletion interrupted. Restored ${original.path} from ${hidden.path}")
     } catch (e: FsException) {
-        if (e.cause is InvalidCheckpoint) throw e
+        if (e.signInGivenUp()) throw e
         return ItemResult(rel, ItemOutcome.FAILED, "${e.userMessage}. Check ${original.path} and ${hidden.path}")
     }
 }
@@ -679,7 +680,7 @@ object ChecksumJob : JobKind {
                 it.coerceAtLeast(0)
             }
             else try { FileSystems.of(target).stat(target).takeUnless { it.isDirectory }?.size ?: 0L }
-            catch (e: FsException) { if (e.cause is InvalidCheckpoint) throw e else 0L }
+            catch (e: FsException) { if (e.signInGivenUp()) throw e else 0L }
         }
         var total = sizes.sum()
         var count = lengths.length()
@@ -700,7 +701,7 @@ object ChecksumJob : JobKind {
                     ItemResult(t.display, ItemOutcome.DONE, "$algorithm ${Transfer.hex(hash)}")
                 }
             } catch (e: FsException) {
-                if (e.cause is InvalidCheckpoint) throw e
+                if (e.signInGivenUp()) throw e
                 ItemResult(t.display, ItemOutcome.FAILED, e.userMessage)
             } catch (e: IOException) {
                 ItemResult(t.display, ItemOutcome.FAILED, e.message)
@@ -946,6 +947,7 @@ private fun FsException.mayPass() = error == FsError.DISCONNECTED || error == Fs
 
 private fun Entry.checkSavedFolder(fs: FileSystem) {
     val actual = try { fs.stat(location) } catch (e: FsException) {
+        if (e.signInGivenUp()) throw e
         if (e.error == FsError.DISCONNECTED) throw FsException(FsError.INVALID, UNREACHABLE, Unreachable())
         if (e.error != FsError.NOT_FOUND) damaged()
         missingFolder()
@@ -1580,7 +1582,7 @@ private class TransferRun(
             val ambiguous = removable && item !in issues && try {
                 item.mayBeItsOwnDestination()
             } catch (e: FsException) {
-                if (e.cause is InvalidCheckpoint) throw e
+                if (e.signInGivenUp()) throw e
                 unconfirmed = e.userMessage
                 false
             }
@@ -1792,7 +1794,7 @@ private class TransferRun(
             actual == item.receipt().getString("hash")
         } catch (e: FsException) {
             (e.cause as? CancellationException)?.let { throw it }
-            if (e.cause is InvalidCheckpoint) throw e
+            if (e.signInGivenUp()) throw e
             false
         } catch (_: IOException) {
             currentCoroutineContext().ensureActive()
@@ -2027,7 +2029,7 @@ private class TransferRun(
         val dir = targetParent(item).location
         child(fs, dir, backup) == null && child(fs, dir, name) != null
     } catch (e: Exception) {
-        if (e is FsException && e.cause is InvalidCheckpoint) throw e
+        if (e.signInGivenUp()) throw e
         false
     }
 
@@ -2397,7 +2399,7 @@ private class TransferRun(
                         if (now.backup != null) taken = now.final
                     } catch (e: FsException) {
                         // Refused for good, for example the sign-in. A result of [restoreBackup] is complete.
-                        if (e.error == FsError.INVALID || e.cause is InvalidCheckpoint) throw e
+                        if (e.error == FsError.INVALID || e.signInGivenUp()) throw e
                         failure.addSuppressed(e)
                     }
                     interrupted = null
@@ -2420,7 +2422,7 @@ private class TransferRun(
             if (publishing && replace == null && receipt.optString("phase") == "publishing") {
                 val settled = try { settleLink(item, dir, receipt.getJSONObject("stage").entry()) }
                     catch (lookup: FsException) {
-                        if (lookup.cause is InvalidCheckpoint) throw lookup
+                        if (lookup.signInGivenUp()) throw lookup
                         failure.addSuppressed(lookup)
                         null
                     }

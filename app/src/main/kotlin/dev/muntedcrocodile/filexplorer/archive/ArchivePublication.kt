@@ -16,7 +16,6 @@ import dev.muntedcrocodile.filexplorer.fs.PublicationVerifier
 import dev.muntedcrocodile.filexplorer.fs.publishDocument
 import dev.muntedcrocodile.filexplorer.fs.sameValidator
 import dev.muntedcrocodile.filexplorer.fs.strongEntityTag
-import dev.muntedcrocodile.filexplorer.jobs.InvalidCheckpoint
 import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
 import dev.muntedcrocodile.filexplorer.jobs.ItemResult
 import dev.muntedcrocodile.filexplorer.jobs.JobContext
@@ -29,6 +28,7 @@ import dev.muntedcrocodile.filexplorer.remote.RemoteFileSystem
 import dev.muntedcrocodile.filexplorer.remote.RemoteNotes
 import dev.muntedcrocodile.filexplorer.remote.SftpChecks
 import dev.muntedcrocodile.filexplorer.remote.WebDavSession
+import dev.muntedcrocodile.filexplorer.remote.signInGivenUp
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
@@ -266,7 +266,7 @@ internal class ArchivePublication(
 
     private fun failed(intent: JSONObject, failure: Throwable, validateLink: ((Entry) -> Boolean)? = null): Nothing {
         // Then the job pauses, and [recover] looks after what is left when it goes on.
-        val pausing = failure.cause is InvalidCheckpoint
+        val pausing = failure.signInGivenUp()
         try {
             if (!intent.has("sealed") || (validateLink != null && linkStillStaged(intent))) {
                 cleanup(intent, validateLink)
@@ -448,7 +448,7 @@ internal class ArchivePublication(
     fun recover(): Entry? {
         val intent = pending ?: return null
         return try { reconcile(intent) } catch (failure: Exception) {
-            if (failure.cause is InvalidCheckpoint) throw failure
+            if (failure.signInGivenUp()) throw failure
             reportLeftover(intent, failure)
             throw failure
         }

@@ -66,6 +66,9 @@ internal class SignInGivenUp(private val reason: String, val cancelled: Boolean)
     fun toError() = FsException(FsError.AUTH, reason, this)
 }
 
+/** Only this reason goes past code that otherwise tolerates a failed look at a server. */
+internal fun Throwable.signInGivenUp() = cause is SignInGivenUp
+
 /**
  * Runs one protocol login. If another sign-in to [c] has the turn, [login] fails and its connection
  * closes, so that no server waits while the user types. It then starts again after that turn.
