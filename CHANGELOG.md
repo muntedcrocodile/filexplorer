@@ -15,10 +15,11 @@ from another storage app.
   used the last folder of the shell, also if you had opened another one since. That button now does
   the same, and still shows if the shell ends while you look at it or could not be started.
 - On Android 17 and later, FileXplorer asks for your permission before it connects to a server
-  on your own network. Android asks when you open or test such a connection in **Connections**.
-  Opening a bookmark or a tab only says that the permission is missing. Without it, copy, move and
-  delete jobs usually pause, and other jobs may report failed items. Terminal commands need the
-  same permission to reach your own network.
+  on your own network. It asks when you open or test such a connection in **Connections**, tap its
+  bookmark, tap **Retry** in its tab or tap **Resume** on a job that uses it, and never by itself.
+  Without the permission, a job on such a server pauses and says why. After you allow it and tap
+  **Resume**, the job goes on where it stopped. Terminal commands need the same permission to reach
+  your own network, but do not ask for it.
 
 ## [1.0.1] - 2026-12-29
 
