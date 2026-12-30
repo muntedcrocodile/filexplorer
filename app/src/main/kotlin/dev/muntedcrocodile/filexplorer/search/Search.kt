@@ -15,7 +15,6 @@ import java.io.IOException
 import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.CharBuffer
-import java.nio.charset.CodingErrorAction
 import java.util.concurrent.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
@@ -252,7 +251,6 @@ object Search {
     internal fun grep(input: InputStream, matcher: ContentMatch, limit: Long, guard: Guard = Guard()): Grep {
         input.use { stream ->
             val decoder = Charsets.UTF_8.newDecoder()
-                .onMalformedInput(CodingErrorAction.REPLACE).onUnmappableCharacter(CodingErrorAction.REPLACE)
             // Undecoded bytes (an incomplete UTF-8 sequence, or the binary-check prefix) stay in [bytes].
             val bytes = ByteBuffer.allocate(64 * 1024)
             val chars = CharBuffer.allocate(64 * 1024)
@@ -264,16 +262,17 @@ object Search {
             fun whole(index: Int) =
                 if (index in 1 until line.length && line[index].isLowSurrogate() && line[index - 1].isHighSurrogate()) index - 1 else index
 
-            fun test(lineEnd: Boolean): String? {
+            fun test(lineEnd: Boolean, following: Char? = null): String? {
                 var end = line.length
                 if (lineEnd && end > 0 && line[end - 1] == '\r') end--
-                // Before the line ends, the last char is only context for the match.
-                val to = if (lineEnd) end else end - 1
+                // Before the line ends, the last char or the lookahead is only context for the match.
+                val to = if (lineEnd || following != null) end else end - 1
                 if (to <= from) return null
                 val text = line.substring(0, end)
-                val at = try { guard.timed { matcher.find(text, from, to, guard) } } catch (_: Guard.Timeout) { throw TimedOut() }
+                val window = if (following == null) text else text + following
+                val at = try { guard.timed { matcher.find(window, from, to, guard) } } catch (_: Guard.Timeout) { throw TimedOut() }
                 if (at >= 0) return snippet(text, at)
-                if (!lineEnd) {
+                if (!lineEnd && following == null) {
                     // Every start before this one had room for the longest match.
                     val next = whole(to - matcher.maxMatch + 1)
                     val start = whole(maxOf(0, next - BEFORE))
@@ -316,17 +315,25 @@ object Search {
                     // Decide text vs binary on the whole prefix before decoding any of it.
                     if (read < BINARY_PREFIX && read < limit && bytes.hasRemaining()) continue
                     bytes.flip()
-                    decoder.decode(bytes, chars, false)
+                    if (decoder.decode(bytes, chars, false).isError) return Grep(null, read, binary = true)
                     bytes.compact()
                     feed()?.let { return Grep(it, read) }
                 }
+                // A file ending exactly at the limit was read whole. A split code point at a
+                // byte limit is not a decoding error or part of the searchable text.
+                val next = ByteArray(1)
+                val more = !eof && stream.read(next, 0, 1) > 0
                 bytes.flip()
-                decoder.decode(bytes, chars, true)
-                decoder.flush(chars)
+                if (decoder.decode(bytes, chars, !more).isError) return Grep(null, read, binary = true)
+                if (!more) decoder.flush(chars)
                 feed()?.let { return Grep(it, read) }
-                if (line.isNotEmpty()) test(lineEnd = true)?.let { return Grep(it, read) }
-                // A file that ends exactly at the limit was read whole.
-                return Grep(null, read, truncated = !eof && stream.read(ByteArray(1), 0, 1) > 0)
+                if (line.isNotEmpty()) {
+                    // Only newline and ASCII word boundaries need context past the limit.
+                    val following = if (!more) null else if (bytes.hasRemaining()) '�' else next[0].toInt().toChar()
+                    val end = following == null || following == '\n'
+                    test(end, following.takeUnless { end })?.let { return Grep(it, read) }
+                }
+                return Grep(null, read, truncated = more)
             } catch (_: TimedOut) {
                 return Grep(null, read, timedOut = true)
             }

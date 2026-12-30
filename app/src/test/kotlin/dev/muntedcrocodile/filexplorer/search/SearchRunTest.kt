@@ -44,7 +44,7 @@ class SearchRunTest {
         val dir = tree()
         try {
             FileSystems.register(FailingReads(dir))
-            val query = SearchQuery(Location.Local(dir.path), "d.txt", maxDepth = 1)
+            val query = SearchQuery(Location.Local(dir.path), "d.txt", mode = MatchMode.GLOB, maxDepth = 1)
             val events = runBlocking { Search.run(query).toList() }
             assertEquals(listOf("sub"), events.filterIsInstance<SearchEvent.Problem>().map { it.location.name })
             assertEquals(0, events.filterIsInstance<SearchEvent.Finished>().single().matches)
@@ -116,6 +116,17 @@ class SearchRunTest {
             assertEquals(listOf(sub to "Not allowed here."), problems { if (it == sub) throw denied else JavaIoFileSystem.list(it) })
             assertEquals(listOf(sub to "2 entries could not be read"),
                 problems { JavaIoFileSystem.list(it).run { if (it == sub) copy(complete = false, note = "2 entries could not be read") else this } })
+        } finally { dir.deleteRecursively() }
+    }
+
+    @Test fun contentSearchReportsMalformedUtf8WithoutZeroBytes() {
+        val dir = tree()
+        try {
+            FileSystems.register(FailingReads(dir))
+            File(dir, "export.txt").writeText("café", Charsets.ISO_8859_1)
+            val query = SearchQuery(Location.Local(dir.path), "export", content = "café")
+            val events = runBlocking { Search.run(query).toList() }
+            assertEquals(listOf("export.txt"), events.filterIsInstance<SearchEvent.Problem>().map { it.location.name })
         } finally { dir.deleteRecursively() }
     }
 
