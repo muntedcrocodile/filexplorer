@@ -52,8 +52,8 @@ Screenshots: remove this comment's markers once the files exist.
   between the phone and servers. You can also copy files out of an archive. Paste first checks
   whether the files have changed.
 - **File operations.** Copy, move, delete, checksum, extract and compress run as jobs that
-  you can pause, resume or cancel, with a result for each item. If a name is taken, you
-  choose replace, skip or keep both. When a move has to copy a file, the copy is compared
+  you can pause, resume or cancel. **Jobs** shows up to 500 results per job, with failures and
+  skipped items first. If a name is taken, you choose replace, skip or keep both. When a move has to copy a file, the copy is compared
   by SHA-256 before the original is deleted.
 - **Archives.** Open ZIP, 7z, TAR, TAR.GZ, TAR.BZ2 and TAR.XZ like folders, including
   password-protected ZIP and 7z. Create ZIP (optionally with AES-256 encryption), TAR,
