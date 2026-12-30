@@ -17,6 +17,7 @@ from another storage app.
 
 ### Fixed
 
+- When a document provider cannot finish saving a file, the message explains the storage problem.
 - **Test connection** now gives a plain error message if the test fails unexpectedly.
 - Creating a file or folder on a server now names the missing folder if it has gone away.
 - "Do this for all conflicts in this job" still holds when the job goes on after the app was closed or
