@@ -121,6 +121,11 @@ class SearchSessionTest {
         assertEquals(0, it.problemCount)
     }
 
+    @Test fun onlyArchiveSearchExplainsEncryptedFiles() {
+        assertTrue(contentHint(false, archive = true).contains("Open the file in the editor and use Find"))
+        assertFalse(contentHint(false).contains("encrypted"))
+    }
+
     @Test fun largeFilesReadOnlyInPartAreSaid() {
         val part = SearchEvent.CutShort(Location.Local("/data/big.log"))
         ended(part, SearchEvent.Finished(2, 0, 0)) {

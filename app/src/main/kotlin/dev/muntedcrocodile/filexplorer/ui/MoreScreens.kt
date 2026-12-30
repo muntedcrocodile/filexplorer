@@ -286,8 +286,9 @@ internal fun cutShortText(files: Int): String = when (files) {
     else -> ", $files large files searched only in their first ${Search.CONTENT_LIMIT_TEXT}"
 }
 
-internal fun contentHint(remote: Boolean): String =
+internal fun contentHint(remote: Boolean, archive: Boolean = false): String =
     (if (remote) "Content search downloads data from this location and may read ahead. " else "") +
+        (if (archive) "Search cannot read encrypted files in this archive. Open the file in the editor and use Find. " else "") +
         "Only the first ${Search.CONTENT_LIMIT_TEXT} of each file is searched."
 
 internal fun unsearchedPlaces(count: Int): String = if (count == 1) "1 place could not be searched" else "$count places could not be searched"
@@ -401,7 +402,7 @@ fun SearchScreen(route: Overlay.Search, onClose: () -> Unit) {
                             keyboardOptions = searchKey.copy(keyboardType = KeyboardType.Number), keyboardActions = searchOnKey)
                     OutlinedTextField(content, { content = it }, singleLine = true, label = { Text("Containing text (optional)") }, modifier = Modifier.fillMaxWidth(),
                         keyboardOptions = searchKey, keyboardActions = searchOnKey)
-                    if (content.isNotEmpty()) Text(contentHint(remote), color = if (remote) Fx.warn else Fx.muted, fontSize = 10.sp)
+                    if (content.isNotEmpty()) Text(contentHint(remote, root is Location.Archive), color = if (remote) Fx.warn else Fx.muted, fontSize = 10.sp)
                 }
             }
             session.root?.takeIf { it != root }?.let { from ->
