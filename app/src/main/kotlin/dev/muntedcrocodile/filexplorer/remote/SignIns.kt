@@ -61,8 +61,10 @@ internal class SignIns {
  * The sign-in that this one waited for was given up. A job pauses on this cause instead of failing,
  * because the question was not its own.
  */
-internal class SignInGivenUp(reason: String, val cancelled: Boolean) :
-    InvalidCheckpoint("${reason.trimEnd('.')}. Choose Resume to sign in.")
+internal class SignInGivenUp(private val reason: String, val cancelled: Boolean) :
+    InvalidCheckpoint("${reason.trimEnd('.')}. Choose Resume to sign in.") {
+    fun toError() = FsException(FsError.AUTH, reason, this)
+}
 
 /**
  * Runs one protocol login. If another sign-in to [c] has the turn, [login] fails and its connection

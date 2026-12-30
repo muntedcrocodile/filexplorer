@@ -561,6 +561,7 @@ private fun Item.reconcileDelete(isolation: JSONObject?): ItemResult {
         dav.restoreCollection(original, name)
         return ItemResult(rel, ItemOutcome.FAILED, "Deletion interrupted. Restored ${original.path} from ${hidden.path}")
     } catch (e: FsException) {
+        if (e.cause is InvalidCheckpoint) throw e
         return ItemResult(rel, ItemOutcome.FAILED, "${e.userMessage}. Check ${original.path} and ${hidden.path}")
     }
 }
@@ -678,7 +679,7 @@ object ChecksumJob : JobKind {
                 it.coerceAtLeast(0)
             }
             else try { FileSystems.of(target).stat(target).takeUnless { it.isDirectory }?.size ?: 0L }
-            catch (_: FsException) { 0L }
+            catch (e: FsException) { if (e.cause is InvalidCheckpoint) throw e else 0L }
         }
         var total = sizes.sum()
         var count = lengths.length()
@@ -1579,6 +1580,7 @@ private class TransferRun(
             val ambiguous = removable && item !in issues && try {
                 item.mayBeItsOwnDestination()
             } catch (e: FsException) {
+                if (e.cause is InvalidCheckpoint) throw e
                 unconfirmed = e.userMessage
                 false
             }
@@ -1790,6 +1792,7 @@ private class TransferRun(
             actual == item.receipt().getString("hash")
         } catch (e: FsException) {
             (e.cause as? CancellationException)?.let { throw it }
+            if (e.cause is InvalidCheckpoint) throw e
             false
         } catch (_: IOException) {
             currentCoroutineContext().ensureActive()
@@ -2023,7 +2026,8 @@ private class TransferRun(
     private fun movedBack(item: Item, name: String, backup: String): Boolean = try {
         val dir = targetParent(item).location
         child(fs, dir, backup) == null && child(fs, dir, name) != null
-    } catch (_: Exception) {
+    } catch (e: Exception) {
+        if (e is FsException && e.cause is InvalidCheckpoint) throw e
         false
     }
 
@@ -2415,7 +2419,11 @@ private class TransferRun(
             }
             if (publishing && replace == null && receipt.optString("phase") == "publishing") {
                 val settled = try { settleLink(item, dir, receipt.getJSONObject("stage").entry()) }
-                    catch (lookup: FsException) { failure.addSuppressed(lookup); null }
+                    catch (lookup: FsException) {
+                        if (lookup.cause is InvalidCheckpoint) throw lookup
+                        failure.addSuppressed(lookup)
+                        null
+                    }
                     catch (lookup: IOException) { failure.addSuppressed(lookup); null }
                 if (settled != null) return finish(item, settled, recovering = true)
             }
@@ -2566,12 +2574,15 @@ private class TransferRun(
         val notes = mutableListOf<String>()
         if (spec.optBoolean("preserveTime", true) && src.modified != null) {
             val ok = try { caps.setModified && fs.setModified(target.location, src.modified) }
-                catch (_: FsException) { false }
+                catch (e: FsException) { if (e.cause is InvalidCheckpoint) throw e else false }
             if (!ok) notes.add("modification time not preserved")
         }
         if (spec.optBoolean("preserveMode", true) && src.mode != null) {
             if (caps.chmod) {
-                try { fs.setMode(target.location, src.mode) } catch (_: FsException) { notes.add("mode not preserved") }
+                try { fs.setMode(target.location, src.mode) } catch (e: FsException) {
+                    if (e.cause is InvalidCheckpoint) throw e
+                    notes.add("mode not preserved")
+                }
             } else if (item.fs.capabilities(src.location).chmod) notes.add("mode not preserved")
         }
         return notes.joinToString("; ").ifEmpty { null }

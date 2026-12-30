@@ -168,7 +168,11 @@ interface RemoteCredentials {
 class InteractiveCredentials(private val store: ConnectionStore) : RemoteCredentials {
     override fun forAttempt() = InteractiveCredentials(store)
 
-    private var original: ConnectionStore.CredentialSnapshot? = null
+    /** Which credentials this sign-in began with. */
+    private class Mark(val revision: Long, val edit: Long) {
+        constructor(from: ConnectionStore.CredentialSnapshot) : this(from.revision, from.edit)
+    }
+    private var original: Mark? = null
     private var entered = Secrets()
     private var optedIn = Secrets()
     /** This sign-in's turn, while it has one. */
@@ -199,18 +203,25 @@ class InteractiveCredentials(private val store: ConnectionStore) : RemoteCredent
         RemoteCancellation.current?.check()
         val now = store.snapshot(c)
         if (now.edit != original?.edit) throw FsException(FsError.AUTH, "Credentials changed. Sign in again.")
-        original = now
+        original = Mark(now)
         proven = end.accepted
-        if (end.refusal != null && now.revision == end.revision)
-            throw FsException(FsError.AUTH, end.refusal, SignInGivenUp(end.refusal, end.cancelled))
+        if (end.refusal != null && now.revision == end.revision) throw givenUp(c, end.refusal, end.cancelled)
         return true
     }
+
+    /** After this the operation may use what is stored, but asks nothing about [c] any more. */
+    private fun givenUp(c: Connection, reason: String, cancelled: Boolean) = SignInGivenUp(reason, cancelled).let {
+        RemoteCancellation.current?.giveUp(c.fingerprint, it)
+        it.toError()
+    }
+
+    private fun checkMayAsk(c: Connection) { RemoteCancellation.current?.givenUp(c.fingerprint)?.let { throw it.toError() } }
 
     override fun ended(c: Connection, failure: Throwable?) {
         val mine = turn ?: return
         turn = null
         val stopped = interrupted || runCatching { RemoteCancellation.current?.check() }.isFailure
-        val refusal = (failure as? FsException)?.takeIf { it.error == FsError.AUTH && !stopped }
+        val refusal = (failure as? FsException)?.takeIf { it.error == FsError.AUTH && it.cause !is SignInGivenUp && !stopped }
         store.signIns.finish(c, mine, SignIns.End(original?.revision ?: -1, refusal = refusal?.userMessage,
             cancelled = refusal != null && isSignInCancelled(refusal)))
     }
@@ -221,7 +232,7 @@ class InteractiveCredentials(private val store: ConnectionStore) : RemoteCredent
         if (used != null && current.revision != used.revision) {
             throw FsException(FsError.AUTH, "Credentials changed. Sign in again.")
         }
-        original = current
+        original = Mark(current)
         return current
     }
 
@@ -231,8 +242,9 @@ class InteractiveCredentials(private val store: ConnectionStore) : RemoteCredent
     }
 
     override fun authenticated(c: Connection) {
-        val accepted = store.accept(c, (original ?: return).revision, entered, optedIn)
-        original = accepted
+        val began = original ?: return
+        val accepted = store.accept(c, began.revision, began.edit, entered, optedIn)
+        original = Mark(accepted)
         turn?.let { store.signIns.finish(c, it, SignIns.End(accepted.revision, accepted = true)) }
         turn = null
     }
@@ -247,7 +259,10 @@ class InteractiveCredentials(private val store: ConnectionStore) : RemoteCredent
     private fun known(c: Connection, retry: Boolean, pick: (Secrets) -> String?): String? {
         if (!proven) takeTurn(c)
         val stored = pick(snapshot(c).secrets).takeIf { !retry }
-        if (stored == null) takeTurn(c)
+        if (stored == null) {
+            checkMayAsk(c)
+            takeTurn(c)
+        }
         return stored
     }
 
@@ -277,7 +292,7 @@ class InteractiveCredentials(private val store: ConnectionStore) : RemoteCredent
         val used = original ?: return
         val mask = Secrets("".takeIf { password }, "".takeIf { privateKey }, "".takeIf { passphrase })
         // Failed prompt answers never reached the store.
-        original = store.forget(c, used.revision, mask.without(entered))
+        original = store.forget(c, used.revision, mask.without(entered))?.let(::Mark)
             ?: throw FsException(FsError.AUTH, "Credentials changed. Sign in again.")
         entered = entered.without(mask)
         optedIn = optedIn.without(mask)
@@ -288,7 +303,8 @@ class InteractiveCredentials(private val store: ConnectionStore) : RemoteCredent
             val current = store.get(c.id) ?: return@withTrustLock false
             if (current !== c) return@withTrustLock current.fingerprint == c.fingerprint && current.hostKey == key
             if (c.hostKey != null) return@withTrustLock c.hostKey == key
-            if (gate.declined == key) return@withTrustLock false
+            if (gate.declined == key) throw givenUp(c, "You did not trust the server's identity, so the connection was not made.", cancelled = false)
+            checkMayAsk(c)
             val answer = RemotePrompts.ask(RemotePrompt.TrustHostKey(RemotePrompts.nextId(),
                 c.label, c.address, key.algorithm, key.fingerprint))
             if (answer == PromptAnswer.Cancel && !Thread.currentThread().isInterrupted) gate.declined = key

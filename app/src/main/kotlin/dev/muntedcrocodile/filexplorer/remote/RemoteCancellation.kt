@@ -10,6 +10,7 @@ import java.io.Closeable
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.util.concurrent.ConcurrentHashMap
 import javax.net.SocketFactory
 
 /**
@@ -78,6 +79,13 @@ internal class RemoteCancellation(
     /** Cleanup may still run, in shelters only. */
     @Volatile var unwinding = false
         private set
+
+    private val givenUp = ConcurrentHashMap<String, SignInGivenUp>()
+    private val outermost: RemoteCancellation get() = generateSequence(this) { it.parent }.last()
+
+    /** The whole operation asks no more about the connection with this [fingerprint], even where a failed call is tolerated. */
+    fun giveUp(fingerprint: String, reason: SignInGivenUp) { outermost.givenUp[fingerprint] = reason }
+    fun givenUp(fingerprint: String): SignInGivenUp? = outermost.givenUp[fingerprint]
 
     fun check() {
         if (cancelled) throw CancellationException("Remote operation cancelled")

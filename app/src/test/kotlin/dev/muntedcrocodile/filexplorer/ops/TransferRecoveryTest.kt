@@ -245,6 +245,29 @@ class TransferRecoveryTest {
         assertEquals("payload", Files.readString(source.resolve("file")))
     }
 
+    /** The checksum job looks at the size first and tolerates a failure there. */
+    @Test fun aChecksumPausesAtItsFirstLookWhenTheSignInWasGivenUp() {
+        var looks = 0
+        val server = object : SftpLikeFs() {
+            override fun stat(location: Location): Entry {
+                if (++looks == 1) throw SignInGivenUp("Sign-in was cancelled", cancelled = true).toError()
+                return super.stat(location)
+            }
+        }
+        FileSystems.register(server)
+        Files.writeString(source.resolve("file"), "payload")
+        val spec = JSONObject().put("algorithm", "SHA-256")
+            .put("targets", org.json.JSONArray(listOf(server.at(source.resolve("file")).toJson())))
+        val job = FakeJobContext()
+        val pause = assertThrows(FsException::class.java) { runBlocking { ChecksumJob.run(spec, job) } }
+        assertTrue(pause.cause is SignInGivenUp)
+        assertEquals(1, looks)
+        assertTrue(job.results.isEmpty())
+        val next = FakeJobContext(recovered = true, state = JSONObject(job.state.toString()))
+        runBlocking { ChecksumJob.run(spec, next) }
+        assertEquals(ItemOutcome.DONE, next.results.single().outcome)
+    }
+
     /** The app ended halfway, and after the restart the original can't be put back either. */
     @Test fun aRestoreThatFailsAfterARestartTellsWhichFileIsWhich() {
         class Killed : Error()
