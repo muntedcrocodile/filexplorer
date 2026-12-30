@@ -20,7 +20,10 @@ from another storage app.
 - "Do this for all conflicts in this job" still holds when the job goes on after the app was closed or
   restarted. Before, the job asked again. A job that was started in 1.0.1 asks once more.
 - A job with many small files showed "0 items" for a long time, although files were already done. The
-  count is now right, also while the job waits for an answer.
+  count is now the number of finished items, also while the job waits for an answer, after a cancel and
+  after a restart.
+- While a copy or move checked a file, the job showed the size of that file as its total, such as
+  "14 B of 14 B". It now keeps the total of the whole job.
 - After saving a file in the editor, the file list shows its new size and time.
 - **Extract** for an archive inside another archive now offers the folder of the outer archive. Before, it
   offered a folder inside the archive, where nothing can be written.

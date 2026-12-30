@@ -341,6 +341,24 @@ class OperationSafetyTest {
         assertEquals("source", Files.readString(dest.resolve("file")))
     }
 
+    @Test fun checkingAFileKeepsTheByteTotalOfTheJob() {
+        val second = Files.writeString(source.resolve("second"), "abc")
+        Files.writeString(dest.resolve("file"), "much longer than the source")
+        Files.writeString(dest.resolve("second"), "old")
+        val shown = mutableListOf<Triple<Long, Long?, String?>>()
+        val replacing = FakeJobContext { _, _ -> ConflictDecision(ConflictChoice.REPLACE, applyToAll = true) }
+        val context = object : JobContext by replacing {
+            override fun progress(bytesDone: Long, bytesTotal: Long?, itemsDone: Int, itemsTotal: Int?, current: String?) {
+                shown += Triple(bytesDone, bytesTotal, current)
+            }
+        }
+        runBlocking { TransferJob.run(transfer(file, second), context) }
+        assertTrue("${replacing.results}", replacing.results.all { it.outcome == ItemOutcome.DONE })
+        assertTrue("$shown", shown.any { it.third == "Checking file" } && shown.any { it.third == "Checking second" })
+        assertEquals("$shown", setOf<Long?>(9), shown.map { it.second }.toSet())
+        assertTrue("$shown", shown.filter { it.third == "Checking second" }.all { it.first in 6..9 } && shown.all { it.first <= 9 })
+    }
+
     @Test fun checksumRestoresCapturedLengthsAndCountsSkippedAndFailedInputs() {
         val second = Files.writeString(root.resolve("next"), "abc")
         val targets = listOf(file, second, source, root.resolve("missing"))

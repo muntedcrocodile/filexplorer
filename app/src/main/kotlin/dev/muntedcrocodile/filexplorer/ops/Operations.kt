@@ -582,12 +582,12 @@ object DeleteJob : JobKind {
         }
         val blocked = HashSet<Item>()
         val links = HardLinks(items, ctx.state)
-        var done = 0
+        fun progress(item: Item? = null) = ctx.progress(0, null, outcomes.length(), items.size, item?.rel)
         for (item in items.asReversed()) {
             ctx.checkpoint()
             val key = item.key
             if (!outcomes.has(key)) {
-                ctx.progress(0, null, done, items.size, item.rel)
+                progress(item)
                 var linkChanged: List<String>? = null
                 val result = try {
                     when {
@@ -634,13 +634,13 @@ object DeleteJob : JobKind {
                 ctx.state.remove("deleting")
                 ctx.state.remove("isolation")
                 outcomes.put(key, result.outcome.name)
+                progress(item)
                 ctx.commit(result, *listOfNotNull(listOf("deleting"), listOf("isolation"), listOf("outcomes", key), linkChanged).toTypedArray())
             }
             if (outcomes.getString(key) == ItemOutcome.DONE.name) links.gone(item)
             else item.parent?.let { blocked.add(it) }
-            done++
         }
-        ctx.progress(0, null, done, items.size, null)
+        progress()
     }
 }
 
@@ -681,7 +681,8 @@ object ChecksumJob : JobKind {
             catch (_: FsException) { 0L }
         }
         var total = sizes.sum()
-        var count = lengths.length()
+        fun progress(bytes: Long, current: String?) =
+            ctx.progress(bytes, if (unknown) null else maxOf(total, bytes), lengths.length(), targets.size, current)
         for ((i, t) in targets.withIndex()) {
             ctx.checkpoint()
             if (lengths.has(i.toString())) continue
@@ -693,7 +694,7 @@ object ChecksumJob : JobKind {
                     val hash = fs.openInput(t).use { input ->
                         Transfer.hash(input, algorithm, ctx) { bytes ->
                             actual = bytes
-                            ctx.progress(base + bytes, if (unknown) null else maxOf(total, base + bytes), count, targets.size, t.name)
+                            progress(base + bytes, t.name)
                         }
                     }
                     ItemResult(t.display, ItemOutcome.DONE, "$algorithm ${Transfer.hex(hash)}")
@@ -706,10 +707,10 @@ object ChecksumJob : JobKind {
             total += actual - sizes[i]
             base += actual
             lengths.put(i.toString(), actual)
+            progress(base, t.name)
             ctx.commit(result, listOf("lengths", i.toString()))
-            ctx.progress(base, if (unknown) null else total, ++count, targets.size, null)
         }
-        ctx.progress(base, if (unknown) null else total, count, targets.size, null)
+        progress(base, null)
     }
 }
 
@@ -1345,10 +1346,22 @@ private class TransferRun(
     private var itemOnly = false
     private fun Item.bytes() = if (source.type == EntryType.FILE) source.size ?: 0L else 0L
     private val total = plan.sumOf { it.bytes() }
-    private var bytes = 0L
-    private var count = 0
+    // Finished items by key. After a restart these are the ones with an outcome, and the folders that were made.
+    private val finished = plan.filter { item ->
+        outcomes.has(item.key) || item.rel in legacy || (item.source.type == EntryType.DIRECTORY &&
+            state.optJSONObject("item${item.key}")?.optString("phase") in setOf("published", "deleting", "deleted", "retained"))
+    }.mapTo(HashSet()) { it.key }
+    private var bytes = plan.sumOf { if (outcomes.optString(it.key) == Outcome.DONE.name) it.bytes() else 0L }
+    private val count get() = finished.size
     private fun progress(item: Item? = null, copied: Long = 0) =
         job.progress(bytes + copied, if (itemOnly) null else total, count, plan.size, item?.rel)
+
+    // Every item is counted here once, before its result is saved.
+    private fun count(item: Item) {
+        if (!finished.add(item.key)) return
+        if (outcomes.optString(item.key) == Outcome.DONE.name) bytes += item.bytes()
+        progress(item)
+    }
 
     /** Names an earlier attempt may have left, so the user can reconcile them. */
     private fun Item.goneMessage(without: String? = null): String {
@@ -1503,6 +1516,7 @@ private class TransferRun(
             else "${it.trimEnd('.')}. ${Leftovers.unpublished(saved!!.getString("name"))}"
         }
         outcomes.put(key, outcome.name)
+        count(this)
         val told = if (notes.isEmpty()) note
             else (listOfNotNull(note?.trimEnd('.')?.ifEmpty { null }) + notes).joinToString(". ")
         notes.clear()
@@ -1515,6 +1529,7 @@ private class TransferRun(
 
     private fun Item.phase(value: String, linkChanged: List<String>? = null) {
         receipt().put("phase", value)
+        if (value == "published" && source.type == EntryType.DIRECTORY) count(this)
         job.saveState(*listOfNotNull(listOf("item$key"), linkChanged).toTypedArray())
     }
 
@@ -1563,8 +1578,7 @@ private class TransferRun(
                 if (state.optJSONObject("item${item.key}")?.optString("phase") == "deleted") itemOnly = true
                 skipped.add(item)
             }
-            count++
-            if (outcomes.optString(item.key) == Outcome.DONE.name) bytes += item.bytes()
+            count(item)
         }
         progress()
         // Children first, including metadata. Never chmod a folder merged with an existing one.
@@ -2162,7 +2176,12 @@ private class TransferRun(
     /** Reading again is safe, so a read that died while the job was paused is repeated once. */
     private suspend fun sha256(item: Item, open: () -> InputStream): String {
         val watch = PauseWatch(job)
-        val checking = { read: Long -> job.progress(read, item.source.size, count, plan.size, "Checking ${item.rel}") }
+        // Part of the whole job, like a copy. A copied item is in [bytes] already, and the file that is read can be
+        // longer than the one it is replaced by.
+        val before = bytes - if (outcomes.optString(item.key) == Outcome.DONE.name) item.bytes() else 0L
+        val checking = { read: Long ->
+            job.progress(before + minOf(read, item.source.size ?: read), if (itemOnly) null else total, count, plan.size, "Checking ${item.rel}")
+        }
         try {
             return Transfer.hex(open().use { Transfer.hash(it, "SHA-256", watch, checking) })
         } catch (failure: FsException) {

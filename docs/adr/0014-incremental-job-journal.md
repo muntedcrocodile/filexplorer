@@ -49,6 +49,16 @@ replaced, and an uncertain recovery still waits for Resume.
 1.0.1 ignores the field. It would open an unfinished job of a later version and ask
 again. Its own records leave the field out, so a later version then asks too.
 
+There is one limit. The question shows one version of the existing file, and the worker replaces
+only that version. This check is in memory until the item's receipt is saved. Suppose the user
+answers "Replace" for all while the job is paused, another program then changes that file, and the
+app restarts before Resume. The job then finds the changed file, takes it as one more conflict and
+replaces it without asking. Without the restart it refuses.
+
+The number of finished items is reported by the worker before it saves the result or the state of
+an item. Every record and every open question takes the progress reported last, so the count in the
+journal and on the screen is that of the finished items.
+
 A change is `[path,value]` for assignment or `[path]` for removal. Paths are
 nonempty arrays of literal object keys and zero-based array indices. Array
 growth appends at the current length and removals proceed from the tail.

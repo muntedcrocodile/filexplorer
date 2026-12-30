@@ -143,6 +143,8 @@ interface JobContext {
     val appContext: Context
     /** Suspends while paused; throws CancellationException when cancelled. */
     suspend fun checkpoint()
+    // [itemsDone] counts finished items, never the current one. Count an item here before its result or state is
+    // saved: every save and every question carries the latest progress, so the journal and the screen agree with it.
     fun progress(bytesDone: Long, bytesTotal: Long?, itemsDone: Int, itemsTotal: Int?, current: String?)
     fun result(item: ItemResult)
     /** Append [result] and commit the current [state] together. In-memory contexts already own state. */
@@ -766,6 +768,7 @@ internal class JobQueue(
             ctx.checkpoint()
             withRemoteCancellation(remote) {
                 val outcome = runCatching { kind.run(JSONObject(task.record.spec.toString()), ctx) }
+                if (outcome.isFailure) ctx.keepProgress()
                 // Cancelled by the user, or because the job could not be saved.
                 val stopped = cancelling.containsKey(ctx.id) || !currentCoroutineContext().isActive
                 val failure = outcome.exceptionOrNull()
@@ -892,6 +895,7 @@ internal class JobQueue(
             if (!task.runnable.value) {
                 onOwner {
                     if (!task.runnable.value) {
+                        if (pendingProgress != null) save(withProgress(task.snapshot))
                         task.slot = false
                         task.admission = null
                         schedule()
@@ -950,6 +954,13 @@ internal class JobQueue(
                 } else task.record.snapshot = next
                 publish()
             }
+        }
+
+        // For a run that ends early. Saves nothing, the end of the job does.
+        fun keepProgress() = try {
+            onOwner { task.record.snapshot = withProgress(task.snapshot) }
+        } catch (_: CancellationException) {
+            // Interrupted, or already finished without this worker.
         }
 
         override fun result(item: ItemResult) = appendResult(item, null)
@@ -1011,7 +1022,7 @@ internal class JobQueue(
 
         override fun saveState(vararg paths: List<String>) = onOwner {
             task.record.stage(state, paths)
-            save(task.snapshot)
+            save(withProgress(task.snapshot))
         }
     }
 }

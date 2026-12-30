@@ -185,6 +185,7 @@ object CreateJob : JobKind {
                 watch.checkpoint()
                 ctx.progress(done, totalBytes, count, items.size, item.path)
                 val e = item.entry
+                var problem: String? = null
                 // What the first attempt reported as left out stays out.
                 if (item !in leftOut) when (e.type) {
                     EntryType.DIRECTORY -> { writer.directory(item.path, e); stored++ }
@@ -192,7 +193,7 @@ object CreateJob : JobKind {
                         val target = e.linkTarget
                         if (target == null) {
                             leftOut.add(item)
-                            report(item.path, ItemOutcome.FAILED, "The link target could not be read")
+                            problem = "The link target could not be read"
                         } else {
                             if (retry) requireUnchanged(item)
                             writer.symlink(item.path, e, target)
@@ -207,7 +208,7 @@ object CreateJob : JobKind {
                             // The first attempt may have stored it. Don't finish an archive that lost it.
                             if (retry) throw x
                             leftOut.add(item)
-                            report(item.path, ItemOutcome.FAILED, x.userMessage); null
+                            problem = x.userMessage; null
                         }
                         val before = watch.pauses
                         input?.use { writer.file(item.path, e, it, watch) { n -> ctx.progress(done + n, totalBytes, count, items.size, item.path) } }
@@ -218,6 +219,8 @@ object CreateJob : JobKind {
                     else -> Unit // collect() has already left out and reported special files.
                 }
                 count++
+                ctx.progress(done, totalBytes, count, items.size, item.path)
+                problem?.let { report(item.path, ItemOutcome.FAILED, it) }
             }
             writer.finish()
             buffered.flush()

@@ -74,6 +74,7 @@ class JobAnswerForAllTest {
         val q = queue { ctx, ended ->
             for (i in 0 until 3) {
                 ctx.progress(i * 10L, 300, i, 300, "file$i")
+                ctx.progress(i * 10L + 10, 300, i + 1, 300, "file$i")
                 Thread.sleep(250)
                 ctx.result(ItemResult("file$i", ItemOutcome.DONE))
             }
@@ -83,9 +84,48 @@ class JobAnswerForAllTest {
         val id = q.submit()
         worked.await()
         val shown = q.state(id) { it.results.size == 3 }
-        assertEquals(2, shown.itemsDone)
-        assertEquals(20L, shown.bytesDone)
-        assertEquals(2, JobRecord.decode(File(temp.root, "$id.json")).snapshot.itemsDone)
+        assertEquals(3, shown.itemsDone)
+        assertEquals(30L, shown.bytesDone)
+        assertEquals(3, JobRecord.decode(File(temp.root, "$id.json")).snapshot.itemsDone)
+    }
+
+    @Test fun stateSavedForAnItemCarriesItsCount() = timed {
+        val worked = CompletableDeferred<Unit>()
+        val q = queue { ctx, ended ->
+            ctx.progress(0, 30, 0, 3, "a")
+            ctx.progress(10, 30, 1, 3, "a")
+            ctx.saveState()
+            worked.complete(Unit)
+            ended.await()
+        }
+        val id = q.submit()
+        worked.await()
+        assertEquals(1, JobRecord.decode(File(temp.root, "$id.json")).snapshot.itemsDone)
+    }
+
+    @Test fun pauseCancelAndFailureKeepTheCount() = timed {
+        for (end in listOf("pause", "cancel", "fail")) {
+            val worked = CompletableDeferred<Unit>()
+            val go = CompletableDeferred<Unit>()
+            val q = queue { ctx, _ ->
+                ctx.progress(0, 30, 0, 3, "a")
+                ctx.progress(10, 30, 1, 3, "a")
+                worked.complete(Unit)
+                go.await()
+                if (end == "fail") throw IOException("broken")
+                ctx.checkpoint()
+                go.await()
+            }
+            val id = q.submit()
+            worked.await()
+            if (end == "pause") q.pause(id)
+            if (end == "cancel") q.cancel(id)
+            if (end != "fail") q.state(id) { it.status == JobStatus.PAUSED || it.cancelling || it.status.finished }
+            go.complete(Unit)
+            val job = q.state(id) { it.itemsDone == 1 && (it.status == JobStatus.PAUSED || it.status.finished) }
+            assertEquals(end, 1, JobRecord.decode(File(temp.root, "$id.json")).snapshot.itemsDone)
+            assertEquals(end, 3, job.itemsTotal)
+        }
     }
 
     @Test fun progressIsRightWhileAQuestionIsOpen() = timed {
