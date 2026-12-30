@@ -17,6 +17,7 @@ from another storage app.
 
 ### Fixed
 
+- **Test connection** now gives a plain error message if the test fails unexpectedly.
 - Creating a file or folder on a server now names the missing folder if it has gone away.
 - "Do this for all conflicts in this job" still holds when the job goes on after the app was closed or
   restarted. Before, the job asked again. It still asks again about the file of that question if the file

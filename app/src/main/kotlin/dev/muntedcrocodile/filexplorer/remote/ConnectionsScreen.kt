@@ -64,6 +64,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import dev.muntedcrocodile.filexplorer.ui.AppDialog
+import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.fs.visibleName
@@ -153,7 +154,9 @@ internal sealed interface TestState {
 /** A result for settings that have changed since proves nothing, and a server key accepted for them is not kept. */
 internal fun testFinished(result: Result<Remote.TestReport>, sameSettings: Boolean): TestState =
     if (!sameSettings) TestState.Note("The settings changed during the test, so its result does not apply. Test again.")
-    else result.fold({ TestState.Done(it) }, { TestState.Problem(formProblem(it, "Could not test the connection. Try again.")) })
+    else result.fold({ TestState.Done(it) }, {
+        TestState.Problem((it as? FsException)?.userMessage ?: "Could not test the connection. Try again.")
+    })
 
 /** The settings and secrets of one test. Its result says nothing about any others. */
 internal data class TestedForm(val settings: Connection, val typed: Secrets) {
@@ -470,7 +473,7 @@ private fun ConnectionEditor(initial: Connection, isNew: Boolean, onDone: () -> 
             withContext(Dispatchers.IO) {
                 withRemoteCancellation {
                     val errors = conn.validate()
-                    require(errors.isEmpty()) { errors.joinToString(". ") }
+                    if (errors.isNotEmpty()) throw FsException(FsError.INVALID, errors.joinToString(". "))
                     Remote.test(conn, Remote.store.secretsForTest(initial.takeUnless { isNew }, conn, input))
                 }
             }

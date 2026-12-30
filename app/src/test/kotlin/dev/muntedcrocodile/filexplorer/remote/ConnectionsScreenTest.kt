@@ -212,9 +212,16 @@ class ConnectionsScreenTest {
         for (state in listOf(TestState.Running, TestState.Note("x"))) assertEquals(state, testShown(state, null, form))
     }
 
+    @Test fun unexpectedTestFailuresNeverShowExceptionText() {
+        for (failure in listOf(IllegalArgumentException("raw"), IllegalStateException("raw"))) {
+            assertEquals(TestState.Problem("Could not test the connection. Try again."),
+                testFinished(Result.failure(failure), sameSettings = true))
+        }
+    }
+
     @Test fun missingFieldIsReportedAtTheTest() {
         assertEquals(TestState.Problem("Enter the server address"),
-            testFinished(Result.failure(IllegalArgumentException("Enter the server address")), sameSettings = true))
+            testFinished(Result.failure(FsException(FsError.INVALID, "Enter the server address")), sameSettings = true))
         assertEquals(TestState.Problem("Could not test the connection. Try again."),
             testFinished(Result.failure(IOException("EIO")), sameSettings = true))
     }
