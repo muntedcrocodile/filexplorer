@@ -17,6 +17,7 @@ import java.net.Socket
 import java.net.SocketAddress
 import java.net.SocketTimeoutException
 import java.util.Collections
+import java.util.concurrent.atomic.AtomicInteger
 import javax.net.SocketFactory
 import kotlin.concurrent.thread
 
@@ -182,6 +183,42 @@ class WebDavIdleTest {
             }
         }
         assertEquals(emptyList<String>(), server.requests)
+    }
+
+    @Test fun aJobGoesOnWithTheSameRequestAfterResume() = ClosingServer(idleMillis = 30_000).use { server ->
+        val blocked = AtomicInteger()
+        val sockets = object : SocketFactory() {
+            override fun createSocket(): Socket = object : Socket() {
+                override fun connect(endpoint: SocketAddress?, timeout: Int) {
+                    if (blocked.getAndDecrement() > 0) throw LocalNetworkBlocked(null)
+                    super.connect(endpoint, timeout)
+                }
+            }
+            override fun createSocket(host: String, port: Int): Socket = error("Not used")
+            override fun createSocket(host: InetAddress, port: Int): Socket = error("Not used")
+            override fun createSocket(host: String, port: Int, local: InetAddress, localPort: Int): Socket = error("Not used")
+            override fun createSocket(host: InetAddress, port: Int, local: InetAddress, localPort: Int): Socket = error("Not used")
+        }
+        val conn = Connection("blocked", Protocol.WEBDAV, "label", "127.0.0.1")
+        val prompts = mutableListOf<String>()
+        val job = RemoteCancellation().apply { hold = { prompts += it; true } }
+        WebDavSession(conn, OkHttpClient.Builder().socketFactory(sockets).build(), "http://127.0.0.1:${server.port}/".toHttpUrl(),
+            HttpAuth("", "", conn.host, server.port)).use { s ->
+            blocked.set(2)
+            job.run { s.writeWithReceipt("/file") { it.write(1) } }
+            assertEquals("Resumed once without the permission", 2, prompts.size)
+            assertEquals(2, job.holds)
+            assertEquals(listOf("1 PUT"), server.requests)
+        }
+        WebDavSession(conn, OkHttpClient.Builder().socketFactory(sockets).build(), "http://127.0.0.1:${server.port}/".toHttpUrl(),
+            HttpAuth("", "", conn.host, server.port)).use { s ->
+            blocked.set(Int.MAX_VALUE)
+            // There the job has a file to put back, and says so itself.
+            assertThrows(FsException::class.java) { job.run { job.withoutHold { s.mkdir("/a") } } }
+            assertThrows(FsException::class.java) { job.shelter().run { s.mkdir("/a") } }
+        }
+        assertEquals(2, prompts.size)
+        assertEquals(listOf("1 PUT"), server.requests)
     }
 
     @Test fun anUploadThatBeganStaysUnconfirmedAndIsNotRepeated() = ClosingServer(idleMillis = 30_000).use { server ->

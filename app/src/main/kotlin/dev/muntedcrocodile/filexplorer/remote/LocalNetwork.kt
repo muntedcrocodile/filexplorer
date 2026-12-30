@@ -7,8 +7,11 @@ import android.os.Build
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.jobs.InvalidCheckpoint
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asContextElement
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.withContext
 import java.io.IOException
 import java.net.ConnectException
 import java.net.Inet4Address
@@ -24,6 +27,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicInteger
 import javax.net.SocketFactory
+import kotlin.coroutines.CoroutineContext
 
 /** Android keeps this connection from a server on the local network. If not [certain], the server may also be off. */
 internal class LocalNetworkBlocked(cause: IOException?, val certain: Boolean = true) : ConnectException("Local network access is not allowed") {
@@ -31,7 +35,7 @@ internal class LocalNetworkBlocked(cause: IOException?, val certain: Boolean = t
 }
 
 /** Pauses a job until the user allows access. There is nothing to confirm, so the queue adds nothing to its saved state. */
-internal class LocalNetworkPause(prompt: String) : InvalidCheckpoint(prompt)
+internal class LocalNetworkPause(prompt: String, val certain: Boolean = true) : InvalidCheckpoint(prompt)
 
 /** Every connection to a server starts here, so the check sees the address that is really used. */
 internal open class LocalNetworkSocket : Socket() {
@@ -59,8 +63,9 @@ internal object LocalNetworkSockets : SocketFactory() {
 
 /**
  * Since Android 17 an app that targets it needs the user's permission to connect to the local
- * network. Only a connection the user is waiting for may ask ([asking]). Everything else, such as
- * jobs, restored tabs and thumbnails, fails with a message, and a job pauses.
+ * network. Only something the user has just tapped may ask. Everything else, such as restored tabs
+ * and thumbnails, fails with a message. A job pauses at the blocked connection, before its request
+ * is sent, and goes on from there after Resume.
  */
 internal object LocalNetwork {
     const val PERMISSION = "android.permission.ACCESS_LOCAL_NETWORK"
@@ -81,11 +86,15 @@ internal object LocalNetwork {
     /** Whether a VPN may be on. It can carry even the addresses of the phone's own Wi-Fi network. */
     @Volatile var tunnelled: () -> Boolean = { interfaces().any { it.isPointToPoint } }
 
+    @Volatile var lookup: (String) -> List<InetAddress> = { InetAddress.getAllByName(it).toList() }
+
     /** How many [LocalNetworkPromptHost]s can show a question. */
     val hosts = AtomicInteger()
     private val _question = MutableStateFlow<Question?>(null)
     val question: StateFlow<Question?> = _question
-    private val asks = ThreadLocal<Boolean>()
+    /** Who may ask here, or null for nobody. */
+    private val asks = ThreadLocal<Asking>()
+    private enum class Asking { ALWAYS, IF_CERTAIN, LATER }
 
     fun start(context: Context) {
         val app = context.applicationContext
@@ -167,14 +176,14 @@ internal object LocalNetwork {
         // A certificate error, for example, came from an address that could be reached.
         if (e.error != FsError.DISCONNECTED) return null
         // Android needs the permission to find a .local name as well.
-        val unresolved = conn.host.trimEnd('.').endsWith(".local", ignoreCase = true) && missing()
+        val unresolved = isLocalName(conn.host) && missing()
         // OkHttp attaches the failures of further addresses as suppressed.
         val found = causes(e).flatMap { t -> sequenceOf(t) + t.suppressedExceptions.asSequence().flatMap { causes(it) } }
             .filter { it is LocalNetworkBlocked || (unresolved && it is UnknownHostException) }.toList()
         if (found.isEmpty()) return null
         // One address may be blocked for certain while another failed for its own reason.
         val maybe = if (found.all { it !is LocalNetworkBlocked || it.certain }) null else e.userMessage
-        val pause = LocalNetworkPause(pausedText(conn.host, maybe))
+        val pause = LocalNetworkPause(pausedText(conn.host, maybe), certain = maybe == null)
         pause.initCause(e)
         return FsException(FsError.DISCONNECTED, refusedText(conn.host, maybe), pause)
     }
@@ -193,20 +202,63 @@ internal object LocalNetwork {
         else -> Reply.SILENT
     }
 
-    /** Runs [block] for a user who tapped something and is waiting: only here may Android's question appear. */
+    /** Runs [block] for a user who tapped something and is waiting: only here, in [tapped] and in [mayResume] may Android's question appear. */
     fun <T> asking(block: () -> T): T {
         val before = asks.get()
-        asks.set(true)
+        asks.set(Asking.ALWAYS)
         try { return block() } finally { asks.set(before) }
+    }
+
+    /** For the listing of a tab whose bookmark or Retry the user has just tapped. Asks only if the server is certainly local. */
+    fun tapped(): CoroutineContext = asks.asContextElement(Asking.IF_CERTAIN)
+
+    /**
+     * Asks for the servers of a paused job, right after the user tapped Resume. False if the user
+     * refused or is looking at another question. The job then stays paused.
+     */
+    suspend fun mayResume(servers: List<Connection>): Boolean = withContext(Dispatchers.IO) {
+        servers.distinctBy { it.host }.all { !missing() || hosts.get() == 0 || !certainlyLocal(it.host) || ask(it.host) }
+    }
+
+    private fun isLocalName(host: String) = host.trimEnd('.').endsWith(".local", ignoreCase = true)
+
+    fun certainlyLocal(host: String): Boolean = isLocalName(host) || try {
+        lookup(host.removePrefix("[").removeSuffix("]")).let { found -> found.isNotEmpty() && found.all { reach(it) == Reach.LOCAL } }
+    } catch (_: IOException) {
+        false
     }
 
     /** Runs [connect]. If the block stops it, asks where that is allowed and tries once more. */
     fun <T> connecting(conn: Connection, connect: () -> T): T = try {
-        connect()
+        askingLater(connect)
     } catch (e: FsException) {
         val blocked = blocked(conn, e) ?: throw e
-        if (asks.get() != true || !ask(conn.host)) throw blocked
-        connect()
+        if (!asked(conn, blocked)) throw blocked
+        askingLater(connect)
+    }
+
+    /**
+     * For steps of a connection that [connecting] itself asks for. Nothing waits in here either,
+     * because other sign-ins to the server may wait for this one.
+     */
+    private fun <T> askingLater(block: () -> T): T {
+        val before = asks.get()
+        asks.set(Asking.LATER)
+        try { return block() } finally { asks.set(before) }
+    }
+
+    /** Asks for [blocked], where that is allowed. True if the user allowed access. */
+    private fun asked(conn: Connection, blocked: FsException): Boolean {
+        val certain = (blocked.cause as? LocalNetworkPause)?.certain == true
+        val may = when (asks.get()) { null, Asking.LATER -> false; Asking.ALWAYS -> true; Asking.IF_CERTAIN -> certain }
+        return may && ask(conn.host)
+    }
+
+    /** Asks for [blocked], or lets the job wait for Resume. True if the same request may be sent now. */
+    fun waited(conn: Connection, blocked: FsException): Boolean {
+        val pause = blocked.cause as? LocalNetworkPause ?: return false
+        if (asks.get() == Asking.LATER) return false
+        return asked(conn, blocked) || RemoteCancellation.current?.waitedFor(pause) == true
     }
 
     /** Blocks until the user answers. One question at a time. A second connection gets the message. */

@@ -10,6 +10,7 @@ import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.jobs.ConflictChoice
 import dev.muntedcrocodile.filexplorer.jobs.ConflictDecision
+import dev.muntedcrocodile.filexplorer.jobs.InvalidCheckpoint
 import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
 import dev.muntedcrocodile.filexplorer.jobs.ItemResult
 import dev.muntedcrocodile.filexplorer.jobs.JobContext
@@ -363,7 +364,7 @@ object ExtractJob : JobKind {
                         uncount()
                         throw interrupted
                     } catch (failure: FsException) {
-                        if (publication.pending == null && ArchiveErrors.passwordNeeded(failure) != null) uncount()
+                        if (publication.pending == null && (ArchiveErrors.passwordNeeded(failure) != null || failure.cause is InvalidCheckpoint)) uncount()
                         throw failure
                     }
                     // Directories have separate identity pins. Skips and unselected members
@@ -563,7 +564,7 @@ object ExtractJob : JobKind {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: FsException) {
-                if (publication.pending != null || e.error == FsError.EXISTS) throw e
+                if (publication.pending != null || e.error == FsError.EXISTS || e.cause is InvalidCheckpoint) throw e
                 if (e.error == FsError.AUTH || e.error == FsError.INVALID || e.error == FsError.CANCELLED) throw e
                 if (brokenByPause(e)) throw Interrupted(e)
                 report(rel, ItemOutcome.FAILED, e.userMessage)

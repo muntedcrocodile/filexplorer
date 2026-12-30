@@ -5,10 +5,13 @@ import android.content.Context
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.remote.LocalNetwork
 import dev.muntedcrocodile.filexplorer.remote.Remote
 import dev.muntedcrocodile.filexplorer.remote.RemoteCancellation
 import dev.muntedcrocodile.filexplorer.remote.withRemoteCancellation
 import dev.muntedcrocodile.filexplorer.workspace.Workspace
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.coroutines.EmptyCoroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -25,6 +28,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -238,6 +242,14 @@ object JobManager {
         queue.submit(kind, title, spec, id)
     fun pause(id: String) = queue.pause(id)
     fun resume(id: String) = queue.resume(id)
+
+    /** The user tapped Resume. Asks for access to the local network first if [job] needs it. */
+    fun resumeTapped(job: JobSnapshot) {
+        val servers = job.remoteBindings.mapNotNull { Remote.store.get(it.connectionId) }
+        if (servers.isEmpty() || !LocalNetwork.missing()) return resume(job.id)
+        taps.launch { if (LocalNetwork.mayResume(servers)) resume(job.id) }
+    }
+    private val taps = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     fun cancel(id: String) = queue.cancel(id)
     fun clearFinished() = queue.clearFinished()
     fun remove(id: String) = queue.remove(id)
@@ -296,6 +308,9 @@ internal class JobQueue(
 ) {
     private val journal by lazy(journalFactory)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    /** Jobs that wait in [ContextImpl.hold]. Each keeps one of the app's threads. Further ones start over from their checkpoint. */
+    private val held = AtomicInteger()
+    internal var maxHolds = 16
     // The UI can register intent while the owner is blocked in an unrelated fsync.
     // Only registration and final admission share a lock, never journal IO.
     private val cancelling = ConcurrentHashMap<String, MutableStateFlow<CancelStatus>>()
@@ -758,6 +773,7 @@ internal class JobQueue(
         val ctx = ContextImpl(task)
         val remote = RemoteCancellation()
         task.remote = remote
+        remote.hold = ctx::hold
         task.leftoversReported = false
         task.leftNames = null
         val worker = scope.async(SignOfLife.reportingTo { signOfLife(task) }, CoroutineStart.LAZY) {
@@ -902,6 +918,33 @@ internal class JobQueue(
                 // The owner may be busy. Start unwinding now, so that it cannot later abort the cleanup.
                 task.remote?.unwind()
                 throw CancellationException("Cancellation requested")
+            }
+        }
+
+        /**
+         * Pauses the job with [prompt] and keeps the calling thread until Resume, so that the worker
+         * goes on exactly where it was. False if too many jobs wait like this already.
+         */
+        fun hold(prompt: String): Boolean {
+            if (held.incrementAndGet() > maxHolds) {
+                held.decrementAndGet()
+                return false
+            }
+            try {
+                flushProgress()
+                onActive {
+                    task.runnable.value = false
+                    task.slot = false
+                    task.admission = null
+                    save(task.snapshot.copy(status = JobStatus.PAUSED, current = prompt))
+                    schedule()
+                    publish()
+                }
+                // As a child of the worker, so that Cancel ends the wait.
+                runBlocking(task.worker ?: EmptyCoroutineContext) { checkpoint() }
+                return true
+            } finally {
+                held.decrementAndGet()
             }
         }
 

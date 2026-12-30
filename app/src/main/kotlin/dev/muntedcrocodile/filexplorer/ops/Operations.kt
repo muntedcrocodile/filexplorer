@@ -36,8 +36,10 @@ import dev.muntedcrocodile.filexplorer.jobs.JobSnapshot
 import dev.muntedcrocodile.filexplorer.jobs.JobStatus
 import dev.muntedcrocodile.filexplorer.jobs.Transfer
 import dev.muntedcrocodile.filexplorer.remote.Connection
+import dev.muntedcrocodile.filexplorer.remote.LocalNetworkPause
 import dev.muntedcrocodile.filexplorer.remote.Protocol
 import dev.muntedcrocodile.filexplorer.remote.Remote
+import dev.muntedcrocodile.filexplorer.remote.RemoteCancellation
 import dev.muntedcrocodile.filexplorer.remote.RemoteNotes
 import dev.muntedcrocodile.filexplorer.remote.RemotePaths
 import dev.muntedcrocodile.filexplorer.remote.SftpChecks
@@ -679,7 +681,7 @@ object ChecksumJob : JobKind {
                 it.coerceAtLeast(0)
             }
             else try { FileSystems.of(target).stat(target).takeUnless { it.isDirectory }?.size ?: 0L }
-            catch (_: FsException) { 0L }
+            catch (e: FsException) { if (e.cause is InvalidCheckpoint) throw e else 0L }
         }
         var total = sizes.sum()
         var count = lengths.length()
@@ -700,6 +702,7 @@ object ChecksumJob : JobKind {
                     ItemResult(t.display, ItemOutcome.DONE, "$algorithm ${Transfer.hex(hash)}")
                 }
             } catch (e: FsException) {
+                if (e.cause is InvalidCheckpoint) throw e // The job pauses. This item starts again after Resume.
                 ItemResult(t.display, ItemOutcome.FAILED, e.userMessage)
             } catch (e: IOException) {
                 ItemResult(t.display, ItemOutcome.FAILED, e.message)
@@ -2058,6 +2061,13 @@ private class TransferRun(
         item: Item, replace: Entry, lost: Boolean = false, beforeRestore: () -> Unit = {},
         source: (Entry?) -> String = ::sourceKept,
     ): Look {
+        val scope = RemoteCancellation.current ?: return putBackOrPause(item, replace, lost, beforeRestore, source)
+        return scope.withoutHold { putBackOrPause(item, replace, lost, beforeRestore, source) }
+    }
+
+    private suspend fun putBackOrPause(
+        item: Item, replace: Entry, lost: Boolean, beforeRestore: () -> Unit, source: (Entry?) -> String,
+    ): Look {
         val name = item.receipt().getString("name")
         var late = lost
         var restores = 0
@@ -2091,10 +2101,17 @@ private class TransferRun(
             } catch (e: FsException) {
                 if (!e.mayPass()) throw e
                 last = e
-                if (restores == MAX_RESTORES) break
+                // Waiting doesn't help here. Only the user can.
+                if (restores == MAX_RESTORES || (e.cause as? LocalNetworkPause)?.certain == true) break
             }
         }
-        val prompt = "$name may be missing on the server. When the server can be reached, choose Resume to put the old file back."
+        val blocked = last?.cause as? LocalNetworkPause
+        val prompt = "$name may be missing on the server. " + when (blocked?.certain) {
+            null -> "When the server can be reached, choose Resume to put the old file back."
+            true -> "FileXplorer is not allowed to connect to devices on your local network. Allow it, then choose Resume to put the old file back."
+            false -> "FileXplorer can't reach it. It may also need your permission to connect to devices on your local network. " +
+                "Choose Resume to put the old file back."
+        }
         throw FsException(FsError.INVALID, prompt, InvalidCheckpoint(prompt)).apply { last?.let(::addSuppressed) }
     }
 
@@ -2678,7 +2695,9 @@ private const val MAX_READS = 3
 
 /** Notices a pause long enough for a server to close an idle stream. */
 private class PauseWatch(private val job: JobContext) : JobContext by job {
+    private val holds = RemoteCancellation.current?.holds ?: 0
     var paused = false
+        get() = field || (RemoteCancellation.current?.holds ?: 0) > holds
         private set
     /** The failed attempt left nothing at the destination, so it can start again. */
     var clean = false

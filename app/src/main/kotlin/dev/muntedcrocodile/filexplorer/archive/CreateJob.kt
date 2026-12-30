@@ -10,6 +10,7 @@ import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.fs.sameValidator
 import dev.muntedcrocodile.filexplorer.fs.validateName
 import dev.muntedcrocodile.filexplorer.jobs.ConflictChoice
+import dev.muntedcrocodile.filexplorer.jobs.InvalidCheckpoint
 import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
 import dev.muntedcrocodile.filexplorer.jobs.ItemResult
 import dev.muntedcrocodile.filexplorer.jobs.JobContext
@@ -205,7 +206,7 @@ object CreateJob : JobKind {
                             FileSystems.of(item.location).openInput(item.location)
                         } catch (x: FsException) {
                             // The first attempt may have stored it. Don't finish an archive that lost it.
-                            if (retry) throw x
+                            if (retry || x.cause is InvalidCheckpoint) throw x
                             leftOut.add(item)
                             report(item.path, ItemOutcome.FAILED, x.userMessage); null
                         }

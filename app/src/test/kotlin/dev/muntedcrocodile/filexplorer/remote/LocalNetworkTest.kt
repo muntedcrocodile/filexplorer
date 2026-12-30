@@ -22,6 +22,8 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 import org.junit.After
@@ -73,6 +75,7 @@ class LocalNetworkTest {
     @After fun reset() {
         LocalNetwork.missing = { false }
         LocalNetwork.connected = { false }
+        LocalNetwork.lookup = { InetAddress.getAllByName(it).toList() }
         LocalNetwork.hosts.set(0)
         LocalNetwork.question.value?.answer?.complete(false)
     }
@@ -299,6 +302,57 @@ class LocalNetworkTest {
         LocalNetwork.hosts.set(0)
         assertThrows(FsException::class.java) {
             LocalNetwork.asking { LocalNetwork.connecting<Unit>(conn) { throw blockedAt(lan) } }
+        }
+        assertNull(LocalNetwork.question.value)
+    }
+
+    @Test fun resumeAsksOnceAndOnlyForAServerThatIsCertainlyLocal() = runBlocking<Unit> {
+        val far = conn.copy(id = "far", host = "files.example.org")
+        val perhaps = conn.copy(id = "vpn", host = "10.0.0.1")
+        val other = conn.copy(id = "other", host = "printer.local")
+        val addresses = mapOf(conn.host to lan, far.host to ip("8.8.8.8"), perhaps.host to ip("10.0.0.1"))
+        LocalNetwork.lookup = { listOf(addresses[it] ?: throw UnknownHostException(it)) }
+        // Without a screen to ask on, the job goes on and pauses again by itself.
+        assertTrue(LocalNetwork.mayResume(listOf(conn)))
+        LocalNetwork.hosts.set(1)
+        assertTrue(LocalNetwork.mayResume(listOf(far, perhaps, conn.copy(host = "gone.example"))))
+        assertNull(LocalNetwork.question.value)
+        suspend fun answer(allow: Boolean, vararg servers: Connection) = coroutineScope {
+            val result = async { LocalNetwork.mayResume(servers.toList()) }
+            withTimeout(5000) {
+                val question = LocalNetwork.question.first { it != null }!!
+                // Another tap meanwhile gets no second question, and its job stays paused.
+                assertFalse(LocalNetwork.mayResume(listOf(other)))
+                assertSame(question, LocalNetwork.question.value)
+                if (allow) LocalNetwork.missing = { false }
+                question.answer.complete(allow)
+                result.await()
+            }
+        }
+        assertFalse(answer(false, far, conn, other))
+        assertNull(LocalNetwork.question.value)
+        assertTrue(answer(true, conn, other))
+        assertTrue(LocalNetwork.mayResume(listOf(other)))
+    }
+
+    @Test fun aTappedTabAsksOnlyIfTheServerIsCertainlyLocal() = runBlocking<Unit> {
+        LocalNetwork.hosts.set(1)
+        withContext(Dispatchers.IO + LocalNetwork.tapped()) {
+            // It may also be behind a VPN or off.
+            val e = assertThrows(FsException::class.java) { LocalNetwork.connecting<Unit>(conn) { throw blockedAt(ip("10.0.0.1")) } }
+            assertTrue(e.userMessage, "may also need your permission" in e.userMessage)
+        }
+        val asked = async(Dispatchers.IO + LocalNetwork.tapped()) {
+            var attempts = 0
+            LocalNetwork.connecting(conn) { if (attempts++ == 0) throw blockedAt(lan) else "connected" }
+        }
+        withTimeout(5000) {
+            LocalNetwork.question.first { it != null }!!.answer.complete(true)
+            assertEquals("connected", asked.await())
+        }
+        // Neither this thread nor the pool's threads keep the mark.
+        for (context in listOf(Dispatchers.IO, Dispatchers.Default)) withContext(context) {
+            assertThrows(FsException::class.java) { LocalNetwork.connecting<Unit>(conn) { throw blockedAt(lan) } }
         }
         assertNull(LocalNetwork.question.value)
     }

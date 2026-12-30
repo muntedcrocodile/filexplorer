@@ -84,6 +84,21 @@ class WebDavSession internal constructor(
             if (response.request.method.isMutation() && response.priorResponse != null) null
             else auth.authenticate(route, response)
         }
+        .addInterceptor { chain ->
+            // WebDAV also connects in the middle of a session. Android can block that before anything was sent.
+            val sent = chain.request().tag(Sent::class.java) ?: Sent()
+            val request = chain.request().newBuilder().tag(Sent::class.java, sent).build()
+            var response: Response? = null
+            while (response == null) {
+                try {
+                    response = chain.proceed(request)
+                } catch (e: IOException) {
+                    val blocked = if (sent.value || closed) null else LocalNetwork.blocked(conn, networkError(conn.host, e))
+                    if (blocked == null || !LocalNetwork.waited(conn, blocked)) throw e
+                }
+            }
+            response
+        }
         .addNetworkInterceptor(auth)
         .addNetworkInterceptor { chain ->
             val request = chain.request()

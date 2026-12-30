@@ -16,6 +16,7 @@ import dev.muntedcrocodile.filexplorer.fs.PublicationVerifier
 import dev.muntedcrocodile.filexplorer.fs.publishDocument
 import dev.muntedcrocodile.filexplorer.fs.sameValidator
 import dev.muntedcrocodile.filexplorer.fs.strongEntityTag
+import dev.muntedcrocodile.filexplorer.jobs.InvalidCheckpoint
 import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
 import dev.muntedcrocodile.filexplorer.jobs.ItemResult
 import dev.muntedcrocodile.filexplorer.jobs.JobContext
@@ -264,6 +265,8 @@ internal class ArchivePublication(
     }
 
     private fun failed(intent: JSONObject, failure: Throwable, validateLink: ((Entry) -> Boolean)? = null): Nothing {
+        // The job pauses and keeps the intent, so [recover] cleans up after Resume.
+        if (failure.cause is InvalidCheckpoint) throw failure
         try {
             if (!intent.has("sealed") || (validateLink != null && linkStillStaged(intent))) {
                 cleanup(intent, validateLink)
@@ -445,6 +448,7 @@ internal class ArchivePublication(
     fun recover(): Entry? {
         val intent = pending ?: return null
         return try { reconcile(intent) } catch (failure: Exception) {
+            if (failure.cause is InvalidCheckpoint) throw failure // Nothing is known yet. Resume looks again.
             reportLeftover(intent, failure)
             throw failure
         }

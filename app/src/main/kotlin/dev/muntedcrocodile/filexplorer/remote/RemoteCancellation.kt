@@ -79,6 +79,34 @@ internal class RemoteCancellation(
     @Volatile var unwinding = false
         private set
 
+    /**
+     * Set by the job queue: pauses the job with a message and waits for Resume, on the calling thread.
+     * False if it can't wait. Only for the job's own scope. A [shelter] has files to put back first.
+     */
+    @Volatile var hold: ((String) -> Boolean)? = null
+    @Volatile private var holding = true
+
+    /** How often the job waited in [hold]. A stream that stayed open meanwhile may be dead. */
+    @Volatile var holds = 0
+        private set
+
+    /** Waits until the user resumes the job that [pause] stops. False if nobody waits: then it is a failure. */
+    fun waitedFor(pause: LocalNetworkPause): Boolean {
+        val wait = hold?.takeIf { holding && !cancelled } ?: return false
+        if (!wait(pause.prompt)) return false
+        holds++
+        check()
+        return true
+    }
+
+    /** In [block] a missing permission is thrown at once, because the job has more to say about it. */
+    inline fun <T> withoutHold(block: () -> T): T {
+        val before = setHolding(false)
+        try { return block() } finally { setHolding(before) }
+    }
+
+    fun setHolding(value: Boolean): Boolean = holding.also { holding = value }
+
     fun check() {
         if (cancelled) throw CancellationException("Remote operation cancelled")
     }
