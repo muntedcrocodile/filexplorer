@@ -36,7 +36,6 @@ import java.net.URI
 import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.cert.CertPathValidatorException
-import java.security.cert.CertificateException
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
 import java.util.UUID
@@ -48,7 +47,6 @@ import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLHandshakeException
-import javax.net.ssl.SSLPeerUnverifiedException
 import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
 
@@ -162,19 +160,9 @@ class WebDavSession internal constructor(
             if (certs.isEmpty()) throw FsException(FsError.INVALID, "No certificate was found in the private certificate authority field.")
             val ks = KeyStore.getInstance(KeyStore.getDefaultType()).apply { load(null, null) }
             certs.forEachIndexed { i, c -> ks.setCertificateEntry("private-ca-$i", c) }
-            val private = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
+            val own = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
                 .apply { init(ks) }.trustManagers.filterIsInstance<X509TrustManager>().first()
-            return object : X509TrustManager {
-                override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) = system.checkClientTrusted(chain, authType)
-                override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {
-                    try {
-                        system.checkServerTrusted(chain, authType)
-                    } catch (e: CertificateException) {
-                        try { private.checkServerTrusted(chain, authType) } catch (_: CertificateException) { throw e }
-                    }
-                }
-                override fun getAcceptedIssuers(): Array<X509Certificate> = system.acceptedIssuers + private.acceptedIssuers
-            }
+            return CertificateProblem.EitherTrustManager(system, own)
         }
 
         fun open(conn: Connection, creds: RemoteCredentials): WebDavSession = creds.signIn(conn) { signIn(conn, it) }
@@ -262,15 +250,8 @@ class WebDavSession internal constructor(
         // OkHttp reports the first failed route (e.g. IPv6 refused) and attaches the others as suppressed.
         val chain = (listOf(e) + e.suppressed).flatMap { generateSequence(it) { c -> c.cause }.toList() }
         if (chain.any { it is javax.net.ssl.SSLException }) {
-            val text = chain.joinToString(" ") { it.message ?: "" }
-            return when {
-                chain.any { it is SSLPeerUnverifiedException } || text.contains("hostname", true) || text.contains("subject alternative", true) ->
-                    FsException(FsError.AUTH, "The server's certificate does not match the address ${conn.host}.", e)
-                chain.any { it is CertificateException || it is java.security.cert.CertPathValidatorException || it is java.security.cert.CertPathBuilderException } ||
-                    text.contains("trust anchor", true) || text.contains("PKIX", false) || text.contains("certification path", true) ->
-                    FsException(FsError.AUTH, "The server's certificate is not trusted. If the server uses a private certificate authority, add that authority's certificate to this connection.", e)
-                else -> FsException(FsError.DISCONNECTED, "A secure connection to ${conn.host} could not be set up.", e)
-            }
+            val problem = CertificateProblem.of(chain) ?: return FsException(FsError.DISCONNECTED, "A secure connection to ${conn.host} could not be set up.", e)
+            return FsException(FsError.AUTH, problem.text(conn.host, conn.caCertificatePem.isNotBlank()), e)
         }
         val mapped = Ssh.networkError(conn, e)
         return if (mapped.error == FsError.DISCONNECTED && e is IOException && e !is java.net.ConnectException && e !is java.net.UnknownHostException && e !is java.net.SocketTimeoutException)

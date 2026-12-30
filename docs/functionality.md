@@ -142,7 +142,7 @@ and encrypted history/transcripts remain outstanding.
 
 - SFTP password and passphrase-protected key authentication with verified host keys.
 - SMB username/password/domain with signing and encryption where supported.
-- HTTPS WebDAV credentials using normal TLS validation and explicitly trusted private CAs.
+- HTTPS WebDAV credentials using normal TLS validation and explicitly trusted private CAs. A refused certificate gets a message that says why (expired, not valid yet, other address, unknown authority, signed by itself, or missing from the public logs that Android requires) and what to do. There is no way to go on without a valid one.
 - Opening or testing a connection can be cancelled at any time: its sockets are closed, a late result is dropped, and nothing is saved after the cancel. Leaving the connection editor with unsaved changes asks first.
 - On Android 17 and later, ask for local network access only right after a tap that needs it: opening or testing a connection in Connections, its bookmark, Retry in its tab, or Resume on its job. The last three ask only if the address is certainly on the local network. Restored tabs, running jobs and terminals never ask: they explain what is missing. A job of any kind pauses at the blocked connection, before it sends anything there, and goes on from that point after Resume. If the app ended meanwhile, it goes on from its last saved step as after any restart. Thumbnails never ask either, and show only the mark for a failed thumbnail.
 - Optional encrypted credential saving. No secrets in exported location addresses or logs.

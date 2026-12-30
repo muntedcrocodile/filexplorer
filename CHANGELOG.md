@@ -20,6 +20,11 @@ from another storage app.
   Without the permission, a job on such a server pauses and says why. After you allow it and tap
   **Resume**, the job goes on where it stopped. Terminal commands need the same permission to reach
   your own network, but do not ask for it.
+- If a WebDAV server's certificate is refused, the message now says why and what to do: it has
+  expired, is not valid yet, was made for another address, comes from an authority that the phone
+  does not know, or was signed by the server itself. Before, most of these only said "not trusted".
+- On Android 17 and later, Android refuses a WebDAV server whose public certificate is missing from
+  the public logs of certificates. The message says so.
 
 ### Fixed
 
