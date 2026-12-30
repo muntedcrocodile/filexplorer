@@ -425,7 +425,9 @@ class PutBackTest {
         for (kind in Kind.entries - Kind.SFTPGO) {
             val server = server(kind, 1 to Fate.LOST)
             val first = server.run { }
-            assertEquals("$kind", "file may be missing on the server. When the server can be reached, choose Resume to try to restore the old file. Check the job result.", first.paused)
+            val pause = requireNotNull(first.paused)
+            assertTrue(pause, "choose Resume to try to restore the old file" in pause)
+            assertTrue(pause, first.hidden("backup") in pause && "/d" in pause)
             assertTrue("$kind", first.job.results.isEmpty())
             assertEquals("$kind", listOf(2, 5, 10, 20, 30, 30, 30).map { it * 1000L }, first.rests)
             val offline = server.run(JSONObject(first.job.state.toString())) { }

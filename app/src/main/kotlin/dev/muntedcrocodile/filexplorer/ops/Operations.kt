@@ -2125,7 +2125,10 @@ private class TransferRun(
                 if (restores == MAX_RESTORES) break
             }
         }
-        val prompt = "$name may be missing on the server. When the server can be reached, choose Resume to try to restore the old file. Check the job result."
+        val dir = if (item.parent == null) destination else directories[item.parent]
+        val backup = item.receipt().getString("backup")
+        val prompt = "$name may be missing on the server. When the server can be reached, choose Resume to try to restore the old file. " +
+            "Check the job result. The old file may be hidden as $backup${Leftovers.place(dir?.location, dir?.name)}."
         throw FsException(FsError.INVALID, prompt, InvalidCheckpoint(prompt)).apply { last?.let(::addSuppressed) }
     }
 
