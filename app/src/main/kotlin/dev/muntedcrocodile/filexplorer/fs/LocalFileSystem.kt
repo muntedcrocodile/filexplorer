@@ -1,14 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.fs
 
+import android.os.Build
+import android.os.Environment
 import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
 import android.system.StructStat
+import dev.muntedcrocodile.filexplorer.archive.ArchivePaths
 import dev.muntedcrocodile.filexplorer.jobs.SignOfLife
+import dev.muntedcrocodile.filexplorer.ops.externalPath
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.security.DigestInputStream
@@ -60,6 +65,8 @@ object LocalFileSystem : FileSystem {
 
     override fun parent(location: Location): Location? = parentPath(path(location))?.let { Location.Local(it) }
     override fun child(dir: Location, name: String) = Location.Local(joinPath(path(dir), name))
+
+    override fun volume(location: Location) = storageVolume(path(location))
 
     private enum class PublicationMode { RENAME_OR_LINK, COPY, UNSUPPORTED }
     private val publicationSupport = ConcurrentHashMap<Long, PublicationMode>()
@@ -143,6 +150,7 @@ object LocalFileSystem : FileSystem {
     override fun createDirectory(dir: Location, name: String): Location {
         validateName(name)
         val p = joinPath(path(dir), name)
+        ReservedNames.check(p)
         errno(p, creating = true) { Os.mkdir(p, 0x1ff) } // 0777 & ~umask
         return Location.Local(p)
     }
@@ -150,6 +158,7 @@ object LocalFileSystem : FileSystem {
     override fun createFile(dir: Location, name: String): Location {
         validateName(name)
         val p = joinPath(path(dir), name)
+        ReservedNames.check(p)
         errno(p, creating = true) {
             val fd = Os.open(p, OsConstants.O_CREAT or OsConstants.O_EXCL or OsConstants.O_WRONLY or OsConstants.O_CLOEXEC, 0x1b6)
             Os.close(fd)
@@ -418,6 +427,22 @@ private fun checkLinked(from: String, to: String, before: Entry, stat: (String) 
     }
 }
 
+private val STORAGE_VOLUME = Regex("""(/storage/(?:emulated/[0-9]+|(?!(?:emulated|self)(?:/|$))[^/]+))(?:/.*)?""", RegexOption.DOT_MATCHES_ALL)
+
+/** Links to the shared storage of the Android user that runs the app. The link itself is not on it. */
+private val PRIMARY_STORAGE = Regex("""(?:/sdcard|/mnt/sdcard|/storage/self/primary)/.*""", RegexOption.DOT_MATCHES_ALL)
+
+/**
+ * Shared storage of one Android user, or a card or drive, whose folder is named after its ID.
+ * All addresses of one volume give the same result.
+ */
+internal fun storageVolume(path: String): String? =
+    if (PRIMARY_STORAGE.matches(path)) primaryStorage().path else STORAGE_VOLUME.matchEntire(path)?.groupValues?.get(1)
+
+/** Tests on a computer have no Android to ask. */
+internal fun primaryStorage(): File =
+    if (Build.VERSION.SDK_INT == 0) File("/storage/emulated/0") else Environment.getExternalStorageDirectory()
+
 internal data class Reservation(val device: Long, val inode: Long, val directory: Boolean) {
     fun matches(e: Entry) = e.device == device && e.inode == inode &&
         e.type == (if (directory) EntryType.DIRECTORY else EntryType.FILE) && (directory || e.size == 0L)
@@ -456,6 +481,45 @@ private fun LocalMoveOps.tryRename(from: String, to: String): Boolean = when (va
     else -> fail(to, code)
 }
 
+/**
+ * Names that a direct move of this process has reserved. Its last rename replaces whatever has the
+ * name by then, and can still happen long after the job was cancelled. Until it has returned, nothing
+ * else in the app may replace the reservation or fill the name.
+ */
+internal object ReservedNames {
+    private val names = HashSet<String>()
+
+    // Shared storage ignores case, in folders too, and one folder can have several paths.
+    private fun key(path: String) = File(path).absoluteFile.let { file ->
+        ArchivePaths.folded(joinPath(file.parentFile?.let { try { it.canonicalPath } catch (_: IOException) { it.path } } ?: "/", file.name))
+    }
+
+    private fun refuse(): Nothing = throw FsException(FsError.INVALID,
+        "Another job is still moving an item to this name. Try again when that job has ended")
+
+    fun check(path: String) {
+        if (synchronized(names) { names.isEmpty() }) return
+        val key = key(path)
+        if (synchronized(names) { key in names }) refuse()
+    }
+
+    /** For [name] in [dir], which can also be a document folder on Android's own storage. */
+    fun check(dir: Location, name: String) {
+        val path = when (dir) {
+            is Location.Local -> dir.path
+            is Location.Document -> dir.externalPath()?.path
+            else -> null
+        } ?: return
+        check(joinPath(path, name))
+    }
+
+    fun hold(path: String, move: () -> Unit) {
+        val key = key(path)
+        if (!synchronized(names) { names.add(key) }) refuse()
+        try { move() } finally { synchronized(names) { names.remove(key) } }
+    }
+}
+
 private fun LocalMoveOps.present(name: String): Entry? = try {
     stat(name)
 } catch (e: FsException) {
@@ -467,9 +531,13 @@ private fun LocalMoveOps.present(name: String): Entry? = try {
  * filling the reservation after the final check can be overwritten. An empty directory
  * substituted before the first lstat can also be replaced, but rename rejects a nonempty one.
  * FUSE offers no conditional rename and refusing it would disable shared-storage moves.
+ * Other jobs of the app keep away from the name, see [ReservedNames].
  */
 internal fun LocalMoveOps.movePublic(from: String, to: String) {
-    if (tryRename(from, to)) return
+    if (!tryRename(from, to)) ReservedNames.hold(to) { moveReserved(from, to) }
+}
+
+private fun LocalMoveOps.moveReserved(from: String, to: String) {
     val directory = stat(from).type == EntryType.DIRECTORY
     var reserved: Reservation? = null
     try {
@@ -517,6 +585,7 @@ internal fun LocalMoveOps.publisher(
         },
         install = { stage, name -> installExclusive(stage, joinPath(dir, name), onCreated = onCreated) },
         remove = { unlink(path(it.location), false) },
+        preflight = { ReservedNames.check(path(it.location)) },
         restore = { backup, name, _ -> installExclusive(stat(path(backup)), joinPath(dir, name), rollback = caps) })
 }
 
@@ -529,6 +598,7 @@ internal fun LocalMoveOps.installExclusive(
     if (stage.type != EntryType.FILE && stage.type != EntryType.SYMLINK) {
         throw FsException(FsError.UNSUPPORTED, "Only files and links can be published")
     }
+    ReservedNames.check(to)
     if (!tryRename(from, to)) {
         if (stage.type != EntryType.FILE) throw FsException(FsError.UNSUPPORTED, "Cannot publish a link here")
         when (val code = link(from, to)) {

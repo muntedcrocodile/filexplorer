@@ -131,6 +131,7 @@ class ArchiveConsistencyTest {
         val first = FakeJobContext()
         var snapshot: JSONObject? = null
         ExtractJob.run(spec, object : JobContext by first {
+            override fun saveState(vararg paths: List<String>) = saveState()
             override fun saveState() {
                 if (snapshot == null && state.optJSONObject("pending")?.has("published") == true) snapshot = JSONObject(state.toString())
             }

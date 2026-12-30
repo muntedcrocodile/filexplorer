@@ -11,6 +11,7 @@ object Features {
     fun registerAll(context: Context) {
         dev.muntedcrocodile.filexplorer.ops.Operations.register()
         dev.muntedcrocodile.filexplorer.ui.FeatureScreens.wireTerminal()
+        dev.muntedcrocodile.filexplorer.terminal.TerminalRegistry.start(context)
         dev.muntedcrocodile.filexplorer.archive.Archives.register(context)
         dev.muntedcrocodile.filexplorer.remote.Remote.register(context)
         dev.muntedcrocodile.filexplorer.remote.RemoteNotes.fallback = {

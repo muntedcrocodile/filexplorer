@@ -14,7 +14,8 @@ import tempfile
 import zipfile
 
 
-OURS = ('libfilexplorer_pty.so', 'libfilexplorer_zsh.so')
+OURS = ('libfilexplorer_pty.so', 'libfilexplorer_fish.so', 'libfilexplorer_atuin.so',
+        'libfilexplorer_proot.so', 'libfilexplorer_proot_loader.so')
 
 
 def verify(apk, readelf, checkout):

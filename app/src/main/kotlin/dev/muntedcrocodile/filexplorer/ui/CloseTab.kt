@@ -2,15 +2,13 @@
 package dev.muntedcrocodile.filexplorer.ui
 
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -33,7 +31,7 @@ internal data class LiveShells(val local: Boolean, val ssh: Boolean)
 internal fun liveShells(local: ShellSession?, ssh: SshSession?) =
     LiveShells(local = local?.terminal?.isRunning == true, ssh = ssh?.isLive == true)
 
-internal fun liveShells(tabId: String) = liveShells(TerminalRegistry.get(tabId), SshSessions.get(tabId))
+internal fun liveShells(tabId: String) = liveShells(null, SshSessions.get(tabId)).copy(local = TerminalRegistry.isRunning(tabId))
 
 internal data class EndShellQuestion(val title: String, val text: String)
 
@@ -75,7 +73,7 @@ internal fun CloseTabHost() {
         return
     }
     // A shell can connect or exit while the question is open. Reading these states asks again then.
-    TerminalRegistry.get(tab.id)?.exitCode?.collectAsState()?.value
+    TerminalRegistry.all(tab.id).forEach { key(it) { it.exitCode.collectAsState().value } }
     SshSessions.get(tab.id)?.let { ssh -> ssh.connected.collectAsState().value; ssh.exitCode.collectAsState().value }
     val question = closeTabQuestion(liveShells(tab.id)) ?: EndShellQuestion("Close tab?", "Its shell has ended.")
     EndShellDialog(question, tab.location.display, "Close tab", onCancel = { CloseTab.answer(false) }) { CloseTab.answer(true) }
@@ -97,10 +95,10 @@ private fun EndShellDialog(question: EndShellQuestion, detail: String, confirm: 
     val asked = remember(question, detail) { Any() }
     val answers = remember { PromptGuard<Any>() }
     val cancel: () -> Unit = { answers.answer(asked, onCancel) }
-    AlertDialog(onDismissRequest = cancel,
+    AppDialog(onDismissRequest = cancel,
         title = { ReadInFront(answers, asked); Text(question.title, fontSize = 14.sp) },
         text = {
-            Column(Modifier.verticalScroll(rememberScrollState())) {
+            Column(Modifier.dialogScroll()) {
                 Text(visibleName(detail), color = Fx.muted, fontSize = 10.sp)
                 Text(question.text, fontSize = 12.sp)
             }

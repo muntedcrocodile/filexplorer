@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 name: Android build dependencies
-description: Install pinned SDK components and restore the validated shell bundle
+description: Install pinned SDK components and build the programs of the terminal
 inputs:
-  abi:
-    description: Android shell ABI
+  programs:
+    description: The programs of the terminal to build, arm64-v8a or x86_64 for Android or host for tests on the runner
     required: true
   cache:
     description: Set to false to restore and save no Actions cache, for a release build
@@ -38,19 +38,69 @@ runs:
     - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
       with:
         cache-disabled: ${{ inputs.cache != 'true' }}
-    - uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+    # The key has the checksum of everything that the build scripts read, and there is no fallback to
+    # another key. The scripts pin every download by SHA-256 and rebuild what does not fit.
+    - name: Look for programs that were built from the same sources
+      id: programs
       if: inputs.cache == 'true'
+      uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
       with:
         path: |
-          shell-runtime/build/downloads
-          shell-runtime/build/zsh
-        key: shell-ubuntu24-${{ runner.arch }}-${{ inputs.abi }}-ndk29.0.14206865-gcc${{ steps.native.outputs.compiler }}-${{ hashFiles('shell-runtime/tools/*.py', 'shell-runtime/terminfo/**', 'shell-runtime/build.gradle.kts') }}
-    - name: Fetch and verify pinned zsh and ncurses sources
+          shell-runtime/build/terminfo
+          shell-runtime/build/fish
+          shell-runtime/build/atuin
+          shell-runtime/build/image
+          shell-runtime/build/linux
+          shell-runtime/build/host
+        key: programs-ubuntu24-${{ runner.arch }}-${{ inputs.programs }}-ndk29.0.14206865-gcc${{ steps.native.outputs.compiler }}-${{ hashFiles('tools/ci/setup/action.yml', 'shell-runtime/tools/*.py', 'shell-runtime/patches/**', 'shell-runtime/native/**', 'shell-runtime/terminfo/**') }}
+    - name: Look for the ncurses source in our own release
+      # A step of its own, so that no build script gets the token.
+      if: steps.programs.outputs.cache-hit != 'true'
       shell: bash
       env:
         GH_TOKEN: ${{ github.token }}
       run: |
         mkdir -p shell-runtime/build/downloads
         gh release download build-sources-v1 --repo "$GITHUB_REPOSITORY" --dir shell-runtime/build/downloads \
-          --skip-existing --pattern 'zsh-5.9.2.tar.xz' --pattern 'ncurses-6.6.tar.gz' || echo 'Trying pinned upstream mirrors'
-        python3 shell-runtime/tools/build_zsh.py --fetch
+          --skip-existing --pattern 'ncurses-6.6.tar.gz' || echo 'Trying pinned upstream mirrors'
+    - name: Build the programs of the terminal from source
+      if: steps.programs.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        PROGRAMS: ${{ inputs.programs }}
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install -y fakeroot
+        tools=shell-runtime/tools
+        if [[ "$PROGRAMS" == host ]]; then
+          python3 "$tools/build_fish.py" --host shell-runtime/build/host/fish
+          python3 "$tools/build_linux.py" --host shell-runtime/build/host/linux
+        else
+          export FX_SHELL_ABI="$PROGRAMS"
+          python3 "$tools/build_terminfo.py"
+          if [[ "$PROGRAMS" == x86_64 ]]; then
+            python3 "$tools/build_fish.py" fish
+          else
+            python3 "$tools/build_fish.py"
+            python3 "$tools/build_linux.py"
+          fi
+        fi
+        # Rust and its packages take 2 GB that the later steps need.
+        rm -rf shell-runtime/build/rust shell-runtime/build/cargo shell-runtime/build/downloads
+    - name: Show the log of a failed build
+      if: failure() && hashFiles('shell-runtime/build/build.log') != ''
+      shell: bash
+      run: tail -n 100 shell-runtime/build/build.log
+    # Saved here and not at the end of the job, so that a failed test does not cost another long build.
+    - name: Keep the programs for the next run
+      if: inputs.cache == 'true' && steps.programs.outputs.cache-hit != 'true'
+      uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+      with:
+        path: |
+          shell-runtime/build/terminfo
+          shell-runtime/build/fish
+          shell-runtime/build/atuin
+          shell-runtime/build/image
+          shell-runtime/build/linux
+          shell-runtime/build/host
+        key: programs-ubuntu24-${{ runner.arch }}-${{ inputs.programs }}-ndk29.0.14206865-gcc${{ steps.native.outputs.compiler }}-${{ hashFiles('tools/ci/setup/action.yml', 'shell-runtime/tools/*.py', 'shell-runtime/patches/**', 'shell-runtime/native/**', 'shell-runtime/terminfo/**') }}

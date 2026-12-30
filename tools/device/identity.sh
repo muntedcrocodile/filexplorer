@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Record what the phone, its OS and the installed app are. Read-only on the phone.
 # Usage: identity.sh LABEL [APK]
-# With APK: also check that the installed base.apk is byte-identical to it and, if
+# It always records the SHA-256 of the installed base.apk. With APK: also check that this
+# is the SHA-256 of the given one and, if
 # apksigner is available, that its signer matches distribution-signing.json.
 set -euo pipefail
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -41,13 +42,13 @@ first() { grep -m1 -oE "$1" <<< "$package" || echo "$2: not reported"; }
 } > "$out"
 
 status=0
+# Without the app, pm fails. That must end in the UNCLEAR verdict below, not here.
+path=$(device shell "pm path $FX_PACKAGE" | tr -d '\r' | sed -n 's/^package:\(.*base\.apk\)$/\1/p' | head -n1) || true
+got=$([[ -z $path ]] || device shell "sha256sum '$path'" | cut -d' ' -f1) || true
+echo "installed base.apk sha256: ${got:-unreadable}" >> "$out"
 if [[ -n $apk ]]; then
   want=$(sha256sum < "$apk" | cut -d' ' -f1)
-  # Without the app, pm fails. That must end in the UNCLEAR verdict below, not here.
-  path=$(device shell "pm path $FX_PACKAGE" | tr -d '\r' | sed -n 's/^package:\(.*base\.apk\)$/\1/p' | head -n1) || true
-  got=$([[ -z $path ]] || device shell "sha256sum '$path'" | cut -d' ' -f1) || true
   echo "apk sha256: $want" >> "$out"
-  echo "installed base.apk sha256: ${got:-unreadable}" >> "$out"
   if [[ ! $got =~ ^[0-9a-f]{64}$ ]]; then status=2
   elif [[ $got != "$want" ]]; then status=1; fi
 

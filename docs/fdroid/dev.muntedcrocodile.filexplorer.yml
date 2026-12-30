@@ -19,10 +19,10 @@ Repo: https://github.com/muntedcrocodile/filexplorer.git
 # Binaries: https://github.com/muntedcrocodile/filexplorer/releases/download/v%v/filexplorer-arm64-v8a.apk
 
 Builds:
-  # Replace the commit with the full hash of the tag v0.2.1.
-  - versionName: 0.2.1
-    versionCode: 201000
-    commit: '0000000000000000000000000000000000000000'
+  # The commit of the tag v1.0.0.
+  - versionName: 1.0.0
+    versionCode: 1000000
+    commit: 'ee8ebec83db6562ccd5dbb6a4329daedfe07de84'
     subdir: app
     sudo:
       # JDK 17 matches our CI. Debian 13 only ships 21 and 25, so it comes from Debian 12.
@@ -30,17 +30,19 @@ Builds:
       - apt-get update
       - apt-get install -y -t bookworm openjdk-17-jdk-headless
       - update-java-alternatives --set java-1.17.0-openjdk-amd64
-      # Host tools for the ncurses and zsh configure and make steps.
-      - apt-get install -y binutils gawk gcc libc6-dev make
+      # Host tools for the packaged shell programs and the Linux system.
+      - apt-get install -y binutils fakeroot gawk gcc git libc6-dev make patch perl xz-utils
     gradle:
       - yes
     prebuild:
       - sdkmanager "platforms;android-37.0" "build-tools;36.0.0" "cmake;3.22.1"
-      # Downloads the zsh and ncurses source archives from upstream and checks their SHA-256.
-      - python3 ../shell-runtime/tools/build_zsh.py --fetch
-    # Upstream source code, not a binary. Unpacked and compiled by build_zsh.py.
+      # Downloads the source archives and Rust from upstream and checks their SHA-256.
+      - python3 ../shell-runtime/tools/build_terminfo.py --fetch
+      - python3 ../shell-runtime/tools/build_fish.py --fetch
+      - python3 ../shell-runtime/tools/build_linux.py --fetch
+    # Upstream source code, and the Rust compiler from the Rust project. Nothing of it is packaged as it is.
     scanignore:
-      - shell-runtime/build/downloads/ncurses-6.6.tar.gz
+      - shell-runtime/build/downloads
     ndk: 29.0.14206865
     # Release builds stop without a signing key unless this is set.
     gradleprops:
@@ -51,5 +53,5 @@ Builds:
 
 AutoUpdateMode: Version
 UpdateCheckMode: Tags ^v\d+\.\d+\.\d+$
-CurrentVersion: 0.2.1
-CurrentVersionCode: 201000
+CurrentVersion: 1.0.0
+CurrentVersionCode: 1000000

@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """What every section shares: the step frame, the helper scripts, and the state of the run."""
+import contextlib
+import fnmatch
 import os
 import re
+import select
 import subprocess
 import time
 from contextlib import contextmanager
@@ -10,14 +13,44 @@ from checks import Unclear, differences, without
 from phone import FIXTURES, SHOWN_WORK, WORK, Refused
 from report import FAIL, PASS, UNCLEAR
 from screen import ScreenError
-from world import FilesLost, StepFailed, World
+from world import FilesLost, StepFailed, World, read_all
 
 
 CODE_WORDS = re.compile(r"\b\w+(Exception|Error)\b|\bE[A-Z]{4,}\b|\berrno\b|\b(java|javax|kotlin|android)\.\w+|\bnull\b|\bSTATUS_\w+")
 
 
+AWAY = 300                        # seconds without any answer from the test servers, after which the run gives up
+
+
+class ServersGone(Exception):
+    """The test servers don't answer for good. No later step could compare a file, so the run ends."""
+
+
 class SectionOver(Exception):
     """A step failed, and the rest of the section builds on it."""
+
+
+NOT_STALLED = "nothing was stalled"       # the script's words when the moment did not come
+
+
+READY = 30                    # seconds in which the command on the server must say that it watches
+
+
+def first_line(stream, seconds):
+    """The first line of a pipe without a buffer, or what came of it in this time."""
+    end, line = time.monotonic() + seconds, b""
+    while not line.endswith(b"\n") and select.select([stream], [], [], max(0, end - time.monotonic()))[0]:
+        if not (more := stream.read(1)):
+            break
+        line += more
+    return line.strip()
+
+
+def end_processes(*processes):
+    for each in processes:
+        if each and each.poll() is None:
+            each.kill()
+            each.wait()
 
 
 class Run:
@@ -31,8 +64,17 @@ class Run:
         self.world = None
         self.section = None       # the name of the one that runs now, which its log has too
         self.connected = set()
+        self.folders = "there"    # the runner's own ones on the servers and the phone: "there", "partly" while they are deleted, or "deleted"
         self.made = []            # what this run made on the phone and must not stay there: a key, or a copy of the app's data
+        self.replacing = None     # while a Replace is cut off: a look at the server that fails when neither file is complete there
+        self.needs_servers = False      # once the run has looked at the files there
+        self.lost = False         # a step found a lost file. No later reason to end the run may hide that
         self.unsettled = False    # a step failed, so a job may still have changed files after the look
+        self.short = False        # --short: some steps are not repeated on every server
+        self.no_access = False    # all-files access was taken from the app, and did not come back yet
+        self.prepared = False     # prepare_app has looked at everything once
+        self.only = ()            # with --steps: the steps to play again; only the parts that have them are played
+        self.found = set()        # those of them that a part had
 
     @contextmanager
     def step(self, name, what, alone=False):
@@ -43,11 +85,12 @@ class Run:
         except (StepFailed, ScreenError, Unclear, FilesLost, Refused, OSError, subprocess.SubprocessError, ValueError, KeyError, IndexError) as problem:
             kept = self.device.evidence(self.folder / f"at-{name}")
             problem = self.after_failure(problem)
-            result = UNCLEAR if isinstance(problem, Unclear) else FAIL
-            text = str(problem) if isinstance(problem, (StepFailed, ScreenError, Unclear, FilesLost)) else repr(problem)
+            result = UNCLEAR if isinstance(problem, (Unclear, ServersGone)) else FAIL
+            text = str(problem) if isinstance(problem, (StepFailed, ScreenError, Unclear, FilesLost, ServersGone)) else repr(problem)
             self.unsettled = True
+            self.lost = self.lost or isinstance(problem, FilesLost)
             self.report.add(name, what, result, "; ".join([*notes, text]), time.monotonic() - started, kept)
-            if isinstance(problem, (FilesLost, Refused)):
+            if isinstance(problem, (FilesLost, Refused, ServersGone)):
                 raise problem
             if not alone:
                 raise SectionOver(name) from problem
@@ -55,47 +98,114 @@ class Run:
             self.report.add(name, what, PASS, "; ".join(notes), time.monotonic() - started)
 
     def after_failure(self, problem):
-        """The problem itself, or a lost file, which is worse."""
-        if self.world is None or isinstance(problem, (FilesLost, Refused)):
+        """The problem itself, or a lost file or servers that are gone, which is worse."""
+        if isinstance(problem, (FilesLost, Refused)):
             return problem
-        try:
-            self.settle()
-        except FilesLost as lost:
-            return FilesLost(f"{problem}; {lost}")
-        except (Unclear, OSError, subprocess.SubprocessError) as unread:
-            return StepFailed(f"{problem}; and the files could not be compared: {unread}")
-        return problem
+        if self.world is None:
+            return problem if not isinstance(problem, Unclear) or self.servers_answer() else self.gone(problem)
+        for last in (False, True):
+            try:
+                self.settle()
+                return problem
+            except FilesLost as lost:
+                return FilesLost(f"{problem}; {lost}")
+            except (StepFailed, Unclear, OSError, subprocess.SubprocessError) as unread:
+                if not self.servers_answer():
+                    return self.gone(problem)
+                if last or isinstance(unread, StepFailed):       # otherwise they may just have come back, so look once more
+                    return StepFailed(f"{problem}; and the files could not be compared: {unread}")
+
+    def servers_answer(self):
+        """Whether the test servers answer, now or within [AWAY] seconds. Yes for a run that doesn't use them."""
+        end = self.device.clock() + AWAY
+        while self.needs_servers:
+            try:
+                self.checker.ssh("true", timeout=30)
+                break
+            except (Unclear, OSError):
+                if self.device.clock() > end:
+                    return False
+                self.device.pause(10)
+        return True
+
+    def gone(self, problem):
+        """From here on nothing asks the servers again."""
+        self.needs_servers, self.world = False, None
+        return ServersGone(f"the test servers did not answer for {AWAY // 60} minutes, so the run stopped in this step. It had: {problem}")
 
     def settle(self):
         """Look for lost files, and go on from the files that are there."""
+        # The answer "Replace" allows that the older file is gone, so only this look tells when the new one is not there either.
+        look, self.replacing = self.replacing, None
+        try:
+            if look:
+                look()
+        except Unclear:
+            self.replacing = look        # the server could not be read, so the next look still has to answer this
+            raise
         base = {name: f"{server.address}/auto" for name, server in self.servers.items()} | {"phone": SHOWN_WORK}
         known = self.world.known
         self.world.after_failure(lambda place, path: self.app.may_go(f"{base[place]}/{path}"))
         self.app.tidied += [f"left over, and not deleted: {place}: {path}" for place, path in sorted(self.world.known - known)]
 
-    def part(self, act):
-        """A part of a section that doesn't need the others. After a failure the next part goes on."""
+    def wanted(self, steps):
+        """Whether a part with these [steps] is played. "M*-sftp" stands for all steps that match it."""
+        return not self.only or any(fnmatch.fnmatchcase(each, pattern) for each in self.only for pattern in steps)
+
+    def part(self, act, *steps):
+        """A part of a section that doesn't need the others. [steps] are the names of its steps.
+        After a failure the app starts again, and the next part goes on."""
+        if not self.wanted(steps):
+            return
+        self.report.part = True
         try:
-            with self.step(f"restart-{len(self.report.steps)}", "The app starts again, and no file was lost"):
-                self.app.restart()
-                if self.unsettled and self.world:
-                    self.app.cancel_left()    # the app goes on with some jobs by itself after a restart
-                    self.settle()
+            if self.unsettled or not self.app.at_ease():
+                with self.step(f"restart-{len(self.report.steps)}", "The app starts again, and no file was lost"):
+                    self.app.restart()
+                    if self.unsettled and self.world:
+                        self.app.cancel_left()    # the app goes on with some jobs by itself after a restart
+                        self.settle()
                     self.unsettled = False
             act()
         except SectionOver:
             pass
+        finally:
+            self.report.part = False
 
-    def helper(self, script, *args, timeout=180):
-        """Run one of the helper scripts next to this folder. They print their own reason."""
+    def helper(self, script, *args, timeout=180, folder=None):
+        """Run one of the helper scripts next to this folder. They print their own reason. [folder] is another run's evidence folder."""
         done = subprocess.run(["bash", str(self.helpers / script), *args], capture_output=True, timeout=timeout,
-                              stdin=subprocess.DEVNULL, env=os.environ)
+                              stdin=subprocess.DEVNULL, env={**os.environ, **({"EVIDENCE_DIR": str(folder)} if folder else {})})
         words = (done.stdout + done.stderr).decode("utf-8", "replace").strip()
         if done.returncode == 1:
             raise StepFailed(f"{script}: {words[-400:]}")
         if done.returncode:
             raise Unclear(f"{script}: {words[-400:]}")
         return words
+
+    def stall_at(self, command, act):
+        """Do [act], and stall the route as soon as [command], from Checker.moment, sees what it waits for on the server.
+        Gives whether that came. The word goes straight to the script, because a phase can last only milliseconds."""
+        watcher = self.checker.start(command)
+        stall = None
+        try:
+            if first_line(watcher.stdout, READY) != b"ready":
+                raise Unclear("cannot watch the folder on the server")
+            stall = subprocess.Popen(["bash", str(self.helpers / "remote-route-stall.sh"), "start", "--when-told"],
+                                     stdin=watcher.stdout, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            act()
+            words = stall.communicate(timeout=180)[0].decode("utf-8", "replace").strip()
+            if stall.returncode and NOT_STALLED not in words:
+                raise Unclear(f"remote-route-stall.sh: {words[-400:]}")
+            return stall.returncode == 0
+        except BaseException:                    # also a signal: the route must not stand still when nobody knows of it
+            end_processes(stall)                 # first the script, or it could still stop the route after this
+            if stall:
+                with contextlib.suppress(StepFailed, Unclear, OSError, subprocess.SubprocessError):
+                    self.helper("remote-route-stall.sh", "end")
+            raise
+        finally:
+            end_processes(watcher)               # it can't end by itself while the route stands still
 
     def remove_made(self):
         """Remove [made] from the phone, and nothing that was there before."""
@@ -128,14 +238,13 @@ class Run:
         readers = {"phone": self.phone.tree}
         for name in names:
             readers[name] = lambda name=name: self.server_tree(name)
-        self.world = World(readers)
+        self.world, self.folders = World(readers), "there"
 
-    def outside(self):
-        """Everything the run must not change: the other fixtures on the phone and on the servers."""
-        found = {"phone": without(self.phone.tree(FIXTURES, timeout=900), WORK[len(FIXTURES) + 1:])}
+    def outside(self, servers=True):
+        """Everything the run must not change: the other fixtures on the phone and, with [servers], on the servers."""
+        found = read_all({"phone": lambda: self.phone.tree(FIXTURES, timeout=900)} | {name: lambda server=server: self.checker.tree(server) for name, server in self.servers.items() if servers})
+        found = {place: without(tree, "auto" if place != "phone" else WORK[len(FIXTURES) + 1:]) for place, tree in found.items()}
         found["phone"].pop("test-work", None)
-        for name, server in self.servers.items():
-            found[name] = without(self.checker.tree(server), "auto")
         return found
 
     @staticmethod

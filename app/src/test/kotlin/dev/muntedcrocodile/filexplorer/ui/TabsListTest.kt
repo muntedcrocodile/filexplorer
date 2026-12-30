@@ -12,6 +12,7 @@ import dev.muntedcrocodile.filexplorer.workspace.Bookmark
 import dev.muntedcrocodile.filexplorer.workspace.Tab
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -118,8 +119,33 @@ class TabsListTest {
     @Test fun aTapDependsOnTheTabsThere() {
         val marks = listOf(Bookmark("DL", downloads), Bookmark("Music", music))
         val list = list(marks, "a" to downloads, "b" to downloads, "c" to music)
-        assertEquals(listOf(FolderTap.OpenTab, FolderTap.ToggleList), list.places.map(::tapOn))
-        assertEquals(listOf(FolderTap.ShowList, FolderTap.GoTo("c")), list.bookmarks.map(::tapOn))
+        assertEquals(listOf(FolderTap.OpenTab, FolderTap.ToggleList), list.places.map { tapOn(it, false) })
+        assertEquals(listOf(FolderTap.ShowList, FolderTap.GoTo("c")), list.bookmarks.map { tapOn(it, false) })
+    }
+
+    @Test fun aSecondTapOnABookmarkOfAPlaceClosesTheListToo() {
+        val bookmark = list(listOf(Bookmark("DL", downloads)), "a" to downloads, "b" to downloads).bookmarks.single()
+        assertEquals(FolderTap.ShowList, tapOn(bookmark, listShown = false))
+        assertEquals(FolderTap.ToggleList, tapOn(bookmark, listShown = true))
+    }
+
+    @Test fun aListShownByATapCountsAsShownAlsoAfterScrollingBack() {
+        fun row(closed: Set<Location> = emptySet()) = rows(list(emptyList(), "a" to downloads, "b" to downloads), "a", folders = closed)
+            .filterIsInstance<TabsRow.Folder>().single { it.folder.location == downloads }
+        assertFalse(listShown(row(), onScreen = false, lastShown = null)) // The first tap still shows it.
+        assertTrue(listShown(row(), onScreen = false, lastShown = downloads))
+        assertTrue(listShown(row(), onScreen = true, lastShown = null))
+        assertFalse(listShown(row(), onScreen = false, lastShown = music))
+        assertFalse(listShown(row(closed = setOf(downloads)), onScreen = true, lastShown = downloads))
+        assertFalse(listShown(null, onScreen = false, lastShown = downloads))
+    }
+
+    @Test fun aTapUsesTheTabsThatAreThereNow() {
+        val marks = listOf(Bookmark("Music", music))
+        val drawn = list(marks, "a" to music).bookmarks.single()
+        assertEquals(FolderTap.OpenTab, tapOn(list(marks).now(drawn)!!, false))
+        assertEquals(FolderTap.GoTo("b"), tapOn(list(marks, "b" to music).now(drawn)!!, false))
+        assertNull(list(emptyList(), "a" to music).now(drawn))
     }
 
     @Test fun theMenuOffersOnlyWhatFits() {

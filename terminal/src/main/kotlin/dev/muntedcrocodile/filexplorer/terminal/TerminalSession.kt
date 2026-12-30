@@ -122,6 +122,7 @@ class TerminalSession(columns: Int = 80, rows: Int = 24, private val transcriptR
                         transport = null
                         output = null
                         exitCode = code
+                        emulator.promptEnded() // Nobody draws it again.
                         listeners.forEach { it.onExit(code) }
                     }
                 })

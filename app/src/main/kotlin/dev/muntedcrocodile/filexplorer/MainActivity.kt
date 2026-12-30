@@ -152,7 +152,7 @@ internal fun tabWithShell(ws: WorkspaceState, sshAvailable: (Location.Remote) ->
 private fun showRunningShell() = showShell(Workspace::activate) {
     tabWithShell(Workspace.state.value, FeatureScreens::terminalAvailable) { id ->
         TabShells(
-            local = TerminalRegistry.get(id)?.terminal?.isRunning == true,
+            local = TerminalRegistry.isRunning(id),
             ssh = SshSessions.get(id)?.takeIf { it.terminal.isRunning }?.let { it.connectionId to it.fingerprint },
         )
     }

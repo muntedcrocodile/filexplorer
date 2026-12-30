@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""The stand-in app's private data, terminal home, View page, drafts, grid and About page, and an update of it."""
+"""The stand-in app's private data, terminal home, Settings, drafts, grid and About page, and an update of it."""
 import os
 import re
+import shlex
 import subprocess
 
 from fake_archives import ArchiveApp
@@ -27,7 +28,7 @@ class ReleaseApp(ArchiveApp):
         """A newer version is installed over this one."""
         self.stop()
         self.stops = 0
-        self.version = ("0.2.1", "201000")
+        self.version, self.old = ("1.0.0", "1000000"), False
         for fault, act in {
             "the update loses a tab": lambda: self.tabs.pop(),
             "the update loses the bookmark": self.bookmarks.clear,
@@ -64,6 +65,7 @@ class ReleaseApp(ArchiveApp):
         for path in sorted(folder.iterdir())[self.offset:self.offset + WINDOW]:
             self.node(path.name)
             self.node(f"Details and actions for {path.name}", x=1300, y=self.y, width=90)
+        self.draw_selected()
 
     def turn(self):
         self.grid, self.offset = not self.grid, 0
@@ -73,11 +75,8 @@ class ReleaseApp(ArchiveApp):
         self.field("Name")
         self.node("Save", lambda: (self.bookmarks.append(self.here), setattr(self, "bookmark", self.text["Name"]), self.show()))
 
-    def draw_locations(self):
-        super().draw_locations()
-        for _ in self.bookmarks:
-            self.node(self.bookmark)
-        self.node("Recovery drafts…", lambda: self.show("drafts"))
+    def marks(self):
+        return [(address, self.bookmark) for address in self.bookmarks]
 
     def draw_drafts(self):
         self.node("Unsaved changes")
@@ -85,23 +84,27 @@ class ReleaseApp(ArchiveApp):
             self.node(name)
             self.node(f"Saved 12:00 · {len(text)} characters · UTF-8")
 
-    # View and About
+    # Settings and About
 
-    def draw_view(self):
-        super().draw_view()
-        self.choice(HIDDEN, self.hidden, lambda: setattr(self, "hidden", not self.hidden), "checkbox")
-        for name in self.presets:
-            self.node(name)
-        self.field("New preset name")
-        self.node("Save current", lambda: self.presets.append(self.text.pop("New preset name")))
-        self.node("About & licences", lambda: self.show("about"))
+    def draw_group(self, group):
+        super().draw_group(group)
+        if group == "View":
+            self.choice(HIDDEN, self.hidden, lambda: setattr(self, "hidden", not self.hidden), "checkbox")
+            for name in self.presets:
+                self.node(name)
+            self.field("New preset name")
+            self.node("Save current", lambda: self.presets.append(self.text.pop("New preset name")))
+        elif group == "About":
+            self.node("About & licences", lambda: self.show("about"))
+        elif group == "Drafts":
+            self.node("Recovery drafts…", lambda: self.show("drafts"))
 
     def draw_about(self):
         version = "0.1.9" if self.bad("About shows another version") else self.version[0]
         self.node(f"FileXplorer {version} ({self.version[1]})")
         self.node("Free software under the GNU Affero General Public License v3.0 or later. Source: x")
         self.node("Copyright © 2026 FileXplorer contributors")
-        self.node("Open-source licences")
+        self.node("OPEN-SOURCE LICENCES")
         for name in ("FileXplorer", "Bouncy Castle"):
             self.node(name, lambda name=name: self.show("licence", name))
 
@@ -114,8 +117,6 @@ class ReleaseApp(ArchiveApp):
     # agent-device
 
     def command(self, *args, stdin=None):
-        if args[0] == "scroll" and self.grid and not self.bad("the grid does not scroll"):
-            self.offset = min(self.offset + 50, 1940) if args[1] == "down" else max(self.offset - 50, 0)
         if args[0] == "open":
             for job in self.jobs:
                 if job["status"] == "Paused" and self.bad("the paused copy starts by itself"):
@@ -132,7 +133,7 @@ class ReleaseApp(ArchiveApp):
         command = command.replace("/data/user_de/0/dev.muntedcrocodile.filexplorer", f"{self.root}/data/de")
         command = re.sub(r"(?<![\w/])/sdcard", str(self.root / "sdcard"), command)
         if "tar -cf" in command and "/appdata.tar" in command:
-            return self.copy_data(command)
+            return self.copy_data(shlex.split(command)[2])        # what sh -c gets
         return self.shell_line(command)
 
     def shell_line(self, command):

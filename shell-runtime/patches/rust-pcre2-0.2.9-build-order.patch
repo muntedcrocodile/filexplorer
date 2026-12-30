@@ -1,0 +1,24 @@
+Compile the C files of PCRE2 in a fixed order. SPDX-License-Identifier: Unlicense OR MIT
+Changed for FileXplorer on 2026-12-28: pcre2-sys took them in the order in which the directory lists
+them, so two builds of fish could differ.
+
+--- a/pcre2-sys/build.rs
++++ b/pcre2-sys/build.rs
+@@ -46,9 +46,14 @@
+     }
+ 
+     builder.include(upstream.join("src")).include(upstream.join("include"));
+-    for result in std::fs::read_dir(upstream.join("src")).unwrap() {
+-        let dent = result.unwrap();
+-        let path = dent.path();
++    // The order of a directory differs between machines, and the order of the
++    // files here is the order of their code in the program.
++    let mut paths: Vec<PathBuf> = std::fs::read_dir(upstream.join("src"))
++        .unwrap()
++        .map(|result| result.unwrap().path())
++        .collect();
++    paths.sort();
++    for path in paths {
+         if path.extension().map_or(true, |ext| ext != "c") {
+             continue;
+         }

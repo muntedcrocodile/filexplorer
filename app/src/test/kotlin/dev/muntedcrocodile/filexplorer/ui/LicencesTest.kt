@@ -32,9 +32,6 @@ class LicencesTest {
                 assertTrue("No About entry for $file", "${directory.name}/${file.name}" in referenced)
             }
         }
-        for (file in listOf("zsh-LICENCE.txt", "ncurses-COPYING.txt", "SOURCES.txt")) {
-            assertTrue("filexplorer-shell/notices/$file" in referenced)
-        }
     }
 
     @Test fun commonsCompressShowsItsOwnNoticeAlongsideTheLicence() {

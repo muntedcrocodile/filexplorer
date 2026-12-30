@@ -37,6 +37,20 @@ class ExtraKeysView @JvmOverloads constructor(context: Context, attrs: Attribute
     val latch = ModifierLatch()
 
     private val density = resources.displayMetrics.density
+
+    /** How many rows of keys show. A single one is the lower row, with TAB, CTRL, ALT and the arrows. */
+    var rows = TerminalKeys.Extra.ROWS.size
+        set(value) {
+            if (field == value) return
+            field = value
+            for (i in 0 until childCount) getChildAt(i).visibility = if (i >= childCount - value) VISIBLE else GONE
+            visibility = if (value > 0) VISIBLE else GONE
+        }
+
+    /** What [rows] rows of keys take in pixels. */
+    fun heightOf(rows: Int): Int =
+        if (rows == 0) 0 else rows * ((KEY_DP * density).roundToInt() + 2 * (1 * density).roundToInt()) + 2 * (3 * density).roundToInt()
+
     private val keyViews = HashMap<TerminalKeys.Extra, TextView>()
     private val onLatchChanged: () -> Unit = { refreshModifiers() }
 
@@ -51,14 +65,31 @@ class ExtraKeysView @JvmOverloads constructor(context: Context, attrs: Attribute
             for (key in row) {
                 val v = makeKey(key)
                 keyViews[key] = v
-                line.addView(v, LayoutParams(0, (32 * density).roundToInt(), 1f).apply {
-                    val m = (1 * density).roundToInt()
-                    setMargins(m, m, m, m)
-                })
+                line.addView(v, keyParams())
             }
             addView(line, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         }
         refreshModifiers()
+    }
+
+    /** A key of the app at the end of the lower row, or null if it was never shown. */
+    var menuKey: TextView? = null
+        private set
+
+    /** Shows the key for a menu of the app in [color], read to screen readers as [description], or takes it away with null. */
+    fun showMenuKey(description: String?, color: Int, onTap: () -> Unit) {
+        if (description == null) {
+            menuKey?.visibility = GONE
+            return
+        }
+        val key = menuKey ?: plainKey(MENU_KEY).apply {
+            setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+            (getChildAt(childCount - 1) as LinearLayout).addView(this, keyParams())
+        }.also { menuKey = it }
+        key.visibility = VISIBLE
+        key.setTextColor(color)
+        key.contentDescription = description
+        key.setOnClickListener { it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP); onTap() }
     }
 
     override fun onAttachedToWindow() {
@@ -72,10 +103,13 @@ class ExtraKeysView @JvmOverloads constructor(context: Context, attrs: Attribute
         super.onDetachedFromWindow()
     }
 
-    @SuppressLint("ClickableViewAccessibility")
-    private fun makeKey(key: TerminalKeys.Extra): TextView = TextView(context).apply {
-        text = key.label
-        contentDescription = key.description
+    private fun keyParams() = LayoutParams(0, (KEY_DP * density).roundToInt(), 1f).apply {
+        val m = (1 * density).roundToInt()
+        setMargins(m, m, m, m)
+    }
+
+    private fun plainKey(label: String): TextView = TextView(context).apply {
+        text = label
         gravity = Gravity.CENTER
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
         // At large font sizes "HOME" would wrap and lose a letter in a key of fixed size.
@@ -86,9 +120,20 @@ class ExtraKeysView @JvmOverloads constructor(context: Context, attrs: Attribute
         isFocusable = false
         isFocusableInTouchMode = false
         isClickable = true
-        isLongClickable = key.isModifier
         isSoundEffectsEnabled = false
         background = keyBackground(ModifierLatch.State.OFF)
+        accessibilityDelegate = object : AccessibilityDelegate() {
+            override fun onInitializeAccessibilityNodeInfo(host: android.view.View, info: AccessibilityNodeInfo) {
+                super.onInitializeAccessibilityNodeInfo(host, info)
+                info.className = android.widget.Button::class.java.name
+            }
+        }
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun makeKey(key: TerminalKeys.Extra): TextView = plainKey(key.label).apply {
+        contentDescription = key.description
+        isLongClickable = key.isModifier
         accessibilityDelegate = object : AccessibilityDelegate() {
             override fun onInitializeAccessibilityNodeInfo(host: android.view.View, info: AccessibilityNodeInfo) {
                 super.onInitializeAccessibilityNodeInfo(host, info)
@@ -179,7 +224,9 @@ class ExtraKeysView @JvmOverloads constructor(context: Context, attrs: Attribute
         return (0xff shl 24) or (ch(16) shl 16) or (ch(8) shl 8) or ch(0)
     }
 
-    private companion object {
-        const val REPEAT_INTERVAL_MS = 60L
+    companion object {
+        const val MENU_KEY = ">_"
+        private const val REPEAT_INTERVAL_MS = 60L
+        private const val KEY_DP = 32
     }
 }

@@ -240,14 +240,16 @@ class Device:
             self.until(lambda screen: (node := screen.choice(label)) and bool(screen.control(node).checked) == wanted,
                        f"{label!r} to change", 5)
 
-    def seek(self, label, tries=12):
-        """Bring [label], or a label that matches a compiled pattern, onto the screen, scrolling down and then up."""
+    def seek(self, label, tries=12, patience=1):
+        """Bring [label], or a label that matches a compiled pattern, onto the screen, scrolling down and then up. The end of
+        the page is where [patience] scrolls change nothing. While a text that is taller than its room goes by, nothing changes either."""
         def there(screen):
             return screen.has(label) if isinstance(label, str) else bool(screen.matching(label.pattern))
         end = self.clock() + 3        # a list may still be loading
         while not there(screen := self.look()) and self.clock() < end:
             self.pause(0.3)
         for direction in ("down", "up"):
+            same = 0
             for _ in range(tries):
                 if there(screen):
                     return
@@ -255,7 +257,8 @@ class Device:
                 self.run("scroll", direction, "0.5", check=False)
                 self.pause(0.5)
                 screen = self.look()
-                if [(node.label, node.box) for node in screen.nodes] == before:
+                same = same + 1 if [(node.label, node.box) for node in screen.nodes] == before else 0
+                if same == patience:
                     break
         if not there(screen):
             raise ScreenError(f"{label!r} is not on this screen, not even after scrolling")

@@ -8,6 +8,8 @@ import android.graphics.Canvas
 import android.graphics.Rect
 import android.graphics.Typeface
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.text.InputType
 import android.text.Selection
@@ -67,6 +69,9 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
     /** Latching Ctrl/Alt from the extra-key strip; consumed by the next key from any source. */
     var modifiers: ModifierLatch? = null
 
+    /** Shows the user that programs changed the clipboard this many times. Without it they can't change it. */
+    var onProgramCopy: ((changes: Int) -> Unit)? = null
+
     var imeMode: ImeMode = ImeMode.TERMINAL
         set(value) {
             if (field == value) return
@@ -118,7 +123,7 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
 
     private val listener = object : TerminalViewListener({ session?.isRunning == true }) {
         override fun onScreenUpdated() = this@TerminalView.onScreenUpdated()
-        override fun onCopyToClipboard(text: String) = copyToClipboard(text)
+        override fun onCopyToClipboard(text: String) = programClipboard.set(text)
         // The input connection, the selection and what the screen reader has read belong to the old emulator.
         override fun onEmulatorReplaced() {
             resetInput()
@@ -190,6 +195,12 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
         super.onDetachedFromWindow()
     }
 
+    /** The height in which [lines] lines of text fit, in pixels, at the current text size. */
+    fun heightOf(lines: Int): Int = lines * renderer.fontLineSpacing + 2 * pad
+
+    /** Called after a pinch changed the text size. */
+    var onTextSize: (() -> Unit)? = null
+
     private val emulator: TerminalEmulator? get() = session?.emulator
 
     // ------------------------------------------------------------------ size and drawing
@@ -219,6 +230,7 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
         renderer = TerminalRenderer(clamped, Typeface.MONOSPACE)
         prefs.edit().putInt(PREF_TEXT_SIZE, clamped).apply()
         updateSize()
+        onTextSize?.invoke()
     }
 
     private fun onScreenUpdated() {
@@ -512,6 +524,14 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
     // ------------------------------------------------------------------ clipboard
 
     private fun clipboard(): ClipboardManager? = context.getSystemService(ClipboardManager::class.java)
+
+    // The main handler also runs when the view is gone, so the last notice still comes.
+    private val programClipboard = ProgramClipboard(
+        onScreen = { onProgramCopy != null && isAttachedToWindow && isShown && windowVisibility == VISIBLE },
+        write = ::copyToClipboard,
+        tell = { onProgramCopy?.invoke(it) },
+        post = { task, delay -> Handler(Looper.getMainLooper()).postDelayed(task, delay) },
+    )
 
     private fun copyToClipboard(text: String) {
         clipboard()?.setPrimaryClip(ClipData.newPlainText("Terminal", text))

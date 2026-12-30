@@ -2,7 +2,7 @@
 """Section "terminal": the shells on the phone and over SSH. What they print is drawn, not text, so commands write files."""
 import re
 
-from checks import Unclear, quote
+from checks import Unclear, in_sh, quote
 from gestures import Hand
 from phone import SHOWN_WORK, WORK
 from settings import turned
@@ -15,11 +15,11 @@ from world import StepFailed
 CTRL, C = 113, 31          # Android's key codes
 COLOURS = "; ".join(f"printf '\\033[{31 + i}m{word}\\033[0m '" for i, word in enumerate(("red", "green", "yellow", "blue", "purple", "cyan")))
 HOSTILE = (r"printf '\033[999999999;1H\033]0;x'", "head -c 2000 /dev/urandom", "head -c 2000 /dev/urandom")
-WORDS = "clear; for i in 1 2 3 4 5 6 7 8 9; do echo first$i second$i third$i; done"
+WORDS = in_sh("clear; for i in 1 2 3 4 5 6 7 8 9; do echo first$i second$i third$i; done")
 
 
 class Shell:
-    """The terminal of the active tab. Its commands write their results into [out], which [read] gets and [drop] removes."""
+    """The terminal of the active tab. What [ask] runs gets the variables and the folder of this very shell. Its commands write their results into [out], which [read] gets and [drop] removes."""
 
     def __init__(self, run, out, read, drop):
         self.run, self.out, self.read, self.drop = run, out, read, drop
@@ -33,7 +33,7 @@ class Shell:
         """What [command] prints."""
         d = self.run.device
         self.drop()
-        terminal_line(self.run, f"({command}) > {self.out} 2>&1; echo end >> {self.out}", wait=1)
+        terminal_line(self.run, in_sh(f"({command}) > {self.out} 2>&1; echo end >> {self.out}"), wait=1)
         end = d.clock() + seconds
         while not (text := self.read()).endswith("end\n"):
             if d.clock() > end:
@@ -73,7 +73,7 @@ def output(run, shell, where, folder):
             raise StepFailed("the shell does not go on after long output")
     with run.step(f"D5-{where}-turn", f"The shell {where} goes on when the phone is turned, and knows its new size") as notes:
         with turned(run, wide=False):
-            terminal_line(run, "MARK=still-here", wait=1)
+            terminal_line(run, "export MARK=still-here", wait=1)
             upright = shell.size()
         with turned(run, wide=True):
             across, mark = shell.size(), shell.ask("echo $MARK")
@@ -87,9 +87,9 @@ def output(run, shell, where, folder):
             raise StepFailed("the shell was not told its new size")
 
 
-def following(run, shell, folder):
+def following(run, shell, folder, step="D5-cd", what="The file list follows cd in the terminal, and the terminal follows the list"):
     app, d = run.app, run.device
-    with run.step("D5-cd", "The file list follows cd in the terminal, and the terminal follows the list"):
+    with run.step(step, what):
         terminal_line(run, "cd sub")
         app.page("Explore")
         app.at(f"{folder}/sub", 10)
@@ -137,7 +137,7 @@ def hostile(run, shell, where):
 def ending(run, shell, where, code, says, again):
     d = run.device
     with run.step(f"D5-{where}-exit", f"exit ends the shell {where}; the page says so, and \"{again}\" starts a new one"):
-        terminal_line(run, "MARK=old; " + f"exit {code}")
+        terminal_line(run, f"export MARK=old; exit {code}")
         d.wait(says, 15)
         d.tap(again)
         d.gone(says, 30)
@@ -187,8 +187,9 @@ def terminal(run):
             d.pause(5)
         selected_text(run)
         app.page("Explore")
-    for part in (local, remote, select):
-        run.part(part)
+    run.part(local, "D5-phone-*", "D5-cd", "Q6-phone")
+    run.part(remote, "D5-server-*", "Q6-server")
+    run.part(select, "Q6-select")
     with run.step("D5-files", "No file changed, and no process of a shell is left") as notes:
         run.world.check("the terminal")
         app.restart()

@@ -7,9 +7,12 @@ import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.jobs.JobManager
+import dev.muntedcrocodile.filexplorer.remote.Remote
 import dev.muntedcrocodile.filexplorer.workspace.Workspace
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -39,6 +42,21 @@ object Archives {
                 (owners - current).forEach(ArchivePasswords::closeTab)
                 owners = current
             }
+        }
+    }
+
+    /** Call it after the connections are registered and [JobManager] is started. Also removes what an earlier process left behind. */
+    fun removeUnusedCopies() {
+        // Read here and not in the coroutine, so that a wrong order always fails and not only sometimes.
+        val journalRead = JobManager.loaded
+        val connections = Remote.store.connections
+        ArchiveStaging.connectionExists = { id ->
+            // A list that could not be read is empty too, but says nothing about deleted connections.
+            Remote.store.run { get(id) != null || (connections.value.isEmpty() && problem.value != null) }
+        }
+        CoroutineScope(Dispatchers.IO).launch {
+            combine(Workspace.state.map { it.tabs }, connections, journalRead) { tabs, _, _ -> tabs }
+                .collect { tabs -> ArchiveStaging.tabsAt(tabs.associate { it.id to it.location }) }
         }
     }
 }

@@ -3,14 +3,20 @@
 # FileXplorer
 
 A file manager and terminal for Android. Browse the files on your phone, on your servers
-and inside archives, and open a real zsh shell in any local folder.
+and inside archives, and open a real shell in any local folder.
 
 It is free software, has no ads or tracking, and does not need root. It runs on Android 15
 or later, on 64-bit ARM phones and tablets. Get it with [Obtainium or as an APK](#install).
 
-**This is an alpha version.** It has been tested on few devices, and the full test on a phone has
-not finished yet. Keep backups of files that matter, and read the
-[known limits](#known-limits) first.
+Keep backups of files that matter, and read the [known limits](#known-limits) first.
+
+Version 1.0.0 was tested on one 64-bit ARM phone with its file jobs, archives, the editor, the
+terminal and Linux. It ran Android 17, on a userdebug build of LineageOS, not the maker's own
+system. Test servers: OpenSSH, Samba and Apache (WebDAV); for SFTPGo and rclone only connecting and
+opening a file. The update from 0.2.1 was tested with builds signed with a test key. On GrapheneOS
+only the terminal with fish and Linux was tried, with an earlier test build. Not tried: TalkBack and
+other phones. The [notes of 1.0.1](docs/releases/v1.0.1.md) say what was tested again for that
+version.
 
 <!--
 Screenshots: remove this comment's markers once the files exist.
@@ -18,7 +24,7 @@ Screenshots: remove this comment's markers once the files exist.
 <p>
   <img src="fastlane/metadata/android/en-US/images/phoneScreenshots/01-list.png" width="200" alt="A folder in the list view, with permissions, owner, size and time for each item">
   <img src="fastlane/metadata/android/en-US/images/phoneScreenshots/02-grid.png" width="200" alt="A folder of photos in the grid view">
-  <img src="fastlane/metadata/android/en-US/images/phoneScreenshots/03-terminal.png" width="200" alt="The terminal running zsh, with two rows of extra keys">
+  <img src="fastlane/metadata/android/en-US/images/phoneScreenshots/03-terminal.png" width="200" alt="The terminal, with two rows of extra keys">
   <img src="fastlane/metadata/android/en-US/images/phoneScreenshots/04-job.png" width="200" alt="A copy job showing its progress">
   <img src="fastlane/metadata/android/en-US/images/phoneScreenshots/05-editor.png" width="200" alt="A source file open in the editor">
   <img src="fastlane/metadata/android/en-US/images/phoneScreenshots/06-archive.png" width="200" alt="The contents of an archive shown as a folder">
@@ -29,8 +35,10 @@ Screenshots: remove this comment's markers once the files exist.
 
 ## Features
 
-- **Terminal.** Each tab in a local folder can run zsh there, and the shell and the file
-  list follow each other when you change directory. Extra keys give you Esc, Tab, Ctrl, Alt, the
+- **Terminal.** Each tab in a local folder can run the fish shell there, and the shell and the
+  file list follow each other when you change directory. fish suggests commands as you type, and
+  Up or Ctrl-R searches the saved history. Tap **Terminal** again and choose **Linux** for a small Linux
+  system in which you can install programs such as git and Python, without root access. Extra keys give you Esc, Tab, Ctrl, Alt, the
   arrows and more. SFTP connections can open an SSH terminal on the server, optionally in
   tmux.
 - **Browsing.** One list of places, bookmarks and open tabs, a split view of two folders, and a
@@ -41,7 +49,8 @@ Screenshots: remove this comment's markers once the files exist.
 - **Servers and other storage.** SFTP, SMB 3 and WebDAV over HTTPS, and folders from other
   apps through Android's folder picker.
 - **Copy, cut and paste.** Copy or cut files in one folder and paste them in another, also
-  between the phone, servers and archives. Paste first checks whether the files have changed.
+  between the phone and servers. You can also copy files out of an archive. Paste first checks
+  whether the files have changed.
 - **File operations.** Copy, move, delete, checksum, extract and compress run as jobs that
   you can pause, resume or cancel, with a result for each item. If a name is taken, you
   choose replace, skip or keep both. When a move has to copy a file, the copy is compared
@@ -113,20 +122,34 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
   can be lost without an error. Don't let anything else write to those files until the job has
   ended. Where file times are only exact to one or two seconds, such as on many SD cards and
   some servers, there is one more case: another program rewrites a file with the same size, in
-  the same moment in which the file was last saved. If FileXplorer is replacing or moving that
-  file just then, it may not notice, and the new contents are lost.
+  the same moment in which the file was last saved. If you let FileXplorer replace that file
+  just then, it may not notice, and the new contents are lost.
 - If replacing a file is cancelled or interrupted, or storage runs out, the original can be
   left under a hidden name starting with `.fx-backup-`, or a copy under `.fx-stage-` or
-  `.fxpart-`. Once the job has ended, its failed items name these files, with one exception:
-  when a copy or move breaks off just as the new file gets its name, for example because the
-  connection to a server is lost, a spare copy can stay under a `.fx-stage-` name that no
-  message mentions. The file you copied or moved is then still in its place. Check every
-  hidden file before you delete it. One that a failed item names may be the only copy.
+  `.fxpart-`. Once the job has ended, its failed items name these files. Check every
+  hidden file before you delete it. It may be the only copy.
+- If the connection to a server is lost while a file there is being replaced, there may be no file
+  with the normal name for a while. The old and the new file are then both on the server under hidden
+  names. FileXplorer tries for about two minutes to reconnect and put the old file back. Then the job
+  pauses, and **Resume** tries again. The new file keeps its hidden name, which the job's result tells.
+- FileXplorer doesn't put the old file back if another file has taken its name, if the old file was
+  changed, or if the server can replace files when it renames one, as SFTPGo does. An archive job doesn't
+  put it back either. The job's result names both files and says which is the old one. Turn on **Show
+  hidden entries** in **Settings**, check them, and rename the one you want to keep.
+- On an SFTP server without hard links, another program that saves a file under the same name at the very
+  moment the old file is put back can still lose that file.
+- Some WebDAV servers give neither a file's size in the folder list nor its length when it is
+  downloaded. If the connection breaks there, that can look like the end of the file. The copy is then
+  too short, and a move can delete the original. If the list shows no sizes on your server, copy
+  instead of moving, and compare the copies before you delete anything.
+- If an archive holds a file with the archive's own name, and you extract it into the archive's folder
+  and choose **Replace**, the archive is overwritten while it is being read. Everything not yet
+  extracted is lost. Extract into another folder.
 - An interrupted save in the text editor can leave files starting with `.fx-backup-` and
   `.fx-edit-`. To recover it, open the file again, or open **Recovery drafts** under
   **Settings → Editor**.
-- If a job that replaces a file is interrupted twice, for example because Android closes the
-  app, and another program deletes the new file in between, the job stays paused with
+- A job that version 0.2.1 left interrupted twice while it replaced a file, for example because
+  Android closed the app, can stay paused after the update with
   "Recovery uncertain. Check completed work before choosing Resume.", and resuming it does not
   help. Cancel it. Its failed items then name the hidden files and their folder. The original
   can be under a name starting with `.fx-backup-`, or already back under its own name, so some
@@ -140,9 +163,10 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
   may not be fully written to the drive yet. Eject a USB drive or SD card before you unplug it.
 - A file that changes while it is being archived can be stored with old and new parts mixed,
   without an error. The job fails only if the file's size changes.
-- Without all-files access, Android can hide files in shared storage from the app. Copies and
-  archives then leave them out, and the job does not say so. Grant the access before you copy
-  or archive a folder that you mean to delete.
+- Without all-files access, Android can hide files in shared storage from the app. A copy then
+  leaves them out, and the job still says **Completed**. Grant the access before you copy a folder
+  that you mean to delete. Without it, you also can't cut, paste, delete or create an archive in
+  shared storage.
 - On SFTP servers without usable hard links, a file that another program saves under the same
   name at the same moment can still be overwritten. Where a rename replaces files, as on
   SFTPGo, FileXplorer first claims the name with an empty file, and another program can
@@ -157,6 +181,15 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
   the delete runs.
 - An interrupted copy cannot carry on from the middle of a file. The app starts that file
   again or reports it as failed, and keeps the original.
+- After a restart, Android can give storage and new files other internal values, although nobody
+  changed them. A copy or move goes on, with these limits. Nothing is lost:
+  - A delete job keeps the files that are left. Start it again.
+  - Creating or extracting an archive can fail. What was already extracted stays. Start it again.
+  - A file that a copy or move was to replace can stay as it was. The result says so.
+  - If the restart cuts off the upload of a file to a server, or the replacement of a file, the job
+    does not finish that file. The result names the files that are left and where they are.
+  - The job asks again what to do with files that already exist, even if you chose an answer for all.
+  - The editor can say that a file has changed when you open an unsaved draft.
 - If you choose **Replace** while moving a file from a server or a folder-picker folder, the
   original is kept. The job's results say so.
 - Moving a folder that is on a WebDAV server or in a folder-picker folder leaves the source
@@ -169,6 +202,8 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
   save a new file.
 - Some SFTP servers, such as rclone's, give FileXplorer no safe way to claim a file name. It
   does not create, copy, save or rename files there, and says that no file was changed.
+- Changing only upper and lower case in a name, such as `Photo` to `photo`, fails on shared storage
+  and SD cards. Rename it to a different name first, then to the name you want.
 - Android limits how long background transfers may run. A long job can pause until you
   open the app and resume it.
 - Without root, the app cannot see other apps' private data or change a local file's owner.
@@ -180,32 +215,36 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
 
 - SMB needs version 3 and an account, not guest access. WebDAV needs HTTPS, and some
   changes also need the server to supply strong ETags.
+- If a server stops answering during an upload, **Cancel** can take about 30 seconds. The result names
+  the hidden copy that may be left on the server.
+- Copying many small files to an SFTP server can take several seconds per file.
 - SFTP cannot rule out that another user on the server swaps part of a path between the
   app's check and its use of the file.
 - If the password of an SFTP connection is not saved, and a tab opens its folder and its
   terminal at the same time, the app can ask for the password twice. The terminal then says
   "Credentials changed. Sign in again." and "Could not connect". Tap **Reconnect**.
-- On a WebDAV server such as Apache, the app can refuse to delete a folder that it listed
-  within about a second of a change in it, for example a folder you just made or copied a file
-  into. The message starts with "Nothing was deleted. Item changed." Nothing is lost.
-  **Retry** doesn't help: close the message, tap **Refresh** and delete the folder again. A
-  copy or move of a folder can also fail if you start it that soon. Start it again.
-- If an SFTP server stops answering on an open connection, the app says "The server refused to
-  do this" after a while. Check the server and the network, then try again.
 - To make thumbnails, the app reads the images, videos and PDFs you scroll past in a
   server folder, up to 25 MiB each, on mobile data too. This cannot be turned off.
 - Searching file contents on a server downloads up to 8 MiB of each file it checks.
 
 **Terminal**
 
-- It offers zsh and the commands Android itself includes, with no package manager. Command
-  history is lost when the shell closes.
+- The Android terminal has fish and the commands Android itself includes. Programs can be
+  installed only in the Linux terminal.
+- Working with many files is slower in Linux than in the Android terminal. Folders that only
+  Android can show are refused there.
+- When an update of the app brings a new Linux system, files in your home folder stay. Everything else
+  in Linux is replaced, including programs you added and changes in folders such as `/etc` and
+  `/usr/local`. The Linux terminal tells you which programs are missing, and `restore-programs` installs
+  those from `apk` again, and Bun. Keep your own scripts and programs from pip or npm in your home folder.
+- git in Linux trusts repositories on shared storage, `/storage` and `/sdcard`, although Android and not
+  you owns their files. Other apps with access to your files can change these repositories, and a
+  repository can make git run programs. To check the owner again, delete the lines in `/etc/gitconfig`.
 - SSH terminals do not follow the file list, and Android may end them while the app is
   in the background. SMB, WebDAV, folder-picker folders and archives have no terminal.
-- Turning the phone can overwrite the last line of output in the terminal. Run the command
-  again to see it.
-- In a tab with a shell, "Waiting for the shell prompt" can stay after you tap a folder that
-  you may not open. Tap **Cancel**.
+- In shells other than fish, for example bash on an SSH server, turning the phone while a command is
+  typed can overwrite the last line of output or show the first line of the command twice. In fish a
+  line can show twice after several quick changes.
 
 **Archives**
 
@@ -215,6 +254,15 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
   that point outside the destination folder and special files, such as pipes, are never
   extracted. The job then ends as **Completed with problems**, and its results name what is
   missing, up to 400 items. Check them before you delete the archive.
+- To extract an archive whose contents are larger than 8 GiB, raise the limit in the extract
+  dialog. Such an archive can take a long time to open if it is a compressed TAR, because the app has
+  to read all of it.
+- How many files an archive can have depends on the phone's memory and the length of the paths. On most
+  phones you can open a ZIP with about 25,000 files and a 7z or TAR with about 50,000, and extract about
+  14,000 at once. Phones with little memory manage half of that. For more, open the archive and extract
+  it in parts. If it can't be opened, the message is "Stopped: archive exceeds the index memory limit".
+  Compress can make an archive with more files than that, and then says so. It is not damaged: extract
+  it with another app or, if it is a ZIP without a password, with `unzip` in the Linux terminal.
 - A hard-linked file in a TAR archive becomes a separate copy where hard links are not possible,
   so it takes up its full size again.
 - Extracting an archive with many files to an SFTP server or a folder-picker folder can take

@@ -79,6 +79,9 @@ import dev.muntedcrocodile.filexplorer.editor.EditorSettings
 import dev.muntedcrocodile.filexplorer.editor.Opener
 import dev.muntedcrocodile.filexplorer.fs.DocumentFileSystem
 import dev.muntedcrocodile.filexplorer.fs.visibleName
+import dev.muntedcrocodile.filexplorer.terminal.Linux
+import dev.muntedcrocodile.filexplorer.terminal.ShellKind
+import dev.muntedcrocodile.filexplorer.terminal.TerminalRegistry
 import dev.muntedcrocodile.filexplorer.thumbs.CacheClear
 import dev.muntedcrocodile.filexplorer.thumbs.CacheUsage
 import dev.muntedcrocodile.filexplorer.workspace.Field
@@ -89,6 +92,7 @@ import dev.muntedcrocodile.filexplorer.workspace.SortKey
 import dev.muntedcrocodile.filexplorer.workspace.Strftime
 import dev.muntedcrocodile.filexplorer.workspace.ViewSettings
 import dev.muntedcrocodile.filexplorer.workspace.Workspace
+import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -374,12 +378,35 @@ private class CacheSizes(private val context: Context, private val scope: Corout
     var archives by mutableStateOf<Long?>(null)
         private set
 
+    /** 0 if there is no Linux system. */
+    var linux by mutableStateOf<Long?>(null)
+        private set
+
     private suspend fun sharedUsage(clear: Boolean) = CacheClear.run(clear,
         clearStaging = { Opener.clearStagingCache(context) }, stagingSize = { Opener.stagingCacheSize(context) })
 
     suspend fun read() {
         shared = sharedUsage(false)
         archives = withContext(Dispatchers.IO) { ArchiveStaging.usedBytes() }
+        linux = linuxSize()
+    }
+
+    private suspend fun linuxSize() = withContext(Dispatchers.IO) {
+        try { Linux.files(context).size() } catch (_: IOException) { 0L } // a build without Linux
+    }
+
+    fun removeLinux(format: SizeFormat) = scope.launch {
+        val before = linux ?: 0
+        linux = null
+        AppState.show(withContext(Dispatchers.IO) {
+            try {
+                // One can have been opened in another window since the question.
+                if (Linux.files(context).remove()) "Removed the Linux system and freed ${Format.size(before, format)}." else LINUX_IN_USE
+            } catch (_: IOException) {
+                "Couldn't remove all of the Linux system. Try again."
+            }
+        })
+        linux = linuxSize()
     }
 
     fun clearShared(format: SizeFormat) = scope.launch {
@@ -412,8 +439,11 @@ private class CacheSizes(private val context: Context, private val scope: Corout
     }
 }
 
+private const val LINUX_IN_USE = "Close the Linux terminals first."
+
 @Composable
 private fun CacheGroup(sizes: CacheSizes) {
+    var removing by remember { mutableStateOf(false) }
     val format = Workspace.state.collectAsState().value.defaults.sizeFormat
     fun size(bytes: Long?) = bytes?.let { Format.size(it, format) } ?: "Checking…"
     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 4.dp)) {
@@ -428,6 +458,13 @@ private fun CacheGroup(sizes: CacheSizes) {
             "Copies that unfinished jobs need are kept.", fontSize = 11.sp, modifier = Modifier.weight(1f))
         BarButton("Clear", enabled = sizes.archives != null) { sizes.clearArchives(format) }
     }
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 4.dp)) {
+        Text("Linux system of the terminal, with the programs installed in it: ${size(sizes.linux)}", fontSize = 11.sp, modifier = Modifier.weight(1f))
+        BarButton("Remove", Fx.danger, enabled = (sizes.linux ?: 0) > 0) {
+            if (TerminalRegistry.inUse(ShellKind.LINUX)) AppState.show(LINUX_IN_USE) else removing = true
+        }
+    }
+    if (removing) ConfirmDialog(removeLinuxQuestion(size(sizes.linux)), { removing = false }) { sizes.removeLinux(format) }
 }
 
 // ---------------------------------------------------------------- Storage access

@@ -9,7 +9,7 @@ from steps_transfers import Side, hashes, judge, put
 from world import FilesLost, StepFailed
 
 NOBODY = "192.0.2.1"              # an address for examples, where nobody answers
-BIG = "stall-src/big.bin"         # 150 MB, on the SFTP server
+BIG = "stall-src/big.bin"         # 60 MB, on the SFTP server
 ENDS = 40                         # seconds in which a cancelled job must end without its server
 SLEEP, WAKE = 223, 224            # Android's key codes
 MOVING = r"Running · \d+/\d+ items? · (?!0(\.0+)? )[\d.,]+ [kMG]?B of .*"
@@ -26,7 +26,7 @@ def dead_server(run):
         app.connections()
         if d.look().has(f"Delete {name}"):
             app.delete_connection(name)
-        add(run, "dead", run.servers["sftp"], host=NOBODY)
+        add(run, "dead", run.servers["sftp"], host=NOBODY, start=False)     # with a start folder the app opens the tab before it connects
         tap(name)
         d.wait("Connecting…", 5)
         start = d.clock()
@@ -44,8 +44,7 @@ def dead_server(run):
         app.at(run.servers["sftp"].address, 30)
         app.connections()
         app.delete_connection(name)
-        d.back()
-        app.file_list()
+        app.to_files()
 
 
 def form(run):
@@ -91,8 +90,7 @@ def form(run):
         if d.look().containing("Connection works"):
             raise StepFailed("the page still says that the connection works")
         discard()
-        d.back()
-        app.file_list()
+        app.to_files()
 
 
 def slow_answer(run):
@@ -111,8 +109,7 @@ def slow_answer(run):
         d.until(lambda screen: app.shows(screen, server.address) and not app.on_connections(screen), "the server's folder", 60)
         app.connections()
         app.delete_connection(name)
-        d.back()
-        app.file_list()
+        app.to_files()
 
 
 # A server that stalls: the forwarder of this run stands still, and no data moves
@@ -178,7 +175,7 @@ def stalled(run):
     with run.step("P3-up", "Cancel an upload to a server that stalls: it ends soon, and the older file is there") as notes:
         put(run, "stall/start/up", old)
         put(run, "stall/from", {})
-        phone.make_big(f"{WORK}/stall/from/big.bin", 150)
+        phone.make_big(f"{WORK}/stall/from/big.bin", 60)
         run.world.expected["phone"]["stall/from/big.bin"] = phone.tree()["stall/from/big.bin"]
         run.world.check("the fixtures")
         app.clear_jobs()
@@ -223,7 +220,11 @@ def wake_locks(run):
     found = re.search(r"\b(?:userId|appId|uid)=(\d+)", run.phone.shell(f"dumpsys package {run.phone.package}", check=False))
     if not found:
         raise Unclear("the phone does not tell the app's number")
-    return [line.strip() for line in run.phone.shell(f"dumpsys power | grep -E 'WAKE_LOCK.*uid={found[1]}\\b'", check=False).splitlines() if line.strip()]
+    # Android's grep does not know \b.
+    lines = run.phone.shell(f"dumpsys power | grep -E 'WAKE_LOCK.*uid={found[1]}([^0-9]|$)'", check=False).splitlines()
+    if wrong := [line for line in lines if line.startswith("grep:")]:
+        raise Unclear(f"the phone cannot search its list: {wrong[0]}")
+    return [line.strip() for line in lines if line.strip()]
 
 
 def dark(run):
@@ -271,6 +272,37 @@ def dark(run):
             raise StepFailed(f"the app still keeps the phone awake: {'; '.join(kept)}")
 
 
+def awake(run):
+    app, phone = run.app, run.phone
+    far = Side(run, 2, "sftp", f"{run.servers['sftp'].address}/auto")
+    with run.step("D7-awake", "The app keeps the phone awake during a copy, and no longer than that") as notes:
+        put(run, "awake", {})
+        phone.make_big(f"{WORK}/awake/awake.bin", 20)
+        run.world.expected["phone"]["awake/awake.bin"] = phone.tree()["awake/awake.bin"]
+        run.world.check("the fixtures")
+        app.clear_jobs()
+        far.show_on_server_root()
+        Side(run, 1, "phone", SHOWN_WORK).show("awake")
+        app.select(["awake.bin"])
+        title = app.transfer(["awake.bin"], far.base)
+        app.page("Jobs")
+        app.until_status(title, "Running")
+        during = wake_locks(run)
+        still = app.job(run.device.look(), title)
+        line = app.finish(title)
+        run.world.expected["sftp"]["awake.bin"] = run.world.expected["phone"]["awake/awake.bin"]
+        run.world.check("the copy")
+        judge(line, notes)
+        if not still.startswith("Running"):
+            raise Unclear("the copy was over before the phone was asked")
+        if not during:
+            raise StepFailed("nothing kept the phone awake during the copy")
+        run.device.pause(5)
+        if kept := wake_locks(run):
+            raise StepFailed(f"the app still keeps the phone awake: {'; '.join(kept)}")
+        notes.append(f"during the copy: {'; '.join(during)}")
+
+
 def trouble(run):
     with run.step("Q2-start", "A connection, and a folder on the server"):
         ensure(run, "sftp")
@@ -278,5 +310,6 @@ def trouble(run):
         run.app.tab(2)
         server_folder(run, "sftp")
         run.watch("sftp")
-    for part in (dead_server, form, slow_answer, stalled, dark):
-        run.part(lambda part=part: part(run))
+    parts = {dead_server: ["Q2-dead"], form: ["Q2-back", "Q2-test"], slow_answer: ["Q2-key"], stalled: ["P3-*"], dark: ["D7"], awake: ["D7-awake"]}
+    for part, steps in parts.items():
+        run.part(lambda part=part: part(run), *steps)

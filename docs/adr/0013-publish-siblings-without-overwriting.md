@@ -69,6 +69,13 @@ If that session cannot confirm the result, reconcile both names.
   or a directory with mkdir. Record device and inode and recheck the empty
   reservation before rename. Remove only a matching empty reservation on
   failure. Report the ambiguous destination when cleanup cannot be confirmed.
+  That rename can hang and still take effect long after the job was cancelled.
+  Until it has returned, no other job and no new file or folder may replace the
+  reservation or take its name. Saving the opened file in the editor checks it
+  before it writes a stage and its save record. "Save as" checks it before it
+  writes a stage, and works without a save record. A rename through Android's
+  document provider checks it before it asks the provider. The list of these
+  names is kept in memory only, because the rename ends with the process.
 - SAF creates a distinct document and checks its name, identity and contents
   before consuming the stage. The document can be visible during copying.
   On verification failure keep both names for reconciliation. Even matching
@@ -93,9 +100,9 @@ If that session cannot confirm the result, reconcile both names.
   the `W/` prefix; anything else is a change and the operation stops. A strong
   ETag is still required afterwards, so weak-only servers remain unsupported.
   A caller's weak validator matches the strong form only with the same known
-  size and modification time. Folders have no size. For a collection DELETE the
-  same modification time is enough, because the two listings and not the tag
-  show that the folder is empty. The publisher's own version checks (expected
+  size and modification time. Folders have no size, so for a folder the same
+  modification time is enough. Before a collection DELETE the two listings and not
+  the tag show that the folder is empty. The publisher's own version checks (expected
   original and staged file) and the editor's save checks use the same rule.
   Remaining limit: server modification times are coarse (one second, or two
   on FAT), so a same-size rewrite made between the first weak look and the
@@ -249,7 +256,16 @@ the move removes the source only if it is on local storage. For any other source
 the worker keeps it and its source folders, and says why. After a restart the
 guarantee is no longer known, so an interrupted publication keeps such a
 source too. Just before removal the worker checks the source against the plan and compares
-its SHA-256 with the copy. One limit is accepted here: if a server or provider
+its SHA-256 with the copy. Storage can report times in steps of up to two
+seconds, so an edit after that comparison could go unseen if the file was also
+changed just before the job. The comparison therefore waits until 3 seconds after
+the job started. If the ctime is not the planned one, the job can have accepted it only
+just now, so it waits until 3 seconds after this check instead. A file on this device
+needs either wait only if its modification time or ctime is within the 3 seconds before
+the comparison. The clock of a server can differ, so there every move waits, once for the
+whole job. In a move to another volume, each further hard link to one file can wait up to
+3 seconds, because removing the link before it gave it another ctime. The same wait comes before the contents check that lets a
+job replace one of its own sources. One limit is accepted here: if a server or provider
 returns an old version of the source, the worker can delete a newer one that it
 never saw.
 
@@ -454,6 +470,59 @@ link count differ, it saves the new ctime with the removal and expects that one
 from then on. If the look or the save doesn't happen, the other links are kept.
 An edit that restores the file time in the instant before that look is missed.
 
+Two values of a local file can change although nobody touched it:
+
+- The device number of a volume. Shared storage on Android is a FUSE file system,
+  which can get another number each time it is mounted, so also after a restart.
+- The ctime of a file. After a start Android scans the storage and gives files that are
+  new since the last start another ctime, up to about a minute later, and so also while a
+  resumed job runs. This includes stages and backups. The kernel can also show an earlier
+  ctime than the one saved below it, until it drops the file from memory. No call
+  shows the saved one sooner.
+
+What must never happen in a copy or move, also then:
+
+- A source is removed although it and its copy were not both read again in this run and
+  found equal, or although its ctime changed after that.
+- A file is replaced or removed because its name, size and modification time match.
+- A stage or backup is taken for the job's own without its random name and its inode, or
+  a stage is published without the SHA-256 that was saved for it.
+- Two addresses of one file count as two files because one device number is old.
+- A job pauses again and again without a reason and a way out.
+
+Before a resumed job compares anything, it gives every saved local entry the number that
+its volume has now, and saves that. A volume is known by its path, such as
+`/storage/emulated/0` or `/storage/<ID>`, which receipts of older versions contain too.
+Folders under `/sdcard`, `/mnt/sdcard` and `/storage/self/primary` are in the shared storage of the
+current Android user. They count as the same volume, so that one file still has one number under
+all its addresses. These three paths themselves are links and stay outside this rule.
+This alone permits nothing: the inode and everything else must still match. So the
+job goes on neither with another card nor in another folder at the same path. If the
+destination folder is missing or has another inode, the job pauses, says which folder it is,
+and asks to connect the storage or to cancel the job and start it again. Numbers of
+other places, such as the app's own folder, are not changed.
+
+A job that waited in the queue, or was cut off before it saved a plan, has only the items and
+the folder that the user chose. Before the first comparison they get the numbers of now too,
+in each run. The same folder rule applies to them.
+
+If only the ctime of a local file differs, that says nothing about its contents, so the job
+reads it. Type, inode, size, modification time, mode, link count, owner and group must be equal.
+
+- The job has not read the source yet, also if it has no plan yet: there is nothing to compare it with. The source is
+  copied as it is now. If a program edited it since the plan, kept its size and
+  restored its modification time, the copy holds the edited contents. Nothing is lost.
+- The job has read it before, or it is a stage or the published copy: the job reads it
+  again, compares it with the saved SHA-256 and from then on expects the ctime from before that
+  reading. If the ctime changes again, it reads once more, at most three times. Then it keeps
+  both files and says why. This also covers a scan between the last check and the removal.
+- The job never read a file that it is to replace. With another ctime the user's choice of
+  Replace no longer counts for it. Both files stay, and the item must be started again.
+
+A deletion job has no saved contents either, so it still refuses such files. Archive jobs
+and the editor's drafts still treat another number or ctime as a change. The editor puts a
+backup back by its SHA-256 and inode, whatever its volume's number is.
+
 Each transfer records a fresh stage name before creation or conditional PUT,
 and the backup name before replacement. Recovery checks all three names.
 A remote write without a confirmed outcome can still become visible after
@@ -476,16 +545,8 @@ and item before MOVE. The exact journalled name provides ownership evidence
 across a MOVE that changes the ETag. Recovery checks the original's type
 and size and binds the exclusive restore to the checked backup validator.
 The publisher and recovery worker persist rollback intent before restoring.
-A rollback that fails or times out is the item's result and names both files.
-It is never sent again. If the app stops during a rollback, or the job pauses
-before sending it, Resume sends it if the backup still passes the checks above
-and the original name is free. A first request that still arrives is harmless,
-because the backup name is unique and neither request overwrites. One gap remains
-on an SFTP server whose RENAME replaces files: another program that replaces the
-placeholder at that moment can lose its file (see
-[SFTP servers and occupied names](#sftp-servers-and-occupied-names)). If the retry
-fails, the worker looks up both names again. The result names the backup unless
-it is gone and a file has the original name.
+What happens when a rollback fails is described in
+[Putting the original back after a lost connection](#putting-the-original-back-after-a-lost-connection).
 If confirmation fails the job reports both names. A writer that knows and
 reuses the private name can still interfere with recovery.
 When the original is confirmed at its backup name and the destination is
@@ -549,3 +610,46 @@ If both paths appear absent on recovery, the MOVE may still be in flight.
 The worker reports both paths as uncertain. Recovery restores that sibling with
 Overwrite: F when the public name is free. If restoration is uncertain the
 job reports both paths. A matching prefix alone never establishes ownership.
+
+## Putting the original back after a lost connection
+
+If the connection to a server is lost during a Replace, there may be no file with the
+normal name. The transfer worker then looks at the backup name first, then at the normal
+name and the stage. If only the backup name is left, it puts the original back. It does the
+same at Resume and after a restart. Archive jobs and the editor don't do this.
+
+These things may never happen:
+
+- A file with the normal name is never overwritten, moved or deleted, whoever made it and
+  even if it is empty. The app then leaves all files and names them.
+- The app never puts an original back on a server that can replace files when it renames
+  one, such as SFTPGo. The new file's own RENAME may still be on its way there and could
+  replace the original. Hard links on such a server change nothing. The app tries the
+  server's behaviour on its own empty files. If that gives no answer, it does the same as on
+  such a server. The rollback on the connection that is still open is not affected.
+- No request is repeated blindly. Each try begins with a new look at the names. If the
+  backup is gone and a file has the normal name, the result says that the original should be
+  back, and not that it is.
+- A late request does no harm. The server refuses a late install because the name is taken.
+  A late first restore finds no backup.
+- A backup that is not the original any more is not put back. It needs the recorded random
+  name, type and size. SFTP also compares the time and mode, and SMB the file index and the
+  exact write time. WebDAV gives a moved file new validators, so a change of the same size
+  is not seen there. Such a file is only moved, so its contents stay.
+- This recovery deletes neither the stage nor the backup and does not send the new file again.
+- While it is open whether the original is back, no result is recorded. "restoring" is saved
+  before the request. So a second loss or the end of the app leads back to the first look.
+
+The worker looks at once and then waits 2, 5, 10, 20, 30, 30 and 30 seconds between further
+looks. It sends at most three restores in one run. While it waits it holds no connection, no
+wake lock and no place among the running jobs. Only the foreground service stays, because
+Android may refuse to start it again. After the last look the job pauses, and Resume starts
+again. A refused sign-in, a changed connection or destination folder, or a taken name ends
+this at once.
+
+Whenever the app gives up, the result names both files, says which one is the old one and
+says what to do.
+
+One small gap remains. OpenSSH without hard links looks at the name first and then renames.
+Another program that takes the name between these two steps can lose its file. The app can't
+see or prevent that.

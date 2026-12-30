@@ -402,6 +402,11 @@ public final class TerminalEmulator {
         resizeScreen();
     }
 
+    /** FileXplorer: another shell uses the screen from now on. */
+    public void promptEnded() {
+        mMainBuffer.promptEnded();
+    }
+
     private void resizeScreen() {
         final int[] cursor = {mCursorCol, mCursorRow};
         int newTotalRows = (mScreen == mAltBuffer) ? mRows : mMainBuffer.mTotalRows;
@@ -1192,7 +1197,7 @@ public final class TerminalEmulator {
                     if (resized) resizeScreen();
                     // Clear new screen if alt buffer:
                     if (newScreen == mAltBuffer)
-                        newScreen.blockSet(0, 0, mColumns, mRows, ' ', getStyle());
+                        blockClear(0, 0, mColumns, mRows);
                 }
                 break;
             }
@@ -1385,6 +1390,7 @@ public final class TerminalEmulator {
                 if (mCursorRow <= mTopMargin) {
                     mScreen.blockCopy(0, mTopMargin, mColumns, mBottomMargin - (mTopMargin + 1), 0, mTopMargin + 1);
                     blockClear(0, mTopMargin, mColumns);
+                    mScreen.separateFromAbove(mTopMargin);
                 } else {
                     mCursorRow--;
                 }
@@ -1472,7 +1478,9 @@ public final class TerminalEmulator {
             }
             break;
             case 'A': // "CSI${n}A" - Cursor up (CUU) ${n} rows.
-                setCursorRow(Math.max(0, mCursorRow - getArg0(1)));
+                int up = getArg0(1);
+                if (up > mCursorRow) mScreen.upBeyondTop(up - mCursorRow);
+                setCursorRow(Math.max(0, mCursorRow - up));
                 break;
             case 'B': // "CSI${n}B" - Cursor down (CUD) ${n} rows.
                 setCursorRow(Math.min(mRows - 1, mCursorRow + getArg0(1)));
@@ -1548,6 +1556,8 @@ public final class TerminalEmulator {
                 int linesToMove = linesAfterCursor - linesToInsert;
                 mScreen.blockCopy(0, mCursorRow, mColumns, linesToMove, 0, mCursorRow + linesToInsert);
                 blockClear(0, mCursorRow, mColumns, linesToInsert);
+                // Below the scroll region, no line moves.
+                if (linesToInsert > 0) mScreen.separateFromAbove(mCursorRow);
             }
             break;
             case 'M': // "${CSI}${N}M" - delete N lines (DL).
@@ -1558,6 +1568,7 @@ public final class TerminalEmulator {
                 int linesToMove = linesAfterCursor - linesToDelete;
                 mScreen.blockCopy(0, mCursorRow + linesToDelete, mColumns, linesToMove, 0, mCursorRow);
                 blockClear(0, mCursorRow + linesToMove, mColumns, linesToDelete);
+                if (linesToDelete > 0) mScreen.separateFromAbove(mCursorRow);
             }
             break;
             case 'P': // "${CSI}{N}P" - delete ${N} characters (DCH).
@@ -1599,6 +1610,7 @@ public final class TerminalEmulator {
                     final int linesToScroll = Math.min(linesBetweenTopAndBottomMargins, linesToScrollArg);
                     mScreen.blockCopy(0, mTopMargin, mColumns, linesBetweenTopAndBottomMargins - linesToScroll, 0, mTopMargin + linesToScroll);
                     blockClear(0, mTopMargin, mColumns, linesToScroll);
+                    mScreen.separateFromAbove(mTopMargin);
                 } else {
                     // "${CSI}${func};${startx};${starty};${firstrow};${lastrow}T" - initiate highlight mouse tracking.
                     unimplementedSequence(b);
@@ -1606,7 +1618,7 @@ public final class TerminalEmulator {
                 break;
             case 'X': // "${CSI}${N}X" - Erase ${N:=1} character(s) (ECH). FIXME: Clears character attributes?
                 mAboutToAutoWrap = false;
-                mScreen.blockSet(mCursorCol, mCursorRow, Math.min(getArg0(1), mColumns - mCursorCol), 1, ' ', getStyle());
+                blockClear(mCursorCol, mCursorRow, Math.min(getArg0(1), mColumns - mCursorCol));
                 break;
             case 'Z': // Cursor Backward Tabulation (CBT). Move the active position n tabs backward.
                 int numberOfTabs = getArg0(1);
@@ -2003,6 +2015,8 @@ public final class TerminalEmulator {
                 break;
             case 52: // Manipulate Selection Data. Skip the optional first selection parameter(s).
                 int startIndex = textParameter.indexOf(";") + 1;
+                // FileXplorer: a request to read the clipboard. Never answer, and do not decode it to an empty text.
+                if (textParameter.startsWith("?", startIndex)) break;
                 try {
                     String clipboardText = new String(Base64.decode(textParameter.substring(startIndex), 0), StandardCharsets.UTF_8);
                     mSession.onCopyTextToClipboard(clipboardText);
@@ -2040,6 +2054,12 @@ public final class TerminalEmulator {
                     }
                 }
                 break;
+            case 133: // FileXplorer: where a shell's prompt starts (A) and a command starts or ends (C, D).
+                if (mScreen != mMainBuffer) break;
+                // fish says where a command starts. Another shell may not, and its output would be taken for a prompt.
+                if (textParameter.startsWith("A;") && textParameter.contains("click_events=1")) mCursorRow = mScreen.promptStarted(mCursorRow, getStyle());
+                else if (textParameter.startsWith("C") || textParameter.startsWith("D")) mScreen.promptEnded();
+                break;
             case 110: // Reset foreground color.
             case 111: // Reset background color.
             case 112: // Reset cursor color.
@@ -2061,6 +2081,10 @@ public final class TerminalEmulator {
 
     private void blockClear(int sx, int sy, int w, int h) {
         mScreen.blockSet(sx, sy, w, h, ' ', getStyle());
+        // FileXplorer: erased up to its end, a row no longer continues on the next one. Scrolling between left and
+        // right margins does not come here: it moves parts of rows and leaves the marks alone.
+        if (w > 0 && sx + w == mColumns)
+            for (int y = 0; y < h; y++) mScreen.clearLineWrap(sy + y);
     }
 
     private long getStyle() {
@@ -2478,6 +2502,7 @@ public final class TerminalEmulator {
 
     /** Reset terminal state so user can interact with it regardless of present state. */
     public void reset() {
+        mMainBuffer.promptEnded();
         setCursorStyle();
         mArgIndex = 0;
         mContinueSequence = false;

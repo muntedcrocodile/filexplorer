@@ -29,9 +29,11 @@ class FileXplorerApp : Application() {
         FileSystems.register(DocumentFileSystem(contentResolver))
         Features.registerAll(this)
         JobManager.start(this)
+        dev.muntedcrocodile.filexplorer.archive.Archives.removeUnusedCopies()
         ThumbnailStartup.start(this)
         registerActivityLifecycleCallbacks(JobNotificationPermission())
         dev.muntedcrocodile.filexplorer.jobs.JobNotifications.start(this)
+        dev.muntedcrocodile.filexplorer.terminal.ShellWarmUp.start(this)
     }
 
     companion object {

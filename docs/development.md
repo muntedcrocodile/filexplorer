@@ -19,27 +19,49 @@
 |---|---|
 | `:app` | The application: Compose UI, filesystem backends (`fs/`), jobs (`jobs/`, `ops/`), workspace/tabs (`workspace/`), search, archives, editor, remote backends and the terminal integration. |
 | `:terminal` | Terminal emulator and renderer (vendored from Termux, Apache-2.0), the PTY JNI bridge (`src/main/cpp/pty.c`), the terminal view and extra keys. |
-| `:shell-runtime` | Packages the zsh binary built by `shell-runtime/tools/build_zsh.py`. |
+| `:shell-runtime` | Packages the programs of the local terminal, built by the scripts in `shell-runtime/tools`. |
 
 ## The packaged shell
 
-`shell-runtime/tools/build_zsh.py` downloads (or reuses from
-`shell-runtime/build/downloads/`) the pinned upstream archives, verifies their
-SHA-256, builds ncurses 6.6 (terminfo library only) and an unmodified zsh 5.9.2 with
-the NDK for `aarch64-linux-android35`, and emits:
+[ADR-0029](adr/0029-package-fish-atuin-and-a-small-linux.md) says what the app packages and why. Gradle
+runs three scripts before it builds `:shell-runtime`. Each builds only what is missing or out of
+date, and an interrupted build can be started again.
 
-- `build/zsh/jniLibs/arm64-v8a/libfilexplorer_zsh.so` — the zsh executable. Android
-  installs it into the app's read-only `nativeLibraryDir`, from which it is executed.
-- `build/zsh/assets/filexplorer-shell/` — compiled terminfo for `xterm-256color`
-  (an entry authored to match the bundled emulator) and licence notices.
+| Script | Builds | Result in `shell-runtime/build` |
+|---|---|---|
+| `build_terminfo.py` | The description of our terminal (terminfo) | `terminfo` |
+| `build_fish.py` | fish and atuin, with the Rust that `fetch_rust.py` installs into `rust` | `fish`, `atuin` |
+| `build_linux.py` | PRoot, and the Linux system with `build_image.py` | `linux`, `image` |
 
-Gradle runs the script before building `:shell-runtime`. The script validates
-the entire bundle against its recipe and file hashes, including the selected
-terminfo entry, generated fallback and notices. Only the native library and
-assets are packaged. CI restores native outputs keyed by ABI, compiler, NDK,
-recipe and terminfo inputs. A cache miss uses the archives in this
-repository's `build-sources-v1` release, or the upstream sites if they are not
-there, with the same SHA-256 pins in both cases.
+The emulator build has only the first and fish.
+
+All sources are pinned by SHA-256 and land in `downloads`. cargo keeps the locked crates in `cargo`.
+Rust doesn't have to be installed. `--fetch` only downloads. This machine needs GCC, make, perl,
+patch, bash, git and `fakeroot`, and about 6 GB of space during the build.
+
+On a machine with seven cores, a clean build of fish and atuin took 23 minutes and one of the Linux system 8 to 10.
+Two builds of the Linux system in different folders gave the same bytes.
+
+To start again from nothing, delete `shell-runtime/build`. To build the shell programs for this
+machine and test them, see [the terminal's README](../terminal/README.md#local-directory-synchronisation).
+
+A release has to offer the source of these programs. The release workflow packs it from the released
+commit into `filexplorer-terminal-sources.tar`, about 180 MB, and attaches it to the draft. To make the
+same file by hand:
+
+```bash
+python3 shell-runtime/tools/collect_sources.py filexplorer-terminal-sources.tar
+```
+
+### Programs in CI
+
+The setup action in `tools/ci/setup` runs the same scripts and keeps the results in a cache. The key
+is made of the checksums of the scripts, patches, own C files and the terminal description, with the
+NDK and compiler version. There is no fallback to another key, so changed inputs always mean a new
+build. A release never uses the cache. ncurses comes from this repository's `build-sources-v1`
+release, or from its own site if it is not there. Everything else comes from where its script says.
+
+The first run after a change of these files takes about an hour longer, and so does every release.
 
 ## The modified Sora Editor
 
@@ -137,7 +159,7 @@ any other new branch. Branches in forks can have any name.
 
 Three checks run in parallel on standard GitHub-hosted Ubuntu runners.
 One runs the host unit and packaging checks. A second runs the Docker protocol
-fixtures and pinned host zsh PTY harness, with the opt-in JVM suites enabled
+fixtures and tests fish and the Linux system on the runner, with the opt-in JVM suites enabled
 and skips treated as failures. A third runs instrumentation on a fresh API 35
 x86_64 emulator. `-PfilexplorerSmoke=true` selects only the app's debug-key
 `smoke` variant, which inherits release shrinking and uses x86_64 PTY and
@@ -190,10 +212,10 @@ three checks it runs five jobs:
 | Job | What it does | Access |
 |---|---|---|
 | `version` | Checks that the committed version may be released. | read |
-| `release_build` | Builds the unsigned APK with Gradle, without any cache. Checks its version, ABI, shell and notice assets, ZIP alignment and 16 KiB ELF segments. | read |
+| `release_build` | Packs the source of the terminal's programs from the commit. Builds the unsigned APK with Gradle, without any cache. Checks its version, ABI, shell and notice assets, ZIP alignment and 16 KiB ELF segments. | read |
 | `sign` | Checks the APK's SHA-256, package and version, signs it, checks the certificate. | the signing key, no token permissions |
-| `publish` | Checks the signature again, and that signing changed no file. Creates a draft release. | write to the repository |
-| `cleanup` | Deletes the two APK artifacts of the run. | delete artifacts |
+| `publish` | Checks the signature again, that signing changed no file, and the checksum of the source archive. Creates a draft release. | write to the repository |
+| `cleanup` | Deletes the two artifacts of the run. | delete artifacts |
 
 The APK passes between jobs as an Actions artifact, and its SHA-256 as a job
 output, which other jobs cannot change. A failed upload or download fails the

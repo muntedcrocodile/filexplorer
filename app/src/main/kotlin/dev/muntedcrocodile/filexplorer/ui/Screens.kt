@@ -149,7 +149,8 @@ private fun JobRow(j: JobSnapshot, open: Boolean, toggle: () -> Unit) {
                 }
             }
         } else {
-            j.error?.let { Text(visibleText(it), color = jobMessageColor(j.status), fontSize = 10.sp) }
+            // It can name files to look for. In a closed job, a tap opens the job as anywhere else on it.
+            j.error?.let { Text(visibleText(it), if (open) Modifier.tapToCopy(it) else Modifier, color = jobMessageColor(j.status), fontSize = 10.sp) }
         }
         if (!open && j.results.isNotEmpty()) {
             Text("Tap for ${count(j.results.size, "item result")}", color = Fx.muted, fontSize = 9.sp)
@@ -159,13 +160,18 @@ private fun JobRow(j: JobSnapshot, open: Boolean, toggle: () -> Unit) {
 
 @Composable
 private fun ResultRow(r: ItemResult) {
-    val clipboard = LocalContext.current.getSystemService(android.content.ClipboardManager::class.java)
     val c = when (r.outcome) { ItemOutcome.DONE -> Fx.accentText; ItemOutcome.SKIPPED -> Fx.warn; ItemOutcome.FAILED -> Fx.dangerText }
     Text(resultText(r), color = c, fontSize = 10.sp,
-        modifier = Modifier.padding(horizontal = 8.dp).clickable(onClickLabel = "Copy") {
-            clipboard.setPrimaryClip(android.content.ClipData.newPlainText("result", r.message ?: r.name))
-            AppState.show("Copied")
-        })
+        modifier = Modifier.padding(horizontal = 8.dp).tapToCopy(r.message ?: r.name))
+}
+
+@Composable
+private fun Modifier.tapToCopy(text: String): Modifier {
+    val clipboard = LocalContext.current.getSystemService(android.content.ClipboardManager::class.java)
+    return clickable(onClickLabel = "Copy") {
+        clipboard.setPrimaryClip(android.content.ClipData.newPlainText("result", text))
+        AppState.show("Copied")
+    }
 }
 
 /** The last part of an open job, below its results. */

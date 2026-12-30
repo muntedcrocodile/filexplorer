@@ -3,23 +3,19 @@ package dev.muntedcrocodile.filexplorer.archive
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -27,21 +23,26 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import dev.muntedcrocodile.filexplorer.ui.AppDialog
+import dev.muntedcrocodile.filexplorer.ui.dialogScroll
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.fs.validateName
 import dev.muntedcrocodile.filexplorer.fs.visibleName
 import dev.muntedcrocodile.filexplorer.fs.visibleText
+import dev.muntedcrocodile.filexplorer.ui.CheckRow
+import dev.muntedcrocodile.filexplorer.ui.ChoiceRow
 import dev.muntedcrocodile.filexplorer.ui.Fx
 import dev.muntedcrocodile.filexplorer.ui.PromptGuard
 import dev.muntedcrocodile.filexplorer.ui.ReadInFront
@@ -66,12 +67,12 @@ private fun FxDialog(
     dismiss: @Composable () -> Unit,
     content: @Composable () -> Unit,
 ) {
-    AlertDialog(
+    AppDialog(
         onDismissRequest = onDismiss,
         containerColor = Fx.panel,
         shape = RoundedCornerShape(6.dp),
         title = { Text(title, style = MaterialTheme.typography.titleMedium, color = Fx.fg) },
-        text = { Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) { content() } },
+        text = { Column(Modifier.dialogScroll(), verticalArrangement = Arrangement.spacedBy(8.dp)) { content() } },
         confirmButton = confirm,
         dismissButton = dismiss,
     )
@@ -104,18 +105,12 @@ private fun Field(
 
 @Composable
 private fun Choice(selected: Boolean, label: String, onClick: () -> Unit) {
-    Row(Modifier.fillMaxWidth().clickable(onClick = onClick), verticalAlignment = Alignment.CenterVertically) {
-        RadioButton(selected = selected, onClick = onClick)
-        Text(label, style = MaterialTheme.typography.bodyMedium, color = Fx.fg)
-    }
+    ChoiceRow(selected, onClick, Modifier.fillMaxWidth()) { Text(label, style = MaterialTheme.typography.bodyMedium, color = Fx.fg) }
 }
 
 @Composable
 private fun Toggle(checked: Boolean, label: String, onChange: (Boolean) -> Unit) {
-    Row(Modifier.fillMaxWidth().clickable { onChange(!checked) }, verticalAlignment = Alignment.CenterVertically) {
-        Checkbox(checked = checked, onCheckedChange = onChange)
-        Text(label, style = MaterialTheme.typography.bodyMedium, color = Fx.fg)
-    }
+    CheckRow(checked, onChange, Modifier.fillMaxWidth()) { Text(label, style = MaterialTheme.typography.bodyMedium, color = Fx.fg) }
 }
 
 @Composable
@@ -125,7 +120,7 @@ private fun Chip(label: String, selected: Boolean, onClick: () -> Unit) {
         modifier = Modifier
             .background(if (selected) Fx.selection else Color.Transparent, RoundedCornerShape(4.dp))
             .border(1.dp, if (selected) Fx.focus else Fx.border, RoundedCornerShape(4.dp))
-            .clickable(onClick = onClick)
+            .selectable(selected, role = Role.RadioButton, onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 6.dp),
     )
 }
@@ -210,20 +205,39 @@ fun ArchiveJobPasswordHost() {
 /**
  * Discloses and, once the user agrees, performs the local copy described by [request]
  * (from [ArchiveStaging.needed] or [ArchiveErrors.stagingNeeded]). When nested archives need
- * further copies, each is asked for in turn. [onReady] is called when the archive can be opened.
+ * further copies, each is asked for in turn. When the archive around it needs a password first, it is asked
+ * for too, and stored if [canSubmit] is still true. [onReady] is called when the archive can be opened.
  */
 @Composable
-fun StagingConsentDialog(request: ArchiveStaging.Request, onReady: () -> Unit, onDismiss: () -> Unit) {
+fun StagingConsentDialog(
+    request: ArchiveStaging.Request, onReady: () -> Unit, onDismiss: () -> Unit, canSubmit: () -> Boolean = { true },
+) {
     var current by remember { mutableStateOf(request) }
     var copying by remember { mutableStateOf(false) }
     var copied by remember { mutableStateOf(0L) }
     var error by remember { mutableStateOf<String?>(null) }
     var job by remember { mutableStateOf<Job?>(null) }
+    // The names in a ZIP can be listed without its password, so this can be the first read that needs it.
+    var locked by remember { mutableStateOf<PasswordNeeded?>(null) }
+    val tab = request.owner?.takeIf { it.startsWith("tab:") }?.removePrefix("tab:")
     // Cancel takes the place of the copy button while copying, and the next copy's button takes it back.
     val asked = remember(current, copying) { Any() }
     val answers = remember { PromptGuard<Any>() }
-    fun cancel() { answers.answer(asked) { job?.cancel(); onDismiss() } }
+    fun cancel() { answers.answer(asked) {
+        job?.cancel()
+        ArchiveStaging.doneCopying(request.owner?.removePrefix("tab:"), job)
+        onDismiss()
+    } }
     val scope = rememberCoroutineScope()
+    /** Null until it is known. */
+    val decrypted by produceState<Boolean?>(null, current) {
+        value = null
+        value = withContext(Dispatchers.IO) {
+            suspend fun look() = runCatching { ArchiveStaging.decrypted(current.container) }.getOrNull()
+            val owner = request.owner
+            if (owner != null) ArchivePasswords.withTab(owner.removePrefix("tab:")) { look() } else look()
+        }
+    }
 
     fun start() {
         error = null
@@ -238,10 +252,7 @@ fun StagingConsentDialog(request: ArchiveStaging.Request, onReady: () -> Unit, o
                         ?.takeIf { it.container != current.container }
                 }
                 val next = withContext(Dispatchers.IO) {
-                    val owner = request.owner
-                    if (owner != null && owner.startsWith("tab:")) {
-                        ArchivePasswords.withTab(owner.removePrefix("tab:")) { copyAndCheck() }
-                    } else copyAndCheck()
+                    if (tab != null) ArchivePasswords.withTab(tab) { copyAndCheck() } else copyAndCheck()
                 }
                 copying = false
                 if (next == null) onReady() else current = next
@@ -250,12 +261,19 @@ fun StagingConsentDialog(request: ArchiveStaging.Request, onReady: () -> Unit, o
                 throw e
             } catch (e: Throwable) {
                 copying = false
-                error = ArchiveErrors.passwordNeeded(e)?.let { "${visibleName(it.container.name)} is password protected; open it and enter the password first" }
-                    ?: messageOf(e)
+                locked = ArchiveErrors.passwordNeeded(e).takeIf { tab != null }
+                if (locked == null) error = messageOf(e)
             }
         }
     }
 
+    locked?.let { needed ->
+        ArchivePasswordDialog(needed.container, needed.wrongPassword, { locked = null }, tab, canSubmit) {
+            locked = null
+            start()
+        }
+        return
+    }
     FxDialog(
         title = "Copy ${visibleName(current.name)} to open it?",
         onDismiss = ::cancel,
@@ -266,8 +284,7 @@ fun StagingConsentDialog(request: ArchiveStaging.Request, onReady: () -> Unit, o
         Line("This archive can't be read where it is. FileXplorer needs to copy it into its own storage first.")
         Line("Size: ${current.sizeBytes?.let { formatBytes(it) } ?: "unknown"}")
         Muted("From: ${visibleName(current.source)}")
-        Muted(if (current.ticket == null) "The copy is cached while the original is unchanged."
-            else "This storage cannot confirm changes. A new request will require a fresh copy.")
+        copyNote(current, decrypted)?.let { Muted(it) }
         if (copying) {
             val total = current.sizeBytes
             if (total != null && total > 0) {
@@ -281,6 +298,14 @@ fun StagingConsentDialog(request: ArchiveStaging.Request, onReady: () -> Unit, o
     }
 }
 
+/** How long the copy is kept. [decrypted] is null while that isn't known. */
+internal fun copyNote(request: ArchiveStaging.Request, decrypted: Boolean?): String? = when {
+    request.ticket != null -> "This storage cannot confirm changes. A new request will require a fresh copy."
+    decrypted == null -> null
+    decrypted -> "The copy is removed when you leave this archive."
+    else -> "The copy is cached while the original is unchanged."
+}
+
 // --- submitting ----------------------------------------------------------------
 
 /**
@@ -289,7 +314,8 @@ fun StagingConsentDialog(request: ArchiveStaging.Request, onReady: () -> Unit, o
  * until the job is saved or refused, so nothing starts after a Cancel. Main thread only.
  */
 internal class Submission(private val scope: CoroutineScope) {
-    private var work: Job? = null
+    var work: Job? = null
+        private set
     var committing by mutableStateOf(false)
         private set
 
@@ -318,6 +344,10 @@ private fun rememberSubmission(): Submission {
     val scope = rememberCoroutineScope()
     return remember { Submission(scope) }
 }
+
+/** The same words as the job itself uses, before it starts. */
+internal fun overLimit(total: Long, maxBytes: Long): String? = if (total <= maxBytes) null else
+    "This archive expands to ${formatBytes(total)}, more than the limit of ${formatBytes(maxBytes)}. Raise the limit to extract it."
 
 // --- extract -------------------------------------------------------------------
 
@@ -352,7 +382,8 @@ fun ExtractDialog(
     val submission = rememberSubmission()
 
     suspend fun <T> scoped(block: suspend () -> T): T =
-        withContext(Dispatchers.IO) { if (tabId != null) ArchivePasswords.withTab(tabId, block) else block() }
+        withContext(Dispatchers.IO) { if (tabId != null) ArchivePasswords.withTab(tabId, block)
+            else withContext(Stopping.with(currentCoroutineContext()[Job])) { block() } }
 
     suspend fun probe() {
         val outcome = scoped {
@@ -401,6 +432,7 @@ fun ExtractDialog(
         val gib = maxGiB.trim().toLongOrNull()
         val items = maxItems.trim().toIntOrNull()
         if (gib == null || gib !in 1..(Long.MAX_VALUE shr 30) || items == null || items <= 0) { error = "Limits must be positive whole numbers"; return }
+        if (members == null) info?.let { overLimit(it.totalSize, gib shl 30) }?.let { error = it; return }
         if (newDir) {
             try { validateName(dirName.trim()) } catch (e: FsException) { error = e.userMessage; return }
         }
@@ -422,7 +454,9 @@ fun ExtractDialog(
                     newDirectory = if (newDir) dirName.trim() else null, passwordRef = ref,
                     maxBytes = gib shl 30, maxEntries = items, copyRequest = staging, copyRequests = approved,
                 )
-                submission.commit(onStarted) { ExtractJob.submit(archive, spec, tabId) }
+                submission.commit(onStarted) {
+                    ExtractJob.submit(archive, spec, tabId).also { ArchiveStaging.doneCopying(tabId) } // the job has them now
+                }
             } catch (e: Throwable) {
                 if (e is CancellationException) throw e
                 error = messageOf(e)
@@ -433,7 +467,7 @@ fun ExtractDialog(
 
     FxDialog(
         title = "Extract ${visibleName(container.name)}",
-        onDismiss = { submission.cancel(onDismiss) },
+        onDismiss = { submission.cancel { ArchiveStaging.doneCopying(tabId, submission.work); onDismiss() } },
         confirm = {
             Action(when { outerCopy != null -> "Copy " + visibleName(outerCopy.name); staging != null -> "Copy and extract"; else -> "Extract" },
                 enabled = !loading && !busy && loadError == null) { answers.answer(asked) { start() } }
@@ -531,7 +565,7 @@ fun CreateArchiveDialog(
         Line(if (sources.size == 1) visibleName(sources[0].name) else "${sources.size} items")
         Muted("In: ${visibleName(destinationDir.display)}")
         Field(name, { name = it }, "File name")
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(Modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             ArchiveFormat.creatable.forEach { f -> Chip(f.label, f == format) { choose(f) } }
         }
         if (format == ArchiveFormat.ZIP) {

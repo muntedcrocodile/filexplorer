@@ -187,7 +187,12 @@ class RemoteFileSystem(private val pool: SessionPool) : FileSystem, WebDavCollec
         publisher(staged) { it.publish(staged, newName, onCreated = onCreated) }
 
     override fun restoreBackupExclusive(backup: Entry, name: String) {
-        publisher(backup.location) { it.publish(backup.location, name, expected = backup) }
+        val base = remote(backup.location)
+        // The check and the move use one session, as in [publisher].
+        pool.use(base, retry = false, critical = true) { session ->
+            session.checkRestore(path(child(requireNotNull(parent(base)), name)))
+            sessionPublisher(base, session).publish(base, name, expected = backup)
+        }
     }
 
     override fun replaceRecoverably(

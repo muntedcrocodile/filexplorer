@@ -8,7 +8,7 @@ import hashlib
 import re
 import tarfile
 
-from checks import Unclear, quote
+from checks import Unclear, in_sh, quote
 from phone import WORK
 from steps_connections import allow_files
 from world import StepFailed
@@ -112,9 +112,7 @@ def local_terminal(run):
     """The phone's own shell, in a new tab, so that no tab of the user's changes."""
     app, d = run.app, run.device
     app.restart()
-    app.drawer()
-    d.tap("+ New tab")
-    d.gone("+ New tab")
+    app.new_tab()
     app.go_phone("/storage/emulated/0")
     app.page("Terminal")
     d.pause(5)
@@ -140,8 +138,8 @@ def data_copy(run):
         for name, enter, _ in parts:
             # One line, because the shell may write to its history, which is in the copy, between two lines.
             place = f"{PLACE}/{name}"
-            status = type_command(run, f"if {enter}; then ls -laR . > {place}-list.txt; L=$?; tar -cf {place}.tar . 2> {place}-errors.txt; "
-                                       f"echo $L $? > {place}-status.txt; else echo not entered > {place}-status.txt; fi", f"{place}-status.txt").split()
+            status = type_command(run, in_sh(f"if {enter}; then ls -laR . > {place}-list.txt; L=$?; tar -cf {place}.tar . 2> {place}-errors.txt; "
+                                       f"echo $L $? > {place}-status.txt; else echo not entered > {place}-status.txt; fi"), f"{place}-status.txt").split()
             if status == ["not", "entered"]:
                 raise StepFailed(f"the terminal could not enter the folder of {name}, so nothing was copied")
             notes.append(f"{name}: exit status {status[0]} for the list and {status[-1]} for the copy")

@@ -17,6 +17,8 @@ import dev.muntedcrocodile.filexplorer.jobs.JobKind
 import dev.muntedcrocodile.filexplorer.jobs.JobManager
 import dev.muntedcrocodile.filexplorer.jobs.Transfer
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import net.lingala.zip4j.model.ZipParameters
 import net.lingala.zip4j.model.enums.AesKeyStrength
 import net.lingala.zip4j.model.enums.CompressionMethod
@@ -219,7 +221,9 @@ object CreateJob : JobKind {
             }
             writer.finish()
             buffered.flush()
-            ctx.state.put("summary", "$stored items, " + formatBytes(done) + " before compression")
+            val again = ArchiveBudget.canOpen(format, items.asSequence().filter { it !in leftOut }.map { it.path })
+            ctx.state.put("summary", "$stored items, " + formatBytes(done) + " before compression" +
+                if (again) "" else ". This app may be unable to open it again, because it has very many items or long paths. Other apps can.")
         }
         val final = retryAfterPause(watch, publication, ::write)
         ctx.progress(done, totalBytes, count, items.size, null)
@@ -446,6 +450,8 @@ object CreateJob : JobKind {
             var total = 0L
             var sinceCheck = 0L
             while (total < size) {
+                // Pause waits for 4 MB, because a server can drop an upload that stands still. Cancel doesn't.
+                currentCoroutineContext().ensureActive()
                 val n = input.read(buf, 0, minOf(buf.size.toLong(), size - total).toInt())
                 if (n < 0) throw FsException(FsError.IO, "$path became shorter while it was being archived")
                 tar.write(buf, 0, n)

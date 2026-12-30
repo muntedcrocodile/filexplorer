@@ -2,7 +2,6 @@
 package dev.muntedcrocodile.filexplorer.ui
 
 import androidx.compose.foundation.layout.Column
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -60,7 +59,7 @@ internal fun RebindDialog(location: Location, profile: Connection, freshPlan: Bo
     val asked = remember(location, profile) { Any() }
     val answers = remember { PromptGuard<Any>() }
     val cancel: () -> Unit = { answers.answer(asked) { close() } }
-    AlertDialog(
+    AppDialog(
         onDismissRequest = cancel,
         title = { ReadInFront(answers, asked); Text("Use this connection?") },
         text = {

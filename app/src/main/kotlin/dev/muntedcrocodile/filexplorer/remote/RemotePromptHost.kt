@@ -7,7 +7,6 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -26,6 +25,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
+import dev.muntedcrocodile.filexplorer.ui.AppDialog
 import dev.muntedcrocodile.filexplorer.fs.visibleName
 import dev.muntedcrocodile.filexplorer.ui.CheckRow
 import dev.muntedcrocodile.filexplorer.ui.DialogBody
@@ -88,7 +88,7 @@ private fun SecretDialog(prompt: RemotePrompt, title: String, body: String, labe
         else -> false
     }
     val answers = remember { RemoteAnswers() }
-    AlertDialog(
+    AppDialog(
         onDismissRequest = { answers.answer(prompt, PromptAnswer.Cancel) },
         properties = DialogProperties(dismissOnClickOutside = false),
         title = { ReadInFront(answers, prompt); Text(title, style = MaterialTheme.typography.titleMedium) },
@@ -122,7 +122,7 @@ private fun SecretDialog(prompt: RemotePrompt, title: String, body: String, labe
 @Composable
 private fun TrustDialog(prompt: RemotePrompt.TrustHostKey) {
     val answers = remember { RemoteAnswers() }
-    AlertDialog(
+    AppDialog(
         onDismissRequest = { answers.answer(prompt, PromptAnswer.Cancel) },
         properties = DialogProperties(dismissOnClickOutside = false),
         title = { ReadInFront(answers, prompt); Text("New server: ${prompt.connectionName}", style = MaterialTheme.typography.titleMedium) },

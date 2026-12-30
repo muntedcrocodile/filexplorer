@@ -46,7 +46,11 @@ def changed(run, **wanted):
 
 
 def screen_size(phone):
-    found = re.search(r"\bcur=(\d+)x(\d+)", phone.shell("dumpsys window displays", check=False))
+    """The phone's own screen. Another display, such as a copy of the screen for a viewer, has a size of its own and may be listed first."""
+    text = phone.shell("dumpsys window displays", check=False)
+    parts = re.split(r"(?m)^\s*Display: mDisplayId=(\d+)", text)
+    own = dict(zip(parts[1::2], parts[2::2])).get("0", "") if len(parts) > 1 else text
+    found = re.search(r"\bcur=(\d+)x(\d+)", own)
     if not found:
         raise Unclear("the phone does not tell the size of its screen")
     return int(found[1]), int(found[2])

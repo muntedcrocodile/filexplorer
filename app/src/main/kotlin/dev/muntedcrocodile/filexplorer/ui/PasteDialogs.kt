@@ -4,12 +4,10 @@ package dev.muntedcrocodile.filexplorer.ui
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -33,7 +31,8 @@ import dev.muntedcrocodile.filexplorer.workspace.Workspace
 
 @Composable
 private fun ColumnScope.Rows(content: LazyListScope.() -> Unit) =
-    LazyColumn(Modifier.weight(1f, fill = false).heightIn(max = 480.dp).fillMaxWidth(), content = content)
+    // A weight has no meaning in a dialog that scrolls as a whole.
+    LazyColumn((if (LocalScrollingDialog.current != null) Modifier else Modifier.weight(1f, fill = false)).dialogList(480.dp).fillMaxWidth(), content = content)
 
 private fun shownName(e: Entry) = visibleName(e.name) + if (e.isDirectory) "/" else ""
 
@@ -55,20 +54,25 @@ private fun size(e: Entry): String? {
 @Composable
 internal fun SelectionDialog(req: DialogRequest.Selection, close: () -> Unit) {
     val selected = AppState.selected(req.tabId)
-    AlertDialog(onDismissRequest = close,
+    // A `cd` in the tab's shell can take it to another folder, where these items can't be selected.
+    val here = Workspace.state.collectAsState().value.tab(req.tabId)?.location == req.folder
+    LaunchedEffect(here) { if (!here) close() }
+    // Read at the tap, which can come before the dialog has closed.
+    fun ifHere(change: () -> Unit) { if (Workspace.state.value.tab(req.tabId)?.location == req.folder) change() }
+    AppDialog(onDismissRequest = close,
         title = { Text("Selection ${req.items.count { it.location in selected }}", fontSize = 14.sp) },
         text = {
             Column {
                 Rows {
                     item { Text("In ${visibleName(req.folder.display)}", color = Fx.muted, fontSize = 10.sp, modifier = Modifier.padding(bottom = 4.dp)) }
                     items(req.items) { e ->
-                        CheckRow(e.location in selected, { AppState.toggle(req.tabId, e.location) }, Modifier.fillMaxWidth()) { NameAndNote(e, size(e)) }
+                        CheckRow(e.location in selected, { ifHere { AppState.toggle(req.tabId, e.location) } }, Modifier.fillMaxWidth()) { NameAndNote(e, size(e)) }
                     }
                 }
             }
         },
         confirmButton = { TextButton(close) { Text("Close") } },
-        dismissButton = { TextButton({ AppState.clearSelection(req.tabId); close() }) { Text("Deselect all") } })
+        dismissButton = { TextButton({ ifHere { AppState.clearSelection(req.tabId) }; close() }) { Text("Deselect all") } })
 }
 
 /** What Copy or Cut noted, with the options for these items only. */
@@ -84,7 +88,7 @@ internal fun WaitingDialog(close: () -> Unit) {
     val dirs by Workspace.dirs.collectAsState()
     val problem = ws.activeTab?.let { rememberPasteReason(now, it.location, rememberReadOnly(it.location, dirs[it.id])) }
     val options = now.options
-    AlertDialog(onDismissRequest = close,
+    AppDialog(onDismissRequest = close,
         title = { Text(waitingTitle(now), fontSize = 14.sp) },
         text = {
             Column {
@@ -131,7 +135,7 @@ internal fun PasteQuestionDialog(req: DialogRequest.PasteQuestion, close: () -> 
     val answers = remember { PromptGuard<DialogRequest.PasteQuestion>() }
     // Nothing is left to wait for, however the dialog is closed.
     if (gone) LaunchedEffect(req) { NotedItems.drop(check.noted.id) }
-    AlertDialog(onDismissRequest = close,
+    AppDialog(onDismissRequest = close,
         title = { ReadInFront(answers, req); Text(checkTitle(check, cut), fontSize = 14.sp) },
         text = {
             Column {

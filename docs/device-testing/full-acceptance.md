@@ -8,14 +8,14 @@ sections each.
 
 | Group | Scenarios | Needs |
 |---|---|---|
-| Local (L) | 112 | The local fixtures |
+| Local (L) | 118 | The local fixtures |
 | Remote (R) | 50 | The remote fixture route |
 | Moving data, updates, recovery and lifetime (U) | 22 | The local fixtures; the route for two rows |
 
 IDs are never reused. A new scenario gets the next free number, so the tables aren't always in
 order.
 
-The plan matches the screens of FileXplorer 0.2.1. It is a plan, not a record: it doesn't say which
+The plan matches the screens of FileXplorer 1.0.0. It is a plan, not a record: it doesn't say which
 scenarios have run, or how they ended. Keep results outside the repository until they are cleaned.
 
 ## Fixture requirements
@@ -78,11 +78,11 @@ Rows to plan ahead for:
 | L03 | Tap `..` up to `/storage/emulated/0`, then higher. Open `/`, `/system/bin` and `/data`. | `..` stops at the root. A folder Android won't list shows an access error, never an empty folder. The readable parts still open. | US 5, 25; Dec: Storage access |  |  |
 | L04 | List `Documents` and `Unusual names` at normal width and at 360 dp. | Rows wrap, nothing needs sideways scrolling, and the 250-byte name can be read in full in Details. | US 6, 73; Testing: UI | Approval |  |
 | L05 | Look at every page and dialog, including disabled buttons and warnings. | Ledger dark and green colours. Every label is readable, with no black-on-dark text and no clipping. | US 7, 8; Dec: Selected interface |  |  |
-| L06 | Open three tabs. Give each its own folder, history, selection and view override. Switch between them with the drawer, then close one. | Each tab keeps its own state. The drawer opens from the far-left **Tabs** button. Closing a tab leaves the others alone. | US 9, 10 |  |  |
-| L07 | Open split view with two folders. Close the partner tab. Then hold another tab in the drawer to show it beside the active one. | Two folders are visible. The same tab is never shown twice, and the active pane is marked. | US 11; Dec: Navigation model |  |  |
-| L08 | In split view, start a copy from the pane that wasn't active. | The dialog's default destination is the other visible pane. | US 11 |  |  |
+| L06 | Open three tabs. Give each its own folder, history, selection and view override. Switch between them in the **Tabs** list, then close one. | Each tab keeps its own state. The list opens from the far-left **Tabs** button. Closing a tab leaves the others alone. | US 9, 10 |  |  |
+| L07 | Open split view with two folders. Close the partner tab. Then hold a place or bookmark in the **Tabs** list and choose **Show beside the active tab**. | Two folders are visible. The same tab is never shown twice, and the active pane is marked. | US 11; Dec: Navigation model |  |  |
+| L08 | In split view, select a file in the pane that wasn't active and tap **Copy**. Tap the other pane, then **Paste**. | The file is copied into the folder of the pane in which you tapped **Paste**. No question about the destination comes. | US 11 |  |  |
 | L09 | Add and remove a bookmark. Change a folder through adb, then tap **Refresh**. | The bookmark works, and Refresh shows the change. | US 11 |  |  |
-| L10 | Use the system Back button on Jobs, on View, with a dialog open, with a selection, in a subfolder and at the start of the tab's history. | Jobs and View return to Explore. A dialog or selection closes first. Then Back follows the tab's history and finally closes the app. | Regression |  |  |
+| L10 | Use the system Back button on Jobs, in Settings, with a dialog open, with a selection, in a subfolder and at the start of the tab's history. | Jobs and Settings return to Explore. A dialog or selection closes first. Then Back follows the tab's history and finally closes the app. | Regression |  |  |
 
 ### Listing details and view settings
 
@@ -97,9 +97,9 @@ Rows to plan ahead for:
 | L17 | Switch between decimal, binary and exact sizes, and between local time and UTC. | The values are right for a known file. Sizes use two significant figures by default. | US 20, 22 |  |  |
 | L18 | Try each time preset, a custom format, an invalid one such as `%Q`, and the reference link. | The sample is right. An invalid format shows an error and the last valid one stays in use. The link opens in a browser. | US 23; Dec: Size/time formatting |  |  |
 | L19 | Change a setting for one tab, save a preset, apply it to another tab, then reset. Record and restore the global defaults. | The override affects one tab only. The preset applies fully. Reset goes back to the defaults. | US 24 |  |  |
-| L20 | Toggle every row on the View page. Clear each cache, once with a large staging cache. | Nothing on the page shifts. **Apply format** is readable when disabled. Clear doesn't stall the app. | Regression |  |  |
+| L20 | Open and close every group in Settings, and toggle every row. Clear each cache, once with a large staging cache. | Nothing on the page shifts. **Apply format** is readable when disabled. Clear doesn't stall the app. | Regression |  |  |
 | L103 | List a folder in `$HOME/phone-test` whose file names decode to the same text. See [Names that look the same](#names-that-look-the-same). Force-stop and relaunch with that tab open. | No crash. The list shows `ok.txt` and one of the others, "partial listing" and "2 entries could not be read". The app starts with that tab open. | US 17 |  |  |
-| L107 | Put the phone in light mode. Look at the status bar on every main screen: file list, search, editor, terminal, Tabs, Locations, Connections, Jobs and View. Repeat after a cold start, with gesture and with 3-button navigation, and when switching the mode while the app is open. | The clock and icons are light and readable on the app's dark background each time. | US 7; Dec: Selected interface | Approval |  |
+| L107 | Put the phone in light mode. Look at the status bar on every main screen: file list, search, editor, terminal, Tabs, Connections, Jobs and Settings. Repeat after a cold start, with gesture and with 3-button navigation, and when switching the mode while the app is open. | The clock and icons are light and readable on the app's dark background each time. | US 7; Dec: Selected interface | Approval |  |
 
 ### Grid and thumbnails
 
@@ -138,6 +138,11 @@ Rows to plan ahead for:
 | L111 | Copy a file of about 800 MB onto a small text file of the same name with **Replace**, and tap **Cancel** while it copies. Repeat with Move. Delete the big files afterwards. | The older text and the source are intact both times. Every `.fx-` file that is left is named in a failed item. | US 33, 40; ADR-0013; ADR-0025 |  |  |
 | L105 | Copy nine files onto nine others with the same names and different contents. At each question wait 2 s, then [double tap](procedure.md#double-taps): **Skip** with the shortest gap you can reach and with about 100, 200 and 300 ms, then **Replace** with the same four gaps. Answer the ninth with one tap. | Each pair answers exactly one file, and the next question stays open for at least 3 s. Every file's hash matches the answer given. Record whether a second tap reaches the list behind the question. | US 34 |  |  |
 | L106 | Double tap in the same way, at about 100, 200 and 300 ms, on **Delete permanently**, on **Discard** in the editor and on **Discard** in Recovery drafts. | Only one answer is taken. The second tap answers no other question. Record whether it reaches the screen behind. | US 32, 52 |  |  |
+| L113 | Tap **Copy** for four files. Then, through adb, edit one, put another file of the same size and time in the place of one, and delete one. Tap **Paste** in another folder, choose **Cancel**, then paste again. Repeat with **Cut**. | The app names all three and says what happens to each. Cancel changes nothing, and the files still wait. Then the present versions are pasted, and the deleted file is left out. | ADR-0028 |  |  |
+| L114 | Tap **Copy** for one file, delete it through adb, and tap **Paste**. | The app says that the item no longer exists. No job starts, and nothing waits any more. | ADR-0028 |  |  |
+| L115 | Tap **Cut** for two files. Force-stop the app and open it again. | Nothing waits to be pasted, and no file moved. | ADR-0028 |  |  |
+| L116 | Tap **Copy**, open the list of the waiting items and change an option. Paste, then copy the same file again without changing anything. | The option counts for the first paste only. Settings and the second paste have the default. | ADR-0028 |  |  |
+| L117 | Pause a move of a large file and two small ones to a server in the middle of the large one. Turn all-files access off, and **Resume**. | The files that Android hides now fail. Every original is still on the phone. A part that stays on the server is named. | US 35; ADR-0028 |  |  |
 
 ### Opening, sharing and search
 
@@ -197,6 +202,7 @@ Grant the test folder `test-work/saf` through the system picker. Never grant any
 | L77 | Edit a file in the document folder and save. Repeat after changing it through adb. | The save works, or the limits are explained. The outside change is detected. | US 52, 54 |  |  |
 | L78 | View pictures through the document folder and scroll fast. | Thumbnails show, and fast scrolling doesn't stall. | US 77 |  |  |
 | L112 | Copy a file of about 500 MB into the document folder and tap **Cancel** while it copies. | The source is intact. A partial file that is left in the folder is named in a failed item. | US 27, 33; ADR-0025 |  |  |
+| L118 | Cut a large and a small file in the document folder and paste them on a server. Pause in the large file, put another file of the same size and time in the place of the small one, and **Resume**. | The small file fails as changed, and the new one stays in the document folder. | US 35, 36; ADR-0028 |  |  |
 | L79 | Pause a folder copy after the first file. Delete a waiting source file through adb, then **Resume**. Repeat as a move. | Only that file fails and the rest completes. With the move, the source folder is kept. | Regression |  |  |
 | L80 | As above, but move the waiting file into a sibling folder. | The job pauses as recovery uncertain. | Regression |  |  |
 | L81 | Interrupt a folder delete with a force-stop. Delete one remaining child through adb, relaunch and **Resume**. | That child fails and the parent folder is kept. | Regression |  |  |
@@ -219,17 +225,17 @@ Start a log per scenario, and run `app-processes.sh` where it says so.
 | L91 | Run `read -s x` and type a test word. Then check the screen, the history and the log. | The word isn't shown and appears in none of them. | US 64; Dec: Terminal recovery/privacy |  |  |
 | L92 | Run `vi` and `top`, print colours and 2,000 lines, then scroll back. | The full-screen programs draw and exit cleanly. Scrollback works. | US 63 |  |  |
 | L93 | Rotate and open or close the keyboard while `vi` runs. Check `stty size`. | The size follows and the program redraws. The session stays the same. | US 63, 70 | Approval |  |
-| L94 | Change folders in the explorer, then with `cd` in the shell. Repeat in zsh vi mode (`bindkey -v`) and during a Ctrl+R search. | Both sides follow, and no command text is typed into the shell. An unfinished command line is kept. | US 68; ADR-0003; ADR-0007 |  |  |
+| L94 | Change folders in the explorer, then with `cd` in the shell. Repeat with fish's vi keys (`fish_vi_key_bindings`) and during a Ctrl+R search. | Both sides follow, and no command text is typed into the shell. An unfinished command line is kept. | US 68; ADR-0003; ADR-0029 |  |  |
 | L95 | Run `sleep 60`, then open another folder in the explorer. Tap **Cancel**. Do it again and wait. Do it once more and type `cd` in the shell first. Finally choose a folder that is deleted while waiting. | **Waiting for the shell prompt to open …** shows and typing still reaches the program. Cancel keeps the folder. A typed `cd` is followed. A refused change leaves the tab and its history alone. | US 67, 68 |  |  |
 | L96 | Run `ls -l /proc/$$/fd`, and `ls -l /proc/self/fd` as a child. | No app files or sockets are visible. Descriptors 3 and 4 exist only in the shell and only with folder sync on. | Dec: Terminal recovery/privacy |  |  |
-| L97 | Type `exit`, then **Restart**. Close the tab with a command running. Start two sessions and use **End local shells** in the notification. Run `app-processes.sh` with `app-only` at once and 30 s after each. | Restart gives a new shell. After each close only the app is left, and nothing uses CPU. | US 70; ADR-0002 |  |  |
+| L97 | Type `exit`, then **Restart**. Type `exit`, open **Explore**, go to another folder and open **Terminal** again; do the same with another tab, another app and Linux. Type `sleep 20; exit`, go to another app at once and come back after 30 s. Type `exit`, turn the phone, and change the font size with its quick settings tile, without leaving the app. Close the tab with a command running. Start two sessions and use **End local shells** in the notification. Run `app-processes.sh` with `app-only` at once and 30 s after each. | Restart gives a new shell. A terminal that comes back on screen has a new shell in the folder of the file list, without a banner. In Linux, a folder that only Android shows gives the last folder of the shell. It also has one if the shell ended while the app was in the background, and the old output is still there. While it stays on screen the banner stays, also after the phone was turned or the font size changed. After each close only the app is left, and nothing uses CPU. | US 70; ADR-0002 |  |  |
 | L98 | Go to an archive and a document folder and look at **Terminal**. Then return to a local tab. | It is greyed out with a reason and never shows another tab's shell. The local session is still running. | US 69; Dec: Unavailable terminal |  |  |
 
 ### Whole app
 
 | ID | Do | Expect | Source | Needs | Result |
 |---|---|---|---|---|---|
-| L99 | View → **About & licences** → **Open-source licences**. Open every entry. | Each one is readable, Back returns to the list, and rows are at least 48 dp high. | Dec: Persistence/networking |  |  |
+| L99 | Settings → About → **About & licences** → **Open-source licences**. Open every entry. | Each one is readable, Back returns to the list, and rows are at least 48 dp high. | Dec: Persistence/networking |  |  |
 | L110 | In the same list, look at the Bouncy Castle entry and open its texts. | The entry says that it is modified, and a text says which parts were left out. | Dec: Persistence/networking |  |  |
 | L100 | Note the app's traffic in `dumpsys netstats detail`, do only local work for 10 minutes, and check again. | No traffic for the app's uid. If Android doesn't show per-uid data, record unclear. | US 31 |  |  |
 | L101 | Scan every log capture of the run. Search the logs for the test passwords and the text typed in the terminal. | No crash or ANR. No password, typed text or visited folder is logged. | US 30, 64; Testing: Performance |  |  |
@@ -268,7 +274,7 @@ Precondition for every row: the route is up and `remote-route-check.sh up` passe
 | R14 | Move files between local storage, a document folder and each protocol. | The copy is read back and compared before the source goes. Where proof isn't possible, the source is kept and reported. | US 35 |  |  |
 | R15 | Pause a transfer of `changes/object.txt` or the payload. Run `fixture.sh scenario mutate`, then once `replace`. **Resume**. | The changed source is kept and reported. The old partial copy isn't trusted. | US 36, 38; Dec: Durable recovery |  |  |
 | R16 | During the 16 MiB transfer run `fixture.sh disconnect <service>`, wait, `reconnect`, then **Resume**. | The job stops with a clear reason. After Resume the hashes match and finished items aren't copied again. | US 37, 39, 41 |  |  |
-| R17 | Interrupt a **Replace** on the server with a force-stop or `disconnect`, then relaunch and resume. | Either the old or the new file is complete under its name. The backup is restored or removed, and the result says so. | US 40; ADR-0013 |  |  |
+| R17 | Interrupt a **Replace** on the server with a force-stop or `disconnect`, then relaunch, and let the app go on. | The old or the new file is complete under its name, and the result says what happened to the backup. After a lost connection the name may be missing only if the connection dropped between moving the old file aside and publishing the new one. Then both files are complete on the server by SHA-256, and the result gives both full names, says which is the old and which the new file, that they are hidden, and how to show and rename them. | US 40; ADR-0013 |  |  |
 | R18 | On SFTP, open `link-file`, `broken-link` and `cycle`. Copy and delete the folder that holds them. | Links are shown as links and never followed in a job. | US 42; ADR-0018 |  |  |
 | R19 | Delete a folder on a WebDAV server that gives no ETags for folders. | The delete works or stops with a clear reason. Nothing unexpected is deleted. | Regression | Fixture gap: server without folder ETags |  |
 | R20 | Run `fixture.sh scenario large-directory` and, if space allows, `scenario sparse`. List the first and copy the second. | 10,000 entries list without freezing the app. The large file's size and hash match, or the limit is explained. | US 73; Testing: Performance |  |  |
@@ -375,7 +381,7 @@ Hash every file on the server or the disk **before and after** each row, includi
 find . -type f -print0 | sort -z | xargs -0 sha256sum
 ```
 
-In the Copy and Move dialogs, leave the options as they are, and check the destination path shown.
+To copy or move, select the items, tap **Copy** or **Cut**, open the destination and tap **Paste**. Leave the options as they are.
 Never repair or seed a layout again and repeat a test that lost data.
 
 ### Replace through a link
@@ -411,8 +417,8 @@ ls -U overlap/a/x/x
 ```
 
 The last command shows the order on disk. It has to list `x` before some of the files and after
-others. If it doesn't, add more files. Then open `overlap/a/x`, select the folder `x`, tap **Move**
-and choose `overlap/a`.
+others. If it doesn't, add more files. Then open `overlap/a/x`, select the folder `x`, tap **Cut**,
+open `overlap/a` and tap **Paste**.
 
 **Remote layout**, on the server:
 
@@ -423,8 +429,8 @@ for n in $(seq 12); do
 done
 ```
 
-Open `/data/phone-test/overlap/a`, select the folder `x`, tap **Move** and choose
-`/data/phone-test/overlap/link/x/sub`. If the dialog shows `a` instead of `link`, the test doesn't apply.
+Open `/data/phone-test/overlap/a`, select the folder `x`, tap **Cut**, open
+`/data/phone-test/overlap/link/x/sub` and tap **Paste**. If the address shows `a` instead of `link`, the test doesn't apply.
 
 **Pass, for both:** all 24 texts still exist somewhere below `overlap`. The mix of done and failed
 items can differ, and folders may fail because they aren't empty.
@@ -585,7 +591,7 @@ The size must not be 0. The list must include `./files/workspace.json` and your 
 Open **Terminal** in the new app and allow notifications if asked. Enter this as one line:
 
 ```bash
-cd ~/../.. && B=/sdcard/Download/filexplorer-backup.tar && tar -xpf $B ./files && tar -xpf $B ./shared_prefs && tar -xpf $B ./no_backup
+cd ~/../.. && export B=/sdcard/Download/filexplorer-backup.tar && tar -xpf $B ./files && tar -xpf $B ./shared_prefs && tar -xpf $B ./no_backup
 ```
 
 If all went well, it prints nothing. The app stays open and still shows its old, empty state. If the
@@ -603,14 +609,14 @@ the app again.
 |---|---|
 | Tabs and their order. Server tabs say "Unavailable" until you connect. | Saved server passwords and private keys |
 | Bookmarks | All-files access and the notification permission |
-| View defaults, presets and the edit limit | Document folders that were granted |
+| Settings: view defaults, presets and the edit limit | Document folders that were granted |
 | Connections, with trusted host keys and the WebDAV certificate | Terminal sessions that were open |
 | Unsaved drafts | |
 | Finished jobs, all of them. Scroll to the last one. | |
 | Paused jobs. They stay paused. | |
 | Files in `$HOME`, with their links, names, times and modes | |
 
-The new app may rewrite some of its own files, such as `workspace.json` and the shell's `.zshrc`.
+The new app may rewrite some of its own files, such as `workspace.json` and the shell's startup file.
 That isn't a loss.
 
 If a connection had a saved password or key, the app says "Cannot unlock saved credentials". Edit the

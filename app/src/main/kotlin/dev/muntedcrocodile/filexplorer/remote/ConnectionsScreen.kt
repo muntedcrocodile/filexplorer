@@ -33,7 +33,6 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -64,6 +63,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import dev.muntedcrocodile.filexplorer.ui.AppDialog
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.fs.visibleName
@@ -302,7 +302,7 @@ fun ConnectionsScreen(edit: String?, onOpen: (Location.Remote) -> Unit, onClose:
 
     deleting?.let { c ->
         val answers = remember { PromptGuard<Connection>() }
-        AlertDialog(
+        AppDialog(
             onDismissRequest = { deleting = null },
             title = { ReadInFront(answers, c); Text("Delete \"${c.label}\"?", style = MaterialTheme.typography.titleMedium) },
             text = { DialogBody { Text("This removes the saved connection and any password or key saved for it on this device. Files on the server are not touched.",
@@ -416,7 +416,7 @@ private fun ConnectionEditor(initial: Connection, isNew: Boolean, onDone: () -> 
         revision++
         tests.cancel()
         test = testAfterEndpointChange(test)
-        password = ""
+        // What was typed stays: the server is the same. A saved password is not used with another certificate.
         fileProblem = null
         c = c.copy(caCertificatePem = pem)
     }
@@ -621,7 +621,7 @@ private fun ConnectionEditor(initial: Connection, isNew: Boolean, onDone: () -> 
         // A sign-in prompt of a running test can close above this question.
         val question = remember { Any() }
         val answers = remember { PromptGuard<Any>() }
-        AlertDialog(
+        AppDialog(
             onDismissRequest = { discarding = false },
             title = { ReadInFront(answers, question); Text("Discard changes?", style = MaterialTheme.typography.titleMedium) },
             text = {

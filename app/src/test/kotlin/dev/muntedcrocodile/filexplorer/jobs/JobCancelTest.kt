@@ -31,9 +31,11 @@ import dev.muntedcrocodile.filexplorer.remote.SessionPool
 import dev.muntedcrocodile.filexplorer.remote.TrustedHostKey
 import dev.muntedcrocodile.filexplorer.remote.WebDavCollections
 import dev.muntedcrocodile.filexplorer.remote.sftpCapabilities
+import dev.muntedcrocodile.filexplorer.thumbs.remote.SnapshotJobPressure
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -43,6 +45,7 @@ import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -524,12 +527,20 @@ class JobCancelTest {
             // The time is up as soon as the restoring move is in flight, however slow this machine is.
             val q = queue(journal, transfer(), abortMillis = 200) { while (!rollback.wasReached) delay(5) }
             val id = cancelReplacement(q, journal, source(), server.dir, gate)
-            assertTrue(q.outOfTime(id).cancelling)
+            val stuck = q.outOfTime(id)
+            assertTrue(stuck.cancelling)
+            // It neither runs for the user nor holds a connection that thumbnails must wait for.
+            assertNull(jobNotices(listOf(stuck)).progress)
+            assertFalse(SnapshotJobPressure(MutableStateFlow(listOf(stuck))).isPressured(server.dir.connectionId))
             val saved = temp.newFolder().also { dir.copyRecursively(it, overwrite = true) }
             val job = restarted(saved, status = JobStatus.CANCELLED)
             val backup = server.names.hidden(".fx-backup-").single()
             assertEquals("original", server.text(backup))
-            job.assertNames("a.txt", backup, server.names.hidden(".fx-stage-").single())
+            val stage = server.names.hidden(".fx-stage-").single()
+            job.assertNames("a.txt", backup, stage)
+            assertEquals("Stopped before it finished. Check a.txt, stage $stage, backup $backup in ${server.dir.display}. " +
+                "The old file may be the backup, the new one the stage. Both are hidden. To see them, turn on " +
+                "Show hidden entries in Settings. If a.txt is missing, rename one of them to a.txt.", job.results.single().message)
             assertTrue(rollback.wasReached)
             assertEquals("The worker is still blocked", 1L, exited.count)
         }
@@ -595,7 +606,8 @@ class JobCancelTest {
         fun find(results: List<ItemResult> = emptyList(), lookup: Leftovers.Lookup = Leftovers.UNKNOWN) =
             Leftovers.find(JSONObject(), state, results, lookup)
         // Before publication only the partial file can exist.
-        assertEquals("Stopped before it finished. Check stage .fxpart-1 in /folder.", find().single().message)
+        assertEquals("Stopped before it finished. Check stage .fxpart-1 in /folder. It may be unfinished and is hidden. " +
+            "To see it, turn on Show hidden entries in Settings. photos.zip was not replaced.", find().single().message)
         assertEquals(emptyList<ItemResult>(), find(lookup = { _, _ -> false }))
         pending.put("sealed", JSONObject())
         val named = find().single()

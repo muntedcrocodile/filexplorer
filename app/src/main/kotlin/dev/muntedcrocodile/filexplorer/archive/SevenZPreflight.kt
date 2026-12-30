@@ -261,7 +261,7 @@ internal class SevenZPreflight(private val budget: ArchiveBudget) {
         val folders = if (tag == 4) streams(false).also { tag = byte() } else emptyList()
         if (tag == 5) {
             val files = count()
-            budget.metadata(files * 1024L)
+            budget.metadata(files * 384L)
             valid(folders.size <= files)
         } else valid(tag == 0 && folders.isEmpty())
         folders

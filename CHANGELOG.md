@@ -10,6 +10,88 @@ from another storage app.
 
 ### Changed
 
+- If the shell on the phone has ended, by `exit` or by **End local shells**, opening its terminal
+  again starts a new one in the folder of the file list. Before, you had to tap **Restart**, which
+  used the last folder of the shell, also if you had opened another one since. That button now does
+  the same, and still shows if the shell ends while you look at it or could not be started.
+- On Android 17 and later, FileXplorer asks for your permission before it connects to a server
+  on your own network. Android asks when you open or test such a connection in **Connections**.
+  Opening a bookmark or a tab only says that the permission is missing. Without it, copy, move and
+  delete jobs usually pause, and other jobs may report failed items. Terminal commands need the
+  same permission to reach your own network.
+
+## [1.0.1] - 2026-12-29
+
+Updating from 1.0.0 or 0.2.1 keeps your settings, connections, drafts and home folder. Linux in the terminal
+is the same as in 1.0.0.
+
+### Security
+
+- A specially made archive could crash 1.0.0 when you opened it. No file is lost by that.
+
+### Changed
+
+- Extracting an archive with thousands of files is much faster. Each file took longer than the one
+  before.
+- When Compress makes an archive with so many files that the app may be unable to open it again, the
+  job's result says so.
+- If the connection to a server is lost while a copy or move replaces a file there, the job now
+  reconnects and puts the old file back under its name where that is safe. It tries for about two
+  minutes, then it pauses, and **Resume** tries again. Before, you had to rename a hidden file by hand.
+- On servers that can replace files when they rename one, such as SFTPGo, the old file is no longer
+  put back after a lost connection or a restart, because the new file could still arrive and replace
+  it. Both files stay, and the job's result names them and says which is the old one.
+- The app's fish is now built with its C files in a fixed order, so two builds of the same version
+  give the same program. fish itself works as before.
+
+### Fixed
+
+- Archives with many files open and extract. Until now about 3,000 files in a ZIP, 4,500 in a 7z and
+  5,500 in a TAR were safe. On most phones you can now open a ZIP with about 25,000 files and a 7z or
+  TAR with about 50,000, and extract about 14,000 at once. For more, extract the archive in parts.
+- Archives whose contents are larger than 8 GiB open, and extract after you raise the limit in the
+  extract dialog. The message now says so.
+- **Cancel** usually stops reading an archive within about a second, also while the app still makes the list of
+  its files or passes over a large file. Leaving the folder, or closing or changing the
+  tab, stops the opening of an archive. Before, the reading went on unseen until its end.
+- A copy or move goes on after a restart of the phone. Before, it could refuse all remaining files
+  with "Source changed before copying. Source kept.", or pause with "Recovery uncertain" after every
+  **Resume**, although nobody had changed anything. This also works for jobs that 1.0.0 started, that
+  still waited for their turn, or that use folders under `/sdcard`. If the destination folder really
+  is another one or is missing, the job now says so and what to do.
+- After a restart of the phone, **Recovery drafts** could refuse to put back the original of an
+  interrupted save.
+- In a tab with a shell, "Waiting for the shell prompt" could stay after you tapped a folder that you
+  may not open. It now ends by itself, and a message says why the shell did not go there.
+- Turning the phone or changing the font size could overwrite the last line of output in the terminal,
+  or show the first line of a long command twice. In fish this no longer happens,
+  but after several quick changes a line can still show twice.
+- With a large font, the phone on its side and the keyboard open, the menu for Android and Linux hid
+  its last line. What each shell does now stands beside its name there.
+- The `>_` key is red while Linux is chosen, like the Terminal button. It was always green.
+
+## [1.0.0] - 2026-12-28
+
+Updating from 0.2.1 keeps your settings, connections, drafts and home folder.
+
+### Security
+
+These are weaknesses of 0.2.1.
+
+- A program in the terminal, also on an SSH server, could change the clipboard unnoticed. The app
+  now says when one does, and a terminal that is not on screen can't change it. A program that only
+  asks for the clipboard no longer empties it.
+- When you opened an archive inside an encrypted archive, a copy without that encryption could stay
+  in the app's private storage for a long time. It is now deleted when nothing uses it any more.
+  Going back into that archive makes the copy again.
+- Deleting a connection left the copies of its archives in the app's private storage. They are now
+  deleted with it, or as soon as no unfinished job or copied item needs them.
+- Files that commands left in the terminal's temporary folder stayed there. The temporary folders,
+  also `/tmp` in the Linux terminal, are now cleared when no local shell runs. Keep files that you
+  still need in the home folder.
+
+### Changed
+
 - The page **View** is now **Settings** and holds all settings, in groups that open and close:
   View, Editor, Copy and move, Cache, Remote, About and Storage access. Only View is open at the
   start.
@@ -30,20 +112,30 @@ from another storage app.
   Cut, Paste, Delete, More and Info. A button you can't use is grey. With two folders on screen,
   the bar belongs to the active one, and touching a folder makes it active. The two folders now
   keep their places when you do that.
-- Extracting an archive writes in larger pieces. This should cost less time when Android's
-  shared storage is slow. Before, a small ZIP could then take minutes.
-- **Pause** and **Cancel** take effect inside a file while you extract. On a server, Pause can
-  still wait for up to 4 MB.
+- Extracting an archive, or copying files out of an opened one, writes in larger pieces. This
+  should cost less time when Android's shared storage is slow. Before, a small ZIP could then take
+  minutes.
+- The local shell is now fish instead of zsh. It suggests commands as you type. Your home folder is
+  kept, with your `.zshrc`, but fish does not read that file: put settings in
+  `~/.config/fish/config.fish`.
+- Commands you type in a local terminal are now saved on the phone. Up or Ctrl-R searches them, and
+  Enter puts the chosen one on the line without running it. Start a line with a space to keep it out.
+  Until now the history was lost when the shell closed. If your own `.zshrc` saved one, run
+  `HISTFILE=~/.zsh_history atuin import zsh` with the name of your file to take it over.
+- **Pause** and **Cancel** take effect inside a file while you extract, and **Cancel** also while
+  you create a TAR archive. On a server, Pause can still wait for up to 4 MB.
 - A cancelled job shows **Cancelling…** until it has really stopped changing files. Before, it
   could show **Cancelled** after 35 seconds while it was still writing.
-- On Android 17 and later, FileXplorer asks for your permission before it connects to a server
-  on your own network. Android asks when you open or test such a connection in **Connections**.
-  Opening a bookmark or a tab only says that the permission is missing. Without it, copy, move and
-  delete jobs usually pause, and other jobs may report failed items. Terminal commands need the
-  same permission to reach your own network.
 
 ### Added
 
+- A small Linux in the terminal, without root access. To choose it, tap **Terminal**
+  again while a local terminal is open, or swipe left on the line with the folder. A swipe to the
+  right goes back to Android. A robot or a penguin at the end of that line shows which one runs.
+  It has the same home folder, history and shell. Install programs with `apk add`, or run
+  `sh ~/recommended-install` for git, Python and Bun. An update of Linux keeps your home folder and
+  replaces everything else in it. `restore-programs` then installs your programs from `apk` again.
+- The app can now see which name servers the current network uses. Linux needs them.
 - **Settings → Copy and move** sets what a copy or move starts with: keeping modification times,
   keeping permissions, and verifying copies by SHA-256.
 - What you copied or cut waits in a line above the bar, and after the first paste as a number on
@@ -52,6 +144,8 @@ from another storage app.
   app is closed completely or Android ends it.
 - Paste first checks every item. If some were changed or deleted, or can't be read, it names them
   and asks before it starts.
+  If the destination folder is replaced after that check, nothing is pasted. SFTP and WebDAV
+  servers don't tell such a folder from the old one, so there the paste goes on.
 - Pasting copied items into the folder they are in makes a second copy under a new name.
 - Tap **Selection** to see everything that is selected, untick items, or deselect all.
 
@@ -59,6 +153,27 @@ from another storage app.
 
 - On storage where a new file has to be copied to its final name, a job that was stopped could
   leave an empty file there without naming it in the result.
+- A cancelled move that was stuck in its last step on shared storage could still replace a file
+  that a later job had put under the same name. While it is stuck, other jobs now refuse that name,
+  and so do saving in the editor and renaming.
+- A move could remove a file that another app had edited at the last moment, if the storage reports
+  times only to the second and the size stayed the same. Moving files from a server now takes at
+  least 3 seconds. The same goes for files on the phone that were changed just before.
+- A job that was stopped a second time while it put an original back could never go on.
+- The result names the hidden `.fx-stage-` copy in more cases: when a file could not get its final
+  name, also after a lost connection, and when the destination folder was renamed in the meantime.
+- If the connection is lost just after a job was resumed, the result still names the hidden
+  original of a file that was being replaced.
+- When replacing a file stops halfway, for example because the connection is lost, the result now
+  says which hidden file is the old one and which is the new one, how to show them, and that you
+  can rename one of them if the file is missing. If the new file was never finished, it says that
+  the old one was not replaced.
+- In an open job, tap the error to copy it, as with a result.
+- A new folder is named in the result if the app was closed before the job had recorded it.
+- A folder on a WebDAV server that was listed within a second of a change in it can be deleted,
+  copied or moved without **Refresh**.
+- Before a move or delete removes a document on Android's own storage, it checks once more that no other
+  file has taken its place.
 - Opening unsaved changes from the list first settles a save that was interrupted, so you can
   save to the same file again. If that save did finish, the saved file opens.
 - The unsaved changes you pick from the list are always the ones that open, also after another
@@ -88,6 +203,32 @@ from another storage app.
 - A copy or move from a server to the phone starts a file again if the server closed the
   connection during a pause. Before, that file failed.
 - Deleting or moving a folder that holds two hard links to one file removes both.
+- **Search** uses what is in the form when you tap it. A letter typed just before could be missed.
+- **Connection settings…** in a folder on a server opens that server instead of the list.
+- When an SFTP or SMB server stops answering, the message says so. Before, it said that the server
+  had refused or the connection was lost.
+- **Reset tab to defaults** also shows when the grid is all that differs.
+- A binary file named `.txt` shows its icon instead of a thumbnail full of symbols.
+- The files no longer move down and up again while thumbnails load.
+- If all-files access is still off after **Grant**, the yellow bar says where to find it in Android's
+  settings.
+- Changing the certificate of a WebDAV connection no longer clears the password you typed.
+- **Go to local path…** on a server says that it opens a folder on the phone.
+- With the phone on its side and the keyboard open, the terminal keeps a few lines. The bottom bar, the
+  folder line and, if needed, a row of keys are left out until the keyboard closes. What you type
+  always goes to the terminal. Before, it could press the app's buttons.
+- After the phone is turned, old lines in the terminal are in most cases no longer joined with lines
+  they don't belong to. The line with the cursor keeps the text to the right of the cursor.
+- With the phone on its side and large text, dialogs scroll as a whole, so that you can read every
+  question and reach its buttons. Before, the text between title and buttons could be out of reach.
+- With the phone on its side and the keyboard open, you can scroll to the buttons of a dialog such as
+  **Rename**. Before, they were behind the keyboard.
+- An archive inside a password-protected ZIP asks for the password when it needs it. Before, it said
+  to enter the password first, and there was no way to do that.
+- A screen reader says which format is chosen when you create an archive.
+- The labels of the bottom bar no longer touch each other with large text.
+- TalkBack reads each choice in the archive dialogs once, together with its name.
+- When the same message appears twice in a row, you can see, and TalkBack reads, that it is a new one.
 
 ## [0.2.1]
 
@@ -263,5 +404,7 @@ development builds, never in a released version.
 - SSH terminals do not follow the file list, and Android may end them in the background. The
   local shell does not save its history.
 
-[Unreleased]: https://github.com/muntedcrocodile/filexplorer/compare/v0.2.1...main
+[Unreleased]: https://github.com/muntedcrocodile/filexplorer/compare/v1.0.1...main
+[1.0.1]: https://github.com/muntedcrocodile/filexplorer/releases/tag/v1.0.1
+[1.0.0]: https://github.com/muntedcrocodile/filexplorer/releases/tag/v1.0.0
 [0.2.1]: https://github.com/muntedcrocodile/filexplorer/releases/tag/v0.2.1

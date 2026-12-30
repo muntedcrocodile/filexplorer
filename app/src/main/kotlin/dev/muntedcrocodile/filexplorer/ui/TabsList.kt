@@ -100,10 +100,22 @@ internal sealed interface FolderTap {
     data object ShowList : FolderTap
 }
 
-internal fun tapOn(folder: ListedFolder): FolderTap = when {
+/** The same entry with the tabs that are there now, or null when it is gone. */
+internal fun TabsList.now(folder: ListedFolder): ListedFolder? =
+    folders(folder.section).firstOrNull { it.location == folder.location && it.name == folder.name }
+
+/**
+ * Whether the list of tabs in [row] was already shown to the user, so that another tap on a bookmark of its place
+ * closes it: it is open, and is [onScreen] or was [lastShown] by a tap, even if the user has scrolled back since.
+ */
+internal fun listShown(row: TabsRow.Folder?, onScreen: Boolean, lastShown: Location?): Boolean =
+    row != null && row.open && (onScreen || row.folder.location == lastShown)
+
+/** [listShown]: the tap closes the list that an earlier entry has, instead of showing it. */
+internal fun tapOn(folder: ListedFolder, listShown: Boolean): FolderTap = when {
     folder.tabs.isEmpty() -> FolderTap.OpenTab
     folder.tabs.size == 1 -> FolderTap.GoTo(folder.tabs.single().tab.id)
-    folder.listsItsTabs -> FolderTap.ToggleList
+    folder.listsItsTabs || listShown -> FolderTap.ToggleList
     else -> FolderTap.ShowList
 }
 

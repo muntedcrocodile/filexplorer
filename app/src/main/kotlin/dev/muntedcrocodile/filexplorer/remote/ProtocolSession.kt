@@ -99,6 +99,11 @@ interface ProtocolSession : Closeable {
     val nameGuaranteed: Boolean get() = true
     /** Restore a confirmed backup without overwriting a competing entry. */
     fun restoreBackup(from: String, to: String, type: EntryType) = rename(from, to)
+    /**
+     * Before a backup is put back at [path] after a lost connection. A request from before the loss can
+     * still arrive, so this throws unless the server was seen to refuse every rename to a taken name.
+     */
+    fun checkRestore(path: String) {}
     /** Delete a backup when only its validator is known. */
     fun deleteBackup(path: String, etag: String?) = delete(path)
     /**

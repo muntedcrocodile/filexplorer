@@ -13,6 +13,10 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
+/** Whether the connection was lost, also if a later failure hides that. */
+internal fun Throwable.lostConnection(): Boolean = (this is FsException && error == FsError.DISCONNECTED) ||
+    cause?.lostConnection() == true || suppressed.any { it.lostConnection() }
+
 /**
  * At most one idle session per profile. A borrower owns its socket exclusively until
  * release, so cancellation can interrupt I/O without breaking another operation.
@@ -177,7 +181,8 @@ class SessionPool(
                 return lease.run(block)
             } catch (e: Throwable) {
                 val disconnected = e is FsException && e.error == FsError.DISCONNECTED
-                if (disconnected) lease.slot.retired = true
+                // A publisher's own error can hide the loss, and the session may not know yet that it is dead.
+                if (e.lostConnection()) lease.slot.retired = true
                 lease.close()
                 if (e is FsException && e.cause is WebDavSession.RecoveryRequired) throw e
                 lease.check()

@@ -9,7 +9,7 @@ import re
 from checks import Unclear
 from editor import open_text, save_question, words, write
 from phone import SHOWN_WORK, WORK
-from screen import ScreenError
+from screen import Node, ScreenError
 from steps_connections import connection, ensure
 from steps_transfers import Side, hashes, judge, put
 from world import FilesLost, StepFailed
@@ -37,11 +37,11 @@ class Pause:
         self.request = (self.d.pressed, self.d.looked)
 
     def final(self, label, which=None, below=0):
-        """The last tap, at the right moment. No look comes before it, because a look takes long."""
+        """The last tap on the button [label], or on the button itself, at the right moment. No look comes before it, because a look takes long."""
         d = self.d
         if self.request is None:
             self.mark()
-        node = d.last and d.last.find(label, which, below)
+        node = label if isinstance(label, Node) else d.last and d.last.find(label, which, below)
         if not node or not node.enabled:
             raise ScreenError(f"{label!r} cannot be tapped")
         first, last = self.request
@@ -149,7 +149,12 @@ def send(run, far, name, pause, move=False, final=None):
     far.show("idle")
     Side(run, 1, "phone", SHOWN_WORK).show("idle-here")
     app.select([name])
-    return app.transfer([name], far.address("idle"), move, final=final or pause.final, picture=None)
+
+    def go():
+        app.tab_at(far.address("idle"))
+        app.refresh()              # so that the last request to the server is surely this one
+        pause.mark()
+    return app.transfer([name], far.address("idle"), move, final=final or pause.final, go=go)
 
 
 def upload(run, far, name, pause, move=False):
@@ -162,9 +167,9 @@ def upload(run, far, name, pause, move=False):
 
 def later(run):
     """A last tap that is of no interest: it waits until the app no longer uses the old connection."""
-    def final(label, which=None, below=0):
+    def final(button):
         run.device.pause(FRESH)
-        run.device.tap(label, which, below)
+        run.device.press_at(*button.middle)
     return final
 
 
@@ -278,4 +283,4 @@ def idle(run, kinds=KINDS):
         judge(line, [])
     for kind in kinds:
         for seconds in PAUSES:
-            run.part(lambda kind=kind, seconds=seconds: change(run, far, kind, seconds))
+            run.part(lambda kind=kind, seconds=seconds: change(run, far, kind, seconds), f"I-{kind}-{seconds}")

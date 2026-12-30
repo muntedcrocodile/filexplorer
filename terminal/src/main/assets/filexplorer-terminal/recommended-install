@@ -1,0 +1,42 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Installs git, Python and Bun in the Linux terminal of FileXplorer. "recommended-install bun" is only Bun.
+# FileXplorer put this file here once and never changes it again. Edit it as you like.
+
+if [ ! -f /etc/alpine-release ]; then
+    echo 'This works only in Linux. Tap Terminal in the bottom bar, choose Linux, then run it again.' >&2
+    exit 1
+fi
+
+ask() {
+    printf '%s [y/N] ' "$1"
+    read -r answer
+    case $answer in y | Y | yes | Yes) return 0 ;; esac
+    return 1
+}
+[ "$1" != bun ] && ask 'Install git and Python from Alpine Linux (about 50 MB)?' && python=1
+ask 'Install Bun from GitHub (about 150 MB)?' && bun=1
+[ -n "$python$bun" ] || echo 'Nothing was downloaded.'
+
+set -e
+[ -z "$python" ] || apk add --no-cache git python3 py3-pip
+[ -n "$bun" ] || exit 0
+
+case $(uname -m) in
+    aarch64) file=bun-linux-aarch64-musl sum=b5f0ded586b0df8b01e6ed6747c7e34fe3deed2f3e2a5600c5c43172b2af2d43 ;;
+    x86_64) file=bun-linux-x64-musl sum=f8fbc2b0bdb495733e70306a627e4ea86d82ae6d4193b7f0a1c941a7c33f7d71 ;;
+esac
+# The library gets a group of its own, so that it does not count as something you asked for.
+apk add --no-cache --virtual .bun-needs libstdc++
+mkdir -p /usr/local/bin
+new=$(mktemp -d /usr/local/bun.XXXXXX)
+trap 'rm -rf "$new"' EXIT
+trap 'exit 1' INT TERM HUP
+wget -O "$new/bun.zip" "https://github.com/oven-sh/bun/releases/download/bun-v1.5.0/$file.zip"
+echo "$sum  $new/bun.zip" | sha256sum -c
+unzip -q "$new/bun.zip" -d "$new"
+chmod 755 "$new/$file/bun"
+# Moved into place at the end, so that an interruption leaves no broken program.
+mv "$new/$file/bun" /usr/local/bin/bun
+ln -sf bun /usr/local/bin/bunx
+echo "Bun $(bun --version) is installed."

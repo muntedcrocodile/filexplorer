@@ -149,7 +149,7 @@ def many(run):
         count = phone.shell(f"ls {quote(place)} | wc -l", timeout=120).strip()
         if count != str(MANY):
             raise Unclear(f"there are {count} files, not {MANY}")
-        app.page("View")
+        app.settings("Cache")
         d.seek("Clear cache")
         d.until(lambda screen: screen.matching(r"Thumbnails: [\d.,]+.*"), "the size of the kept thumbnails", 30)
         d.tap("Clear cache")
@@ -169,7 +169,7 @@ def many(run):
             memory.read("after the list pass")
             show_as(run, LIST)
             if not d.look().has(f"Details and actions for {first}"):
-                d.run("scroll", "top", check=False, timeout=600)
+                fling(run, memory, "back to the top", first, down=False)
             d.wait(f"Details and actions for {first}", 60)
             fling(run, memory, "first grid pass, down", last)
             memory.read("after the first grid pass")
@@ -199,5 +199,5 @@ def thumbnails(run):
         run.phone.make_folder(WORK)
         run.watch()
     for name in PASSWORD_SERVERS:
-        run.part(lambda name=name: broken(run, name))
-    run.part(lambda: many(run))
+        run.part(lambda name=name: broken(run, name), f"C2-{name}*")
+    run.part(lambda: many(run), "C3*")

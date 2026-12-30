@@ -7,7 +7,7 @@ from checks import Unclear, differences, without
 from editor import NEW_NAME, open_text, save, settled_words, words, write
 from phone import SHOWN_WORK, WORK
 from steps_connections import HELLO, connection, ensure, server_folder
-from steps_transfers import Side, answers_of, delete_again, hashes, in_turn, judge, make_tree, put, transfer, world_check_first
+from steps_transfers import Side, answers_of, delete_auto, hashes, in_turn, judge, make_tree, put, transfer, world_check_first
 from world import StepFailed, after_transfer
 
 NOTE = {"note.txt": b"A note for the test.\n"}
@@ -32,7 +32,7 @@ def rename(run, old, new):
     message = settled_words(d, before)
     leave(d)
     d.gone("New name")
-    d.tap("Clear selection")
+    run.app.clear_selection()
     return message
 
 
@@ -209,25 +209,40 @@ def servers(run):
         ensure(run, "sftp", "sftpgo", "rclone")
         server_folder(run, "sftpgo")
         run.watch("sftpgo")
-    run.part(lambda: sftpgo(run))
-    run.part(lambda: rclone(run))
-    run.part(lambda: links(run))
+    run.part(lambda: sftpgo(run), "N1*")
+    run.part(lambda: rclone(run), "N2*")
+    run.part(lambda: links(run), "N3", "N4")
+
+
+def clean_servers(run):
+    """Delete phone-test/auto on every server, over the servers' own protocols. Gives the names of those where it is still there."""
+    left = []
+    for name, server in run.servers.items():
+        if not run.checker.exists(server, "auto"):
+            continue
+        before = run.checker.tree(server)
+        if not run.checker.clean(name, server, run.app.secrets["password"]):
+            left.append(name)
+        if wrong := differences(without(before, "auto"), without(run.checker.tree(server), "auto")):
+            raise StepFailed(f"{name}: " + "; ".join(wrong))
+    return left
+
+
+def between(run):
+    """Before a section: nothing of the one before it is left, on the phone or on the servers."""
+    run.world, run.folders = None, "partly"
+    left = clean_servers(run)
+    run.phone.remove(WORK)
+    run.folders = "partly" if left else "deleted"
+    return left
 
 
 def cleanup(run):
-    """Delete what the runner made: phone-test/auto on each server with the app, and its folder on the phone."""
-    app, run.world = run.app, None
+    """Delete what the runner made: phone-test/auto on each server, and its folder on the phone. The app is only used where
+    nothing else works. That it deletes the right things is tested in the section "transfers"."""
+    run.world, run.folders = None, "partly"
     with run.step("Z", "Delete the runner's own folders, and nothing else") as notes:
-        old = [name for name in run.servers if run.checker.exists(run.servers[name], "auto")]
-        ensure(run, *old)
-        for name in old:
-            server = run.servers[name]
-            before = run.checker.tree(server)
-            app.clear_jobs()
-            app.tab(2)
-            app.open_connection(connection(name), server)
-            delete_again(run, name, "auto", lambda: app.finish(app.delete(["auto"], server.address), seconds=900), notes,
-                         lambda: (app.tab(2), app.open_connection(connection(name), server)))
-            if wrong := differences(without(before, "auto"), run.checker.tree(server)):
-                raise StepFailed(f"{name}: " + "; ".join(wrong))
+        for name in clean_servers(run):
+            delete_auto(run, name, notes)
         run.phone.remove(WORK)
+        run.folders = "deleted"

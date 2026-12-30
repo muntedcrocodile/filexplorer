@@ -26,7 +26,7 @@ well, do [a second run](#a-second-run-on-a-signed-release) after part E.
 `/storage/emulated/0/FileXplorerFixtures`, because the app keeps the form you type. Everything the
 run adds to the app has a name starting with "Test" or points into `<fixture-root>`.
 
-The steps match the screens of FileXplorer 0.2.1. This page is a plan and holds no results.
+The steps match the screens of FileXplorer 1.0.0. This page is a plan and holds no results.
 
 | Run | Value |
 |---|---|
@@ -166,12 +166,11 @@ The steps match the screens of FileXplorer 0.2.1. This page is a plan and holds 
 
 ## Part C: local
 
-Choose every copy or move destination like this. The dialog preselects a tab's folder, which can be
-the app's private folder, and **Browse…** can't get from there to shared storage:
+Copy and move like this:
 
-- Select the tab at `<fixture-root>/Documents` in the dialog first, then tap **Browse…**.
-- Go up with `../`, open the folder you want and tap **Use this folder**.
-- Check the path shown under **Browse…**. Change no options unless the item says so.
+- Select the items, and tap **Copy** or **Cut** in the bar below the files.
+- Open the destination, in the same tab or in another one. The line above the bar says what waits.
+- Check the address, and tap **Paste**. Change no options unless the item says so.
 
 #### S06 Open the app and allow file access
 
@@ -189,14 +188,14 @@ the app's private folder, and **Browse…** can't get from there to shared stora
 
 1. Tabs → **+ New tab**, then tap **Explore**. Go to `<fixture-root>/Documents` with More → **Go to
    local path…**. Tap **Bookmark** and save it.
-2. Open a second new tab at `<fixture-root>/Workspace/readings`. Open View and switch to **Editing
+2. Open a second new tab at `<fixture-root>/Workspace/readings`. Open Settings → View and switch to **Editing
    this tab only**. Set sizes to **Exact bytes**, time to **UTC** and order to **Files first**. Type
    `Test preset` as the preset name and tap **Save current**.
 3. Wait 5 seconds. Force-stop the app with adb and open it again.
 
 - **Expect:** Both tabs, the bookmark and `Test preset` are there. The readings tab shows exact bytes,
   UTC times and files first. The defaults for all tabs are unchanged.
-- **Evidence:** Screenshots of the Tabs drawer, Locations, View and the listing, before and after.
+- **Evidence:** Screenshots of the tabs list, Settings and the listing, before and after.
 - **Result:** pass / fail / unclear
 
 #### S08 Unsaved draft survives a force-stop
@@ -211,7 +210,7 @@ the app's private folder, and **Browse…** can't get from there to shared stora
    adb -s "$ANDROID_SERIAL" shell cat /sdcard/FileXplorerFixtures/test-work/draft-note.txt
    ```
 
-3. Open the app, then Locations → **Recovery drafts…**. Check that the draft is listed.
+3. Open the app, then Settings → Editor → **Recovery drafts…**. Check that the draft is listed.
 4. Open the file with **Edit as text** and choose **Restore**. Save, and read the file again.
 
 - **Expect:** After the force-stop the file has only its first line, and the draft is listed. After
@@ -222,7 +221,7 @@ the app's private folder, and **Browse…** can't get from there to shared stora
 
 #### S09 Paused copy goes on after a restart
 
-1. In `test-work`, tick the box of `many-src`, tap **Copy** and choose `test-work/many-dst`.
+1. In `test-work`, tick the box of `many-src`, tap **Copy**, open `many-dst` and tap **Paste**.
 2. Open Jobs. When the counter is between 200 and 1500 items, tap **Pause**. A folder of many small
    files is used because it copies slowly enough to pause in time.
 3. Count the copied files twice, 10 seconds apart, and record when each was written:
@@ -316,8 +315,7 @@ the app's private folder, and **Browse…** can't get from there to shared stora
 
 #### S14 Copy
 
-1. Select `files/copy-me.txt` → **Copy** → choose `test-work/move-dst` as described at the start of
-   this part. Tap **Copy**.
+1. Select `files/copy-me.txt`, tap **Copy**, open `test-work/move-dst` and tap **Paste**.
 2. Compare:
 
    ```bash
@@ -325,13 +323,13 @@ the app's private folder, and **Browse…** can't get from there to shared stora
    ```
 
 - **Expect:** The job completes. Both files exist and their hashes are equal.
-- **Evidence:** Screenshots of the dialog and the job, and the hashes.
+- **Evidence:** Screenshots of the line above the bar and of the job, and the hashes.
 - **Result:** pass / fail / unclear
 
 #### S15 Move
 
-1. Record the hash of `files/move-me.txt`. Select it → **Move** → choose
-   `test-work/move-dst` in the same way. Tap **Move**.
+1. Record the hash of `files/move-me.txt`. Select it, tap **Cut**, open
+   `test-work/move-dst` and tap **Paste**.
 2. Check both places:
 
    ```bash
@@ -601,7 +599,7 @@ Always run this part.
    results, so scroll down to reach it.
 
 - **Expect:** Nothing of the run is left in the app. List anything that couldn't be removed.
-- **Evidence:** Screenshots of the Tabs drawer, Locations, Connections, Recovery drafts, View and
+- **Evidence:** Screenshots of the tabs list, Settings, Connections, Recovery drafts and
   Jobs.
 - **Result:** pass / fail / unclear
 

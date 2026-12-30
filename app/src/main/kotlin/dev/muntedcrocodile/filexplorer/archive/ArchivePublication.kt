@@ -419,6 +419,9 @@ internal class ArchivePublication(
     private fun sameLook(a: Entry, b: Entry) = sameValidator(a, b) &&
         a.copy(etag = null).receipt().toString() == b.copy(etag = null).receipt().toString()
 
+    /** Set while nothing is being published and only earlier files are checked, which Cancel may stop. */
+    var mayStop = false
+
     private fun matchesBytes(proof: JSONObject, open: () -> InputStream): Boolean {
         val length = proof.getLong("length")
         chargeVerification(length)
@@ -427,6 +430,7 @@ internal class ArchivePublication(
             val buf = ByteArray(minOf(length, Transfer.BUFFER.toLong()).toInt())
             var left = length
             while (left > 0) {
+                if (mayStop) Stopping.check()
                 val n = input.read(buf, 0, minOf(left, buf.size.toLong()).toInt())
                 if (n <= 0) return false
                 digest.update(buf, 0, n)

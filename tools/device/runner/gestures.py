@@ -7,6 +7,7 @@ import json
 import re
 
 from screen import ScreenError
+from settings import screen_size
 
 HOLD = 800                 # ms until the app takes a press as a hold
 TILE = re.compile(r"(?P<name>.+?)(?P<kind>, folder|, link)?(?P<selected>, selected)?")
@@ -16,7 +17,7 @@ TO_GRID, TO_LIST = "Switch to grid view", "Switch to list view"
 
 class Hand:
     def __init__(self, run):
-        self.run, self.d, self.phone = run, run.device, run.phone
+        self.run, self.d, self.phone, self.height = run, run.device, run.phone, None
 
     # Taps
 
@@ -66,13 +67,25 @@ class Hand:
             d.pause(0.5)
 
     def scroll(self, down=True, part=0.5):
-        self.d.last = None
-        self.d.run("scroll", "down" if down else "up", str(part), check=False)
-        self.d.pause(0.5)
+        """Move by about [part] of the screen. agent-device's own "scroll" does not move a grid. A swipe coasts, so the finger goes half the way."""
+        d = self.d
+        self.height = self.height or screen_size(self.phone)[1]
+        x, middle, half = d.pixels(180), self.height // 2, round(self.height * part / 4)
+        d.last = None
+        d.run("swipe", str(x), str(middle + half if down else middle - half), str(x), str(middle - half if down else middle + half))
+        d.pause(0.5)
 
-    def top(self):
-        self.d.last = None
-        self.d.run("scroll", "top", check=False, timeout=300)
+    def top(self, tries=60):
+        """Fling up until nothing changes any more."""
+        shown = lambda: [(node.label, node.box) for node in self.d.look().nodes]
+        before = shown()
+        for _ in range(tries):
+            self.fling(False, 2)
+            self.d.pause(0.5)
+            if (now := shown()) == before:
+                return
+            before = now
+        raise ScreenError("the list does not come to its top")
 
     def all_apps(self):
         """From the home screen, open the list of all apps."""
@@ -136,6 +149,16 @@ class Grid:
     def tile(self, name):
         return self.d.until(lambda screen: self.read(screen).get(name), f"the tile {name}")
 
+    def move(self, down, part):
+        """Scroll, but so that a tile of before is still there. A swipe can go further than it should, and tiles would never be seen."""
+        before = set(self.tiles())
+        self.hand.scroll(down, part)
+        for _ in range(4):
+            if before & set(self.tiles()):
+                return
+            self.hand.scroll(not down, 0.15)
+        raise ScreenError("the grid moves too far with each swipe")
+
     def find(self, name, tries=40):
         """Bring the tile [name] onto the screen, away from the edges."""
         low, high = self.d.pixels(150), self.d.pixels(620)
@@ -150,7 +173,7 @@ class Grid:
                         return tiles[name]
                     break
                 before = now
-                self.hand.scroll(down, 0.4)
+                self.move(down, 0.4)
         raise ScreenError(f"the tile {name} is not in this folder's grid")
 
     def chosen(self):
@@ -163,13 +186,12 @@ class Grid:
             if (now := list(tiles)) == before:
                 return found
             before = now
-            self.hand.scroll(True, 0.5)
+            self.move(True, 0.5)
         return found
 
     def count(self):
-        """The number in the bar "N selected", or 0."""
-        match = self.d.look().matching(r"(\d+) selected")
-        return int(match[0][1]) if match else 0
+        """The number in the bar below the files."""
+        return self.run.app.chosen(self.d.look())
 
     # Selecting
 
@@ -201,5 +223,4 @@ class Grid:
             raise ScreenError(f"{what}: {number} selected: {', '.join(sorted(found))}; wanted {len(names)}: {', '.join(sorted(names))}")
 
     def clear(self):
-        self.d.tap("Clear selection")
-        self.d.until(lambda screen: not screen.matching(r"\d+ selected"), "no selection")
+        self.run.app.clear_selection()

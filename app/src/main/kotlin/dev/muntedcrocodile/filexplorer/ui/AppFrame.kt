@@ -42,10 +42,11 @@ internal fun tabState(active: Boolean, split: Boolean): String? = if (split && !
 
 /**
  * Shown when the explorer waited for the shell to go to [path] and the shell did not. It does not say
- * where the explorer is: a `cd` typed meanwhile moves both.
+ * where the explorer is: a `cd` typed meanwhile moves both. [reason] is the shell's, which can start with the path.
  */
-internal fun shellStayedMessage(path: String?) = "The shell did not change to " +
-    (path?.let { "\"${visibleName(it)}\"" } ?: "the new location") + "."
+internal fun shellStayedMessage(path: String?, reason: String? = null) = "The shell did not change to " +
+    (path?.let { "\"${visibleName(it)}\"" } ?: "the new location") +
+    (reason?.let { ": " + visibleName(it.removePrefix("$path: ")) } ?: "") + "."
 
 /**
  * Lets a bottom-bar label shrink rather than be cut once the user's font is larger than the default.
@@ -53,6 +54,13 @@ internal fun shellStayedMessage(path: String?) = "The shell did not change to " 
  */
 internal fun navLabelAutoSize(fontScale: Float): TextAutoSize? =
     if (fontScale > 1f) TextAutoSize.StepBased(minFontSize = 6.sp, maxFontSize = 9.sp) else null
+
+/**
+ * Whether the terminal page leaves out the bottom bar and the line above the terminal, because the open keyboard
+ * leaves only [height] for the page, as on a phone on its side. Null while the height is not known.
+ */
+internal fun lowTerminal(page: Page, keyboard: Boolean, height: Dp?): Boolean =
+    page == Page.TERMINAL && keyboard && height != null && height < 240.dp
 
 /**
  * Space to leave below a message so that it does not cover the bars: the measured heights of the

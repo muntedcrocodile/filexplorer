@@ -224,6 +224,7 @@ class ArchiveLeftOutTest {
         val first = FakeJobContext()
         runBlocking {
             ExtractJob.run(extractSpec(), object : JobContext by first {
+                override fun saveState(vararg paths: List<String>) = saveState()
                 override fun saveState() {
                     val pending = state.optJSONObject("pending") ?: return
                     if (pending.getInt("ordinal") == 1 && pending.has("sealed") && !pending.has("published")) snapshot = state.toString()
@@ -258,6 +259,7 @@ class ArchiveLeftOutTest {
         val ctx = FakeJobContext()
         runBlocking {
             ExtractJob.run(extractSpec(), object : JobContext by ctx {
+                override fun saveState(vararg paths: List<String>) = saveState()
                 override fun saveState() {
                     if (state.optInt("next") == 1 && !state.has("pending")) Files.write(out.resolve("file"), byteArrayOf(9))
                 }

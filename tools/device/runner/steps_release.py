@@ -8,8 +8,10 @@ import re
 import shutil
 import time
 
+from app import LICENCES
 from checks import DIR, Unclear
 from editor import open_text, write
+from gestures import Grid
 from phone import SHOWN_WORK, WORK
 from screen import ScreenError
 from steps_archives import Bench, add_folder, on_a_server, prepare, status
@@ -47,7 +49,7 @@ def terminal_line(run, command, wait=3):
 
 def to_drafts(run):
     d = run.device
-    run.app.locations()
+    run.app.settings("Editor")
     d.seek("Recovery drafts…")
     d.tap("Recovery drafts…")
     d.wait("Unsaved changes")
@@ -63,7 +65,7 @@ def update_before(run):
         app.connections()
         if d.look().containing("Edit "):
             raise Unclear("this app already has connections; it must be a fresh installation")
-        d.back()
+        app.to_files()
         ensure(run, "sftp", "webdav")
         server_folder(run, "sftp")
     with run.step("U2-files", "Files for the test") as notes:
@@ -92,9 +94,7 @@ def update_before(run):
         d.fill("Name", BOOKMARK)
         d.tap("Save")
         d.wait("Remove bookmark")
-        app.drawer()
-        d.tap("+ New tab")
-        d.gone("+ New tab")
+        app.new_tab()
         if app.tab_count(d.look()) != TABS:
             raise Unclear(f"there are {app.tab_count(d.last)} tabs, not {TABS}")
         add_folder(run, "update/picked")
@@ -104,7 +104,7 @@ def update_before(run):
         app.enter(sftp.address, "auto")
         app.enter(f"{sftp.address}/auto", "kept")
     with run.step("U2-view", "A changed default of the view, and a saved preset"):
-        app.page("View")
+        app.settings("View")
         d.set_check(HIDDEN, True)
         d.fill("New preset name", PRESET)
         d.seek("Save current")
@@ -129,7 +129,7 @@ def update_before(run):
         run.world.check("a change that was not saved")
     with run.step("U2-paused", f"A paused copy of {SMALL_FILES} small files to SFTP") as notes:
         app.tab(3)
-        d.wait("Refresh")
+        app.at(places(run)[2], 60)
         app.select_all(SMALL_FILES)
         title = app.transfer([str(number) for number in range(SMALL_FILES)], places(run)[1])
         app.page("Jobs")
@@ -168,8 +168,7 @@ def draft_there(run):
     d = run.device
     to_drafts(run)
     d.until(lambda screen: screen.has("note.txt") and screen.containing(f" · {len(DRAFT_TEXT)} characters · "), "the unsaved change in the list")
-    d.back()
-    run.app.file_list()
+    run.app.to_files()
 
 
 def everything(run, title, copied):
@@ -194,16 +193,23 @@ def everything(run, title, copied):
             if asks(d.last):
                 raise ScreenError(f"tab {number} asks: {asks(d.last)[0]}")
 
-    def locations():
+    def bookmark():
         app.tab(1)
-        app.locations()
-        for label in (f"primary:{WORK}/update/picked".replace("/sdcard/", "", 1), BOOKMARK):
-            d.seek(label)
-        d.back()
-        app.file_list()
+        if app.old:
+            app.settings("Storage access")
+            d.seek(BOOKMARK)
+            app.to_files()
+        else:
+            app.place(BOOKMARK)
+            app.at(places(run)[0])
+
+    def document_folder():
+        app.settings("Storage access")
+        d.seek(f"primary:{WORK}/update/picked".replace("/sdcard/", "", 1))
+        app.to_files()
 
     def view():
-        app.page("View")
+        app.settings("View")
         d.seek(HIDDEN)
         if not d.last.control(d.last.find(HIDDEN)).checked:
             raise ScreenError(f"{HIDDEN!r} is off again")
@@ -214,8 +220,7 @@ def everything(run, title, copied):
         app.connections()
         for name in ("sftp", "webdav"):
             d.seek(f"Edit {connection(name)}")
-        d.back()
-        app.file_list()
+        app.to_files()
 
     def jobs():
         app.page("Jobs")
@@ -226,7 +231,7 @@ def everything(run, title, copied):
         if not second.startswith("Paused") or not done_of(first) == done_of(second) == (copied, SMALL_FILES):
             raise ScreenError(f"the paused copy did not wait at {copied} files: {first}, then {second}")
         app.page("Explore")
-    for what, act in (("tabs", tabs), ("bookmark and document folder", locations), ("view and preset", view), ("connections", connections),
+    for what, act in (("tabs", tabs), ("bookmark", bookmark), ("document folder", document_folder), ("view and preset", view), ("connections", connections),
                       ("draft", lambda: draft_there(run)), ("jobs", jobs)):
         expect(what, act)
     if wrong:
@@ -296,15 +301,15 @@ def release(run):
         version, code = (re.search(rf"{name}=(\S+)", (run.folder / "identity-auto.txt").read_text()) for name in ("versionName", "versionCode"))
         if not version or not code:
             raise Unclear("the phone does not tell the version")
-        notes.append(f"version {version[1]} ({code[1]}), SHA-256 {told.get('installed base.apk sha256', 'not compared, because --apk was not given')}")
-        if "installed base.apk sha256" not in told:
+        notes.append(f"version {version[1]} ({code[1]}), SHA-256 {told.get('installed base.apk sha256', 'unreadable')}")
+        if "apk sha256" not in told:
             raise Unclear("give the APK with --apk")
         if told.get("debuggable") != "no":
             raise StepFailed("the build is debuggable")
         if "signatures" not in told and "signatures=" not in (run.folder / "identity-auto.txt").read_text():
             raise Unclear("the phone does not tell the signer")
     with run.step("V1-about", "About shows the version, the copyright and the licences", alone=True):
-        app.page("View")
+        app.settings("About")
         d.seek("About & licences")
         d.tap("About & licences")
         d.wait(f"FileXplorer {version[1]} ({code[1]})")
@@ -317,9 +322,8 @@ def release(run):
             d.tap(name)
             d.until(lambda screen: screen.containing(part), f"the licence text of {name}")
             d.back()
-            d.wait("Open-source licences")
-        d.back()
-        app.page("Explore")
+            d.seek(LICENCES)
+        app.to_files()
     with run.step("V2-terminal", "The terminal runs echo and ls, and ends with exit", alone=True) as notes:
         app.restart()
         app.tab(1)
@@ -337,6 +341,26 @@ def release(run):
             raise StepFailed("the commands typed in the terminal did not write what they should")
         app.page("Explore")
         notes.append(run.helper("app-processes.sh", "after-exit", "app-only").splitlines()[-1])
+    with run.step("V2-linux", "Linux starts in the terminal", alone=True):
+        app.restart()
+        app.tab(1)
+        run.phone.make_folder(f"{WORK}/linux")
+        app.go_phone(f"{SHOWN_WORK}/linux")
+        app.page("Terminal")
+        d.pause(5)
+        app.choose_shell("Linux")
+        path = f"{WORK}/linux.txt"
+        terminal_line(run, f"cat /etc/alpine-release > {path}")
+        found = run.phone.shell(f"cat {path}", check=False).strip()
+        run.phone.remove(path)
+        terminal_line(run, "exit")
+        app.choose_shell("Android")
+        terminal_line(run, "exit")
+        app.page("Explore")
+        app.go_phone("/storage/emulated/0")
+        run.phone.remove(f"{WORK}/linux")
+        if not re.fullmatch(r"\d+\.\d+\.\d+\S*", found):
+            raise StepFailed("no shell runs in Linux")
     names = ("sftp", "smb", "webdav")
     with run.step("V-start", "The connections, a folder on each server, and the archives"):
         app.restart()
@@ -353,11 +377,11 @@ def release(run):
         read_file(run, run.servers["smb"])
         close_file(run)
     for name in names:
-        run.part(lambda name=name: full_round(run, name, f"{name}-release"))
-    run.part(lambda: there_and_back(run, bench))
-    run.part(lambda: from_a_locked_archive(run, bench))
-    run.part(lambda: on_a_server(run, bench, "webdav"))
-    run.part(lambda: many_tiles(run))
+        run.part(lambda name=name: full_round(run, name, f"{name}-release"), f"*-{name}-release")
+    run.part(lambda: there_and_back(run, bench), "V4-create")
+    run.part(lambda: from_a_locked_archive(run, bench), "V4-locked")
+    run.part(lambda: on_a_server(run, bench, "webdav"), "B1-webdav-*")
+    run.part(lambda: many_tiles(run), "V5")
 
 
 def from_a_locked_archive(run, bench):
@@ -410,10 +434,9 @@ def many_tiles(run):
         app.tab(1)
         app.go_phone(f"{SHOWN_WORK}/tiles")
         d.wait("Details and actions for tile0000.txt", 60)
-        d.tap("Switch to grid view")
-        d.wait("Switch to list view")
-        for _ in range(40):
-            d.run("scroll", "down", "0.9", check=False)
+        grid = Grid(run)
+        grid.show()                           # it may be on already: the app keeps the view
+        grid.hand.fling(True, 20)
         tile = r"Details and actions for (tile\d{4}\.txt)"
         shown = [match[1] for match in d.until(lambda screen: screen.matching(tile), "files after the scrolling")]
         notes.append(f"scrolled to {shown[-1]}")

@@ -222,4 +222,16 @@ class DocumentListingTest {
         assertEquals(100, shared.size)
         assertEquals(100, shared.keys.toSet().size)
     }
+
+    /** Android's provider can rename over the reservation of a move that hangs. */
+    @Test fun aRenameToANameThatAHangingMoveHasReservedIsRefused() {
+        val tree = "content://com.android.externalstorage.documents/tree/ABCD-1234%3A"
+        val fs = Provider(0).fs
+        ReservedNames.hold("/storage/ABCD-1234/folder/b.txt") {
+            for (name in listOf("b.txt", "B.txt")) {
+                val refused = assertThrows(FsException::class.java) { fs.rename(Location.Document(tree, "ABCD-1234:folder/a.txt"), name) }
+                assertEquals("Another job is still moving an item to this name. Try again when that job has ended", refused.userMessage)
+            }
+        }
+    }
 }

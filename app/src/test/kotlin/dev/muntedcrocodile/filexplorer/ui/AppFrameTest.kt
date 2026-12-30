@@ -15,6 +15,14 @@ import org.junit.rules.TemporaryFolder
 class AppFrameTest {
     @get:Rule val folder = TemporaryFolder()
 
+    @Test fun onlyATerminalWithTheKeyboardInALowWindowDropsTheBars() {
+        assertTrue(lowTerminal(Page.TERMINAL, keyboard = true, 160.dp))
+        assertFalse(lowTerminal(Page.TERMINAL, keyboard = false, 160.dp))
+        assertFalse(lowTerminal(Page.EXPLORE, keyboard = true, 160.dp))
+        assertFalse(lowTerminal(Page.TERMINAL, keyboard = true, 400.dp)) // A phone held upright.
+        assertFalse(lowTerminal(Page.TERMINAL, keyboard = true, null))
+    }
+
     @Test fun remoteTerminalGivesItsRealReason() {
         val store = ConnectionStore(folder.root, folder.root, null)
         Remote.init(store)
@@ -80,6 +88,8 @@ class AppFrameTest {
 
     @Test fun rejectedShellNamesTheLocation() {
         assertEquals("The shell did not change to \"/data/a\".", shellStayedMessage("/data/a"))
+        assertEquals("The shell did not change to \"/data/a\": permission denied.", shellStayedMessage("/data/a", "/data/a: permission denied"))
+        assertEquals("The shell did not change to \"/data/a\": Linux cannot see this folder.", shellStayedMessage("/data/a", "Linux cannot see this folder"))
     }
 
     @Test fun oneMessageNamesEveryEndedShell() {

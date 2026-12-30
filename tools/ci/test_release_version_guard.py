@@ -207,7 +207,8 @@ class ReleaseScriptsTest(RepositoryTest):
         (self.temp / "bin/gh").chmod(0o755)
         (self.root / "CHANGELOG.md").write_text("## [1.0.0]\n\nFirst.\n")
         (self.root / "distribution").mkdir()
-        for name in ("filexplorer-arm64-v8a.apk", "SHA256SUMS", "apk-signature.txt"):
+        for name in ("filexplorer-arm64-v8a.apk", "SHA256SUMS", "apk-signature.txt",
+                     "filexplorer-terminal-sources.tar"):
             (self.root / "distribution" / name).write_text("x")
 
     def script(self, name, fail="", tag="v1.0.0"):
@@ -244,7 +245,7 @@ class ReleaseScriptsTest(RepositoryTest):
     def test_draft_release(self):
         self.draft()
         status, output, changes = self.script("draft-release.sh")
-        self.assertEqual((0, ["create-draft", "upload", "upload", "upload"]), (status, changes))
+        self.assertEqual((0, ["create-draft", "upload", "upload", "upload", "upload"]), (status, changes))
         commit = self.git("rev-parse", "HEAD")
         created = (self.temp / "created").read_text().splitlines()
         self.assertIn(f"target_commitish={commit}", created)
@@ -259,7 +260,7 @@ class ReleaseScriptsTest(RepositoryTest):
                          self.script("draft-release.sh", fail="upload")[::2])
 
     def test_draft_that_reads_back_wrong_is_removed(self):
-        removed = (1, ["create-draft", "upload", "upload", "upload", "delete-draft"])
+        removed = (1, ["create-draft", "upload", "upload", "upload", "upload", "delete-draft"])
         good = self.draft()
         for changes in ({"target_commitish": "main"}, {"draft": False}, {"tag_name": "v1.0.1"},
                         {"assets": good[1:]}, {"assets": good + good[:1]},
@@ -280,22 +281,22 @@ class ReleaseScriptsTest(RepositoryTest):
         for drafts in ((7, 8), (8, 7), (8,), ()):
             with self.subTest(drafts=drafts):
                 self.draft(drafts)
-                self.assertEqual((1, ["create-draft", "upload", "upload", "upload", "delete-draft"]),
+                self.assertEqual((1, ["create-draft", "upload", "upload", "upload", "upload", "delete-draft"]),
                                  self.script("draft-release.sh")[::2])
                 self.assertIn("Draft refused: it must be the only draft", self.stderr)
 
     def test_published_release_is_never_removed(self):
         self.draft(draft=False)
         (self.temp / "still-draft").write_text("false\n")
-        self.assertEqual((1, ["create-draft", "upload", "upload", "upload"]), self.script("draft-release.sh")[::2])
+        self.assertEqual((1, ["create-draft", "upload", "upload", "upload", "upload"]), self.script("draft-release.sh")[::2])
 
-    def test_release_holds_only_the_three_files(self):
+    def test_release_holds_only_the_four_files(self):
         self.draft()
         folder = self.root / "distribution"
 
         def refused():
             self.assertEqual((1, []), self.script("draft-release.sh")[::2])
-            self.assertIn("does not hold exactly the three files", self.stderr)
+            self.assertIn("does not hold exactly the four files", self.stderr)
 
         for name in ("apk-badging.txt", ".hidden", "SHA256SUMS\nx"):
             with self.subTest(extra=name):

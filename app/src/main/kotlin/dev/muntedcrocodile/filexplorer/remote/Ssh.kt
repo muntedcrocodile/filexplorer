@@ -402,7 +402,7 @@ object Ssh {
     private fun noCommonAlgorithm(e: Throwable) =
         causes(e).any { it is TransportException && it.message?.startsWith("Unable to reach a settlement of") == true }
 
-    private fun timedOut(e: Throwable) = causes(e).any { it is TimeoutException || it is SocketTimeoutException }
+    internal fun timedOut(e: Throwable) = causes(e).any { it is TimeoutException || it is SocketTimeoutException }
 
     fun networkError(conn: Connection, e: Throwable): FsException = when (e) {
         is FsException -> e
@@ -425,6 +425,8 @@ object Ssh {
     /** Maps an SFTP status to the closest [FsError]. */
     fun sftpError(path: String, e: Throwable): FsException {
         if (e is FsException) return e
+        // SSHJ wraps its own time limit in an SFTPException without a real status.
+        if (timedOut(e)) return FsException(Failure.TIMEOUT, path, e, THE_SERVER)
         if (e !is SFTPException) {
             return if (e is IOException) FsException(FsError.DISCONNECTED, "The connection was lost while working on $path.", e)
             else FsException(FsError.IO, describe(e, path, THE_SERVER), e)

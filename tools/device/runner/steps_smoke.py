@@ -14,7 +14,7 @@ from painted import numbered
 from phone import SHOWN_WORK, WORK
 from steps_archives import Bench
 from steps_connections import PASSWORD_SERVERS, close_file, connection, ensure, prepare_app, server_folder
-from steps_dav_folders import dav_folders
+from steps_dav_folders import ROUNDS, dav_folders
 from steps_grid import kept_files
 from steps_idle import idle
 from steps_release import terminal_line, there_and_back
@@ -183,6 +183,13 @@ def terminal(run):
         terminal_line(run, "exit")
         run.app.page("Explore")
         notes.append(run.helper("app-processes.sh", "after-exit", "app-only").splitlines()[-1])
+        shell.open()                          # the tab keeps the shell that has ended, until somebody taps Restart
+        run.device.wait("Shell exited with status 0")
+        run.device.tap("Restart")
+        run.device.pause(5)
+        if shell.ask(f"echo {mark}") != mark:
+            raise StepFailed("no new shell starts after Restart")
+        run.app.page("Explore")
 
 
 def thumbnails(run):
@@ -215,9 +222,9 @@ def smoke(run):
     installed(run)
     start(run)
     for name in ("phone", *PASSWORD_SERVERS):
-        run.part(lambda name=name: everything(run, name))
-    run.part(lambda: there_and_back(run, Bench(run), "SM-zip"))
-    for part in (editor, terminal, thumbnails):
-        run.part(lambda part=part: part(run))
-    run.part(lambda: idle(run, ("folder", "rename")))
-    run.part(lambda: dav_folders(run))
+        run.part(lambda name=name: everything(run, name), f"SM-*-{name}")
+    run.part(lambda: there_and_back(run, Bench(run), "SM-zip"), "SM-zip")
+    for part, step in ((editor, "SM-edit"), (terminal, "SM-terminal"), (thumbnails, "SM-grid")):
+        run.part(lambda part=part: part(run), step)
+    run.part(lambda: idle(run, ("folder", "rename")), "I-*")
+    run.part(lambda: dav_folders(run, 2 if run.short else ROUNDS), "DF-*")

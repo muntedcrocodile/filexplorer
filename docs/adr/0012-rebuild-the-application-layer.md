@@ -24,7 +24,8 @@ interface with local (POSIX via `android.system.Os`), document-provider, archive
 remote backends; a durable JSON job journal for copy/move/delete/checksum/archive jobs;
 and a Compose UI that follows the selected Wrap design. Reuse only the parts that
 worked: the vendored Termux emulator, the PTY approach and the authored terminfo
-entry. The packaged shell is now unmodified upstream zsh; directory synchronisation
+entry. ([ADR-0029](0029-package-fish-atuin-and-a-small-linux.md) proposes fish instead of zsh.)
+The packaged shell is now unmodified upstream zsh; directory synchronisation
 uses standard zsh features (a `chpwd` hook and `zle -F` on a private side channel)
 instead of zsh patches.
 

@@ -4,7 +4,7 @@ import re
 
 from editor import open_text, save
 from phone import SHOWN_WORK, WORK
-from checks import Unclear, quote
+from checks import Unclear, in_sh, quote
 from steps_release import terminal_line
 from steps_transfers import hashes, put
 from world import StepFailed
@@ -265,10 +265,8 @@ def unreadable(run):
     with run.step("C6-locked", "The search goes on after a folder that cannot be read, finds the rest, and lists that folder") as notes:
         app.tab(1)
         app.go_phone(SHOWN_WORK)
-        shell(run, f"mkdir -p ~/{HOME}/open ~/{HOME}/locked; for f in open/here last locked/inside; do echo x > ~/{HOME}/$f.txt; done; chmod 000 ~/{HOME}/locked")
-        app.locations()
-        d.seek("App home (shell home)")
-        d.tap("App home (shell home)")
+        shell(run, in_sh(f"mkdir -p ~/{HOME}/open ~/{HOME}/locked; for f in open/here last locked/inside; do echo x > ~/{HOME}/$f.txt; done; chmod 000 ~/{HOME}/locked"))
+        app.place("App home (shell home)")
         home = f"/data/user/0/{run.phone.package}/files/home"
         app.at(home)
         base = f"{home}/{HOME}"
@@ -310,6 +308,9 @@ def shell(run, command):
     run.app.page("Terminal")
     run.device.pause(5)
     run.app.allow_notifications()
+    if run.device.look().has("Shell exited with status 0"):          # by the "exit" below, the time before
+        run.device.tap("Restart")
+        run.device.pause(5)
     terminal_line(run, command)
     terminal_line(run, "exit")
     run.app.page("Explore")
@@ -330,7 +331,7 @@ def find(run):
     with run.step("C5-start", "The files of the test"):
         run.phone.make_folder(WORK)
         run.watch()
-    run.part(lambda: editor(run))
-    run.part(lambda: names(run))
-    run.part(lambda: unreadable(run))
-    run.part(lambda: remove_home(run))
+    run.part(lambda: editor(run), "C5", "C5-[!s]*")
+    run.part(lambda: names(run), "C6-names", "C6-limit", "C6-size")
+    run.part(lambda: unreadable(run), "C6-locked", "C6-back", "C6-clean")
+    run.part(lambda: remove_home(run), "C6-locked", "C6-back", "C6-clean")

@@ -10,12 +10,14 @@ import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.LocalFileSystem
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.fs.deleteTree
 import dev.muntedcrocodile.filexplorer.fs.opaqueEntityTag
 import dev.muntedcrocodile.filexplorer.fs.strongEntityTag
 import dev.muntedcrocodile.filexplorer.jobs.JobManager
 import dev.muntedcrocodile.filexplorer.jobs.SignOfLife
 import dev.muntedcrocodile.filexplorer.jobs.Transfer
 import dev.muntedcrocodile.filexplorer.remote.RemoteFileSystem
+import dev.muntedcrocodile.filexplorer.workspace.remoteOrigin
 import java.io.Closeable
 import java.io.File
 import java.io.IOException
@@ -27,8 +29,12 @@ import java.security.DigestInputStream
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
@@ -113,8 +119,14 @@ object ArchiveStaging {
     }
 
     private data class Key(val container: Location, val owner: String?)
-    private class Copy(val file: File, val version: String, val length: Long, val sha256: String, val ticket: String?) {
+    private class Copy(
+        val file: File, val version: String, val length: Long, val sha256: String, val ticket: String?,
+        /** It came out of an encrypted archive, so it goes as soon as nothing uses it. */
+        val decrypted: Boolean,
+    ) {
         var leases = 0
+        /** The tab it was made for, until that tab moves or gives up. Empty if no tab asked. */
+        var awaiting: String? = null
         var verified = true
         /** Jobs that read this copy although it was not made for them: a shared one, or a tab's. */
         val jobs = HashSet<String>()
@@ -141,6 +153,7 @@ object ArchiveStaging {
     private val staged = HashMap<Key, Copy>()
     private val retired = HashSet<Copy>()
     private val locks = Array(64) { Mutex() }
+    private val cleanup = CoroutineScope(Dispatchers.IO)
     private val active = HashMap<File, Long>()
     private var epoch = 0L
     @Volatile var budgetBytes: Long = 4L shl 30
@@ -159,8 +172,18 @@ object ArchiveStaging {
         } else null
     }
 
+    /** Whether a saved connection still exists. Copies from a deleted one go. */
+    @Volatile internal var connectionExists: (id: String) -> Boolean = { true }
+
+    /** Where each open tab is. */
+    private var tabs = emptyMap<String, Location>()
+
+    private const val TAB = "tab:"
+
     /** Only complete generation directories survive a restart. Old split records are untrusted. */
     @Synchronized fun init(directory: File) {
+        // A program in the terminal could have put a link here. Its target is not ours to clear.
+        if (Files.isSymbolicLink(directory.toPath())) directory.delete()
         dir = directory.apply { mkdirs() }
         staged.clear()
         retired.clear()
@@ -176,7 +199,9 @@ object ArchiveStaging {
                 val ticket = meta.optString("ticket").takeIf { it.isNotEmpty() }
                 val owner = meta.optString("owner").takeIf { it.isNotEmpty() }
                 val sha256 = meta.getString("sha256")
-                val value = Copy(file, meta.getString("version"), length, sha256, ticket)
+                // Records from before this was noted count as decrypted when they came out of any archive.
+                val decrypted = meta.optBoolean("decrypted", loc is Location.Archive)
+                val value = Copy(file, meta.getString("version"), length, sha256, ticket, decrypted)
                 value.verified = false
                 val (notes, jobs) = generation.list().orEmpty().filter { it.startsWith(JOB) }
                     .partition { it.startsWith(JOB + ArchiveAccess.NOTE) }
@@ -185,9 +210,11 @@ object ArchiveStaging {
                 // A tab's consent ends with the process. The jobs it gave the copy to keep it.
                 val owners = if (ticket == null || jobOf(owner) != null) listOf(owner) else value.jobs.map { JOB + it }
                 require(owners.isNotEmpty())
+                // Only a job can still need it. Whether that job goes on is known once the journal is read.
+                require(!decrypted || value.jobs.isNotEmpty() || jobOf(owner) != null)
                 for (each in owners) staged.put(Key(loc, each), value)?.let(::dropUnlisted)
             } catch (_: Exception) {
-                generation.deleteRecursively()
+                deleteTree(generation)
             }
         }
         evict(0)
@@ -245,7 +272,53 @@ object ArchiveStaging {
             staged.remove(key)
             dropUnlisted(copy)
         }
+        dropUnused()
     }
+
+    /** The open tabs and where they are now. Also call it when the journal is read or a connection was deleted. */
+    @Synchronized internal fun tabsAt(now: Map<String, Location>) {
+        for (copy in staged.values) copy.awaiting?.let { if (it !in now || now[it] != tabs[it]) copy.awaiting = null }
+        tabs = now
+        dropUnused()
+    }
+
+    /** The user cancelled or finished what [tab] made copies for. [work] may still be making one. */
+    internal fun doneCopying(tab: String?, work: Job? = null) {
+        cleanup.launch {
+            work?.join()
+            synchronized(this@ArchiveStaging) {
+                for (copy in staged.values) if (copy.awaiting == tab.orEmpty()) copy.awaiting = null
+                dropUnused()
+            }
+        }
+    }
+
+    /** Removes decrypted copies, and those from deleted connections, that no reader, job, noted item or tab uses. */
+    private fun dropUnused(among: Collection<Copy> = staged.values.toSet()) {
+        val going = among.filter { copy -> copy.leases == 0 && (copy.decrypted || orphaned(copy)) }
+        if (going.isEmpty()) return
+        val resumable = resumableJobs()
+        for (copy in going) {
+            val keys = staged.filterValues { it === copy }.keys
+            if (keys.any { heldByJob(it, copy, resumable) }) continue
+            // A tab can't read an archive of a deleted connection.
+            if (!orphaned(copy) && (copy.awaiting != null || keys.any(::openInTab))) continue
+            remove(copy)
+        }
+    }
+
+    private fun orphaned(copy: Copy) = staged.any { (key, value) ->
+        value === copy && key.container.remoteOrigin()?.let { !connectionExists(it.connectionId) } == true
+    }
+
+    private fun openInTab(key: Key) = tabs.any { (id, location) ->
+        (key.owner == null || key.owner == TAB + id) &&
+            generateSequence(location) { (it as? Location.Archive)?.container }.any { it == key.container }
+    }
+
+    /** Whether [container] is a member of an archive with encrypted content, at any depth. */
+    internal fun decrypted(container: Location): Boolean = container is Location.Archive &&
+        (ArchiveFileSystem.open(container.container).use { it.index.anyEncrypted } || decrypted(container.container))
 
     private fun directory() = dir ?: throw FsException(FsError.UNSUPPORTED, "Archive support is not initialised")
 
@@ -379,7 +452,8 @@ object ArchiveStaging {
 
     @Synchronized private fun release(generation: Copy) {
         generation.leases--
-        if (generation.leases == 0 && generation in retired) retire(generation)
+        if (generation.leases > 0) return
+        if (generation in retired) retire(generation) else dropUnused(listOf(generation))
     }
 
     suspend fun stage(request: Request, onProgress: (Long, Long?) -> Unit = { _, _ -> }): File {
@@ -396,6 +470,7 @@ object ArchiveStaging {
                 if (it.ticket == request.ticket) changed()
             }
             if ((identity.size ?: 0) > budgetBytes) quota()
+            val decrypted = decrypted(container)
             val id = UUID.randomUUID()
             val part = File(directory(), "part-$id")
             val final = File(directory(), "generation-$id")
@@ -414,7 +489,8 @@ object ArchiveStaging {
                 if (identityOf(container) != identity || data.length() != count) changed()
                 File(part, "meta").writeText(JSONObject().put("container", container.toJson())
                     .put("version", identity.revision).put("length", count).put("sha256", sha256)
-                    .put("ticket", request.ticket).put("owner", key.owner).toString())
+                    .put("ticket", request.ticket).put("owner", key.owner)
+                    .put("decrypted", decrypted).toString())
                 currentCoroutineContext().ensureActive()
                 synchronized(this) {
                     // A job's consent is spent by now, so dropping its copy would end the job.
@@ -422,15 +498,22 @@ object ArchiveStaging {
                     Files.move(part.toPath(), final.toPath(), StandardCopyOption.ATOMIC_MOVE)
                     val file = File(final, "data")
                     active.remove(data)
-                    val copy = Copy(file, identity.revision, count, sha256, request.ticket)
+                    val copy = Copy(file, identity.revision, count, sha256, request.ticket, decrypted)
+                    if (job == null) copy.awaiting = ArchivePasswords.owner?.removePrefix(TAB).orEmpty()
                     staged.put(key, copy)?.let(::dropUnlisted)
                     claim(key, copy, job)
+                    // Whoever watches for deleted connections may have looked just before the copy was there.
+                    // A job keeps its copy until it ends.
+                    if (job == null && orphaned(copy)) {
+                        remove(copy)
+                        throw FsException(FsError.INVALID, "The connection was deleted.")
+                    }
                     request.consume()
                     ArchiveFileSystem.invalidate(container)
                     file
                 }
             } finally {
-                part.deleteRecursively()
+                deleteTree(part)
                 synchronized(this) { active.remove(data) }
             }
         }
@@ -453,14 +536,24 @@ object ArchiveStaging {
         active.remove(file)
     }
 
+    private const val COLLECT_NANOS = 200_000_000L
+
     private suspend fun copy(input: InputStream, file: File, size: Long?, progress: suspend (Long) -> Unit): Long {
         var count = 0L
         val buffer = ByteArray(256 * 1024)
         file.outputStream().use { out ->
             while (true) {
-                currentCoroutineContext().ensureActive()
-                val n = input.read(buffer)
-                if (n < 0) break
+                // A decoder can return as little as 512 bytes at a time. The checks below look at the whole
+                // cache, so small pieces are collected first, but not for so long that progress stops.
+                var n = 0
+                var ended = false
+                val since = System.nanoTime()
+                do {
+                    currentCoroutineContext().ensureActive()
+                    val read = input.read(buffer, n, buffer.size - n)
+                    if (read < 0) ended = true else n += read
+                } while (!ended && n < buffer.size && System.nanoTime() - since < COLLECT_NANOS)
+                if (n == 0) if (ended) break else continue
                 if (size != null && n > size - count) changed()
                 synchronized(this) {
                     evict(n.toLong())
@@ -519,7 +612,7 @@ object ArchiveStaging {
     private fun retire(generation: Copy): Boolean {
         val directory = generation.file.parentFile!!
         File(directory, "meta").delete()
-        if (generation.leases == 0 && directory.deleteRecursively()) {
+        if (generation.leases == 0 && deleteTree(directory)) {
             retired.remove(generation)
             return true
         }

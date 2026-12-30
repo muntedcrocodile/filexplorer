@@ -1,0 +1,142 @@
+Let stopped programs stay stopped, and end all with PRoot. SPDX-License-Identifier: GPL-2.0-or-later
+Changed for FileXplorer on 2026-12-27: PRoot attaches with PTRACE_SEIZE and leaves a program that was
+stopped, for example with Ctrl+Z, in that state until SIGCONT. Before, the program went on running or
+asked for the terminal in an endless loop. If PRoot itself is killed, the kernel now ends every program
+that it started (PTRACE_O_EXITKILL): none goes on without the paths that PRoot translates.
+
+--- a/src/tracee/event.c
++++ b/src/tracee/event.c
+@@ -30,6 +30,7 @@
+ #include <unistd.h>     /* fork(2), chdir(2), getpid(2), */
+ #include <string.h>     /* strcmp(3), */
+ #include <errno.h>      /* errno(3), */
++#include <fcntl.h>      /* pipe2(2), O_CLOEXEC, */
+ #include <stdbool.h>    /* bool, true, false, */
+ #include <assert.h>     /* assert(3), */
+ #include <stdlib.h>     /* atexit(3), getenv(3), */
+@@ -52,6 +53,10 @@
+ #include "attribute.h"
+ #include "compat.h"
+ 
++#ifndef PTRACE_EVENT_STOP
++#define PTRACE_EVENT_STOP 128
++#endif
++
+ /* Not in compat.h: glibc >= 2.43 declares SYS_SECCOMP as an enum
+  * constant in <signal.h>, so the fallback must only be seen once
+  * <signal.h> has been included.  */
+@@ -89,6 +94,8 @@
+ 	char *const default_argv[] = { "-sh", NULL };
+ 	long status;
+ 	pid_t pid;
++	int attached[2];
++	char seized = 0;
+ 
+ 	/* Set pokedata workaround stub addr if needed. */
+ 	mem_prepare_before_first_execve(tracee);
+@@ -101,6 +108,12 @@
+ 	/* The child installs the seccomp filter, see below.  */
+ 	remember_filtered_sysnums(tracee);
+ 
++	/* The child waits for the parent's attempt to attach to it.  */
++	if (pipe2(attached, O_CLOEXEC) < 0) {
++		note(tracee, ERROR, SYSTEM, "pipe2()");
++		return -errno;
++	}
++
+ 	pid = fork();
+ 	switch(pid) {
+ 	case -1:
+@@ -121,8 +134,12 @@
+ 		signal(SIGPIPE, SIG_DFL);
+ 
+ 		/* Declare myself as ptraceable before executing the
+-		 * requested program. */
+-		status = ptrace(PTRACE_TRACEME, 0, NULL, NULL);
++		 * requested program, unless the parent has attached. */
++		close(attached[1]);
++		while (read(attached[0], &seized, 1) < 0 && errno == EINTR)
++			;
++		close(attached[0]);
++		status = seized ? 0 : ptrace(PTRACE_TRACEME, 0, NULL, NULL);
+ 		if (status < 0) {
+ 			note(tracee, ERROR, SYSTEM, "ptrace(TRACEME)");
+ 			return -errno;
+@@ -148,6 +165,14 @@
+ 		return -errno;
+ 
+ 	default: /* parent */
++		/* Only processes attached this way can stay stopped, see
++		 * group_stop().  Their children are attached likewise.  */
++		seized = ptrace(PTRACE_SEIZE, pid, NULL, PTRACE_O_EXITKILL) == 0;
++		close(attached[0]);
++		if (write(attached[1], &seized, 1) != 1)
++			note(tracee, ERROR, SYSTEM, "write()");
++		close(attached[1]);
++
+ 		/* We know the pid of the first tracee now.  */
+ 		tracee->pid = pid;
+ 		return 0;
+@@ -299,6 +324,44 @@
+ }
+ 
+ /**
++ * Handle the stops that only processes attached with PTRACE_SEIZE
++ * report.  Return true if @tracee has to stay stopped, for example
++ * after Ctrl+Z.  Otherwise @tracee_status becomes a status that the
++ * event loop knows.
++ */
++static bool group_stop(Tracee *tracee, int *tracee_status)
++{
++	int signal;
++
++	if (!WIFSTOPPED(*tracee_status) || *tracee_status >> 16 != PTRACE_EVENT_STOP)
++		return false;
++	signal = WSTOPSIG(*tracee_status);
++
++	/* The first stop of a new child used to be a SIGSTOP.  */
++	if (tracee->exe == NULL || tracee->sigstop == SIGSTOP_IGNORED) {
++		*tracee_status = SIGSTOP << 8 | 0x7f;
++		return false;
++	}
++
++	if (signal != SIGTRAP) {
++		if (tracee->as_ptracee.ptracer != NULL) {
++			*tracee_status = signal << 8 | 0x7f;
++			return false;
++		}
++
++		/* Stopped until SIGCONT, which is reported as SIGTRAP.  */
++		if (ptrace(PTRACE_LISTEN, tracee->pid, NULL, NULL) == 0) {
++			tracee->running = true;
++			return true;
++		}
++	}
++
++	/* Go on as before the stop, without any signal.  */
++	*tracee_status = (SIGTRAP | PTRACE_EVENT_VFORK_DONE << 8) << 8 | 0x7f;
++	return false;
++}
++
++/**
+  * Wait then handle any event from any tracee.  This function returns
+  * the exit status of the last terminated program.
+  */
+@@ -432,6 +495,9 @@
+ 
+ 		tracee->running = false;
+ 
++		if (group_stop(tracee, &tracee_status))
++			continue;
++
+ 		/* Fix up the registers of a new child at its first
+ 		 * stop (see attach_child()), before anything looks at
+ 		 * them, its ptracer included.  */
+@@ -534,6 +600,7 @@
+ 
+ 		case SIGTRAP: {
+ 			const unsigned long default_ptrace_options = (
++				PTRACE_O_EXITKILL	|
+ 				PTRACE_O_TRACESYSGOOD	|
+ 				PTRACE_O_TRACEFORK	|
+ 				PTRACE_O_TRACEVFORK	|

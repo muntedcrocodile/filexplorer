@@ -49,6 +49,8 @@ object Fx {
     val accentText = Color(0xFF05A473)
     val accentFg = Color(0xFF04281C)
     val focus = Color(0xFF34D399)
+    /** The sign of the Linux shell. It has its own red, so that it does not look like an error. */
+    val linux = Color(0xFFEE5A78)
     val warn = Color(0xFFF59E0B)
     val danger = Color(0xFFEF4444)
     /** [danger] as text, readable on [bg], [panel] and [panel2] but not on the [selection] tint. */

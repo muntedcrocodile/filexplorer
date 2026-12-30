@@ -74,13 +74,6 @@ class GridServersApp(GridApp):
             self.asked_here = True
             self.show("trust", name)
 
-    def draw_app(self):
-        super().draw_app()
-        running = sum(1 for job in self.jobs if job["status"] == "Running")
-        for node in self.nodes:
-            if running and node["label"] == "Jobs" and node["rect"]["y"] == 2800:
-                node["label"] = f"Jobs {running}"
-
     def advance(self, job):
         """A copy of the large file lasts for a few looks."""
         if job["plan"] and job["plan"][0] and str(job["plan"][0][1]).endswith("/auto/wait/big.bin") and job.setdefault("looks", 0) < 30:

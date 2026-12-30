@@ -33,7 +33,7 @@ object FeatureDialogs {
                 close()
                 Workspace.navigate(req.tabId, req.target)
             } else close()
-        }, onDismiss = close)
+        }, onDismiss = close, canSubmit = { Workspace.current(req.ticket) })
     }
 
     @Composable
