@@ -17,6 +17,8 @@ from another storage app.
 
 ### Fixed
 
+- After an interrupted Replace on this device, the job no longer asks you to check a temporary file
+  that has already been renamed.
 - Extract counts a file only once when its upload fails and a partial file may still appear on the
   server.
 - A copy or move waits for the source storage to reconnect if it goes away before the job has a

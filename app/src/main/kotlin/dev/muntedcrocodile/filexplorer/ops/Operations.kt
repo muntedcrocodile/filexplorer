@@ -1984,7 +1984,8 @@ private class TransferRun(
             val unchanged = if (replace == null) final == null
                 else final != null && (replace.matches(final) || replace.onlyTimeDiffers(final))
             if (backup != null || !unchanged || stage == null || !(before.matches(stage) || before.onlyTimeDiffers(stage))) {
-                val names = listOfNotNull(name, receipt.getString("stageName"), receipt.opt("backup") as? String)
+                val names = if (dir is Location.Local) listOfNotNull(name, stage?.name, backup?.name)
+                    else listOfNotNull(name, receipt.getString("stageName"), receipt.opt("backup") as? String)
                 // A server can show a moved file late, so a missing backup doesn't mean that nothing is aside.
                 val aside = if (replace == null) "" else if (backup != null) " ${aside(name, backup.name, stage?.name, final)}"
                     else if (dir is Location.Remote) " ${aside(name, receipt.getString("backup"), receipt.getString("stageName"), final)}" else ""
