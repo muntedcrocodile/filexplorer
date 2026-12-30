@@ -501,14 +501,14 @@ private fun Item.checkRemoval(): Entry {
 // A deleted SAF ID need no longer pass isChildDocument. Verify every
 // surviving ancestor and require a complete listing of the direct parent.
 // A provider with stable IDs still resolves a child moved to a sibling folder,
-// so a live saved ID keeps the outcome uncertain. A deleted ID can fail the
-// provider's tree check instead of reporting NOT_FOUND, so any failure counts as gone.
+// so a live saved ID keeps the outcome uncertain. If the provider refuses
+// the lookup or stops, the job cannot confirm the deletion either.
 private fun Item.confirmedAbsent(): Boolean {
     if (source.location is Location.Document && parent != null) {
         parent.checkParents()
         parent.source.recheck(childrenChanged = true)
         if (parent.source.contents().any { it.location == source.location || it.name == source.name }) return false
-        return try { fs.stat(source.location); false } catch (_: FsException) { true }
+        return orMissing { fs.stat(source.location) } == null
     }
     checkParents()
     if (orMissing { fs.stat(source.location) } != null) return false

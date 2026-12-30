@@ -17,6 +17,8 @@ from another storage app.
 
 ### Fixed
 
+- After an interruption, Delete and Move no longer treat a failed document lookup as proof that the
+  file was deleted.
 - A move reports a problem if the storage cannot safely delete an empty source folder. The copy and
   the source folder stay in place.
 - An incomplete folder listing now gives the reason when available and names up to five unreadable
