@@ -142,6 +142,16 @@ class OperationSafetyTest {
         assertEquals(ItemOutcome.FAILED, job.results.single().outcome)
     }
 
+    @Test fun aLinkWithAnUnreadableTargetExplainsWhyItWasLeftOut() {
+        val link = Files.createSymbolicLink(source.resolve("link"), Path.of("file"))
+        FileSystems.register(object : TransferTestFs(root) {
+            override fun stat(location: Location) = super.stat(location).copy(linkTarget = null)
+        })
+        runBlocking { TransferJob.run(transfer(link, move = false), job) }
+        assertEquals(ItemResult("link", ItemOutcome.FAILED, "The link target could not be read"), job.results.single())
+        assertTrue(Files.isSymbolicLink(link))
+    }
+
     @Test fun sourceEditedAfterCopyWithSameSizeAndMtimeIsKept() {
         val spec = transfer(file)
         val original = Files.getLastModifiedTime(file)

@@ -2258,8 +2258,10 @@ private class TransferRun(
         if (!caps.publishNoReplace) invalid("This destination cannot publish safely")
         if (replace != null && (!caps.recoverableReplace || replace.type == EntryType.DIRECTORY))
             invalid("Cannot replace safely here. Choose Keep both.")
-        if (src.type == EntryType.SYMLINK && (!caps.symlink || src.linkTarget == null))
-            invalid("Cannot preserve this symbolic link")
+        if (src.type == EntryType.SYMLINK) {
+            if (src.linkTarget == null) invalid("The link target could not be read")
+            if (!caps.symlink) invalid("The destination cannot create symbolic links")
+        }
         var owned: Entry? = null
         // The name this attempt asked the backend to create. Creation may succeed even when
         // its result or the following stat is lost, so the name is kept apart from [owned].
