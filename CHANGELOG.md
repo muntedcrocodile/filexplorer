@@ -10,10 +10,10 @@ from another storage app.
 
 ### Changed
 
-- If the shell on the phone has ended, by `exit` or by **End local shells**, opening its terminal
-  again starts a new one in the folder of the file list. Before, you had to tap **Restart**, which
-  used the last folder of the shell, also if you had opened another one since. That button now does
-  the same, and still shows if the shell ends while you look at it or could not be started.
+- After `exit` or **End local shells**, reopening the terminal starts a new shell in the folder
+  shown in the file list. **Restart** does the same. If that folder is unavailable, the shell
+  tries a previous folder or its home folder. **Restart** still appears if the shell ends while
+  you are looking at it or cannot start.
 
 ### Fixed
 
