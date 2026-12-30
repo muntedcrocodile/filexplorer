@@ -2125,7 +2125,7 @@ private class TransferRun(
                 if (restores == MAX_RESTORES) break
             }
         }
-        val prompt = "$name may be missing on the server. When the server can be reached, choose Resume to put the old file back."
+        val prompt = "$name may be missing on the server. When the server can be reached, choose Resume to try to restore the old file. Check the job result."
         throw FsException(FsError.INVALID, prompt, InvalidCheckpoint(prompt)).apply { last?.let(::addSuppressed) }
     }
 

@@ -17,6 +17,7 @@ from another storage app.
 
 ### Fixed
 
+- After a connection loss, Jobs explains that **Resume** can try to restore the old file.
 - A message now says when a job has been added to Jobs, even if it is still waiting to start.
 - After an interrupted replacement, Jobs explains which copies to keep while you check them.
 - Opening a symbolic link over SFTP now suggests opening the file it points to.

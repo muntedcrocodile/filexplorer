@@ -7,7 +7,7 @@ from fake_smoke import SmokeApp
 
 LOST = "Connection lost"
 WAITING = "Connection lost. Trying to put the old big.bin back."
-OFFER = "big.bin may be missing on the server. When the server can be reached, choose Resume to put the old file back."
+OFFER = "big.bin may be missing on the server. When the server can be reached, choose Resume to try to restore the old file. Check the job result."
 PATIENCE = 30                     # looks until the job pauses
 
 
