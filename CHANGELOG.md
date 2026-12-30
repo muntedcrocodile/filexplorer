@@ -20,7 +20,8 @@ from another storage app.
 - A server without a saved password asks once when two parts of the app sign in at the same time,
   such as the file list and the terminal. Before, it asked twice, and the second one failed with
   "Credentials changed. Sign in again." Cancelling the question now ends both. A job that waited
-  for it pauses, and **Resume** signs in.
+  for it pauses, and **Resume** signs in. A WebDAV server that lets anyone open its top folder can
+  still ask twice.
 
 ## [1.0.1] - 2026-12-29
 

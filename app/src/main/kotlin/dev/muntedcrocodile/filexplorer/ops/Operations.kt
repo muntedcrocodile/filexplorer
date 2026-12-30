@@ -2574,15 +2574,12 @@ private class TransferRun(
         val notes = mutableListOf<String>()
         if (spec.optBoolean("preserveTime", true) && src.modified != null) {
             val ok = try { caps.setModified && fs.setModified(target.location, src.modified) }
-                catch (e: FsException) { if (e.cause is InvalidCheckpoint) throw e else false }
+                catch (_: FsException) { false }
             if (!ok) notes.add("modification time not preserved")
         }
         if (spec.optBoolean("preserveMode", true) && src.mode != null) {
             if (caps.chmod) {
-                try { fs.setMode(target.location, src.mode) } catch (e: FsException) {
-                    if (e.cause is InvalidCheckpoint) throw e
-                    notes.add("mode not preserved")
-                }
+                try { fs.setMode(target.location, src.mode) } catch (_: FsException) { notes.add("mode not preserved") }
             } else if (item.fs.capabilities(src.location).chmod) notes.add("mode not preserved")
         }
         return notes.joinToString("; ").ifEmpty { null }
