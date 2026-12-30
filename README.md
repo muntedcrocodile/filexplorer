@@ -185,6 +185,8 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
   - A deletion waits for you to choose **Resume** to confirm the remaining work. If the job
     asks for a new confirmation, select the remaining files and confirm again.
   - Creating or extracting an archive can fail. What was already extracted stays. Start it again.
+  - A copy or move can continue after a restart. If a source is missing when the job first
+    checks its files, the job can fail. Make the source available and start a new job.
   - A file that a copy or move was to replace can stay as it was. The result says so.
   - If the restart cuts off the upload of a file to a server, or the replacement of a file, the job
     does not finish that file. The result lists names to check. Some of those files may already be gone.
