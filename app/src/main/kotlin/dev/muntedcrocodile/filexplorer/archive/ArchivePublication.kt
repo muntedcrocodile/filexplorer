@@ -36,6 +36,7 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.security.MessageDigest
 import java.util.UUID
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.job
@@ -276,6 +277,10 @@ internal class ArchivePublication(
                 cleanup(intent, validateLink)
             } else if (!pausing) reportLeftover(intent, failure)
         } catch (cleanup: Exception) {
+            if (!pausing && cleanup.signInGivenUp() && failure !is CancellationException) {
+                cleanup.addSuppressed(failure)
+                throw cleanup // pauses, and the record of the stage stays
+            }
             if (failure !== cleanup) failure.addSuppressed(cleanup)
             if (!pausing) reportLeftover(intent, cleanup)
         }

@@ -88,7 +88,7 @@ class RemoteFileSystem(private val pool: SessionPool) : FileSystem, WebDavCollec
             if (caps.mayOverwrite && r in guaranteed) caps.copy(mayOverwrite = false) else caps
         } catch (e: FsException) {
             // A job must not take these defaults for what the server can do.
-            if (e.cause is LocalNetworkPause && RemoteCancellation.current?.hold != null) throw e
+            if (e.waitsForUser() && RemoteCancellation.current?.inJob == true) throw e
             Capabilities(note = "Not connected: ${e.userMessage}", unreachable = e.userMessage, mayOverwrite = true)
         }
     }

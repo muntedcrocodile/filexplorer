@@ -46,6 +46,7 @@ import dev.muntedcrocodile.filexplorer.remote.SftpChecks
 import dev.muntedcrocodile.filexplorer.remote.WebDavCollections
 import dev.muntedcrocodile.filexplorer.remote.WebDavSession
 import dev.muntedcrocodile.filexplorer.remote.lostConnection
+import dev.muntedcrocodile.filexplorer.remote.signInGivenUp
 import dev.muntedcrocodile.filexplorer.remote.waitsForUser
 import dev.muntedcrocodile.filexplorer.remote.webDavDeletePrefix
 import dev.muntedcrocodile.filexplorer.remote.webDavIsolationName
@@ -593,6 +594,7 @@ object DeleteJob : JobKind {
             if (!outcomes.has(key)) {
                 progress(item)
                 var linkChanged: List<String>? = null
+                val unsure = ctx.state.optString("deleting") == key
                 val result = try {
                     when {
                         item in missing && ctx.state.optString("deleting") != key ->
@@ -632,6 +634,12 @@ object DeleteJob : JobKind {
                         }
                     }
                 } catch (e: FsException) {
+                    if (e.signInGivenUp() && !unsure) {
+                        // The sign-in comes before the request, so nothing was deleted.
+                        ctx.state.remove("deleting")
+                        ctx.state.remove("isolation")
+                        ctx.saveState(listOf("deleting"), listOf("isolation"))
+                    }
                     if (e.cause is InvalidCheckpoint) throw e
                     ItemResult(item.rel, ItemOutcome.FAILED, e.userMessage)
                 }
@@ -2568,6 +2576,7 @@ private class TransferRun(
         if (src.type == EntryType.FILE) {
             if (src.size != null && final.size != null && src.size != final.size)
                 invalid("Published byte count does not match. Source kept.")
+            if (recovering) final = withOwnMetadata(item, final)
             if (verify || recovering) {
                 final = verifyBytes(item, final)
                 notes.add("SHA-256 verified")
@@ -2617,18 +2626,35 @@ private class TransferRun(
         }
     }
 
+    /**
+     * A job that stopped after [metadata], but before it saved the result, finds its copy on a server with the
+     * time and mode of the source. The caller must read the contents, which alone prove the copy.
+     */
+    private fun withOwnMetadata(item: Item, final: Entry): Entry {
+        if (final.location !is Location.Remote) return final
+        val now = fs.stat(final.location)
+        fun Long?.seconds() = this?.div(1000) // SFTP has no more
+        val ownTime = now.modified == final.modified ||
+            spec.optBoolean("preserveTime", true) && now.modified.seconds() == item.source.modified.seconds()
+        val ownMode = now.mode == final.mode ||
+            spec.optBoolean("preserveMode", true) && now.mode?.and(0xfff) == item.source.mode?.and(0xfff)
+        val own = final.copy(modified = now.modified, mode = now.mode, smbWriteTime = now.smbWriteTime, smbChangeTime = now.smbChangeTime)
+        return if (ownTime && ownMode && own.matches(now)) own else final
+    }
+
     private fun metadata(item: Item, target: Entry): String? {
         val src = item.source
         val caps = fs.capabilities(target.location)
         val notes = mutableListOf<String>()
         if (spec.optBoolean("preserveTime", true) && src.modified != null) {
             val ok = try { caps.setModified && fs.setModified(target.location, src.modified) }
-                catch (_: FsException) { false }
+                catch (e: FsException) { if (e.signInGivenUp()) throw e else false }
             if (!ok) notes.add("modification time not preserved")
         }
         if (spec.optBoolean("preserveMode", true) && src.mode != null) {
             if (caps.chmod) {
-                try { fs.setMode(target.location, src.mode) } catch (_: FsException) { notes.add("mode not preserved") }
+                try { fs.setMode(target.location, src.mode) }
+                catch (e: FsException) { if (e.signInGivenUp()) throw e else notes.add("mode not preserved") }
             } else if (item.fs.capabilities(src.location).chmod) notes.add("mode not preserved")
         }
         return notes.joinToString("; ").ifEmpty { null }
@@ -2704,6 +2730,8 @@ private class TransferRun(
                             invalid("Source changed. Original kept.")
                         item.fs.deleteObserved(expected)
                     } catch (e: FsException) {
+                        // The sign-in comes before the request, so nothing was deleted.
+                        if (e.signInGivenUp() && receipt.getString("phase") == "deleting") item.phase("published")
                         // INVALID says that it differed before anything was deleted. It is still there, so read it again.
                         if (e.error != FsError.INVALID || !newTime()) throw e
                         if (receipt.getString("phase") == "deleting") item.phase("published")
