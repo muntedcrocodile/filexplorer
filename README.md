@@ -62,7 +62,7 @@ Screenshots: remove this comment's markers once the files exist.
   line, undo and redo. It keeps the file's encoding and line endings, saves drafts, and
   notices when the file changes elsewhere. Very large and binary files open in read-only
   text and hex viewers.
-- **Search.** Find files by name, type, size, age or the text inside them.
+- **Search.** Find files by name, type, size, age or the UTF-8 text inside them.
 - **File details.** Change permissions, create links, and see inode, device and block
   information where the storage provides it.
 
@@ -210,7 +210,8 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
 - Without root, the app cannot see other apps' private data or change a local file's owner.
 - Search checks entries up to 64 levels below the starting folder. Start farther down to search
   deeper folders. It lists the first 5,000 matches and counts the rest.
-- Content search checks only the first 8 MiB of each file.
+- Content search reads the first 8 MiB of each file as UTF-8. It skips files that look binary,
+  including many UTF-16 files.
 - Other apps cannot open a file in FileXplorer through "Open with" or "Share".
 
 **Servers**
