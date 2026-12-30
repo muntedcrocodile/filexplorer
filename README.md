@@ -208,8 +208,9 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
 - Android limits how long background transfers may run. A long job can pause until you
   open the app and resume it.
 - Without root, the app cannot see other apps' private data or change a local file's owner.
-- Search lists the first 5,000 matches and counts the rest. It searches only the first 8 MiB
-  of each file's contents.
+- Search checks entries up to 64 levels below the starting folder. Start farther down to search
+  deeper folders. It lists the first 5,000 matches and counts the rest.
+- Content search checks only the first 8 MiB of each file.
 - Other apps cannot open a file in FileXplorer through "Open with" or "Share".
 
 **Servers**
