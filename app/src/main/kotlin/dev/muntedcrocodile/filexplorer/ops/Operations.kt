@@ -370,7 +370,7 @@ private suspend fun plan(
     /** Whether a selected folder may have other contents by now. */
     newContents: Boolean = false,
     /** Whether a selected file may have another change time. Its contents were never read, so it is planned as it is now. */
-    newTime: Boolean = false, check: suspend () -> Unit,
+    newTime: Boolean = false, pauseIfOffline: Boolean = false, check: suspend () -> Unit,
 ): JSONArray {
     val result = JSONArray()
     val active = LinkedHashMap<Location, Entry>()
@@ -398,7 +398,15 @@ private suspend fun plan(
         }
         active.remove(location)
     }
-    roots.forEachIndexed { i, root -> visit(root, selected?.get(i), -1, 0) }
+    roots.forEachIndexed { i, root ->
+        try {
+            visit(root, selected?.get(i), -1, 0)
+        } catch (e: FsException) {
+            // A deletion plan runs before submission. Only transfers have a job to resume here.
+            if (pauseIfOffline) root.checkSourceStorage(e)
+            throw e
+        }
+    }
     return result
 }
 
@@ -513,16 +521,30 @@ private fun Item.confirmedAbsent(): Boolean {
  * known to be gone only while the folder it was in, or its document tree, is still there.
  */
 private fun Item.checkStorage() {
-    val location = source.location
-    val holder = if (location is Location.Document) {
-        val id = location.treeUri.substringAfter("/tree/").substringBefore('/')
-        location.copy(documentId = URLDecoder.decode(id.replace("+", "%2B"), "UTF-8"))
-    } else fs.parent(location)
-    if (holder == null || orMissing { fs.stat(holder) }?.isDirectory != true) {
+    if (!source.location.hasStorage(fs)) {
         val prompt = "Storage unavailable. Connect it again and choose Resume. If the folder is gone for good, " +
             "choose Cancel. It is not known whether ${source.name} was deleted."
         throw FsException(FsError.INVALID, prompt, InvalidCheckpoint(prompt))
     }
+}
+
+private fun Location.hasStorage(fs: FileSystem): Boolean {
+    val holder = if (this is Location.Document) {
+        val id = treeUri.substringAfter("/tree/").substringBefore('/')
+        copy(documentId = URLDecoder.decode(id.replace("+", "%2B"), "UTF-8"))
+    } else fs.parent(this)
+    return holder != null && orMissing { fs.stat(holder) }?.isDirectory == true
+}
+
+private fun Location.checkSourceStorage(error: FsException) {
+    if (error.cause is InvalidCheckpoint) throw error
+    if (error.error == FsError.DISCONNECTED) throw FsException(FsError.INVALID, UNREACHABLE, Unreachable())
+    if (error.error != FsError.NOT_FOUND && error.error != FsError.IO) return
+    val available = try { hasStorage(FileSystems.of(this)) } catch (e: FsException) {
+        if (e.cause is InvalidCheckpoint || !e.mayPass()) throw e
+        false
+    }
+    if (!available) unusable("The storage for $name is unavailable. Connect it and choose Resume, or cancel this job.")
 }
 
 private fun Item.webDavFolder(): WebDavCollections? {
@@ -762,7 +784,8 @@ object TransferJob : JobKind {
             val accepted = chosen.accepted(sources)
             val folder = chosen.acceptedFolder(dest)
             folder?.checkSavedFolder(targetFs)
-            val plan = plan(sources, accepted, newContents = !spec.getBoolean("move"), newTime = true, ctx::checkpoint)
+            val plan = plan(sources, accepted, newContents = !spec.getBoolean("move"), newTime = true,
+                pauseIfOffline = true, check = ctx::checkpoint)
             ctx.checkpoint()
             val items = plan.items()
             // Again, because planning many items takes time. A lost folder or server pauses the job, as with a saved plan.

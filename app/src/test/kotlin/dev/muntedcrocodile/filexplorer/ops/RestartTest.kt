@@ -525,6 +525,40 @@ class RestartTest {
         }
     }
 
+    @Test fun aJobWithoutAPlanWaitsForTheSourceStorage() {
+        for (move in listOf(false, true)) for (remote in listOf(false, true)) {
+            val case = case(move, volume = card)
+            val spec = case.pasted()
+            if (remote) {
+                spec.remove("accepted")
+                spec.put("sources", JSONArray(listOf("a", "b").map { server.at(case.from.resolve(it)).toJson() }))
+                server.offline = true
+            } else {
+                // The card disappears as the job plans its second source.
+                phone.onLookAt = {
+                    if (it == case.from.resolve("b")) Files.move(case.from, case.dir.resolve("away"))
+                }
+            }
+            val chosen = Case(case.dir, case.from, case.to, spec)
+            val job = FakeJobContext(recovered = true)
+            val failure = assertThrows(FsException::class.java) { run(chosen, job) }
+            val pause = failure.cause as? InvalidCheckpoint
+            assertTrue(failure.userMessage, pause != null && "Resume" in pause.prompt)
+            assertFalse(job.state.has("plan"))
+            assertTrue(job.results.isEmpty() && Files.list(case.to).use { it.findAny().isEmpty })
+            if (remote) server.offline = false else {
+                phone.onLookAt = {}
+                Files.move(case.dir.resolve("away"), case.from)
+            }
+            for (name in listOf("a", "b")) assertEquals("text $name", Files.readString(case.from.resolve(name)))
+            run(chosen, job)
+            for (name in listOf("a", "b")) {
+                assertEquals("text $name", Files.readString(case.to.resolve(name)))
+                assertEquals(!move, Files.exists(case.from.resolve(name)))
+            }
+        }
+    }
+
     @Test fun aJobWithoutAPlanPausesIfAFileLiesWhereItsFolderWas() =
         pausesAndGoesOn(remote = false, "The folder to is not the one this job used before.",
             lose = { Files.move(it.to, it.dir.resolve("away")); write(it.to, "a file") },
