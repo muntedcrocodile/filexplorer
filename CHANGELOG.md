@@ -8,6 +8,13 @@ from another storage app.
 
 ## [Unreleased]
 
+### Changed
+
+- If the shell on the phone has ended, by `exit` or by **End local shells**, opening its terminal
+  again starts a new one in the folder of the file list. Before, you had to tap **Restart**, which
+  used the last folder of the shell, also if you had opened another one since. That button now does
+  the same, and still shows if the shell ends while you look at it or could not be started.
+
 ## [1.0.1] - 2026-12-29
 
 Updating from 1.0.0 or 0.2.1 keeps your settings, connections, drafts and home folder. Linux in the terminal
