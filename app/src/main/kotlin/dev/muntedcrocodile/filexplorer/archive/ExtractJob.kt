@@ -245,7 +245,10 @@ object ExtractJob : JobKind {
                     (0 until plan.length()).all { receipts.has(plan.getInt(it).toString()) }) {
                     root = prepareRoot()
                     // Everything was extracted before a restart. The archive's own sizes are not read again.
-                    if (failed == 0 && skipped == 0) declaredTotal = bytes
+                    if (failed == 0 && skipped == 0) {
+                        declaredTotal = bytes
+                        progress(null)
+                    }
                     finish()
                 } else withCredentials()
             }
