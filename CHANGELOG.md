@@ -14,13 +14,16 @@ from another storage app.
   again starts a new one in the folder of the file list. Before, you had to tap **Restart**, which
   used the last folder of the shell, also if you had opened another one since. That button now does
   the same, and still shows if the shell ends while you look at it or could not be started.
-- "Do this for all conflicts in this job" still holds when the job goes on after the app was closed or
-  restarted. Before, the job asked again. A job that was started in 1.0.1 asks once more.
 
 ### Fixed
 
+- "Do this for all conflicts in this job" still holds when the job goes on after the app was closed or
+  restarted. Before, the job asked again. A job that was started in 1.0.1 asks once more.
 - A job with many small files showed "0 items" for a long time, although files were already done. The
   count is now right, also while the job waits for an answer.
+- After saving a file in the editor, the file list shows its new size and time.
+- **Extract** for an archive inside another archive now offers the folder of the outer archive. Before, it
+  offered a folder inside the archive, where nothing can be written.
 
 ## [1.0.1] - 2026-12-29
 

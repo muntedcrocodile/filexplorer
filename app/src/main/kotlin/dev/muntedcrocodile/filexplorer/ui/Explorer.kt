@@ -168,7 +168,7 @@ internal fun ExplorerPane(tabId: String, content: PaneContent, modifier: Modifie
         val kept = sortedListing?.keepListed(before) ?: return@LaunchedEffect
         if (kept !== before) AppState.selection[tabId] = kept
     }
-    SideEffect { content.show(tab.location, visible, path.containerParent) }
+    SideEffect { content.show(tab.location, visible, path.extractTo) }
     val noted by NotedItems.noted.collectAsState()
     val cut = remember(noted?.id) { noted?.takeIf { it.cut }?.items?.mapTo(HashSet()) { it.location }.orEmpty() }
     fun selectAll() = AppState.select(tabId, visible.mapTo(mutableSetOf()) { it.location })
@@ -352,6 +352,7 @@ private fun EntryThumb(entry: Entry, px: Int, modifier: Modifier) {
 private data class PathInfo(
     val crumbs: List<Pair<Location, String>>,
     val containerParent: Location? = null,
+    val extractTo: Location? = null,
     val status: String? = null,
 ) {
     val parent: Location? get() = crumbs.getOrNull(crumbs.lastIndex - 1)?.first
@@ -375,6 +376,7 @@ private fun pathInfo(location: Location): PathInfo = key(location) {
                         is Location.Remote -> if (l.path == "/") l.label else l.name
                     }
                 }, (location as? Location.Archive)?.let { Integration.parentOrNull(it.container) },
+                    (location as? Location.Archive)?.let { folderOutside(it.container) },
                     if (unresolved) "Provider could not resolve the parent folder" else null)
             } catch (_: Exception) { PathInfo(initial, status = "Parent folder unavailable") }
         }
