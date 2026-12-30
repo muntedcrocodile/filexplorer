@@ -78,14 +78,14 @@ import kotlinx.coroutines.delay
 internal class PaneContent {
     private var location by mutableStateOf<Location?>(null)
     private var entries by mutableStateOf(emptyList<Entry>(), referentialEqualityPolicy())
-    /** The folder that holds the archive on screen. */
-    var containerParent by mutableStateOf<Location?>(null)
+    /** The folder that holds the archive on screen, outside every archive. */
+    var extractTo by mutableStateOf<Location?>(null)
         private set
 
-    fun show(location: Location, entries: List<Entry>, containerParent: Location?) {
+    fun show(location: Location, entries: List<Entry>, extractTo: Location?) {
         this.location = location
         this.entries = entries
-        this.containerParent = containerParent
+        this.extractTo = extractTo
     }
 
     /** Nothing while the pane still shows another folder. */
@@ -300,7 +300,7 @@ private fun MoreMenu(open: Boolean, close: () -> Unit, tab: Tab, content: PaneCo
         val items = remember { effectiveSelection(content.at(folder), AppState.selected(tab.id)) }
         if (folder is Location.Archive && items.isNotEmpty()) item(DetailAction.EXTRACT.label) {
             act { now ->
-                AppState.dialog = DialogRequest.Extract(Location.Archive(folder.container, ""), content.containerParent ?: Workspace.home,
+                AppState.dialog = DialogRequest.Extract(Location.Archive(folder.container, ""), content.extractTo ?: Workspace.home,
                     now.map { (it.location as Location.Archive).path }, tab.id)
             }
         }

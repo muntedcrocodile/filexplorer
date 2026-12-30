@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.archive
 
+import dev.muntedcrocodile.filexplorer.jobs.ItemResult
 import dev.muntedcrocodile.filexplorer.jobs.JobContext
 import org.json.JSONObject
 
@@ -32,12 +33,17 @@ internal class ChangedSaves(private val ctx: JobContext, private val maps: Set<S
         saveState()
     }
 
-    override fun saveState() {
+    override fun saveState() = save { paths -> if (paths == null) ctx.saveState() else ctx.saveState(*paths) }
+
+    override fun commit(result: ItemResult) = save { paths -> if (paths == null) ctx.commit(result) else ctx.commit(result, *paths) }
+
+    // [write] gets the changed paths, or null to compare the whole state.
+    private inline fun save(write: (Array<List<String>>?) -> Unit) {
         val before = saved
         saved = null // until this save has succeeded
         val keys = state.keys().asSequence().toHashSet()
-        if (before == null || maps.any { (map(it)?.length() ?: 0) != (sizes[it] ?: 0) || (it in keys) != (it in before) }) ctx.saveState()
-        else ctx.saveState(*((keys + before - maps).map { listOf(it) } + changed).toTypedArray())
+        if (before == null || maps.any { (map(it)?.length() ?: 0) != (sizes[it] ?: 0) || (it in keys) != (it in before) }) write(null)
+        else write(((keys + before - maps).map { listOf(it) } + changed).toTypedArray())
         changed.clear()
         for (name in maps) sizes[name] = map(name)?.length() ?: 0
         saved = keys
