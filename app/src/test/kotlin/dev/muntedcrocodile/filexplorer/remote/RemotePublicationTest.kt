@@ -185,6 +185,8 @@ class RemotePublicationTest {
         fun attrs(type: FileMode.Type, size: Long = 7) = FileAttributes.Builder().withType(type).withSize(size).build()
         val regular = attrs(FileMode.Type.REGULAR)
         requireRegular(regular, regular)
+        val link = assertThrows(FsException::class.java) { requireRegular(attrs(FileMode.Type.SYMLINK)) }
+        assertEquals("This is a symbolic link. Open the file it points to if it still exists.", link.userMessage)
         for (type in listOf(FileMode.Type.FIFO_SPECIAL, FileMode.Type.SOCKET_SPECIAL, FileMode.Type.CHAR_SPECIAL,
             FileMode.Type.BLOCK_SPECIAL, FileMode.Type.SYMLINK, FileMode.Type.DIRECTORY)) {
             assertThrows(FsException::class.java) { requireRegular(attrs(type)) }
