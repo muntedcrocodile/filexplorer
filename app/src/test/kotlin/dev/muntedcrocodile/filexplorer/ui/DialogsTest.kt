@@ -98,6 +98,18 @@ class DialogsTest {
         for (name in listOf(".", "..", "a/b", "/")) assertNotNull(name, nameProblem(name))
     }
 
+    @Test fun nestedArchivesAreExtractedNextToTheOutermostOne() {
+        val outer = Location.Local("/docs/outer.zip")
+        val middle = Location.Archive(outer, "a/middle.zip")
+        val inner = Location.Archive(middle, "inner.zip")
+        fun parent(of: Location): Location? = when (of) {
+            is Location.Archive -> Location.Archive(of.container, of.path.substringBeforeLast('/', ""))
+            else -> Location.Local("/docs")
+        }
+        for (archive in listOf(outer, middle, inner)) assertEquals(Location.Local("/docs"), folderOutside(archive, ::parent))
+        assertNull(folderOutside(inner) { if (it is Location.Archive) parent(it) else null })
+    }
+
     private fun waiting(id: String, existing: EntryType = EntryType.FILE, incoming: EntryType? = EntryType.FILE): JobSnapshot {
         fun entry(dir: String, type: EntryType) = Entry(Location.Local("/$dir/$id"), id, type, targetType = EntryType.DIRECTORY)
         val q = ConflictQuestion(entry("to", existing), id, incoming?.let { entry("from", it) }, CompletableDeferred())

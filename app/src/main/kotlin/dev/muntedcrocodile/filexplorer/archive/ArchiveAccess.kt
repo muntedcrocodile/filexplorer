@@ -6,6 +6,7 @@ import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.jobs.JobContext
+import dev.muntedcrocodile.filexplorer.remote.signInGivenUp
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -160,6 +161,7 @@ object ArchiveAccess {
             }
         }
     } catch (e: FsException) {
+        if (e.signInGivenUp()) throw e
         ArchiveErrors.passwordNeeded(e)
     } catch (_: IOException) {
         null

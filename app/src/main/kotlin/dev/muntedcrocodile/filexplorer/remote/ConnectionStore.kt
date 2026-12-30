@@ -144,17 +144,23 @@ class ConnectionStore(dir: File, secretDir: File, private val cipher: SecretCiph
     }
 
     @Synchronized internal fun remember(c: Connection, update: Secrets, save: Boolean) {
-        accept(c, snapshot(c).revision, update, if (save) update else Secrets())
+        val now = snapshot(c)
+        accept(c, now.revision, now.edit, update, if (save) update else Secrets())
     }
 
-    /** Commit only the authenticated attempt and only the fields individually opted in. */
-    @Synchronized internal fun accept(c: Connection, revision: Long, entered: Secrets, optedIn: Secrets): CredentialSnapshot {
+    /**
+     * Commit only the authenticated attempt and only the fields individually opted in. [revision] and
+     * [edit] are those the sign-in began with.
+     */
+    @Synchronized internal fun accept(
+        c: Connection, revision: Long, edit: Long, entered: Secrets, optedIn: Secrets,
+    ): CredentialSnapshot {
         RemoteCancellation.current?.check()
         val conn = current(c)
         val old = snapshot(conn)
         // WebDAV can check a password long after the question. Another sign-in may have stored the same one by then.
         val known = !entered.isEmpty && old.secrets.merge(entered) == old.secrets
-        if (old.revision != revision && !known) throw FsException(FsError.AUTH, "Credentials changed. Sign in again.")
+        if (old.edit != edit || (old.revision != revision && !known)) throw FsException(FsError.AUTH, "Credentials changed. Sign in again.")
         if (entered.isEmpty || (old.revision != revision && optedIn.isEmpty)) return old
         val session = old.secrets.merge(entered)
         val memoryOnly = old.memoryOnly.merge(entered).without(optedIn)
@@ -168,7 +174,9 @@ class ConnectionStore(dir: File, secretDir: File, private val cipher: SecretCiph
 
     @Synchronized fun forget(id: String, password: Boolean = false, privateKey: Boolean = false, passphrase: Boolean = false) {
         val c = get(id) ?: return
-        forget(c, snapshot(c).revision, Secrets("".takeIf { password }, "".takeIf { privateKey }, "".takeIf { passphrase }))
+        val left = forget(c, snapshot(c).revision, Secrets("".takeIf { password }, "".takeIf { privateKey }, "".takeIf { passphrase }))
+        // Asked for from outside a sign-in, so it counts as an edit.
+        if (left != null) memory[id] = left.copy(edit = ++nextRevision)
     }
 
     /** An old failure must never erase a newer replacement or an independent saved field. */

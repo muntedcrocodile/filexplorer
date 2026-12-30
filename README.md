@@ -188,7 +188,9 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
   - A file that a copy or move was to replace can stay as it was. The result says so.
   - If the restart cuts off the upload of a file to a server, or the replacement of a file, the job
     does not finish that file. The result names the files that are left and where they are.
-  - The job asks again what to do with files that already exist, even if you chose an answer for all.
+  - **Do this for all conflicts in this job** still holds. The job asks again if the restart came before
+    the answer was saved, if the file it had asked about has changed since, or if the job was started in
+    1.0.1 or earlier.
   - The editor can say that a file has changed when you open an unsaved draft.
 - If you choose **Replace** while moving a file from a server or a folder-picker folder, the
   original is kept. The job's results say so.
@@ -220,9 +222,8 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
 - Copying many small files to an SFTP server can take several seconds per file.
 - SFTP cannot rule out that another user on the server swaps part of a path between the
   app's check and its use of the file.
-- If the password of an SFTP connection is not saved, and a tab opens its folder and its
-  terminal at the same time, the app can ask for the password twice. The terminal then says
-  "Credentials changed. Sign in again." and "Could not connect". Tap **Reconnect**.
+- If a WebDAV server lets anyone open its top folder and its password is not saved, the app can
+  ask for the password twice when two of its parts open the server at the same time.
 - To make thumbnails, the app reads the images, videos and PDFs you scroll past in a
   server folder, up to 25 MiB each, on mobile data too. This cannot be turned off.
 - Searching file contents on a server downloads up to 8 MiB of each file it checks.

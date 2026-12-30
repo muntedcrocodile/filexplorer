@@ -189,6 +189,35 @@ class ConnectionSafetyTest {
         assertEquals("newer", store().secrets("a").password)
     }
 
+    @Test fun aSignInThatBeganBeforeAChangeOfTheConnectionIsRefused() = runBlocking {
+        val changes = listOf<(ConnectionStore) -> Unit>(
+            { it.save(it.get("a")!!.copy(saveSecrets = false)) },
+            { it.forget("a", password = true) },
+            { it.save(it.get("a")!!.copy(label = "edited", saveSecrets = false)) },
+            { it.delete("a"); it.save(profile.copy(saveSecrets = false)) },
+        )
+        // The same password is stored before the change, after it, or both.
+        for (change in changes) for ((before, after) in listOf(true to false, false to true, true to true)) {
+            val s = store()
+            s.delete("a")
+            s.save(profile.copy(saveSecrets = false))
+            val login = InteractiveCredentials(s).forAttempt()
+            withTimeout(5000) {
+                val reply = async(Dispatchers.IO) { login.password(s.get("a")!!, false) }
+                RemotePrompts.answer(RemotePrompts.pending.first { it.isNotEmpty() }.single().id, PromptAnswer.Text("same", true))
+                reply.await()
+            }
+            login.ended(profile, null)
+            if (before) s.remember("a", Secrets("same"))
+            change(s)
+            if (after) s.remember("a", Secrets("same"))
+            assertThrows(FsException::class.java) { login.authenticated(s.get("a")!!) }
+            assertFalse(s.get("a")!!.saveSecrets)
+            assertFalse(s.hasSavedSecrets("a"))
+            assertTrue(store().secrets("a").isEmpty)
+        }
+    }
+
     @Test fun cancellationDuringAuthenticationCannotForgetSavedFields() {
         val s = store()
         val saved = Secrets("password", "private key", "passphrase")

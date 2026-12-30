@@ -61,8 +61,19 @@ internal class SignIns {
  * The sign-in that this one waited for was given up. A job pauses on this cause instead of failing,
  * because the question was not its own.
  */
-internal class SignInGivenUp(reason: String, val cancelled: Boolean) :
-    InvalidCheckpoint("${reason.trimEnd('.')}. Choose Resume to sign in.")
+internal class SignInGivenUp(private val reason: String, val cancelled: Boolean) :
+    InvalidCheckpoint("${reason.trimEnd('.')}. Choose Resume to sign in.") {
+    fun toError() = FsException(FsError.AUTH, reason, this)
+}
+
+/** Only this reason goes past code that otherwise tolerates a failed look at a server. */
+internal fun Throwable.signInGivenUp() = cause is SignInGivenUp
+
+/**
+ * Like [signInGivenUp], or the permission for the local network is missing. Only for steps that a
+ * job does again after Resume. A server that merely can't be reached is not meant, see [LocalNetworkPause].
+ */
+internal fun Throwable.waitsForUser() = signInGivenUp() || cause is LocalNetworkPause
 
 /**
  * Runs one protocol login. If another sign-in to [c] has the turn, [login] fails and its connection

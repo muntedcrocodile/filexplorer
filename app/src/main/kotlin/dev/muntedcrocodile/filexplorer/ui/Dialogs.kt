@@ -470,7 +470,7 @@ private fun DetailsDialog(req: DialogRequest.Details, close: () -> Unit) {
     val folder = remember(req) { Workspace.state.value.tab(req.tabId)?.location }
     val dirs by Workspace.dirs.collectAsState()
     val readOnly = folder?.let { rememberReadOnly(it, dirs[req.tabId]) }
-    val entryParent = if (Integration.looksLikeArchive(e)) rememberParent(e.location) else null
+    val entryParent = if (Integration.looksLikeArchive(e)) rememberParent(e.location, ::folderOutside) else null
     fun run(action: DetailAction) {
         when (action) {
             DetailAction.OPEN -> { close(); Integration.open(context, req.tabId, e) }
@@ -649,9 +649,11 @@ private fun DeleteDialog(req: DialogRequest.Delete, close: () -> Unit) {
 private data class ParentLookup(val location: Location?)
 
 @Composable
-private fun rememberParent(location: Location): ParentLookup? = key(location) {
+private fun rememberParent(
+    location: Location, parentOf: (Location) -> Location? = Integration::parentOrNull,
+): ParentLookup? = key(location) {
     produceState<ParentLookup?>(null, location) {
-        value = fileIo { ParentLookup(Integration.parentOrNull(location)) }
+        value = fileIo { ParentLookup(parentOf(location)) }
     }.value
 }
 

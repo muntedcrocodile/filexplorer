@@ -65,6 +65,7 @@ import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.fs.visibleName
 import dev.muntedcrocodile.filexplorer.fs.visibleText
+import dev.muntedcrocodile.filexplorer.workspace.Workspace
 import dev.muntedcrocodile.filexplorer.ui.Fx
 import dev.muntedcrocodile.filexplorer.ui.PromptGuard
 import dev.muntedcrocodile.filexplorer.ui.ReadInFront
@@ -487,6 +488,8 @@ private class EditSession(
     }
 
     private suspend fun markSaved(snapshot: Long): Boolean {
+        // Folder tabs show the size and time of the saved file.
+        Workspace.refreshShowing(null)
         val current = finishSave(snapshot, { changes }, {
             dirty = false
             drafted = changes

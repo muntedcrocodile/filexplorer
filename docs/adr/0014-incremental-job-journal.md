@@ -37,6 +37,37 @@ progress, and optionally one `result` and a `changes` array. Absent optional
 progress fields clear their previous values. The initial snapshot retains
 identity, creation time and specification.
 
+`conflictChoice` stands beside the status in every record once the user has answered
+a conflict for the whole job, as `REPLACE`, `SKIP` or `KEEP_BOTH`. The write that closes
+the question adds it, and the worker uses the answer only after that write is synced.
+So a choice that could not be saved, or whose record is torn, is unknown after a restart
+and the job asks again. The same goes for a record without the field, such as one from
+1.0.1, and for a value that this version cannot use. The choice belongs to one job and is never
+copied to another. It only answers the question: an item is still checked before it is
+replaced, and an uncertain recovery still waits for Resume.
+
+1.0.1 ignores the field. It would open an unfinished job of a later version and ask
+again. Its own records leave the field out, so a later version then asks too.
+
+The question shows one version of the existing file, and the answer is for that version. `conflictSeen`
+is saved in the same write as `conflictChoice`. It holds two hashes of 32 hexadecimal digits: one of the
+item that the question was about, and one of the place, size, times, identity and validator of the
+existing file. For a folder it leaves out what changes with its contents. A restarted job that comes to
+the same item compares them. If the file is another version by now, the job asks about it again. The
+choice for all stays for every other item. If the user now answers for this file alone, the choice for
+all still holds for the rest. If the user answers for all, the new answer replaces the old one. A new
+change time alone, such as after Android has scanned the storage, also counts as another version. If a
+server gives no change time or validator, as with SFTP, an edit that keeps the size and the modification
+time is not noticed, so the job does not ask again.
+
+Other files that change before the job reaches them are replaced as the user chose for all, with or
+without a restart. A record with a choice but without `conflictSeen` uses the choice without this
+check. If `conflictSeen` cannot be read, the choice is not used and the job asks.
+
+The number of finished items is reported by the worker before it saves the result or the state of
+an item. Every record and every open question takes the progress reported last, so the count in the
+journal and on the screen is that of the finished items.
+
 A change is `[path,value]` for assignment or `[path]` for removal. Paths are
 nonempty arrays of literal object keys and zero-based array indices. Array
 growth appends at the current length and removals proceed from the tail.

@@ -5,6 +5,7 @@ import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.jobs.ItemResult
 import dev.muntedcrocodile.filexplorer.jobs.JobContext
 import dev.muntedcrocodile.filexplorer.jobs.JobRecord
 import dev.muntedcrocodile.filexplorer.jobs.JobSnapshot
@@ -83,8 +84,14 @@ class ArchiveManyFilesTest {
         val results get() = job.results
         var scoped = 0
         override fun saveState() = saveState(*emptyArray())
-        override fun saveState(vararg paths: List<String>) {
-            record.stage(state, paths)
+        override fun saveState(vararg paths: List<String>) = save(paths, null)
+        override fun commit(result: ItemResult) = commit(result, *emptyArray())
+        override fun commit(result: ItemResult, vararg paths: List<String>) {
+            job.result(result)
+            save(paths, result)
+        }
+        private fun save(paths: Array<out List<String>>, result: ItemResult?) {
+            record.stage(state, paths, result)
             if (paths.isNotEmpty()) scoped++
             if (compare) assertTrue("Not saved: $paths", plain(state) == plain(record.state))
         }

@@ -211,6 +211,26 @@ class ConcurrentSignInTest {
         assertEquals(0, job.holds)
     }
 
+    /** A failed look at a server is often tolerated, and the operation then tries the next thing there. */
+    @Test fun anOperationThatWaitedInVainAsksNothingLater() {
+        val first = SignIn()
+        val prompt = question()
+        val scope = RemoteCancellation()
+        val results = CompletableFuture<List<Throwable?>>()
+        thread { results.complete(scope.run { List(3) { runCatching { login(current) }.exceptionOrNull() } }) }
+        await("the other did not wait") { arrived.get() == 2 && open.get() == 1 }
+        RemotePrompts.answer(prompt.id, PromptAnswer.Cancel)
+        assertTrue(isSignInCancelled(first.failure()!!))
+        for (failure in results.get(10, TimeUnit.SECONDS)) assertTrue("$failure", failure?.cause is SignInGivenUp)
+        noMoreQuestions(1)
+        // It may still use what another operation has signed in with.
+        val later = SignIn()
+        type("right")
+        later.succeeds()
+        scope.run { login(current) }
+        noMoreQuestions(2)
+    }
+
     @Test fun aStoredPasswordThatNoLongerWorksIsSentOnce() {
         store.remember("a", Secrets("old"))
         val all = together(2)
@@ -321,12 +341,15 @@ class ConcurrentSignInTest {
         store.save(profile.copy(host = "new", hostKey = null))
         val c = current
         val entered = AtomicInteger()
-        val answers = List(3) { CompletableFuture<Boolean>() }
-        val threads = answers.map { thread { entered.incrementAndGet(); it.complete(creds.trustNewHostKey(c, key)) } }
+        val answers = List(3) { CompletableFuture<Any?>() }
+        val threads = answers.map { thread { entered.incrementAndGet(); it.complete(runCatching { creds.trustNewHostKey(c, key) }.let { r -> r.exceptionOrNull() ?: r.getOrNull() }) } }
         val prompt = question()
         await("others did not wait") { entered.get() == 3 && threads.count { it.state == Thread.State.TIMED_WAITING } == 2 }
         RemotePrompts.answer(prompt.id, PromptAnswer.Cancel)
-        for (answer in answers) assertFalse(answer.get(10, TimeUnit.SECONDS))
+        // The one that asked is refused. The others learn why, and a job pauses on that cause.
+        val results = answers.map { it.get(10, TimeUnit.SECONDS) }
+        assertEquals(listOf<Any?>(false), results.filter { it !is FsException })
+        for (failure in results.filterIsInstance<FsException>()) assertTrue(failure.cause is SignInGivenUp)
         noMoreQuestions(1)
         assertEquals(0, RemotePrompts.trustGateCount)
         // A later try asks again.
@@ -337,14 +360,14 @@ class ConcurrentSignInTest {
 
     /** A WebDAV server with a public top folder checks the password only later. */
     @Test fun aLateSignInMayBringTheSamePasswordButNoOther() {
-        val revision = store.snapshot(current).revision
-        store.accept(current, revision, Secrets("same"), Secrets())
+        val began = store.snapshot(current)
+        store.accept(current, began.revision, began.edit, Secrets("same"), Secrets())
         val stored = store.snapshot(current)
-        store.accept(current, revision, Secrets("same"), Secrets())
+        store.accept(current, began.revision, began.edit, Secrets("same"), Secrets())
         assertEquals(stored, store.snapshot(current))
-        assertThrows(FsException::class.java) { store.accept(current, revision, Secrets("other"), Secrets()) }
+        assertThrows(FsException::class.java) { store.accept(current, began.revision, began.edit, Secrets("other"), Secrets()) }
         store.forget("a", password = true)
-        assertThrows(FsException::class.java) { store.accept(current, revision, Secrets("same"), Secrets()) }
+        assertThrows(FsException::class.java) { store.accept(current, began.revision, began.edit, Secrets("same"), Secrets()) }
         assertNull(store.secrets("a").password)
     }
 

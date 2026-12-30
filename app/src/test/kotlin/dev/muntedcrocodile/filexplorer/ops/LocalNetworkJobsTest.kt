@@ -199,6 +199,8 @@ class LocalNetworkJobsTest {
      */
     private fun sweep(protocol: Protocol, restart: Boolean = false, maxHolds: Int = 16, allowed: (JobSnapshot, Server) -> Boolean = { _, _ -> false }, prepare: Setup.() -> Case): List<String> {
         val problems = mutableListOf<String>()
+        fun JobSnapshot.numbers() = listOf(itemsDone, itemsTotal, bytesDone, bytesTotal)
+        var unblocked: JobSnapshot? = null
         fun run(blockAt: Int): Int = runBlocking {
             val server = Server(protocol)
             val setup = Setup(server, Files.createDirectory(root.resolve("run-${runs.incrementAndGet()}")))
@@ -218,13 +220,28 @@ class LocalNetworkJobsTest {
                         if (job.results.any { it.outcome == ItemOutcome.FAILED }) problems += "$blockAt: failure before the pause ${job.results}"
                         server.blockedFrom = Int.MAX_VALUE
                         val paused = job.current
+                        // The item in hand is not counted, and neither total has changed.
+                        val waiting = job.numbers()
+                        val whole = unblocked!!
+                        if (job.itemsDone > whole.itemsDone || job.bytesDone > whole.bytesDone ||
+                            (job.itemsTotal ?: whole.itemsTotal) != whole.itemsTotal || (job.bytesTotal ?: whole.bytesTotal) != whole.bytesTotal)
+                            problems += "$blockAt: waits at $waiting of ${whole.numbers()}"
+                        if (job.results.size > job.itemsDone) problems += "$blockAt: ${job.results.size} results, but ${job.itemsDone} counted"
                         if (restart) {
                             setup.restart()
                             job = setup.queue.jobs.value.single()
+                            if (job.numbers() != waiting) problems += "$blockAt: after the restart ${job.numbers()} and not $waiting"
                             if (job.status != JobStatus.PAUSED || job.current != paused) problems += "$blockAt: after the restart ${job.status} ${job.current}"
                         }
                         setup.queue.resume(id)
                         job = setup.until(id) { it.status.finished || (it.status == JobStatus.PAUSED && it.current != paused) }
+                    }
+                    if (blockAt == Int.MAX_VALUE) unblocked = job
+                    else {
+                        // The bytes of a failed item don't count as done.
+                        val failed = job.results.any { it.outcome == ItemOutcome.FAILED }
+                        val whole = if (failed) unblocked!!.copy(bytesDone = job.bytesDone) else unblocked!!
+                        if (job.numbers() != whole.numbers()) problems += "$blockAt: ends with ${job.numbers()} and not ${whole.numbers()}"
                     }
                     if (blockAt < Int.MAX_VALUE && allowed(job, server)) return@withTimeout
                     runCatching {
@@ -313,7 +330,13 @@ class LocalNetworkJobsTest {
     private fun transfer(sources: List<Location>, dest: Location, move: Boolean) =
         JSONObject().put("sources", json(sources)).put("dest", dest.toJson()).put("move", move)
 
-    private fun copyToServer(protocol: Protocol) = assertNone(sweep(protocol) {
+    /** After a restart nobody knows if a write that had begun was sent, so that item keeps its source and says where to look, or that it changed. */
+    private fun unresolved(job: JobSnapshot, server: Server) = job.status == JobStatus.COMPLETED_WITH_ISSUES &&
+        job.results.filter { it.outcome == ItemOutcome.FAILED }.let { it.size == 1 && it.single().message.orEmpty().let { text -> "Source kept" in text || text.startsWith("Item changed. Kept") } } &&
+        server.texts().filterKeys { "/.f" !in it }.all { (path, text) -> path == "/$text" }
+
+    private fun copyToServer(protocol: Protocol, restart: Boolean = false, maxHolds: Int = 16) = assertNone(sweep(protocol, restart, maxHolds,
+        { job, server -> (restart || maxHolds == 0) && unresolved(job, server) }) {
         val sources = listOf("one", "two").map { Files.writeString(local.resolve(it), it).loc() }
         Case(TransferJob, transfer(sources, at("/"), false)) {
             assertEquals(mapOf("/one" to "one", "/two" to "two"), server.texts())
@@ -321,6 +344,8 @@ class LocalNetworkJobsTest {
     })
     @Test fun aCopyToSmbPauses() = copyToServer(Protocol.SMB)
     @Test fun aCopyToWebDavPauses() = copyToServer(Protocol.WEBDAV)
+    @Test fun aCopyGoesOnAfterARestart() = copyToServer(Protocol.SMB, restart = true)
+    @Test fun aCopyStartsOverIfTooManyJobsWait() = copyToServer(Protocol.SMB, maxHolds = 0)
 
     @Test fun aReplaceOnSmbPauses() = assertNone(sweep(Protocol.SMB) {
         server.put("/one", "old")

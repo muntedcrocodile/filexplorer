@@ -10,13 +10,17 @@ import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.fs.sameValidator
 import dev.muntedcrocodile.filexplorer.fs.validateName
 import dev.muntedcrocodile.filexplorer.jobs.ConflictChoice
-import dev.muntedcrocodile.filexplorer.jobs.InvalidCheckpoint
 import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
 import dev.muntedcrocodile.filexplorer.jobs.ItemResult
 import dev.muntedcrocodile.filexplorer.jobs.JobContext
 import dev.muntedcrocodile.filexplorer.jobs.JobKind
 import dev.muntedcrocodile.filexplorer.jobs.JobManager
 import dev.muntedcrocodile.filexplorer.jobs.Transfer
+import dev.muntedcrocodile.filexplorer.remote.waitsForUser
+import java.io.File
+import java.io.InputStream
+import java.io.OutputStream
+import java.nio.file.attribute.FileTime
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -34,10 +38,6 @@ import org.apache.commons.compress.compressors.gzip.GzipCompressorOutputStream
 import org.apache.commons.compress.compressors.xz.XZCompressorOutputStream
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.File
-import java.io.InputStream
-import java.io.OutputStream
-import java.nio.file.attribute.FileTime
 
 /**
  * Creates a ZIP, TAR, TAR.GZ or TAR.XZ archive from files and directories (recursively, links
@@ -186,6 +186,7 @@ object CreateJob : JobKind {
                 watch.checkpoint()
                 ctx.progress(done, totalBytes, count, items.size, item.path)
                 val e = item.entry
+                var problem: String? = null
                 // What the first attempt reported as left out stays out.
                 if (item !in leftOut) when (e.type) {
                     EntryType.DIRECTORY -> { writer.directory(item.path, e); stored++ }
@@ -193,7 +194,7 @@ object CreateJob : JobKind {
                         val target = e.linkTarget
                         if (target == null) {
                             leftOut.add(item)
-                            report(item.path, ItemOutcome.FAILED, "The link target could not be read")
+                            problem = "The link target could not be read"
                         } else {
                             if (retry) requireUnchanged(item)
                             writer.symlink(item.path, e, target)
@@ -206,9 +207,9 @@ object CreateJob : JobKind {
                             FileSystems.of(item.location).openInput(item.location)
                         } catch (x: FsException) {
                             // The first attempt may have stored it. Don't finish an archive that lost it.
-                            if (retry || x.cause is InvalidCheckpoint) throw x
+                            if (retry || x.waitsForUser()) throw x
                             leftOut.add(item)
-                            report(item.path, ItemOutcome.FAILED, x.userMessage); null
+                            problem = x.userMessage; null
                         }
                         val before = watch.pauses
                         input?.use { writer.file(item.path, e, it, watch) { n -> ctx.progress(done + n, totalBytes, count, items.size, item.path) } }
@@ -219,6 +220,8 @@ object CreateJob : JobKind {
                     else -> Unit // collect() has already left out and reported special files.
                 }
                 count++
+                ctx.progress(done, totalBytes, count, items.size, item.path)
+                problem?.let { report(item.path, ItemOutcome.FAILED, it) }
             }
             writer.finish()
             buffered.flush()
