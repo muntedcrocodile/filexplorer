@@ -212,6 +212,7 @@ class JobCancelTest {
         @Volatile var looked: (() -> Boolean) -> Unit = {}
         @Volatile var renamed: (String, String, () -> Boolean) -> Unit = { _, _, _ -> }
         @Volatile var renaming: (String, String, () -> Boolean) -> Unit = { _, _, _ -> }
+        @Volatile var reading: (() -> Boolean) -> Unit = {}
         @Volatile var opened: (String, () -> Boolean) -> Unit = { _, _ -> }
         @Volatile var wrote: (String, () -> Boolean) -> Unit = { _, _ -> }
         val dir = Location.Remote(id, "/dest", "Example", profile.fingerprint)
@@ -241,7 +242,12 @@ class JobCancelTest {
             }
             override fun openInput(path: String, offset: Long): InputStream = call {
                 opened(path) { !alive }
-                files.getValue(path).first.inputStream()
+                object : java.io.ByteArrayInputStream(files.getValue(path).first) {
+                    override fun read(b: ByteArray, off: Int, len: Int): Int {
+                        reading { !alive }
+                        return super.read(b, off, len)
+                    }
+                }
             }
             override fun createFile(path: String): Unit = call { files[path] = byteArrayOf() to clock.incrementAndGet() }
             override fun openOutput(path: String, append: Boolean): OutputStream = call {
@@ -294,6 +300,31 @@ class JobCancelTest {
         journal.cancelled.await()
         gate.open()
         return id
+    }
+
+    @Test fun cancellingAStalledDownloadExplainsTheInterruptedRead() = runBlocking {
+        withTimeout(60_000) {
+            val gate = Gate()
+            val server = Server().apply {
+                put("file", "contents")
+                reading = { closed ->
+                    try { gate.hold(closed) } catch (e: FsException) { throw java.net.SocketException("Socket closed") }
+                }
+            }
+            val dest = temp.newFolder().toPath()
+            FileSystems.register(TransferTestFs(dest))
+            val dir = temp.newFolder()
+            val q = queue(Journal(dir), transfer())
+            val id = q.submit(TransferJob.kind, "Copy", JSONObject()
+                .put("sources", JSONArray().put(server.dir.copy(path = "/dest/file").toJson()))
+                .put("dest", dest.loc().toJson()).put("move", false))
+            gate.awaitReached()
+            q.cancel(id)
+            val job = q.settled(id, dir)
+            assertEquals("contents", server.text("file"))
+            assertTrue(dest.names().isEmpty())
+            assertEquals("Cancelled", job.results.single().message)
+        }
     }
 
     @Test fun remoteCancelBetweenBackupAndInstallPutsTheOriginalBack() = runBlocking {

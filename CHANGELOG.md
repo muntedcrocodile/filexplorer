@@ -17,6 +17,7 @@ from another storage app.
 
 ### Fixed
 
+- Cancelling a stalled download now explains why the transfer stopped.
 - When a document provider cannot finish saving a file, the message explains the storage problem.
 - **Test connection** now gives a plain error message if the test fails unexpectedly.
 - Creating a file or folder on a server now names the missing folder if it has gone away.

@@ -38,6 +38,7 @@ import dev.muntedcrocodile.filexplorer.jobs.Transfer
 import dev.muntedcrocodile.filexplorer.remote.Connection
 import dev.muntedcrocodile.filexplorer.remote.Protocol
 import dev.muntedcrocodile.filexplorer.remote.Remote
+import dev.muntedcrocodile.filexplorer.remote.RemoteCancellation
 import dev.muntedcrocodile.filexplorer.remote.RemoteNotes
 import dev.muntedcrocodile.filexplorer.remote.RemotePaths
 import dev.muntedcrocodile.filexplorer.remote.SftpChecks
@@ -2465,6 +2466,10 @@ private class TransferRun(
             watch.clean = !publishing && rejected == null && dir !is Location.Remote
             throw failure
         } catch (failure: IOException) {
+            if (!publishing && src.location is Location.Remote && RemoteCancellation.current?.unwinding == true) {
+                val message = cleanup()?.let { withStage("Cancelled", it) } ?: "Cancelled"
+                throw FsException(FsError.CANCELLED, message, failure)
+            }
             (cleanup() ?: leftStage(failure.message))?.let { throw IOException(withStage(failure.message, it), failure) }
             // A write to a server can still take effect after it was found missing (ADR-0013).
             watch.clean = !publishing && dir !is Location.Remote
