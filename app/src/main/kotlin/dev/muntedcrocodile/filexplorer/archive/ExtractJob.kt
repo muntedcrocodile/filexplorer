@@ -200,7 +200,7 @@ object ExtractJob : JobKind {
                 ctx.checkpoint()
                 ctx.progress(bytesDone = this.bytes, bytesTotal = null, itemsDone = entries, itemsTotal = null,
                     current = "Waiting for another extraction to finish")
-                ctx.waitFor(500)
+                ctx.rest(500) // without a slot, because the job that has the memory may be waiting for one
             }
             reserved = bytes
         }
