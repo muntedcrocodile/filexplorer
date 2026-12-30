@@ -4,6 +4,7 @@ package dev.muntedcrocodile.filexplorer.remote
 import dev.muntedcrocodile.filexplorer.fs.Capabilities
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
+import dev.muntedcrocodile.filexplorer.fs.Failure
 import dev.muntedcrocodile.filexplorer.fs.FileSystem
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
@@ -211,15 +212,18 @@ class RemoteFileSystem(private val pool: SessionPool) : FileSystem, WebDavCollec
         return pool.output(r) { it.openOutput(path(r), append = true) }
     }
 
-    override fun createDirectory(dir: Location, name: String): Location {
-        val target = child(dir, name) as Location.Remote
-        pool.use(target, retry = false) { it.mkdir(target.path) }
-        return target
-    }
+    override fun createDirectory(dir: Location, name: String) = create(dir, name, ProtocolSession::mkdir)
 
-    override fun createFile(dir: Location, name: String): Location {
+    override fun createFile(dir: Location, name: String) = create(dir, name, ProtocolSession::createFile)
+
+    private fun create(dir: Location, name: String, make: ProtocolSession.(String) -> Unit): Location {
         val target = child(dir, name) as Location.Remote
-        pool.use(target, retry = false) { it.createFile(target.path) }
+        pool.use(target, retry = false) {
+            try { it.make(target.path) } catch (e: FsException) {
+                if (e.failure == Failure.GONE) throw FsException(Failure.GONE, path(dir), e)
+                throw e
+            }
+        }
         return target
     }
 
