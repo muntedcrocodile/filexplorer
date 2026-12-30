@@ -451,7 +451,7 @@ class PutBackTest {
             val first = server.run { }
             assertTrue("$what: ${first.paused}", first.paused.orEmpty().startsWith("file may be missing on the server. "))
             assertTrue("$what: ${first.paused}", "not allowed to connect to devices on your local network" in first.paused!!)
-            assertTrue("$what: ${first.paused}", first.paused.endsWith("choose Resume to put the old file back."))
+            assertTrue("$what: ${first.paused}", first.paused.endsWith("Choose Resume to allow it and put the old file back."))
             assertEquals(what, emptyList<Long>(), first.rests)
             val again = server.run(JSONObject(first.job.state.toString())) { }
             assertTrue("$what: ${again.paused}", "not allowed to connect to devices on your local network" in again.paused!!)

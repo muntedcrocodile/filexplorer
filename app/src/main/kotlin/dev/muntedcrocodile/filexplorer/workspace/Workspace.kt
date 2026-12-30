@@ -421,7 +421,7 @@ open class WorkspaceStore internal constructor(
                 val listing = withRemoteCancellation { ArchivePasswords.withTab(tabId) { list(tabId, location).distinct() } }
                 DirState(location, false, listing.entries, listing.totalBlocks, listing.complete, listing.note, null, System.currentTimeMillis())
             } catch (e: FsException) {
-                DirState(location, false, error = e, loadedAt = System.currentTimeMillis())
+                DirState(location, false, error = LocalNetwork.inTab(e), loadedAt = System.currentTimeMillis())
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {

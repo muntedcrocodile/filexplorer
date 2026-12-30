@@ -2108,7 +2108,7 @@ private class TransferRun(
         val blocked = last?.cause as? LocalNetworkPause
         val prompt = "$name may be missing on the server. " + when (blocked?.certain) {
             null -> "When the server can be reached, choose Resume to put the old file back."
-            true -> "FileXplorer is not allowed to connect to devices on your local network. Allow it, then choose Resume to put the old file back."
+            true -> "FileXplorer is not allowed to connect to devices on your local network. Choose Resume to allow it and put the old file back."
             false -> "FileXplorer can't reach it. It may also need your permission to connect to devices on your local network. " +
                 "Choose Resume to put the old file back."
         }

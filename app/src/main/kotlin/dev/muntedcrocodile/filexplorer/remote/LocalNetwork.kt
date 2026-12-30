@@ -35,7 +35,7 @@ internal class LocalNetworkBlocked(cause: IOException?, val certain: Boolean = t
 }
 
 /** Pauses a job until the user allows access. There is nothing to confirm, so the queue adds nothing to its saved state. */
-internal class LocalNetworkPause(prompt: String, val certain: Boolean = true) : InvalidCheckpoint(prompt)
+internal class LocalNetworkPause(prompt: String, val certain: Boolean = true, /** What is missing, without a way on. */ val reason: String = "") : InvalidCheckpoint(prompt)
 
 /** Every connection to a server starts here, so the check sees the address that is really used. */
 internal open class LocalNetworkSocket : Socket() {
@@ -108,13 +108,28 @@ internal object LocalNetwork {
     fun needed(device: Int, target: Int, granted: () -> Boolean): Boolean =
         device >= ANDROID_17 && target >= ANDROID_17 && !granted()
 
-    /** [maybe] is what happened, when the missing permission is only one possible reason for it. */
+    /**
+     * For places where nothing on the screen can ask, or only for an address that is certainly local.
+     * [maybe] is what happened, when the missing permission is only one possible reason for it.
+     */
     fun refusedText(host: String, maybe: String? = null) = reason(host, maybe) + " " +
         "To allow it, open the server from Connections, or open Android's settings for FileXplorer, " +
         "choose Permissions and allow Nearby devices."
 
+    /** Resume asks only for an address that is certainly local, like Retry. */
     fun pausedText(host: String, maybe: String? = null) = "Paused. " + reason(host, maybe) + " " +
-        "Open the server from Connections to allow it, then choose Resume."
+        if (maybe == null) "Choose Resume to allow it and go on." else "Open the server from Connections to allow it, then choose Resume."
+
+    /** [e] as a tab shows it, beside its Retry button. */
+    fun inTab(e: FsException): FsException {
+        val pause = (e.cause as? LocalNetworkPause)?.takeIf { it.certain } ?: return e
+        return FsException(e.error, pause.reason + " Choose Retry to allow it.", pause)
+    }
+
+    private fun inConnections(e: FsException): FsException {
+        val pause = e.cause as? LocalNetworkPause ?: return e
+        return FsException(e.error, pause.reason + " Open or test the connection again to allow it.", pause)
+    }
 
     private fun reason(host: String, maybe: String?) =
         if (maybe == null) "FileXplorer could not reach $host. It is not allowed to connect to devices on your local network."
@@ -183,7 +198,7 @@ internal object LocalNetwork {
         if (found.isEmpty()) return null
         // One address may be blocked for certain while another failed for its own reason.
         val maybe = if (found.all { it !is LocalNetworkBlocked || it.certain }) null else e.userMessage
-        val pause = LocalNetworkPause(pausedText(conn.host, maybe), certain = maybe == null)
+        val pause = LocalNetworkPause(pausedText(conn.host, maybe), certain = maybe == null, reason(conn.host, maybe))
         pause.initCause(e)
         return FsException(FsError.DISCONNECTED, refusedText(conn.host, maybe), pause)
     }
@@ -206,7 +221,7 @@ internal object LocalNetwork {
     fun <T> asking(block: () -> T): T {
         val before = asks.get()
         asks.set(Asking.ALWAYS)
-        try { return block() } finally { asks.set(before) }
+        try { return block() } catch (e: FsException) { throw inConnections(e) } finally { asks.set(before) }
     }
 
     /** For the listing of a tab whose bookmark or Retry the user has just tapped. Asks only if the server is certainly local. */

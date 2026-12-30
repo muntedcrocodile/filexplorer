@@ -57,6 +57,7 @@ class WorkspaceStoreTest {
                 val home = store.openTab(a)
                 val restored = store.openTab(Location.Remote("lan", "/a"))
                 failed(restored)
+                assertTrue(store.dirs.value[restored]!!.error!!.userMessage.endsWith("Choose Retry to allow it."))
                 store.refresh(restored); failed(restored)
                 store.invalidate(); failed(restored)
                 store.refreshShowing(null); failed(restored)

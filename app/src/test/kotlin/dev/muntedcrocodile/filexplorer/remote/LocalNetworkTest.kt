@@ -171,6 +171,25 @@ class LocalNetworkTest {
         assertNull(LocalNetwork.question.value)
     }
 
+    private val missing = "FileXplorer could not reach ${conn.host}. It is not allowed to connect to devices on your local network."
+    private val inConnections = "$missing Open or test the connection again to allow it."
+
+    /** Each place names what asks there. */
+    @Test fun theMessageNamesAWayThatAsks() {
+        val sure = blockedAt(lan).let { LocalNetwork.blocked(conn, it)!! }
+        assertEquals("Paused. $missing Choose Resume to allow it and go on.", (sure.cause as LocalNetworkPause).prompt)
+        assertEquals("$missing Choose Retry to allow it.", LocalNetwork.inTab(sure).userMessage)
+        assertSame(sure.cause, LocalNetwork.inTab(sure).cause)
+        assertTrue(sure.userMessage, "open the server from Connections" in sure.userMessage)
+
+        // Resume and Retry ask only for an address that is certainly local.
+        val perhaps = LocalNetwork.blocked(conn, FsException(FsError.DISCONNECTED, "No answer.", LocalNetworkBlocked(null, certain = false)))!!
+        assertTrue("Open the server from Connections" in (perhaps.cause as LocalNetworkPause).prompt)
+        assertSame(perhaps, LocalNetwork.inTab(perhaps))
+        val other = FsException(FsError.IO, "Other")
+        assertSame(other, LocalNetwork.inTab(other))
+    }
+
     @Test fun openingAnyProtocolForTheUserAsks() = runBlocking<Unit> {
         LocalNetwork.hosts.set(1)
         for (c in profiles) {
@@ -180,7 +199,7 @@ class LocalNetworkTest {
                 val result = async(Dispatchers.IO) { runCatching { LocalNetwork.asking { pool.openSession(c) } } }
                 withTimeout(10_000) {
                     LocalNetwork.question.first { it != null }!!.answer.complete(false)
-                    assertEquals(LocalNetwork.refusedText(c.host), (result.await().exceptionOrNull() as FsException).userMessage)
+                    assertEquals(inConnections, (result.await().exceptionOrNull() as FsException).userMessage)
                     LocalNetwork.question.first { it == null }
                 }
                 assertTrue("${c.protocol}", login.asked <= 1)
@@ -282,7 +301,7 @@ class LocalNetworkTest {
                 question.answer.complete(allow)
                 val outcome = result.await()
                 if (allow) assertEquals("connected", outcome.getOrThrow())
-                else assertEquals(LocalNetwork.refusedText(conn.host), (outcome.exceptionOrNull() as FsException).userMessage)
+                else assertEquals(inConnections, (outcome.exceptionOrNull() as FsException).userMessage)
                 LocalNetwork.question.first { it == null }
             }
             assertEquals(if (allow) 2 else 1, attempts)
