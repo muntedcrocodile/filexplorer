@@ -68,9 +68,10 @@ of a command, or start that line with a space. The app does not record what appe
 
 ## What the app sends, and to whom
 
-The app connects only to the SFTP, SMB and WebDAV servers you add. Such a server receives
-your sign-in details, your network address, and the file requests and contents needed for
-what you do. This includes:
+The app connects only to the SFTP, SMB and WebDAV servers you add. A server sees your
+network address, the sign-in data its protocol requires, and the requests and file contents
+needed for your actions. When you use an SSH key, the private key and its passphrase stay
+on your phone. These features can also use the network.
 
 - **Thumbnails.** While you look at a server folder, the app reads the images, videos and
   PDFs on screen, up to 25 MiB each, on any network. You cannot turn this off.
