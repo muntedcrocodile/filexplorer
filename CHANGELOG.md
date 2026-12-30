@@ -28,6 +28,11 @@ from another storage app.
 - After saving a file in the editor, the file list shows its new size and time.
 - **Extract** for an archive inside another archive now offers the folder of the outer archive. Before, it
   offered a folder inside the archive, where nothing can be written.
+- A server without a saved password asks once when two parts of the app sign in at the same time,
+  such as the file list and the terminal. Before, it asked twice, and the second one failed with
+  "Credentials changed. Sign in again." Cancelling the question now ends both. A job that waited
+  for it pauses, and **Resume** signs in. A WebDAV server that lets anyone open its top folder can
+  still ask twice.
 
 ## [1.0.1] - 2026-12-29
 

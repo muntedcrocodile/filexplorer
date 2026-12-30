@@ -73,7 +73,7 @@ class SessionPool(
 
     private fun acquire(location: Location.Remote): Slot {
         RemoteCancellation.current?.check()
-        val setup = RemoteCancellation()
+        val setup = RemoteCancellation(parent = RemoteCancellation.current)
         val old: Slot?
         val conn: Connection
         synchronized(this) {
