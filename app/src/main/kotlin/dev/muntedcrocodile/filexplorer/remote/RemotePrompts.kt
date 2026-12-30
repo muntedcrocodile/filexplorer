@@ -53,9 +53,11 @@ sealed class PromptAnswer {
 /** The typed answer. A question that was closed or that nobody answered ends the sign-in, each with its own reason. */
 internal fun PromptAnswer.typed(): PromptAnswer.Text = when (this) {
     is PromptAnswer.Text -> this
-    PromptAnswer.TimedOut -> throw FsException(FsError.AUTH, "Sign-in was not answered in time. Try again.")
+    PromptAnswer.TimedOut -> throw FsException(FsError.AUTH, SIGN_IN_UNANSWERED)
     else -> throw FsException(FsError.AUTH, "Sign-in was cancelled", SignInCancelled())
 }
+
+internal const val SIGN_IN_UNANSWERED = "Sign-in was not answered in time. Try again."
 
 /** Marks a sign-in that the user cancelled in the dialog. It carries nothing about the connection. */
 internal class SignInCancelled : Exception()
@@ -183,7 +185,7 @@ class InteractiveCredentials(private val store: ConnectionStore) : RemoteCredent
     private var proven = false
     /** The thread was interrupted during the question. The user has decided nothing. */
     private var interrupted = false
-    /** The user cancelled this sign-in's own question. */
+    /** The user cancelled this sign-in's own question, or did not answer it in time. */
     private var decided = false
 
     private fun takeTurn(c: Connection) {
@@ -257,9 +259,9 @@ class InteractiveCredentials(private val store: ConnectionStore) : RemoteCredent
         try {
             return answer.typed()
         } catch (e: FsException) {
-            if (interrupted || !isSignInCancelled(e)) throw e
+            if (interrupted) throw e
             decided = true
-            throw givenUp(c, e.userMessage, cancelled = true)
+            throw givenUp(c, e.userMessage, cancelled = isSignInCancelled(e))
         }
     }
 

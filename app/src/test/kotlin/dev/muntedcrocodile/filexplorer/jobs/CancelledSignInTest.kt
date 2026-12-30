@@ -50,7 +50,7 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import kotlin.io.path.name
 
-/** The user cancels the question of a job itself. It pauses, and Resume asks again and does the rest. */
+/** The user cancels the question of a job itself, or does not answer it in time. It pauses, and only Resume asks again. */
 class CancelledSignInTest {
     private val root = TestEnv.init()
 
@@ -154,7 +154,7 @@ class CancelledSignInTest {
     }
 
     /** Runs the job on fresh files. The session ends at [last], 0 for a job that starts without one. Null if the job ended before that. */
-    private fun run(last: Int, cancelJob: Boolean = false, make: suspend (Server, local: Path) -> Job): End? = runBlocking {
+    private fun run(last: Int, cancelJob: Boolean = false, reply: PromptAnswer = PromptAnswer.Cancel, make: suspend (Server, local: Path) -> Job): End? = runBlocking {
         val here = Files.createTempDirectory(root, "run")
         val local = Files.createDirectory(here.resolve("local"))
         val disk = Files.createDirectory(here.resolve("disk"))
@@ -207,11 +207,17 @@ class CancelledSignInTest {
                 assertEquals(JobStatus.CANCELLED, now().status)
                 return@runBlocking null
             }
-            answer(asked, PromptAnswer.Cancel)
+            answer(asked, reply)
             await({ "the job hangs: ${now()}" }, ::settled)
             assertEquals("$last: ${now()}", null, question())
             assertEquals("$last: ${now()}", JobStatus.PAUSED, now().status)
-            assertEquals("Sign-in was cancelled. Choose Resume to sign in.", now().current)
+            assertEquals(if (reply == PromptAnswer.TimedOut) "Nobody answered the sign-in question in time. Choose Resume to be asked again."
+                else "Sign-in was cancelled. Choose Resume to sign in.", now().current)
+            if (reply == PromptAnswer.TimedOut) {
+                Thread.sleep(200)
+                assertEquals("$last: it asked again by itself", null, question())
+                assertEquals(JobStatus.PAUSED, now().status)
+            }
             assertTrue("$last: ${now().results}", now().results.all { it.outcome == ItemOutcome.DONE })
             queue.resume(id)
             var questions = 0
@@ -255,8 +261,10 @@ class CancelledSignInTest {
         }
         println("Cancelled at ${last - 1} places, $interrupted during an upload")
         assertTrue("$interrupted of $last", last > 10 && interrupted < last / 3)
-        run(0, cancelJob = true, make)
-        run(last / 2, cancelJob = true, make)
+        run(0, cancelJob = true, make = make)
+        run(last / 2, cancelJob = true, make = make)
+        assertEquals(expected, run(0, reply = PromptAnswer.TimedOut, make = make))
+        for (at in 1 until last step maxOf(1, last / 8)) run(at, reply = PromptAnswer.TimedOut, make = make)
     }
 
     private companion object {
