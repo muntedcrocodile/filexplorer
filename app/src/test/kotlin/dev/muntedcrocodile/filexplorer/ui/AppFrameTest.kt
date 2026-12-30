@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.ui
 
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.remote.Connection
@@ -21,6 +22,14 @@ class AppFrameTest {
         assertFalse(lowTerminal(Page.EXPLORE, keyboard = true, 160.dp))
         assertFalse(lowTerminal(Page.TERMINAL, keyboard = true, 400.dp)) // A phone held upright.
         assertFalse(lowTerminal(Page.TERMINAL, keyboard = true, null))
+    }
+
+    @Test fun onlyATerminalOnItsSideIsLaidOutAheadOfTheKeyboard() {
+        val side = IntSize(846, 411)
+        assertTrue(laidOutAhead(Page.TERMINAL, covered = false, side))
+        assertFalse(laidOutAhead(Page.TERMINAL, covered = false, IntSize(411, 846)))
+        assertFalse(laidOutAhead(Page.TERMINAL, covered = true, side)) // The editor over it moves with the keyboard.
+        for (page in Page.entries - Page.TERMINAL) assertFalse(laidOutAhead(page, covered = false, side))
     }
 
     @Test fun remoteTerminalGivesItsRealReason() {

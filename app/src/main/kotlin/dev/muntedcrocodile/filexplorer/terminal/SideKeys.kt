@@ -1,0 +1,40 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package dev.muntedcrocodile.filexplorer.terminal
+
+import android.content.Context
+
+// When the keys stand beside the terminal, and on which side, apart from the drawing in TerminalPane.kt.
+
+/** The side that the user chose for the keys beside the terminal. */
+internal object KeySideSetting {
+    private const val PREFERENCES = "terminal"
+    private const val KEY = "keys_side"
+
+    fun get(context: Context): KeySide =
+        keySide(context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)?.getString(KEY, null))
+
+    fun set(context: Context, side: KeySide) {
+        context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)?.edit()?.putString(KEY, side.name)?.apply()
+    }
+}
+
+/** The side [saved] by name. Right without one, or with one that this version does not know. */
+internal fun keySide(saved: String?): KeySide = KeySide.entries.firstOrNull { it.name == saved } ?: KeySide.RIGHT
+
+internal val KeySide.label: String get() = when (this) { KeySide.RIGHT -> "Right"; KeySide.LEFT -> "Left" }
+
+/** Fewer characters in a line than this are too few to work with. The keys then stay below the text. */
+internal const val LEAST_COLUMNS = 40
+
+/**
+ * Whether the keys can stand beside the text in [width] by [height]: they need [keysWidth] and [keysHeight],
+ * and [columns] tells how many characters fit into what is left.
+ */
+internal fun keysFitBeside(width: Int, height: Int, keysWidth: Int, keysHeight: Int, columns: (width: Int) -> Int): Boolean =
+    height >= keysHeight && columns(width - keysWidth) >= LEAST_COLUMNS
+
+/**
+ * How far the keys stay away from the edge of the window: out of the area where a swipe means Back. [gesture] is that
+ * area and [safe] what the page already leaves free there, both from the edge. [least] is the margin without such an area.
+ */
+internal fun keysMargin(gesture: Int, safe: Int, least: Int): Int = maxOf(gesture - safe, least)

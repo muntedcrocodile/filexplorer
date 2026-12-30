@@ -8,8 +8,18 @@ from another storage app.
 
 ## [Unreleased]
 
+### Added
+
+- With the phone on its side and the keyboard open, the extra keys of the terminal stand beside the
+  text, in two rows of larger keys. The terminal shows more lines, with fewer characters in each.
+  **•••** changes six of the keys to `/`, `-`, HOME, END, PGUP and PGDN, and back. The keys are on the
+  right, and **Settings > Terminal** moves them to the left. If there is too little room, for example
+  in a split screen, they stay below the text.
+
 ### Changed
 
+- With the phone on its side, a program in the terminal hears of one new size when the keyboard opens
+  or closes, not of many while it slides.
 - If the shell on the phone has ended, by `exit` or by **End local shells**, opening its terminal
   again starts a new one in the folder of the file list. Before, you had to tap **Restart**, which
   used the last folder of the shell, also if you had opened another one since. That button now does
