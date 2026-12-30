@@ -699,6 +699,7 @@ object ChecksumJob : JobKind {
                     ItemResult(t.display, ItemOutcome.DONE, "$algorithm ${Transfer.hex(hash)}")
                 }
             } catch (e: FsException) {
+                if (e.cause is InvalidCheckpoint) throw e
                 ItemResult(t.display, ItemOutcome.FAILED, e.userMessage)
             } catch (e: IOException) {
                 ItemResult(t.display, ItemOutcome.FAILED, e.message)
@@ -2392,7 +2393,7 @@ private class TransferRun(
                         if (now.backup != null) taken = now.final
                     } catch (e: FsException) {
                         // Refused for good, for example the sign-in. A result of [restoreBackup] is complete.
-                        if (e.error == FsError.INVALID) throw e
+                        if (e.error == FsError.INVALID || e.cause is InvalidCheckpoint) throw e
                         failure.addSuppressed(e)
                     }
                     interrupted = null

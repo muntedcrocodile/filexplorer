@@ -19,6 +19,7 @@ import dev.muntedcrocodile.filexplorer.jobs.JobContext
 import dev.muntedcrocodile.filexplorer.jobs.Leftovers
 import dev.muntedcrocodile.filexplorer.remote.ConnectionStore
 import dev.muntedcrocodile.filexplorer.remote.Remote
+import dev.muntedcrocodile.filexplorer.remote.SignInGivenUp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
@@ -206,6 +207,42 @@ class TransferRecoveryTest {
         assertEquals("Restoration incomplete. The old file may be $old, the new one $new. Both are hidden. " +
             "To see them, $show If file is missing, rename one of them to file. Source kept. " +
             "Look in ${server.at(dest).display}.", job.results.single().message)
+    }
+
+    /**
+     * As above, but a tab gave up the sign-in that the job waited for. The old file is under its
+     * other name while the job pauses, and Resume puts it back.
+     */
+    @Test fun aReplacementThatAnotherSignInStopsHalfwayPausesAndGoesOn() {
+        var gone = false
+        val server = object : SftpLikeFs() {
+            var stopped = false
+            override fun rename(location: Location, newName: String): Location.Remote {
+                if (gone) lost()
+                return super.rename(location, newName).also { if (!stopped) { stopped = true; gone = true } }
+            }
+            override fun stat(location: Location): Entry {
+                if (gone) throw FsException(FsError.AUTH, "Sign-in was cancelled", SignInGivenUp("Sign-in was cancelled", cancelled = true))
+                return super.stat(location)
+            }
+        }
+        Remote.init(ConnectionStore(root.resolve("profiles").toFile(), root.resolve("secrets").toFile(), null))
+        FileSystems.register(server)
+        Files.writeString(source.resolve("file"), "payload")
+        Files.writeString(dest.resolve("file"), "original")
+        val spec = move("file").put("dest", server.at(dest).toJson()).put("move", false)
+        val first = FakeJobContext()
+        val pause = assertThrows(FsException::class.java) { runBlocking { TransferJob.run(spec, first) } }
+        assertTrue("$pause", pause.cause is SignInGivenUp)
+        assertTrue(first.results.isEmpty())
+        assertEquals("original", Files.readString(dest.resolve(first.hidden("backup"))))
+        assertEquals("payload", Files.readString(source.resolve("file")))
+        gone = false
+        val next = FakeJobContext(recovered = true, state = JSONObject(first.state.toString()))
+        runBlocking { TransferJob.run(spec, next) }
+        assertEquals("original", Files.readString(dest.resolve("file")))
+        assertTrue("${next.results}", next.results.single().message!!.startsWith("Restored file after interrupted publication."))
+        assertEquals("payload", Files.readString(source.resolve("file")))
     }
 
     /** The app ended halfway, and after the restart the original can't be put back either. */

@@ -61,7 +61,9 @@ internal fun PromptAnswer.typed(): PromptAnswer.Text = when (this) {
 internal class SignInCancelled : Exception()
 
 /** True when [error] only reports the user's own cancel, which needs no error message. */
-internal fun isSignInCancelled(error: Throwable): Boolean = generateSequence(error) { it.cause }.any { it is SignInCancelled }
+internal fun isSignInCancelled(error: Throwable): Boolean = generateSequence(error) { it.cause }.any {
+    it is SignInCancelled || (it is SignInGivenUp && it.cancelled)
+}
 
 /**
  * Pending questions for the UI. Backend threads call [ask] and block until [RemotePromptHost]
@@ -74,14 +76,16 @@ object RemotePrompts {
     private class Pending(val prompt: RemotePrompt, val future: CompletableFuture<PromptAnswer>)
 
     private val ids = AtomicLong()
-    private class TrustGate {
+    internal class TrustGate {
         val lock = ReentrantLock()
+        /** The key the user just declined, for those who waited for that answer. */
+        var declined: TrustedHostKey? = null
         var users = 0
     }
     private val trustLocks = mutableMapOf<String, TrustGate>()
     internal val trustGateCount get() = synchronized(trustLocks) { trustLocks.size }
 
-    internal fun <T> withTrustLock(c: Connection, block: () -> T): T {
+    internal fun <T> withTrustLock(c: Connection, block: (TrustGate) -> T): T {
         val gate = synchronized(trustLocks) {
             trustLocks.getOrPut(c.fingerprint) { TrustGate() }.also { it.users++ }
         }
@@ -89,7 +93,7 @@ object RemotePrompts {
             while (!gate.lock.tryLock(100, TimeUnit.MILLISECONDS)) RemoteCancellation.current?.check()
             try {
                 RemoteCancellation.current?.check()
-                return block()
+                return block(gate)
             } finally {
                 gate.lock.unlock()
             }
@@ -141,6 +145,10 @@ interface RemoteCredentials {
     /** State for one protocol login, including its bounded retries. */
     fun forAttempt(): RemoteCredentials = this
     fun authenticated(c: Connection) {}
+    /** After a failed login: waits if another sign-in to [c] had the turn. True = start the login again. */
+    fun awaitTurn(c: Connection): Boolean = false
+    /** The login is over, whatever the outcome. [failure] = why it did not succeed. */
+    fun ended(c: Connection, failure: Throwable?) {}
     /**
      * WebDAV only: a request is about to carry the password, and none that did has succeeded yet.
      * Called on the requesting thread. The other protocols send it as part of their sign-in.
@@ -163,6 +171,49 @@ class InteractiveCredentials(private val store: ConnectionStore) : RemoteCredent
     private var original: ConnectionStore.CredentialSnapshot? = null
     private var entered = Secrets()
     private var optedIn = Secrets()
+    /** This sign-in's turn, while it has one. */
+    private var turn: SignIns.Turn? = null
+    /** The turn that kept this sign-in from going on. */
+    private var ahead: SignIns.Turn? = null
+    /** The sign-in before this one proved the stored credentials, so using them needs no turn. */
+    private var proven = false
+    /** The thread was interrupted during the question. The user has decided nothing. */
+    private var interrupted = false
+
+    private fun takeTurn(c: Connection) {
+        if (turn != null) return
+        val mine = SignIns.Turn()
+        val other = store.signIns.take(c, mine)
+        if (other == null) {
+            turn = mine
+            return
+        }
+        if (original == null) snapshot(c)
+        ahead = other
+        throw FsException(FsError.AUTH, "Another sign-in to this server has not finished. Try again.")
+    }
+
+    override fun awaitTurn(c: Connection): Boolean {
+        val end = (ahead ?: return false).await()
+        ahead = null
+        RemoteCancellation.current?.check()
+        val now = store.snapshot(c)
+        if (now.edit != original?.edit) throw FsException(FsError.AUTH, "Credentials changed. Sign in again.")
+        original = now
+        proven = end.accepted
+        if (end.refusal != null && now.revision == end.revision)
+            throw FsException(FsError.AUTH, end.refusal, SignInGivenUp(end.refusal, end.cancelled))
+        return true
+    }
+
+    override fun ended(c: Connection, failure: Throwable?) {
+        val mine = turn ?: return
+        turn = null
+        val stopped = interrupted || runCatching { RemoteCancellation.current?.check() }.isFailure
+        val refusal = (failure as? FsException)?.takeIf { it.error == FsError.AUTH && !stopped }
+        store.signIns.finish(c, mine, SignIns.End(original?.revision ?: -1, refusal = refusal?.userMessage,
+            cancelled = refusal != null && isSignInCancelled(refusal)))
+    }
 
     private fun snapshot(c: Connection): ConnectionStore.CredentialSnapshot {
         val current = store.snapshot(c)
@@ -180,31 +231,42 @@ class InteractiveCredentials(private val store: ConnectionStore) : RemoteCredent
     }
 
     override fun authenticated(c: Connection) {
-        original?.let { store.accept(c, it.revision, entered, optedIn) }
+        val accepted = store.accept(c, (original ?: return).revision, entered, optedIn)
+        original = accepted
+        turn?.let { store.signIns.finish(c, it, SignIns.End(accepted.revision, accepted = true)) }
+        turn = null
     }
 
-    private fun askText(make: (Long) -> RemotePrompt): PromptAnswer.Text =
-        RemotePrompts.ask(make(RemotePrompts.nextId())).typed()
+    private fun askText(make: (Long) -> RemotePrompt): PromptAnswer.Text {
+        val answer = RemotePrompts.ask(make(RemotePrompts.nextId()))
+        if (Thread.currentThread().isInterrupted) interrupted = true
+        return answer.typed()
+    }
+
+    /** The stored secret, or null to ask. Has the turn whenever the answer is not known to be right. */
+    private fun known(c: Connection, retry: Boolean, pick: (Secrets) -> String?): String? {
+        if (!proven) takeTurn(c)
+        val stored = pick(snapshot(c).secrets).takeIf { !retry }
+        if (stored == null) takeTurn(c)
+        return stored
+    }
 
     override fun password(c: Connection, retry: Boolean): String {
-        val known = snapshot(c).secrets
-        if (!retry) known.password?.let { return it }
+        known(c, retry) { it.password }?.let { return it }
         val v = askText { RemotePrompt.Password(it, c.label, c.address, c.username, retry, canSave = true) }
         stage(Secrets(password = v.value), v.save)
         return v.value
     }
 
     override fun privateKey(c: Connection, retry: Boolean): String {
-        val known = snapshot(c).secrets
-        if (!retry) known.privateKey?.let { return it }
+        known(c, retry) { it.privateKey }?.let { return it }
         val v = askText { RemotePrompt.PrivateKey(it, c.label, c.address, retry, canSave = true) }
         stage(Secrets(privateKey = v.value), v.save)
         return v.value
     }
 
     override fun passphrase(c: Connection, retry: Boolean): String {
-        val known = snapshot(c).secrets
-        if (!retry) known.passphrase?.let { return it }
+        known(c, retry) { it.passphrase }?.let { return it }
         val v = askText { RemotePrompt.KeyPassphrase(it, c.label, c.address, retry, canSave = true) }
         stage(Secrets(passphrase = v.value), v.save)
         return v.value
@@ -222,12 +284,14 @@ class InteractiveCredentials(private val store: ConnectionStore) : RemoteCredent
     }
 
     override fun trustNewHostKey(c: Connection, key: TrustedHostKey): Boolean =
-        RemotePrompts.withTrustLock(c) {
+        RemotePrompts.withTrustLock(c) { gate ->
             val current = store.get(c.id) ?: return@withTrustLock false
             if (current !== c) return@withTrustLock current.fingerprint == c.fingerprint && current.hostKey == key
             if (c.hostKey != null) return@withTrustLock c.hostKey == key
+            if (gate.declined == key) return@withTrustLock false
             val answer = RemotePrompts.ask(RemotePrompt.TrustHostKey(RemotePrompts.nextId(),
                 c.label, c.address, key.algorithm, key.fingerprint))
+            if (answer == PromptAnswer.Cancel && !Thread.currentThread().isInterrupted) gate.declined = key
             answer == PromptAnswer.Accept && store.trust(c, key)
         }
 }

@@ -15,6 +15,13 @@ from another storage app.
   used the last folder of the shell, also if you had opened another one since. That button now does
   the same, and still shows if the shell ends while you look at it or could not be started.
 
+### Fixed
+
+- A server without a saved password asks once when two parts of the app sign in at the same time,
+  such as the file list and the terminal. Before, it asked twice, and the second one failed with
+  "Credentials changed. Sign in again." Cancelling the question now ends both. A job that waited
+  for it pauses, and **Resume** signs in.
+
 ## [1.0.1] - 2026-12-29
 
 Updating from 1.0.0 or 0.2.1 keeps your settings, connections, drafts and home folder. Linux in the terminal
