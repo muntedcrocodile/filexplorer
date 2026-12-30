@@ -584,12 +584,12 @@ object DeleteJob : JobKind {
         }
         val blocked = HashSet<Item>()
         val links = HardLinks(items, ctx.state)
-        var done = 0
+        fun progress(item: Item? = null) = ctx.progress(0, null, outcomes.length(), items.size, item?.rel)
         for (item in items.asReversed()) {
             ctx.checkpoint()
             val key = item.key
             if (!outcomes.has(key)) {
-                ctx.progress(0, null, done, items.size, item.rel)
+                progress(item)
                 var linkChanged: List<String>? = null
                 val result = try {
                     when {
@@ -636,13 +636,13 @@ object DeleteJob : JobKind {
                 ctx.state.remove("deleting")
                 ctx.state.remove("isolation")
                 outcomes.put(key, result.outcome.name)
+                progress(item)
                 ctx.commit(result, *listOfNotNull(listOf("deleting"), listOf("isolation"), listOf("outcomes", key), linkChanged).toTypedArray())
             }
             if (outcomes.getString(key) == ItemOutcome.DONE.name) links.gone(item)
             else item.parent?.let { blocked.add(it) }
-            done++
         }
-        ctx.progress(0, null, done, items.size, null)
+        progress()
     }
 }
 
@@ -683,7 +683,8 @@ object ChecksumJob : JobKind {
             catch (e: FsException) { if (e.signInGivenUp()) throw e else 0L }
         }
         var total = sizes.sum()
-        var count = lengths.length()
+        fun progress(bytes: Long, current: String?) =
+            ctx.progress(bytes, if (unknown) null else maxOf(total, bytes), lengths.length(), targets.size, current)
         for ((i, t) in targets.withIndex()) {
             ctx.checkpoint()
             if (lengths.has(i.toString())) continue
@@ -695,7 +696,7 @@ object ChecksumJob : JobKind {
                     val hash = fs.openInput(t).use { input ->
                         Transfer.hash(input, algorithm, ctx) { bytes ->
                             actual = bytes
-                            ctx.progress(base + bytes, if (unknown) null else maxOf(total, base + bytes), count, targets.size, t.name)
+                            progress(base + bytes, t.name)
                         }
                     }
                     ItemResult(t.display, ItemOutcome.DONE, "$algorithm ${Transfer.hex(hash)}")
@@ -709,10 +710,10 @@ object ChecksumJob : JobKind {
             total += actual - sizes[i]
             base += actual
             lengths.put(i.toString(), actual)
+            progress(base, t.name)
             ctx.commit(result, listOf("lengths", i.toString()))
-            ctx.progress(base, if (unknown) null else total, ++count, targets.size, null)
         }
-        ctx.progress(base, if (unknown) null else total, count, targets.size, null)
+        progress(base, null)
     }
 }
 
@@ -1349,10 +1350,31 @@ private class TransferRun(
     private var itemOnly = false
     private fun Item.bytes() = if (source.type == EntryType.FILE) source.size ?: 0L else 0L
     private val total = plan.sumOf { it.bytes() }
-    private var bytes = 0L
-    private var count = 0
-    private fun progress(item: Item? = null, copied: Long = 0) =
-        job.progress(bytes + copied, if (itemOnly) null else total, count, plan.size, item?.rel)
+    // Finished items by key. After a restart these are the ones with an outcome, and the folders that were made.
+    private val finished = plan.filter { item ->
+        outcomes.has(item.key) || item.rel in legacy || (item.source.type == EntryType.DIRECTORY &&
+            state.optJSONObject("item${item.key}")?.optString("phase") in setOf("published", "deleting", "deleted", "retained"))
+    }.mapTo(HashSet()) { it.key }
+    /** Whether the copy is in place. A move can fail after that, when it removes the source. */
+    private fun Item.hasCopy() = when (outcomes.optString(key)) {
+        Outcome.DONE.name -> true
+        Outcome.FAILED.name -> state.optJSONObject("item$key")?.optString("phase") in setOf("published", "deleting")
+        else -> false
+    }
+    private var bytes = plan.sumOf { if (it.hasCopy()) it.bytes() else 0L }
+    // What is copied of the item in progress. It is not in [bytes] before the item is finished.
+    private var itemBytes = 0L
+    private val count get() = finished.size
+    private fun progress(item: Item? = null, label: String? = item?.rel) =
+        job.progress(bytes + itemBytes, if (itemOnly) null else total, count, plan.size, label)
+
+    // Every item is counted here once, before its result is saved.
+    private fun count(item: Item) {
+        if (!finished.add(item.key)) return
+        itemBytes = 0
+        if (item.hasCopy()) bytes += item.bytes()
+        progress(item)
+    }
 
     /** Names an earlier attempt may have left, so the user can reconcile them. */
     private fun Item.goneMessage(without: String? = null): String {
@@ -1507,6 +1529,7 @@ private class TransferRun(
             else "${it.trimEnd('.')}. ${Leftovers.unpublished(saved!!.getString("name"))}"
         }
         outcomes.put(key, outcome.name)
+        count(this)
         val told = if (notes.isEmpty()) note
             else (listOfNotNull(note?.trimEnd('.')?.ifEmpty { null }) + notes).joinToString(". ")
         notes.clear()
@@ -1519,6 +1542,7 @@ private class TransferRun(
 
     private fun Item.phase(value: String, linkChanged: List<String>? = null) {
         receipt().put("phase", value)
+        if (value == "published" && source.type == EntryType.DIRECTORY) count(this)
         job.saveState(*listOfNotNull(listOf("item$key"), linkChanged).toTypedArray())
     }
 
@@ -1540,6 +1564,7 @@ private class TransferRun(
     suspend fun run() {
         for (item in plan) {
             job.checkpoint()
+            itemBytes = 0
             progress(item)
             try {
                 // Every missing item, including each descendant of a missing folder, gets a result.
@@ -1567,8 +1592,7 @@ private class TransferRun(
                 if (state.optJSONObject("item${item.key}")?.optString("phase") == "deleted") itemOnly = true
                 skipped.add(item)
             }
-            count++
-            if (outcomes.optString(item.key) == Outcome.DONE.name) bytes += item.bytes()
+            count(item)
         }
         progress()
         // Children first, including metadata. Never chmod a folder merged with an existing one.
@@ -2069,8 +2093,7 @@ private class TransferRun(
         var last: FsException? = null
         for (wait in PUT_BACK_WAITS) {
             if (wait > 0) {
-                job.progress(bytes, if (itemOnly) null else total, count, plan.size,
-                    "Connection lost. Trying to put the old $name back.")
+                progress(item, "Connection lost. Trying to put the old $name back.")
                 job.rest(wait * 1000L)
             }
             job.checkpoint()
@@ -2169,7 +2192,12 @@ private class TransferRun(
     /** Reading again is safe, so a read that died while the job was paused is repeated once. */
     private suspend fun sha256(item: Item, open: () -> InputStream): String {
         val watch = PauseWatch(job)
-        val checking = { read: Long -> job.progress(read, item.source.size, count, plan.size, "Checking ${item.rel}") }
+        // Only a copied item is checked, so its bytes stay in the total. After a restart the first check brings them
+        // back. The file that is read can be longer than the one it is replaced by.
+        val checking = { read: Long ->
+            if (item.key !in finished) itemBytes = maxOf(itemBytes, minOf(read, item.source.size ?: read))
+            progress(item, "Checking ${item.rel}")
+        }
         try {
             return Transfer.hex(open().use { Transfer.hash(it, "SHA-256", watch, checking) })
         } catch (failure: FsException) {
@@ -2271,7 +2299,10 @@ private class TransferRun(
                         fs.writeWithReceipt(path) { output ->
                             // The backend's blocking writer calls us synchronously on the IO worker.
                             copied = runBlocking(worker ?: kotlin.coroutines.EmptyCoroutineContext) {
-                                Transfer.copy(input, output, watch, digest) { progress(item, it) }
+                                Transfer.copy(input, output, watch, digest) {
+                                    itemBytes = it
+                                    progress(item)
+                                }
                             }
                         }
                     }
