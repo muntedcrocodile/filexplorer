@@ -175,7 +175,7 @@ object LocalFileSystem : FileSystem {
         validateName(newName)
         val p = path(location)
         val target = joinPath(parentPath(p) ?: "/", newName)
-        localOps.movePublic(p, target)
+        localOps.renamePublic(p, target)
         return Location.Local(target)
     }
 
@@ -284,6 +284,16 @@ object LocalFileSystem : FileSystem {
         }
 
         override fun rename(from: String, to: String) = errno(to, creating = true) { Os.rename(from, to) }
+
+        override fun names(dir: String): Set<String> = try {
+            NativeDirectoryReader(dir).use { reader -> generateSequence { reader.next() }.toSet() }
+        } catch (e: DirectoryReadException) {
+            throw listingError(dir, e)
+        }
+
+        override fun ignoresCase(dir: String) = try {
+            storageVolume(File(dir).canonicalPath) != null
+        } catch (_: IOException) { false }
 
         override fun unlink(name: String, directory: Boolean) {
             val code = LocalRename.unlink(name.encodeToByteArray(throwOnInvalidSequence = true), directory)
@@ -469,6 +479,10 @@ internal interface LocalMoveOps {
     fun writeExclusive(name: String, restore: RollbackMetadata?, write: (Reservation, OutputStream) -> Unit)
     fun open(name: String, expected: Entry? = null): InputStream
     fun rename(from: String, to: String)
+    /** The names in [dir], spelled as the storage keeps them. */
+    fun names(dir: String): Set<String>
+    /** Whether [dir] is on shared storage, where upper and lower case are the same name. */
+    fun ignoresCase(dir: String): Boolean
     fun unlink(name: String, directory: Boolean)
 }
 
@@ -537,6 +551,11 @@ internal fun LocalMoveOps.movePublic(from: String, to: String) {
     if (!tryRename(from, to)) ReservedNames.hold(to) { moveReserved(from, to) }
 }
 
+// For a caller that holds the name [to] already.
+private fun LocalMoveOps.moveExclusive(from: String, to: String) {
+    if (!tryRename(from, to)) moveReserved(from, to)
+}
+
 private fun LocalMoveOps.moveReserved(from: String, to: String) {
     val directory = stat(from).type == EntryType.DIRECTORY
     var reserved: Reservation? = null
@@ -562,6 +581,96 @@ private fun LocalMoveOps.moveReserved(from: String, to: String) {
             }
         }
         throw failure
+    }
+}
+
+/**
+ * As [movePublic], for a new name in the same folder. Where the storage ignores case, a name that
+ * differs only in case is taken by the entry itself, and Android reports success for a direct rename
+ * without doing it. So the entry goes through a visible name in between, see [respell].
+ */
+internal fun LocalMoveOps.renamePublic(from: String, to: String) {
+    try {
+        movePublic(from, to)
+    } catch (e: FsException) {
+        if (e.error != FsError.EXISTS || from == to || !from.equals(to, ignoreCase = true)) throw e
+        ReservedNames.hold(to) { respell(from, to, sameEntry(from, to) ?: throw e) }
+    }
+}
+
+/**
+ * The entry if the folder lists only the old spelling and the new one reaches the same entry. Elsewhere
+ * the two spellings can be two entries, or two hard links to one file, and the name stays refused.
+ */
+private fun LocalMoveOps.sameEntry(from: String, to: String): Entry? {
+    val dir = parentPath(to) ?: "/"
+    if (dir != (parentPath(from) ?: "/") || !ignoresCase(dir)) return null
+    val names = names(dir)
+    if (from.substringAfterLast('/') !in names || to.substringAfterLast('/') in names) return null
+    val old = present(from) ?: return null
+    return old.takeIf { present(to)?.isSame(it) == true }
+}
+
+private fun Entry.isSame(other: Entry) = device != null && inode != null &&
+    device == other.device && inode == other.inode && type == other.type
+
+/**
+ * Two renames, each of which refuses a taken name. [entry] has a visible name at every moment. If the app
+ * is stopped between them, that is the middle one. A failure says which name the entry has now.
+ */
+private fun LocalMoveOps.respell(from: String, to: String, entry: Entry) {
+    val dir = parentPath(to) ?: "/"
+    val old = from.substringAfterLast('/')
+    val new = to.substringAfterLast('/')
+    fun isAt(path: String) = try { present(path)?.isSame(entry) == true } catch (_: FsException) { false }
+    fun failed(cause: Exception, state: String): FsException {
+        val reason = ((cause as? FsException)?.userMessage ?: cause.message)?.trimEnd('.') ?: "Could not rename"
+        return FsException((cause as? FsException)?.error ?: FsError.IO, "$reason. $state", cause)
+    }
+
+    val middle = middleNames(new, entry.type == EntryType.DIRECTORY).map { joinPath(dir, it) }.firstOrNull { path ->
+        try {
+            movePublic(from, path)
+            true
+        } catch (e: FsException) {
+            when {
+                isAt(path) -> true // It was moved, although an error was reported.
+                !isAt(from) -> throw failed(e, "Check \"$old\" and \"${path.substringAfterLast('/')}\"")
+                e.error == FsError.EXISTS -> false
+                else -> throw failed(e, "The item is still named \"$old\"")
+            }
+        }
+    } ?: throw FsException(FsError.EXISTS, "Could not find a free name for the step in between. The item is still named \"$old\"")
+
+    try {
+        moveExclusive(middle, to)
+    } catch (e: Exception) {
+        if (isAt(to)) return
+        try {
+            moveExclusive(middle, from)
+        } catch (back: Exception) {
+            e.addSuppressed(back)
+            val name = middle.substringAfterLast('/')
+            if (!isAt(from)) throw failed(e, if (isAt(middle)) "The item is now named \"$name\"" else "Check \"$name\", \"$old\" and \"$new\"")
+        }
+        throw failed(e, "The item has its old name \"$old\" again")
+    }
+}
+
+private const val NAME_BYTES = 255
+
+/** Visible names like "report (renaming).txt" that keep the ending of [name] and fit the limit for names. */
+internal fun middleNames(name: String, directory: Boolean): Sequence<String> {
+    fun bytes(text: String) = text.encodeToByteArray().size
+    val visible = name.trimStart('.')
+    val dot = if (directory) -1 else visible.lastIndexOf('.')
+    // A very long "ending" is part of the name.
+    val ending = if (dot > 0) visible.substring(dot).takeIf { bytes(it) <= 64 }.orEmpty() else ""
+    return (1..100).asSequence().map { n ->
+        val rest = (if (n == 1) " (renaming)" else " (renaming $n)") + ending
+        var stem = visible.removeSuffix(ending).trimEnd().ifEmpty { "item" }
+        while (bytes(stem) + bytes(rest) > NAME_BYTES) stem = stem.substring(0, stem.offsetByCodePoints(stem.length, -1))
+        stem.trimEnd() + rest
     }
 }
 

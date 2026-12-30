@@ -15,6 +15,12 @@ from another storage app.
   used the last folder of the shell, also if you had opened another one since. That button now does
   the same, and still shows if the shell ends while you look at it or could not be started.
 
+### Fixed
+
+- On shared storage, renaming a file or folder so that only upper and lower case change, such as
+  `Report.txt` to `report.txt`, works. Before, it was refused with "already exists". The item is called
+  `report (renaming).txt` for a moment, and keeps that name if the app is stopped just then.
+
 ## [1.0.1] - 2026-12-29
 
 Updating from 1.0.0 or 0.2.1 keeps your settings, connections, drafts and home folder. Linux in the terminal
