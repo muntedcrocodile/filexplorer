@@ -186,7 +186,7 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
   - Creating or extracting an archive can fail. What was already extracted stays. Start it again.
   - A file that a copy or move was to replace can stay as it was. The result says so.
   - If the restart cuts off the upload of a file to a server, or the replacement of a file, the job
-    does not finish that file. The result names the files that are left and where they are.
+    does not finish that file. The result lists names to check. Some of those files may already be gone.
   - **Do this for all conflicts in this job** still holds. The job asks again if the restart came before
     the answer was saved, if the file it had asked about has changed since, or if the job was started in
     1.0.1 or earlier.
