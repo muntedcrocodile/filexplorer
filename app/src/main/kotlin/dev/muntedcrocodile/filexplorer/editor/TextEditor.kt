@@ -910,7 +910,7 @@ private fun FindBar(session: EditSession, onClose: () -> Unit, launch: (suspend 
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Toggle("Aa", "Match case", session.matchCase) { session.matchCase = it }
-            Toggle("Word", "Whole words", session.wholeWord) { session.wholeWord = it }
+            Toggle("ASCII word", "Word boundaries use A to Z, a to z, 0 to 9 and underscore", session.wholeWord) { session.wholeWord = it }
             Toggle(".*", "Regular expression", session.regex) { session.regex = it }
             Box(Modifier.weight(1f))
             if (session.readOnly == null) {
