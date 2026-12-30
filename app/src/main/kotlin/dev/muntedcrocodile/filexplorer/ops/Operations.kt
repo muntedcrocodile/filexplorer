@@ -360,7 +360,7 @@ private fun Entry.recheck(childrenChanged: Boolean = false) {
 private fun Entry.contents(): List<Entry> {
     if (type != EntryType.DIRECTORY) invalid("Expected a folder")
     val listing = FileSystems.of(location).list(location)
-    if (!listing.complete) invalid("Incomplete listing. Kept $name")
+    if (!listing.complete) invalid(listOfNotNull("Incomplete listing. Kept $name", listing.note).joinToString(". "))
     return listing.entries
 }
 

@@ -101,7 +101,7 @@ class LocalListingTest {
         }
         assertEquals(listOf("a", "c"), listing.entries.map { it.name })
         assertFalse(listing.complete)
-        assertEquals("1 entry could not be read", listing.note)
+        assertEquals("1 entry could not be read. b: I/O error", listing.note)
     }
 
     private companion object {

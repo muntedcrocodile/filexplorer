@@ -17,6 +17,8 @@ from another storage app.
 
 ### Fixed
 
+- An incomplete folder listing now gives the reason when available and names up to five unreadable
+  local entries.
 - A copy that leaves out a special file now finishes with problems.
 - When a folder cannot be copied, the job lists the files left out with it. Choosing Skip still
   counts as a skip.
