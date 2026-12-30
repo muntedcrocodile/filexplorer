@@ -72,6 +72,7 @@ import dev.muntedcrocodile.filexplorer.fs.visibleText
 import dev.muntedcrocodile.filexplorer.ui.CheckRow
 import dev.muntedcrocodile.filexplorer.ui.DialogBody
 import dev.muntedcrocodile.filexplorer.ui.Fx
+import dev.muntedcrocodile.filexplorer.ui.Overlay
 import dev.muntedcrocodile.filexplorer.ui.PromptGuard
 import dev.muntedcrocodile.filexplorer.ui.ReadInFront
 import kotlinx.coroutines.CancellationException
@@ -129,6 +130,12 @@ internal fun formProblem(error: Throwable, fallback: String): String = when (err
     is FsException -> error.userMessage
     is IllegalArgumentException, is IllegalStateException -> error.message ?: fallback
     else -> fallback
+}
+
+/** Only the settings outlive the activity. Typed credentials stay in ConnectionEditor. */
+internal class ConnectionForm(val initial: Connection, val isNew: Boolean, val direct: Boolean = false) {
+    val settings = mutableStateOf(initial)
+    val port = mutableStateOf(if (isNew) "" else initial.port.toString())
 }
 
 /** The connection that Save would store for the form's fields. */
@@ -196,15 +203,14 @@ private fun Announced(content: @Composable ColumnScope.() -> Unit) =
 
 /**
  * Saved remote connections: open, add, edit, delete and test. Sign-in and trust questions appear
- * through [RemotePromptHost], which must be composed at the app root. With [edit] it starts with the
+ * through [RemotePromptHost], which must be composed at the app root. With [Overlay.Connections.edit] it starts with the
  * settings of that connection, and leaving them closes the screen; if it is gone, the list shows.
  */
 @Composable
-fun ConnectionsScreen(edit: String?, onOpen: (Location.Remote) -> Unit, onClose: () -> Unit) {
+fun ConnectionsScreen(screen: Overlay.Connections, onOpen: (Location.Remote) -> Unit, onClose: () -> Unit) {
     val storageProblem by Remote.store.problem.collectAsState()
     val connections by Remote.store.connections.collectAsState()
-    val direct = remember(edit) { edit?.let(Remote.store::get) }
-    var editing by remember(direct) { mutableStateOf(direct) }
+    var editing by screen.editing
     var deleting by remember { mutableStateOf<Connection?>(null) }
     var opening by remember { mutableStateOf<String?>(null) }
     var problem by remember { mutableStateOf<ConnectionProblem?>(null) }
@@ -224,14 +230,14 @@ fun ConnectionsScreen(edit: String?, onOpen: (Location.Remote) -> Unit, onClose:
         }
     }
     // A connection that opened behind the editor would close it and lose what was typed.
-    fun edit(c: Connection) {
+    fun edit(c: Connection, isNew: Boolean = false) {
         stopOpening()
         problem = null
-        editing = c
+        editing = ConnectionForm(c, isNew)
     }
 
-    editing?.let { c ->
-        ConnectionEditor(c, isNew = Remote.store.get(c.id) == null, onDone = { if (direct != null) onClose() else editing = null })
+    editing?.let { form ->
+        ConnectionEditor(form, onDone = { if (form.direct) onClose() else editing = null })
         return
     }
     BackHandler(onBack = onClose)
@@ -241,7 +247,7 @@ fun ConnectionsScreen(edit: String?, onOpen: (Location.Remote) -> Unit, onClose:
             IconButton(onClick = onClose) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Close", tint = Fx.fg) }
             Text("Connections", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f).semantics { heading() })
             TextButton(onClick = {
-                edit(Connection(id = Remote.store.newId(), protocol = Protocol.SFTP, label = "", host = ""))
+                edit(Connection(id = Remote.store.newId(), protocol = Protocol.SFTP, label = "", host = ""), isNew = true)
             }) {
                 Icon(Icons.Filled.Add, null, Modifier.size(16.dp)); Spacer(Modifier.size(4.dp)); Text("Add")
             }
@@ -368,9 +374,11 @@ private fun Choice(options: List<Pair<String, Boolean>>, onSelect: (Int) -> Unit
 }
 
 @Composable
-private fun ConnectionEditor(initial: Connection, isNew: Boolean, onDone: () -> Unit) {
-    var c by remember(initial.id) { mutableStateOf(initial) }
-    var portText by remember(initial.id) { mutableStateOf(if (isNew) "" else initial.port.toString()) }
+private fun ConnectionEditor(editor: ConnectionForm, onDone: () -> Unit) {
+    val initial = editor.initial
+    val isNew = editor.isNew
+    var c by editor.settings
+    var portText by editor.port
     var password by remember(initial.id) { mutableStateOf("") }
     var privateKey by remember(initial.id) { mutableStateOf("") }
     var passphrase by remember(initial.id) { mutableStateOf("") }
