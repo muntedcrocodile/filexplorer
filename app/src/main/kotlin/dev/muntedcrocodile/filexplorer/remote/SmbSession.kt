@@ -53,7 +53,7 @@ class SmbSession private constructor(
         fun open(conn: Connection, creds: RemoteCredentials): SmbSession {
             val sockets = RemoteSockets()
             val hook = RemoteCancellation.current?.onCancel(sockets::close)
-            try { return open(conn, creds.forAttempt(), sockets) }
+            try { return creds.signIn(conn) { open(conn, it, sockets) } }
             catch (e: Throwable) { sockets.close(); throw e }
             finally { hook?.close() }
         }

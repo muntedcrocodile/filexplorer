@@ -6,6 +6,7 @@ import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
 import dev.muntedcrocodile.filexplorer.jobs.JobContext
+import dev.muntedcrocodile.filexplorer.remote.SignInGivenUp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -101,6 +102,25 @@ class ArchiveCreatePauseTest {
         assertEquals(3, reads)
         assertEquals(emptyList<String>(), out.toFile().list()!!.toList())
         assertTrue(Files.exists(file))
+    }
+
+    @Test fun aSignInThatWasGivenUpPausesInsteadOfLeavingTheFileOut() = runBlocking {
+        val file = Files.write(root.resolve("source"), bytes)
+        val source = Location.Remote(UUID.randomUUID().toString(), file.toString())
+        FileSystems.register(object : FileSystem by FakeProviderFileSystem {
+            override fun handles(location: Location) = location == source
+            override fun openInput(location: Location, offset: Long): InputStream {
+                if (++opens == 1) throw SignInGivenUp("Sign-in was cancelled", cancelled = true).toError()
+                return FakeProviderFileSystem.openInput(location, offset)
+            }
+        })
+        val spec = CreateJob.spec(listOf(source), out.loc(), "a.zip", ArchiveFormat.ZIP, null)
+        val pause = runCatching { CreateJob.run(spec, fake) }.exceptionOrNull()
+        assertTrue("$pause", pause?.cause is SignInGivenUp)
+        assertTrue(fake.results.isEmpty())
+        assertTrue(out.toFile().list()!!.isEmpty())
+        CreateJob.run(spec, fake)
+        assertCreated()
     }
 
     @Test fun sourceDroppedDuringAPauseIsReadAgain() {

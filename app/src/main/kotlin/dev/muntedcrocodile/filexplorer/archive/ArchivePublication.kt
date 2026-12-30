@@ -28,6 +28,7 @@ import dev.muntedcrocodile.filexplorer.remote.RemoteFileSystem
 import dev.muntedcrocodile.filexplorer.remote.RemoteNotes
 import dev.muntedcrocodile.filexplorer.remote.SftpChecks
 import dev.muntedcrocodile.filexplorer.remote.WebDavSession
+import dev.muntedcrocodile.filexplorer.remote.signInGivenUp
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
@@ -264,13 +265,15 @@ internal class ArchivePublication(
     }
 
     private fun failed(intent: JSONObject, failure: Throwable, validateLink: ((Entry) -> Boolean)? = null): Nothing {
+        // Then the job pauses, and [recover] looks after what is left when it goes on.
+        val pausing = failure.signInGivenUp()
         try {
             if (!intent.has("sealed") || (validateLink != null && linkStillStaged(intent))) {
                 cleanup(intent, validateLink)
-            } else reportLeftover(intent, failure)
+            } else if (!pausing) reportLeftover(intent, failure)
         } catch (cleanup: Exception) {
             if (failure !== cleanup) failure.addSuppressed(cleanup)
-            reportLeftover(intent, cleanup)
+            if (!pausing) reportLeftover(intent, cleanup)
         }
         throw failure
     }
@@ -445,6 +448,7 @@ internal class ArchivePublication(
     fun recover(): Entry? {
         val intent = pending ?: return null
         return try { reconcile(intent) } catch (failure: Exception) {
+            if (failure.signInGivenUp()) throw failure
             reportLeftover(intent, failure)
             throw failure
         }

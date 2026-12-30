@@ -50,7 +50,7 @@ class AuthenticationFailureTest {
                 return attempt.password(c, false)
             }
         }
-        Ssh.passwordLogin(conn, login, auth)
+        try { Ssh.passwordLogin(conn, login, auth) } finally { attempt.ended(conn, null) }
     }
 
     @Test fun changeRequestStopsSignInWithoutSendingAnUpdateOrForgettingThePassword() {

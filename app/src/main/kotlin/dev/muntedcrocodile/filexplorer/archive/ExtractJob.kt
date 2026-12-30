@@ -169,7 +169,7 @@ object ExtractJob : JobKind {
         var failed = state.optInt("failed", 0)
         var next = state.optInt("next", 0)
         var declaredTotal: Long? = null
-        var countTotal: Int? = null
+        var countTotal: Int? = state.optJSONArray("planned")?.length()
         /** Android can refuse a hard link in a folder that otherwise supports them, such as the app's own. */
         private var linksRefused = false
 
@@ -217,7 +217,7 @@ object ExtractJob : JobKind {
                 bytes = pending.optLong("bytes", bytes)
                 next = pending.getInt("ordinal") + 1
                 extracted++
-                entries++
+                finished(null)
                 save()
             }
             resolveArchive().use { source ->
@@ -511,27 +511,37 @@ object ExtractJob : JobKind {
         private fun save() {
             state.put("bytes", bytes).put("entries", entries).put("extracted", extracted).put("skipped", skipped)
                 .put("failed", failed).put("next", next)
-            ctx.saveState()
+            val result = told
+            told = null
+            if (result == null) ctx.saveState() else ctx.commit(result)
         }
+
+        // The result of the current entry. [save] writes it together with the state, so a restart never tells it twice.
+        private var told: ItemResult? = null
 
         private fun report(path: String, outcome: ItemOutcome, reason: String) {
             val chosen = outcome == ItemOutcome.SKIPPED
             val count = if (chosen) ++skipped else ++failed
             val limit = if (chosen) MAX_SKIPPED else MAX_FAILED
-            if (count <= limit) ctx.result(ItemResult(path, outcome, reason))
-            else if (count == limit + 1) ctx.result(ItemResult(MORE, outcome,
-                if (chosen) MORE_SKIPPED else "Further failed items are counted in the summary only"))
+            if (count <= limit) told = ItemResult(path, outcome, reason)
+            else if (count == limit + 1) told = ItemResult(MORE, outcome,
+                if (chosen) MORE_SKIPPED else "Further failed items are counted in the summary only")
         }
 
         private fun progress(current: String?) = ctx.progress(bytes, declaredTotal, entries, countTotal, current)
+
+        // Every entry ends here once, before its result is saved. Until then it is not counted, also while a question is open.
+        private fun finished(current: String?) {
+            entries++
+            progress(current)
+        }
 
         private suspend fun handle(m: RawMember, open: () -> InputStream) {
             val path = when (val p = ArchivePaths.normalize(m.rawName)) {
                 is MemberPath.Unsafe -> {
                     if (unsafeSelected(m.rawName)) {
-                        entries++
+                        finished(null)
                         report(m.rawName, ItemOutcome.FAILED, "Not extracted: ${p.reason}")
-                        progress(null)
                     }
                     return
                 }
@@ -539,8 +549,7 @@ object ExtractJob : JobKind {
                 is MemberPath.Safe -> p.path
             }
             val rel = selected(path) ?: return
-            entries++
-            if (entries > maxEntries) throw FsException(FsError.INVALID, "Stopped: the archive has more than $maxEntries items (the limit)")
+            if (entries >= maxEntries) throw FsException(FsError.INVALID, "Stopped: the archive has more than $maxEntries items (the limit)")
             progress(rel)
             try {
                 when {
@@ -557,8 +566,10 @@ object ExtractJob : JobKind {
                     m.type == EntryType.SYMLINK -> symlink(rel, m)
                     else -> throw Skip("Special files (devices, FIFOs, sockets) are never created")
                 }
+                finished(rel)
             } catch (e: Skip) {
                 if (publication.pending != null) conflict("Link changed during publication: " + rel)
+                finished(rel)
                 report(rel, e.outcome, e.reason)
             } catch (e: CancellationException) {
                 throw e
@@ -566,10 +577,12 @@ object ExtractJob : JobKind {
                 if (publication.pending != null || e.error == FsError.EXISTS) throw e
                 if (e.error == FsError.AUTH || e.error == FsError.INVALID || e.error == FsError.CANCELLED) throw e
                 if (brokenByPause(e)) throw Interrupted(e)
+                finished(rel)
                 report(rel, ItemOutcome.FAILED, e.userMessage)
             } catch (e: java.io.IOException) {
                 if (publication.pending != null) throw e
                 if (brokenByPause(e)) throw Interrupted(e)
+                finished(rel)
                 report(rel, ItemOutcome.FAILED, e.message ?: e.javaClass.simpleName)
             }
         }

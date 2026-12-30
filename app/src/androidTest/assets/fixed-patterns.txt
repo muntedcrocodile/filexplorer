@@ -31,3 +31,4 @@ item([0-9]+)
 [\s\p{Cc}]+
 failed: (E[A-Z0-9]+) \(
 \bSTATUS_[A-Z_]+|\bHTTP \d{3}\b
+[0-9a-f]{32}:[0-9a-f]{32}

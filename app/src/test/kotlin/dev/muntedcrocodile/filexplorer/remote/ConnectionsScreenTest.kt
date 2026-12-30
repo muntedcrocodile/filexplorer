@@ -88,8 +88,12 @@ class ConnectionsScreenTest {
             attempt.start({
                 withContext(Dispatchers.IO) {
                     withRemoteCancellation {
-                        login.password(c, false)
-                        login.authenticated(c)
+                        try {
+                            login.password(c, false)
+                            login.authenticated(c)
+                        } finally {
+                            login.ended(c, null)
+                        }
                     }
                 }
             }) { results += it }
@@ -114,7 +118,7 @@ class ConnectionsScreenTest {
         for (question in ask) {
             val error = runBlocking {
                 withTimeout(5000) {
-                    val reply = async(Dispatchers.IO) { runCatching { question(InteractiveCredentials(store)) }.exceptionOrNull() }
+                    val reply = async(Dispatchers.IO) { runCatching { InteractiveCredentials(store).signIn(c, question) }.exceptionOrNull() }
                     RemotePrompts.answer(RemotePrompts.pending.first { it.isNotEmpty() }.single().id, PromptAnswer.Cancel)
                     reply.await()
                 }
