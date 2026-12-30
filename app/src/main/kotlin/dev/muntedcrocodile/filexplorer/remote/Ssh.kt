@@ -289,9 +289,11 @@ object Ssh {
      * Each connection fails if the server stops answering: 15 s to connect, 90 s of silence before its
      * identification, 30 s for the key exchange and 30 s for each sign-in reply.
      */
-    fun connect(conn: Connection, creds: RemoteCredentials, socketFactory: SocketFactory? = null): SSHClient {
+    fun connect(conn: Connection, creds: RemoteCredentials, socketFactory: SocketFactory? = null): SSHClient =
+        LocalNetwork.connecting(conn) { creds.signIn(conn) { signIn(conn, it, socketFactory) } }
+
+    private fun signIn(conn: Connection, login: RemoteCredentials, socketFactory: SocketFactory?): SSHClient {
         ensureCrypto()
-        val login = creds.forAttempt()
         @Suppress("NAME_SHADOWING") // The second connection pins the accepted key.
         fun open(conn: Connection, verifier: Verifier = Verifier(conn)): SSHClient {
             val client = SSHClient(config())
@@ -314,7 +316,7 @@ object Ssh {
         }
 
         val first = Verifier(conn)
-        val client = try { LocalNetwork.connecting(conn) { open(conn, first) } } catch (e: FsException) {
+        val client = try { open(conn, first) } catch (e: FsException) {
             val seen = first.unknown ?: throw e
             val trusted = try {
                 RemoteCancellation.current?.check()
@@ -323,7 +325,7 @@ object Ssh {
                 throw networkError(conn, failure)
             }
             if (!trusted) throw FsException(FsError.AUTH, "You did not trust the server's identity, so the connection was not made.", e)
-            LocalNetwork.connecting(conn) { open(conn.copy(hostKey = seen)) }
+            open(conn.copy(hostKey = seen))
         }
         try {
             when (conn.sftpAuth) {

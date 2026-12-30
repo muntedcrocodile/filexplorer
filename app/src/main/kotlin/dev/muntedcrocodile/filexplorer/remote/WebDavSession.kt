@@ -177,8 +177,9 @@ class WebDavSession internal constructor(
             }
         }
 
-        fun open(conn: Connection, creds: RemoteCredentials): WebDavSession {
-            val login = creds.forAttempt()
+        fun open(conn: Connection, creds: RemoteCredentials): WebDavSession = creds.signIn(conn) { signIn(conn, it) }
+
+        private fun signIn(conn: Connection, login: RemoteCredentials): WebDavSession {
             val tm = trustManager(conn.caCertificatePem)
             val ssl = SSLContext.getInstance("TLS").apply { init(null, arrayOf(tm), null) }
             val base = baseUrl(conn)

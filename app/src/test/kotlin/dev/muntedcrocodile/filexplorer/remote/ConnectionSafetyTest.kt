@@ -161,6 +161,7 @@ class ConnectionSafetyTest {
         val first = factory.forAttempt()
         prompt(first, "wrong", true)
         first.rejected(profile, password = true)
+        first.ended(profile, null)
         assertEquals("independent", s.secrets("a").password)
         val second = factory.forAttempt()
         prompt(second, "memory", false)

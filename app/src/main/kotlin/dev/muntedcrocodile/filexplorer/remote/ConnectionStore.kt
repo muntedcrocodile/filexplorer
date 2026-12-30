@@ -28,7 +28,9 @@ class ConnectionStore(dir: File, secretDir: File, private val cipher: SecretCiph
     private val file = File(secretDir, "remote-connections-v2.json")
     private val legacyProfiles = File(dir, "connections.json")
     private val legacySecrets = File(secretDir, "remote-secrets.json")
-    internal data class CredentialSnapshot(val secrets: Secrets, val revision: Long, val memoryOnly: Secrets)
+    /** [edit] is the revision of the last change that was not a sign-in, such as an edit. */
+    internal data class CredentialSnapshot(val secrets: Secrets, val revision: Long, val memoryOnly: Secrets, val edit: Long = revision)
+    internal val signIns = SignIns()
     private val memory = mutableMapOf<String, CredentialSnapshot>()
     private var nextRevision = 0L
     private var blobs = emptyMap<String, String>()
@@ -146,19 +148,22 @@ class ConnectionStore(dir: File, secretDir: File, private val cipher: SecretCiph
     }
 
     /** Commit only the authenticated attempt and only the fields individually opted in. */
-    @Synchronized internal fun accept(c: Connection, revision: Long, entered: Secrets, optedIn: Secrets) {
+    @Synchronized internal fun accept(c: Connection, revision: Long, entered: Secrets, optedIn: Secrets): CredentialSnapshot {
         RemoteCancellation.current?.check()
         val conn = current(c)
         val old = snapshot(conn)
-        if (old.revision != revision) throw FsException(FsError.AUTH, "Credentials changed. Sign in again.")
-        if (entered.isEmpty) return
+        // WebDAV can check a password long after the question. Another sign-in may have stored the same one by then.
+        val known = !entered.isEmpty && old.secrets.merge(entered) == old.secrets
+        if (old.revision != revision && !known) throw FsException(FsError.AUTH, "Credentials changed. Sign in again.")
+        if (entered.isEmpty || (old.revision != revision && optedIn.isEmpty)) return old
         val session = old.secrets.merge(entered)
         val memoryOnly = old.memoryOnly.merge(entered).without(optedIn)
         if (optedIn.isEmpty) {
-            RemoteCancellation.commit { memory[c.id] = CredentialSnapshot(session, ++nextRevision, memoryOnly) }
+            RemoteCancellation.commit { memory[c.id] = CredentialSnapshot(session, ++nextRevision, memoryOnly, old.edit) }
         } else {
-            commit(conn.copy(saveSecrets = true).inheritSessions(conn), readSaved(conn).merge(optedIn), session, memoryOnly)
+            commit(conn.copy(saveSecrets = true).inheritSessions(conn), readSaved(conn).merge(optedIn), session, memoryOnly, old.edit)
         }
+        return memory.getValue(c.id)
     }
 
     @Synchronized fun forget(id: String, password: Boolean = false, privateKey: Boolean = false, passphrase: Boolean = false) {
@@ -178,8 +183,8 @@ class ConnectionStore(dir: File, secretDir: File, private val cipher: SecretCiph
         val saved = readSaved(conn)
         val remaining = saved.without(mask.without(old.memoryOnly))
         if (saved == remaining) {
-            RemoteCancellation.commit { memory[c.id] = CredentialSnapshot(session, ++nextRevision, memoryOnly) }
-        } else commit(conn, remaining, session, memoryOnly)
+            RemoteCancellation.commit { memory[c.id] = CredentialSnapshot(session, ++nextRevision, memoryOnly, old.edit) }
+        } else commit(conn, remaining, session, memoryOnly, old.edit)
         return memory.getValue(c.id)
     }
 
@@ -226,10 +231,11 @@ class ConnectionStore(dir: File, secretDir: File, private val cipher: SecretCiph
         }
     }
 
-    private fun commit(c: Connection, saved: Secrets, session: Secrets, memoryOnly: Secrets) {
+    /** [edit] stays the same for a sign-in. Null = this is an edit. */
+    private fun commit(c: Connection, saved: Secrets, session: Secrets, memoryOnly: Secrets, edit: Long? = null) {
         val records = if (saved.isEmpty) blobs - c.id else blobs + (c.id to encode(c, saved))
         persist(connections.value.filter { it.id != c.id } + c, records)
-        memory[c.id] = CredentialSnapshot(session, ++nextRevision, memoryOnly)
+        memory[c.id] = CredentialSnapshot(session, ++nextRevision, memoryOnly, edit ?: nextRevision)
     }
 
     private fun load() {

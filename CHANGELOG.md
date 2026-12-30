@@ -21,6 +21,13 @@ from another storage app.
   **Resume**, the job goes on where it stopped. Terminal commands need the same permission to reach
   your own network, but do not ask for it.
 
+### Fixed
+
+- A server without a saved password asks once when two parts of the app sign in at the same time,
+  such as the file list and the terminal. Before, it asked twice, and the second one failed with
+  "Credentials changed. Sign in again." Cancelling the question now ends both. A job that waited
+  for it pauses, and **Resume** signs in.
+
 ## [1.0.1] - 2026-12-29
 
 Updating from 1.0.0 or 0.2.1 keeps your settings, connections, drafts and home folder. Linux in the terminal
