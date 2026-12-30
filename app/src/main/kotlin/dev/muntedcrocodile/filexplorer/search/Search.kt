@@ -126,9 +126,17 @@ object Search {
                     // Skipped, never "no match": the summary counts it.
                     emit(SearchEvent.Problem(e.location, TIMED_OUT)); continue
                 }
-                if (!named) continue
+                if (!named || (contentMatcher != null && e.type != EntryType.FILE)) continue
+                val unknown = when {
+                    e.size == null && (q.minSize != null || q.maxSize != null) -> "Size unavailable"
+                    e.modified == null && (q.modifiedAfter != null || q.modifiedBefore != null) -> "Modification time unavailable"
+                    else -> null
+                }
+                if (unknown != null) {
+                    emit(SearchEvent.Problem(e.location, unknown))
+                    continue
+                }
                 if (contentMatcher != null) {
-                    if (e.type != EntryType.FILE) continue
                     val result = try {
                         grep(Stopping.with(coroutine[Job]) { fs.openInput(e.location) }, contentMatcher, q.contentByteLimit, Guard({ coroutine.isActive }, regexBudgetNanos))
                     } catch (x: FsException) {
@@ -163,10 +171,10 @@ object Search {
             TypeFilter.LINKS -> if (e.type != EntryType.SYMLINK) return false
             TypeFilter.ANY -> {}
         }
-        if (q.minSize != null && (e.size == null || e.size < q.minSize)) return false
-        if (q.maxSize != null && (e.size == null || e.size > q.maxSize)) return false
-        if (q.modifiedAfter != null && (e.modified == null || e.modified < q.modifiedAfter)) return false
-        if (q.modifiedBefore != null && (e.modified == null || e.modified > q.modifiedBefore)) return false
+        if (q.minSize != null && e.size != null && e.size < q.minSize) return false
+        if (q.maxSize != null && e.size != null && e.size > q.maxSize) return false
+        if (q.modifiedAfter != null && e.modified != null && e.modified < q.modifiedAfter) return false
+        if (q.modifiedBefore != null && e.modified != null && e.modified > q.modifiedBefore) return false
         return true
     }
 

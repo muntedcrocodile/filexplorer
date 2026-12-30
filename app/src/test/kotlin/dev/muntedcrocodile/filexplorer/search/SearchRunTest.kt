@@ -69,6 +69,24 @@ class SearchRunTest {
         } finally { dir.deleteRecursively() }
     }
 
+    @Test fun missingFilterFactsAreReportedOnlyForCandidates() {
+        val dir = tree()
+        try {
+            FileSystems.register(object : FileSystem by JavaIoFileSystem {
+                override fun handles(location: Location) = location is Location.Local && location.path.startsWith(dir.path)
+                override fun list(dir: Location) = JavaIoFileSystem.list(dir).let { listing ->
+                    listing.copy(entries = listing.entries.map { it.copy(size = null, modified = null) })
+                }
+            })
+            val query = SearchQuery(Location.Local(dir.path), "a.txt", type = TypeFilter.FILES)
+            for (q in listOf(query.copy(minSize = 1), query.copy(modifiedBefore = 50))) {
+                val events = runBlocking { Search.run(q).toList() }
+                assertEquals(listOf("a.txt"), events.filterIsInstance<SearchEvent.Problem>().map { it.location.name })
+                assertEquals(0, events.filterIsInstance<SearchEvent.Finished>().single().matches)
+            }
+        } finally { dir.deleteRecursively() }
+    }
+
     @Test fun foldersThatFailOrAreIncompleteAreReported() {
         val dir = tree()
         try {

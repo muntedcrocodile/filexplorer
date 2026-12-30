@@ -17,6 +17,7 @@ from another storage app.
 
 ### Fixed
 
+- Search names files whose size or modification time it needs but cannot read.
 - Extract shows the full number of skipped files even when there are too many to list.
 - After an interruption, Delete and Move no longer treat a failed document lookup as proof that the
   file was deleted.
