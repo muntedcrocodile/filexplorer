@@ -375,6 +375,21 @@ class JobQueueTest {
         }
     }
 
+    @Test fun extractionCountsItemsPastTheLimitForIndividualNames() = runBlocking {
+        withTimeout(30_000) {
+            val q = queue(name = ExtractJob.kind) { ctx ->
+                ctx.state.put("failed", 402).put("skipped", 99)
+                ctx.commit(ItemResult("…", ItemOutcome.FAILED, "Further failed items are counted in the summary only"))
+                ctx.commit(ItemResult("…", ItemOutcome.SKIPPED, "Further skipped items are counted in the summary only"))
+            }
+            val id = q.submit(ExtractJob.kind, "Extract", JSONObject())
+            starts.receive().promoted()
+            val end = q.end(id)
+            assertEquals(402, end.failedItems)
+            assertEquals(99, end.skippedItems)
+        }
+    }
+
     @Test fun archiveOfAFolderThatCannotBeReadDoesNotComplete() = runBlocking {
         withTimeout(30000) {
             val out = TestEnv.init()

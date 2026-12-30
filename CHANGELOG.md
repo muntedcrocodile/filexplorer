@@ -17,6 +17,7 @@ from another storage app.
 
 ### Fixed
 
+- Extract shows the full number of skipped files even when there are too many to list.
 - After an interruption, Delete and Move no longer treat a failed document lookup as proof that the
   file was deleted.
 - A move reports a problem if the storage cannot safely delete an empty source folder. The copy and

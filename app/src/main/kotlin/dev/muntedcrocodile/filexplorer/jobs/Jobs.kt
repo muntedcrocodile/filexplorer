@@ -364,8 +364,10 @@ internal class JobQueue(
             val snapshot = if (it.bindings.isEmpty()) it.snapshot else it.snapshot.copy(remoteBindings = it.bindings)
             // Extract can name an interrupted upload in addition to the member it failed to write.
             // Keep every warning, but use the member count that produced the extraction summary.
-            if (snapshot.kind == "archive.extract" && snapshot.status == JobStatus.COMPLETED_WITH_ISSUES)
-                snapshot.copy(failedItems = it.record.state.optInt("failed", snapshot.failedItems))
+            if (snapshot.kind == "archive.extract" &&
+                (snapshot.status == JobStatus.COMPLETED_WITH_ISSUES || snapshot.status == JobStatus.COMPLETED))
+                snapshot.copy(failedItems = it.record.state.optInt("failed", snapshot.failedItems),
+                    skippedItems = it.record.state.optInt("skipped", snapshot.skippedItems))
             else snapshot
         }.sortedByDescending { it.created }
         // Answer a cancellation only once the final status is visible.
