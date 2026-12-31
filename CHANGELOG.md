@@ -80,7 +80,8 @@ from another storage app.
 - A server without a saved password asks once when two parts of the app sign in at the same time,
   such as the file list and the terminal. Before, it asked twice, and the second one failed with
   "Credentials changed. Sign in again." Cancelling the question now ends both. A job that waited
-  for it pauses, and **Resume** signs in. A WebDAV server that lets anyone open its top folder can
+  for it pauses, and **Resume** signs in. The question does not come back until you choose **Retry**
+  or **Resume**, or open the folder again. A WebDAV server that lets anyone open its top folder can
   still ask twice.
 - If you cancel the sign-in question of a copy, move, deletion, new archive or extraction, or don't answer
   it within 10 minutes, the job pauses and **Resume** asks again. Before, it failed or ended with problems.
