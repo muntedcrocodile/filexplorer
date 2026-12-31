@@ -41,7 +41,13 @@ import java.nio.file.attribute.FileTime
 class CoarseTimeTransferTest {
     private val root = TestEnv.init()
 
-    @After fun cleanup() { root.toFile().deleteRecursively() }
+    /** The links go first: deleteRecursively follows them, and "up" leads back to its own folder. */
+    private fun removeLinks() { for (link in listOf("shortcut", "up")) Files.deleteIfExists(root.resolve(link)) }
+
+    @After fun cleanup() {
+        removeLinks()
+        root.toFile().deleteRecursively()
+    }
 
     /** Moves on by [unit] once, before change number [stepAt]. */
     private class Clock(val unit: Long, val stepAt: Int) {
@@ -143,7 +149,7 @@ class CoarseTimeTransferTest {
 
     /** The files before the job, by path. a/x holds three levels of itself, and b/x is another folder. */
     private fun createFiles(sameSize: Boolean): Map<String, String> {
-        for (link in listOf("shortcut", "up")) Files.deleteIfExists(root.resolve(link))
+        removeLinks()
         for (top in listOf("a", "b")) root.resolve(top).toFile().deleteRecursively()
         val files = LinkedHashMap<String, String>()
         for ((i, dir) in listOf("a/x", "a/x/sub/x", "a/x/sub/x/sub/x", "b/x", "b/x/sub/x").withIndex()) {
