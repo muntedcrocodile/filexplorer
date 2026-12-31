@@ -1592,12 +1592,13 @@ private class TransferRun(
      * result is a write to the journal. An uncertain native move may have moved them.
      */
     private fun Item.leftOutWithIt(): Int {
-        if (source.type != EntryType.DIRECTORY || this in directories || this in missing || rel in legacy ||
+        if (source.type != EntryType.DIRECTORY || this in directories || this in missing ||
             parent in skipped || state.optJSONObject("item$key")?.optString("phase") == "moving") return 0
         val inside = hashSetOf(this)
         // The plan lists a folder's contents right after it.
         for (i in index + 1 until plan.size) if (plan[i].parent in inside) inside.add(plan[i]) else break
-        return inside.size - 1
+        // A copy from before an app update has its result already.
+        return inside.count { it !== this && it.rel !in legacy }
     }
 
     private fun Item.receipt(): JSONObject = state.optJSONObject("item$key")
