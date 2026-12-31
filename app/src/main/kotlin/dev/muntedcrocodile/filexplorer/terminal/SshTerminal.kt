@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.terminal
 
+import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
@@ -12,7 +13,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -21,6 +24,7 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.LifecycleStartEffect
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.fs.visibleName
 import dev.muntedcrocodile.filexplorer.fs.visibleText
@@ -103,6 +107,13 @@ class SshSession internal constructor(
     }
 
     fun restart() { if (!terminal.isRunning) start() }
+
+    /**
+     * Whether the shell ran and then ended. Only then does the server report a status. A lost connection, a failed or
+     * cancelled sign-in and a refused key or permission leave a negative one, and may ask the user again.
+     */
+    internal val hasEnded: Boolean get() = _connected.value && (_exit.value ?: -1) >= 0
+
     fun close() { terminal.close() }
 }
 
@@ -123,6 +134,19 @@ object SshSessions {
         return SshSession(location.connectionId, location.fingerprint, location.path).also { sessions[tabId] = it }
     }
 
+    /** The tab whose SSH terminal is on screen. */
+    private var onScreen: String? = null
+
+    /** Call it when the [session] of the tab comes on screen. A shell that ended before is started again, once. */
+    internal fun entered(tabId: String, session: SshSession) {
+        val wasOnScreen = onScreen == tabId
+        onScreen = tabId
+        if (!wasOnScreen && session.hasEnded) session.restart()
+    }
+
+    /** Call it when the terminal leaves the screen. [recreating]: Android only replaces the Activity, and the terminal is back at once. */
+    internal fun left(recreating: Boolean) { if (!recreating) onScreen = null }
+
     fun get(tabId: String): SshSession? = sessions[tabId]
     fun close(tabId: String) { sessions.remove(tabId)?.close() }
 }
@@ -142,12 +166,23 @@ fun SshTerminalPane(tabId: String, location: Location.Remote, modifier: Modifier
     val error by session.error.collectAsState()
     val exit by session.exitCode.collectAsState()
     val connected by session.connected.collectAsState()
+    val activity = LocalActivity.current
+    // False until a shell that ended before has been started again, so that its end does not flash up.
+    var entered by remember(session) { mutableStateOf(false) }
+    LifecycleStartEffect(session) {
+        SshSessions.entered(tabId, session)
+        entered = true
+        onStopOrDispose {
+            entered = false
+            SshSessions.left(recreating = activity?.isChangingConfigurations == true)
+        }
+    }
     Column(modifier.background(Fx.bg).imePadding()) {
         if (!low) Text("SSH ${location.label} · Start folder: ${visibleName(session.startPath.toString())} · not synchronised with the explorer",
             color = Fx.muted, fontSize = 10.sp, maxLines = 1,
             modifier = Modifier.fillMaxWidth().background(Fx.panel2).padding(horizontal = 8.dp, vertical = 3.dp))
         error?.let { Text(visibleText(it), color = Fx.danger, fontSize = 11.sp, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }.padding(horizontal = 8.dp, vertical = 3.dp)) }
-        sshStatus(location.label, connected, exit)?.let { status ->
+        sshStatus(location.label, connected, exit)?.takeIf { entered }?.let { status ->
             Row(Modifier.fillMaxWidth().background(Fx.panel).semantics { liveRegion = LiveRegionMode.Polite }.padding(horizontal = 8.dp, vertical = 3.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text(status, color = if (exit == null) Fx.muted else Fx.warn, fontSize = 11.sp, modifier = Modifier.weight(1f))
                 if (exit != null) Text("Reconnect", color = Fx.accent, fontSize = 11.sp,
