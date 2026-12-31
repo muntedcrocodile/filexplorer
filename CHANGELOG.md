@@ -32,7 +32,8 @@ from another storage app.
 - Screen readers can announce “Connecting…” as the connection row changes.
 - **Edit limit** no longer accepts 0 MiB. If you entered 0 before, Settings shows the 64 KiB limit in use.
 - A failed server transfer now explains connection errors alongside any file names you need to check.
-- Cancelling a stalled download now explains why the transfer stopped.
+- A stalled download from a server that you cancel no longer counts as a failed item, unless a file stays
+  behind. The result then names that file.
 - When a document provider cannot finish saving a file, the message explains the storage problem.
 - **Test connection** now gives a plain error message if the test fails unexpectedly.
 - If a server folder disappears while you create an item, the message names the folder to check.
