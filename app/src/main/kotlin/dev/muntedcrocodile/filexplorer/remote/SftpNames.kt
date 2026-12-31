@@ -185,7 +185,7 @@ internal class SftpNames(
 
     private fun move(from: String, to: String, staged: String?) {
         val moving = server.lstat(from) ?: throw FsException(FsError.NOT_FOUND, "Not found: $from")
-        if (server.lstat(to) != null) exists(FsError.EXISTS, to)
+        if (server.lstat(to) != null) exists(to)
         // No server tried replaces anything with a folder, and rename(2) replaces only an empty folder.
         if (moving.type == FileMode.Type.DIRECTORY) return setAside(from, to)
         when {

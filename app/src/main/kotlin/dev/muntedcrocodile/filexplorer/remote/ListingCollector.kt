@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.remote
 
+import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import java.util.Locale
@@ -11,11 +12,11 @@ import java.util.Locale
  * It fails instead of returning the entries so far as incomplete, as a local read error does:
  * search and the folder picker would present them as the whole folder.
  *
- * Android commonly gives an app a 256 MB heap. An entry costs an estimated 370 bytes while it is
- * converted from [RemoteStat] and 290 afterwards, without its text. 200,000 entries are
- * therefore 74 MB, then 58 MB. Their text is 32 MB at most, which allows each entry 160 bytes of
+ * Android commonly gives an app a 256 MB heap. An entry costs an estimated 430 bytes while it is
+ * given the location the caller used and 290 afterwards, without its text. 200,000 entries are
+ * therefore 86 MB, then 58 MB. Their text is 32 MB at most, which allows each entry 160 bytes of
  * path, name and link target. A refresh keeps the old listing until the new one is complete, so
- * one folder at both limits needs 58 + 32 + 74 + 32 = 196 MB. Two such folders refreshed at the
+ * one folder at both limits needs 58 + 32 + 86 + 32 = 208 MB. Two such folders refreshed at the
  * same time do not fit.
  */
 internal class ListingCollector(private val folder: String) {
@@ -33,9 +34,9 @@ internal class ListingCollector(private val folder: String) {
 
     private var received = 0
     private var text = 0L
-    val entries = ArrayList<RemoteStat>()
+    val entries = ArrayList<Entry>()
 
-    fun add(entry: RemoteStat) {
+    fun add(entry: Entry) {
         count(bytes(entry.path) + bytes(entry.name) + (entry.linkTarget?.let { bytes(it) } ?: 0L))
         entries.add(entry)
     }

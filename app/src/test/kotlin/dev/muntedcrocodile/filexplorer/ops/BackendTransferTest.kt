@@ -28,7 +28,6 @@ import dev.muntedcrocodile.filexplorer.remote.Protocol
 import dev.muntedcrocodile.filexplorer.remote.RemoteStat
 import dev.muntedcrocodile.filexplorer.remote.SmbSession
 import dev.muntedcrocodile.filexplorer.remote.TrustedHostKey
-import dev.muntedcrocodile.filexplorer.remote.checkedSmbDeleteType
 import dev.muntedcrocodile.filexplorer.remote.deleteSmbEntry
 import dev.muntedcrocodile.filexplorer.remote.WebDavSession
 import dev.muntedcrocodile.filexplorer.remote.WebDavXml
@@ -129,15 +128,18 @@ class BackendTransferTest {
             var closed = false
             var deleted = false
             val failure = runCatching {
-                deleteSmbEntry(open = { _, _ -> AutoCloseable { closed = true } },
-                    type = { checkedSmbDeleteType(expected, actual) },
+                deleteSmbEntry("/file", expected, backup = false, open = { _, _, _ -> AutoCloseable { closed = true } },
+                    stat = { actual },
                     markDeleted = { assertFalse(closed); deleted = true })
             }.exceptionOrNull()
             assertTrue(closed)
             assertEquals(actual == same, deleted)
             if (actual != same) assertEquals(FsError.INVALID, (failure as FsException).error)
         }
-        assertThrows(FsException::class.java) { checkedSmbDeleteType(expected.copy(inode = null), same.copy(inode = null)) }
+        assertThrows(FsException::class.java) {
+            deleteSmbEntry("/file", expected.copy(inode = null), backup = false, open = { _, _, _ -> AutoCloseable {} },
+                stat = { same.copy(inode = null) }, markDeleted = { fail("deleted without an index") })
+        }
     }
 
     @Test fun failedRemoteStageCleanupUsesTheObservedFileIndex() {

@@ -63,11 +63,12 @@ class RemotePublicationTest {
     @Test fun smbBackupCleanupChecksTheLockedHandleAndKeepsConcurrentEdits() {
         val backup = RemoteStat("/saved", "saved", EntryType.FILE, size = 3, modified = 10, changed = 11, inode = 91)
         for (actual in listOf(backup, backup.copy(size = 4), backup.copy(modified = 12), backup.copy(changed = 13),
-            backup.copy(inode = 92), backup.copy(inode = null), backup.copy(type = EntryType.OTHER))) {
+            backup.copy(inode = 92), backup.copy(inode = null), backup.copy(type = EntryType.OTHER),
+            backup.copy(type = EntryType.DIRECTORY), backup.copy(type = EntryType.SYMLINK))) {
             val events = mutableListOf<String>()
             val handle = AutoCloseable { events += "close" }
             val failure = runCatching {
-                deleteSmbBackup(backup.path, backup, open = { access, sharing, options ->
+                deleteSmbEntry(backup.path, backup, backup = true, open = { access, sharing, options ->
                     assertEquals(setOf(AccessMask.DELETE, AccessMask.FILE_READ_ATTRIBUTES), access)
                     assertEquals(setOf(SMB2ShareAccess.FILE_SHARE_READ), sharing)
                     assertTrue(SMB2CreateOptions.FILE_OPEN_REPARSE_POINT in options)
@@ -93,36 +94,28 @@ class RemotePublicationTest {
         }
     }
 
-    @Test fun smbValidatorOnlyBackupCleanupStillLocksAndRefusesNonFiles() {
-        val backup = RemoteStat("/saved", "saved", EntryType.FILE, size = 3, modified = 10)
-        for (actual in listOf(backup, backup.copy(size = 4, inode = 5), backup.copy(type = EntryType.OTHER),
-            backup.copy(type = EntryType.DIRECTORY), backup.copy(type = EntryType.SYMLINK))) {
-            val events = mutableListOf<String>()
-            val handle = AutoCloseable { events += "close" }
-            val failure = runCatching {
-                deleteSmbBackup(backup.path, null, open = { access, sharing, options ->
-                    assertEquals(setOf(AccessMask.DELETE, AccessMask.FILE_READ_ATTRIBUTES), access)
-                    assertEquals(setOf(SMB2ShareAccess.FILE_SHARE_READ), sharing)
-                    assertTrue(SMB2CreateOptions.FILE_OPEN_REPARSE_POINT in options)
-                    assertTrue(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE in options)
-                    events += "open"
-                    handle
-                }, stat = { events += "stat"; actual }, markDeleted = { events += "delete" })
-            }.exceptionOrNull()
-            if (actual.type == EntryType.FILE) {
-                assertNull(failure)
-                assertEquals(listOf("open", "stat", "delete", "close"), events)
-            } else {
-                assertTrue(failure is FsException)
-                assertEquals(listOf("open", "stat", "close"), events)
-            }
+    /** A job can hold a look at its backup without raw times, and the backup can have another name or a second link. */
+    @Test fun smbBackupIsComparedWithWhatItsLookRecorded() {
+        val now = RemoteStat("/saved", "saved", EntryType.FILE, size = 3, modified = 10, changed = 11, inode = 91,
+            links = 2, smbWriteTime = 100_001, smbChangeTime = 110_001)
+        fun removed(look: RemoteStat): Boolean {
+            var deleted = false
+            runCatching {
+                deleteSmbEntry(now.path, look, backup = true, open = { _, _, _ -> AutoCloseable {} }, stat = { now },
+                    markDeleted = { deleted = true })
+            }.onFailure { assertEquals(FsError.IO, (it as FsException).error) }
+            return deleted
         }
+        for (look in listOf(now, now.copy(smbWriteTime = null), now.copy(smbChangeTime = null), now.copy(links = null),
+            now.copy(links = 1), now.copy(name = "original"))) assertTrue("$look", removed(look))
+        for (look in listOf(now.copy(smbWriteTime = 100_002), now.copy(smbChangeTime = 110_002), now.copy(inode = null),
+            now.copy(size = null), now.copy(modified = null), now.copy(changed = null))) assertFalse("$look", removed(look))
     }
 
     @Test fun smbBackupSharingViolationIsReportedWithoutDeleting() {
         val backup = RemoteStat("/saved", "saved", EntryType.FILE, size = 3, modified = 10)
         val failure = assertThrows(SMBApiException::class.java) {
-            deleteSmbBackup<AutoCloseable>(backup.path, backup, open = { _, sharing, _ ->
+            deleteSmbEntry<AutoCloseable>(backup.path, backup, backup = true, open = { _, sharing, _ ->
                 assertEquals(setOf(SMB2ShareAccess.FILE_SHARE_READ), sharing)
                 throw SMBApiException(NtStatus.STATUS_SHARING_VIOLATION.value, SMB2MessageCommandCode.SMB2_CREATE, null)
             }, stat = { error("no handle") }, markDeleted = { fail("backup must survive") })
@@ -138,13 +131,13 @@ class RemotePublicationTest {
             var deleted = false
             val handle = AutoCloseable { closed = true }
             val error = runCatching {
-                deleteSmbEntry(open = { access, options ->
+                deleteSmbEntry("/entry", null, backup = false, open = { access, _, options ->
                     assertTrue(AccessMask.DELETE in access)
                     assertTrue(SMB2CreateOptions.FILE_OPEN_REPARSE_POINT in options)
                     handle
-                }, type = {
+                }, stat = {
                     assertSame(handle, it)
-                    smbType(flags, false)
+                    RemoteStat("/entry", "entry", smbType(flags, false), size = 1, modified = 1)
                 }, markDeleted = {
                     assertFalse(closed)
                     assertSame(handle, it)
@@ -961,7 +954,7 @@ class RemotePublicationTest {
             "delete" to { it.delete("/item") },
             "backup" to { it.deleteBackup("/item", weakEntry("/item", now)) },
             "publish" to { it.publishNoReplace("/item", "/target", weakEntry("/item", now)) },
-            "check" to { it.checkPublish("/item", weakEntry("/item", now)) },
+            "check" to { it.checkPublish("/item", weakEntry("/item", now), "/item") },
         )
         for ((name, operation) in operations) {
             requests.clear()

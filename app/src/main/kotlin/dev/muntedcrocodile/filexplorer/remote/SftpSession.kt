@@ -82,7 +82,7 @@ class SftpSession(private val conn: Connection, internal val client: SSHClient) 
         else -> EntryType.OTHER
     }
 
-    private fun toStat(path: String, a: FileAttributes): RemoteStat {
+    private fun toStat(path: String, a: FileAttributes): Entry {
         val type = if (a.has(FileAttributes.Flag.MODE)) typeOf(a.type) else EntryType.OTHER
         var target: String? = null
         var targetType: EntryType? = null
@@ -92,8 +92,8 @@ class SftpSession(private val conn: Connection, internal val client: SSHClient) 
         }
         val times = a.has(FileAttributes.Flag.ACMODTIME)
         val ids = a.has(FileAttributes.Flag.UIDGID)
-        return RemoteStat(
-            path = path, name = if (path == "/") "/" else RemotePaths.name(path), type = type,
+        return Entry(
+            location = here(path), name = if (path == "/") "/" else RemotePaths.name(path), type = type,
             size = if (a.has(FileAttributes.Flag.SIZE)) a.size else null,
             modified = if (times) a.mtime * 1000 else null,
             accessed = if (times) a.atime * 1000 else null,
@@ -110,7 +110,7 @@ class SftpSession(private val conn: Connection, internal val client: SSHClient) 
         if (fe.error == FsError.NOT_FOUND) null else throw fe
     }
 
-    override fun list(path: String): List<RemoteStat> = run(path) {
+    override fun list(path: String): List<Entry> = run(path) {
         val found = ListingCollector(path)
         // Convert each entry as it arrives. sshj leaves out "." and "..", and would hold the whole list first.
         sftp.ls(path, RemoteResourceSelector { info ->
@@ -120,7 +120,7 @@ class SftpSession(private val conn: Connection, internal val client: SSHClient) 
         found.entries
     }
 
-    override fun stat(path: String): RemoteStat = run(path) { toStat(path, sftp.lstat(path)) }
+    override fun stat(path: String): Entry = run(path) { toStat(path, sftp.lstat(path)) }
 
     private fun closing(rf: RemoteFile, s: InputStream): InputStream = object : FilterInputStream(s) {
         override fun close() { try { super.close() } finally { runCatching { rf.close() } } }
@@ -180,7 +180,7 @@ class SftpSession(private val conn: Connection, internal val client: SSHClient) 
         }
     }
 
-    override fun openStage(expected: RemoteStat): OutputStream = run(expected.path) {
+    override fun openStage(expected: Entry): OutputStream = run(expected.path) {
         val path = expected.path
         val before = sftp.lstat(path)
         toStat(path, before).requireStage(expected)
@@ -238,12 +238,12 @@ class SftpSession(private val conn: Connection, internal val client: SSHClient) 
     }
 
     override fun mkdir(path: String) = run(path) {
-        if (lstatOrNull(path) != null) exists(FsError.EXISTS, path)
+        if (lstatOrNull(path) != null) exists(path)
         sftp.mkdir(path)
     }
 
     override fun createFile(path: String) = run(path) {
-        if (lstatOrNull(path) != null) exists(FsError.EXISTS, path)
+        if (lstatOrNull(path) != null) exists(path)
         names.createFile(path)
     }
 
@@ -353,7 +353,7 @@ class SftpSession(private val conn: Connection, internal val client: SSHClient) 
     }
 
     override fun symlink(path: String, target: String) = run(path) {
-        if (lstatOrNull(path) != null) exists(FsError.EXISTS, path)
+        if (lstatOrNull(path) != null) exists(path)
         // OpenSSH (and servers built on its sftp-server) read SSH_FXP_SYMLINK arguments in reverse
         // order to the SFTP draft; sshj sends draft order, so swap them for those servers.
         if (reversedSymlinkArgs) sftp.symlink(target, path) else sftp.symlink(path, target)
@@ -374,7 +374,7 @@ class SftpSession(private val conn: Connection, internal val client: SSHClient) 
 
     override fun hardlink(existing: String, path: String) = run(path) {
         if (!hardlinkSupported) throw FsException(FsError.UNSUPPORTED, "This server cannot create hard links")
-        if (lstatOrNull(path) != null) exists(FsError.EXISTS, path)
+        if (lstatOrNull(path) != null) exists(path)
         extended("hardlink@openssh.com", existing, path)
     }
 
@@ -428,7 +428,7 @@ internal fun requireRegular(actual: FileAttributes, before: FileAttributes? = nu
  * random name, or after [SftpNames] has seen the server refuse an occupied name.
  */
 internal fun sftpRenameExclusive(to: String, occupied: () -> Boolean, rename: () -> Unit) {
-    if (occupied()) exists(FsError.EXISTS, to)
+    if (occupied()) exists(to)
     try {
         rename()
     } catch (e: SFTPException) {
