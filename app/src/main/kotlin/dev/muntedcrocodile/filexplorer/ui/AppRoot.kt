@@ -91,16 +91,15 @@ internal fun AppRoot(shortcuts: PageShortcuts, onExit: () -> Unit) {
     val density = LocalDensity.current
     val overlay = AppState.overlays.lastOrNull()
     val window = LocalWindowInfo.current.containerSize
-    val ahead = laidOutAhead(AppState.page, overlay != null, window)
-    val keyboardEnd = WindowInsets.imeAnimationTarget
-    val end = WindowInsets.systemBars.union(WindowInsets.displayCutout).union(keyboardEnd)
-    // Derived, because the keyboard's height changes in every frame while it opens.
-    val low by remember(keyboard, keyboardEnd, density, ahead, window) {
-        derivedStateOf {
-            val space = if (ahead) window.height - end.getTop(density) - end.getBottom(density) else height
-            lowTerminal(AppState.page, (if (ahead) keyboardEnd else keyboard).getBottom(density) > 0, space.takeIf { it > 0 }?.let { with(density) { it.toDp() } })
-        }
+    val ahead = if (!laidOutAhead(AppState.page, overlay != null, window)) null else {
+        val end = WindowInsets.systemBars.union(WindowInsets.displayCutout).union(WindowInsets.imeAnimationTarget)
+        aheadLayout(AppState.page, window, end, WindowInsets.imeAnimationTarget, density)
     }
+    // Derived, because the keyboard's height changes in every frame while it opens.
+    val lowNow by remember(keyboard, density) {
+        derivedStateOf { lowTerminal(AppState.page, keyboard.getBottom(density) > 0, height.takeIf { it > 0 }?.let { with(density) { it.toDp() } }) }
+    }
+    val low = ahead?.low ?: lowNow
     val scope = rememberCoroutineScope()
     val active = ws.activeTab
 
@@ -127,7 +126,7 @@ internal fun AppRoot(shortcuts: PageShortcuts, onExit: () -> Unit) {
         }
     }
 
-    val safe = if (ahead) Modifier.windowInsetsPadding(end).consumeWindowInsets(WindowInsets.safeDrawing) else Modifier.safeDrawingPadding()
+    val safe = if (ahead != null) Modifier.windowInsetsPadding(ahead.insets).consumeWindowInsets(WindowInsets.safeDrawing) else Modifier.safeDrawingPadding()
     Box(Modifier.fillMaxSize().background(Fx.bg).then(safe)) {
         Column(Modifier.fillMaxSize().onSizeChanged { height = it.height }) {
             // Warnings push the content down. Banner is translucent, so it gets a solid base.
