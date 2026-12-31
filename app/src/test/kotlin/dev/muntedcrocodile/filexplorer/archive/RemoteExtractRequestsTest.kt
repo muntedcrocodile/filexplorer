@@ -15,6 +15,7 @@ import dev.muntedcrocodile.filexplorer.jobs.ConflictChoice
 import dev.muntedcrocodile.filexplorer.jobs.ConflictDecision
 import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
 import dev.muntedcrocodile.filexplorer.jobs.JobContext
+import dev.muntedcrocodile.filexplorer.ops.Operations
 import dev.muntedcrocodile.filexplorer.ops.TransferJob
 import dev.muntedcrocodile.filexplorer.ops.TransferTestFs
 import dev.muntedcrocodile.filexplorer.remote.Connection
@@ -302,6 +303,23 @@ class RemoteExtractRequestsTest {
         limit("SFTP /a/b/c/d", 80, perFile(Protocol.SFTP, "/a/b/c/d") { s, n -> extract(s, n) })
     }
 
+    @Test fun aWindowsNameRefusalIdentifiesTheAffectedItem() {
+        val server = server(Protocol.SMB, "/a")
+        val bad = "report:1.txt"
+        FileSystems.register(TransferTestFs(root))
+        val sources = listOf("ok", bad).map { Files.createFile(root.resolve(it)).loc() }
+        val refusal = runCatching {
+            runBlocking { Operations.checkDestination(sources.map { FileSystems.of(it).stat(it) }, server.dest) }
+        }.exceptionOrNull() as FsException
+        assertEquals(FsError.INVALID, refusal.error)
+        assertTrue(refusal.userMessage, bad in refusal.userMessage)
+        val tar = root.resolve("bad.tar")
+        TarFixtures.write(tar) { it.file(bad, byteArrayOf(1)) }
+        val error = runCatching { runBlocking { ExtractJob.run(spec(tar, server), FakeJobContext()) } }.exceptionOrNull() as FsException
+        assertEquals(FsError.INVALID, error.error)
+        assertTrue(error.userMessage, bad in error.userMessage)
+    }
+
     @Test fun smbExtractAsksForEachFolderOnlyBeforeAChange() {
         limit("SMB /a", 111, perFile(Protocol.SMB, "/a") { s, n -> extract(s, n) })
         limit("SMB /a/b/c/d", 156, perFile(Protocol.SMB, "/a/b/c/d") { s, n -> extract(s, n) })
@@ -535,6 +553,8 @@ class RemoteExtractRequestsTest {
         assertEquals(emptySet<String>(), server.memory.contents().keys)
         assertEquals(ItemOutcome.FAILED, job.results.single { it.name == "file" }.outcome)
         assertEquals(1, stages(server))
+        assertEquals(1, job.state.getInt("failed"))
+        assertTrue(job.results.last().message.orEmpty().contains("1 failed"))
         assertNamed(server, job)
     }
 

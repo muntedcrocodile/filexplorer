@@ -44,6 +44,14 @@ class LocalListingTest {
         assertEquals(1, reader.closes)
     }
 
+    @Test fun aNoteShowsHiddenCharactersInNames() {
+        val listing = listDirectory("/card", { Reader(listOf("a\u202Eb\nc")) }) {
+            throw FsException(FsError.IO, "Cannot read $it")
+        }
+        assertFalse(listing.complete)
+        assertEquals("1 entry could not be read. a\\u202eb\\nc: Cannot read a\\u202eb\\nc", listing.note)
+    }
+
     @Test fun errorBeforeAnyNameIsNotAnEmptyFolder() {
         val reader = Reader(emptyList(), failure = EIO)
         assertEquals(FsError.IO, failure { reader }.error)
@@ -101,7 +109,7 @@ class LocalListingTest {
         }
         assertEquals(listOf("a", "c"), listing.entries.map { it.name })
         assertFalse(listing.complete)
-        assertEquals("1 entry could not be read", listing.note)
+        assertEquals("1 entry could not be read. b: I/O error", listing.note)
     }
 
     private companion object {

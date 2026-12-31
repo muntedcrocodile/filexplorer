@@ -94,6 +94,8 @@ data class JobSnapshot(
     // The question that [conflictChoice] answered.
     val conflictSeen: ConflictSeen? = null,
     val recovered: Boolean = false,
+    /** Recovery just paused a previously active job. Only used to initialise notifications. */
+    val pausedOnLoad: Boolean = false,
     /** Derived once from the immutable spec. Not part of the journal format. */
     val remoteBindings: List<Location.Remote> = emptyList(),
     /** How many [results] failed or were skipped, so that a screen need not count them. Not part of the journal format. */
@@ -207,6 +209,8 @@ interface JobKind {
     /** False for a job that only reads. */
     val changesFiles: Boolean get() = true
     suspend fun run(spec: JSONObject, ctx: JobContext)
+    /** A completed copy can still leave a move unfinished. Read only the saved state. */
+    fun hasIncompleteItems(state: JSONObject): Boolean = false
     /** Release job-scoped resources after the final worker exits, including cancellation before launch. */
     fun onTerminal(spec: JSONObject) = Unit
     /** As [onTerminal], for resources held under the job's own [id]. */
@@ -376,7 +380,14 @@ internal class JobQueue(
 
     private fun publish() {
         snapshots.value = tasks.values.filterNot { it.removed }.map {
-            if (it.bindings.isEmpty()) it.snapshot else it.snapshot.copy(remoteBindings = it.bindings)
+            val snapshot = if (it.bindings.isEmpty()) it.snapshot else it.snapshot.copy(remoteBindings = it.bindings)
+            // Extract can name an interrupted upload in addition to the member it failed to write.
+            // Keep every warning, but use the member count that produced the extraction summary.
+            if (snapshot.kind == "archive.extract" &&
+                (snapshot.status == JobStatus.COMPLETED_WITH_ISSUES || snapshot.status == JobStatus.COMPLETED))
+                snapshot.copy(failedItems = it.record.state.optInt("failed", snapshot.failedItems),
+                    skippedItems = it.record.state.optInt("skipped", snapshot.skippedItems))
+            else snapshot
         }.sortedByDescending { it.created }
         // Answer a cancellation only once the final status is visible.
         for (task in tasks.values) {
@@ -409,7 +420,7 @@ internal class JobQueue(
             val confirmation = if (task.bindings.all(matches)) restart else withRemoteNote(restart)
             val paused = confirmation != null || s.status == JobStatus.PAUSED
             record.snapshot = s.copy(status = if (paused) JobStatus.PAUSED else JobStatus.QUEUED,
-                recovered = false, current = confirmation ?: s.current)
+                recovered = false, pausedOnLoad = paused && s.status != JobStatus.PAUSED, current = confirmation ?: s.current)
         }
         schedule()
         publish()
@@ -829,7 +840,8 @@ internal class JobQueue(
                     val error = cause.shown()
                     finish(task, JobStatus.FAILED, task.leftNames?.let { "${error.trimEnd('.')}. $it" } ?: error)
                 } else {
-                    val issues = task.snapshot.results.any { it.outcome == ItemOutcome.FAILED }
+                    val issues = task.snapshot.results.any { it.outcome == ItemOutcome.FAILED } ||
+                        kind.hasIncompleteItems(task.record.state)
                     finish(task, if (issues) JobStatus.COMPLETED_WITH_ISSUES else JobStatus.COMPLETED, null)
                 }
             }

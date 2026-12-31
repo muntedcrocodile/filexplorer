@@ -283,15 +283,56 @@ class BackendTransferTest {
         val spec = runBlocking { Operations.prepareDelete(listOf(provider.stat(dir))) }
         assertEquals(listOf("folder/", "folder/child"), Operations.deletePaths(spec))
         provider.bytes.clear()
-        provider.forbiddenLookup = child
-        for (complete in listOf(false, true)) {
+        for (complete in listOf(false, true)) for (denied in listOf(true, false)) {
+            provider.forbiddenLookup = if (denied) child else null
             provider.complete = complete
             val state = JSONObject().put("deleting", "1")
             val job = FakeJobContext(recovered = true, state = state)
             runBlocking { DeleteJob.run(spec, job) }
-            assertEquals(if (complete) ItemOutcome.DONE else ItemOutcome.FAILED, job.results.first().outcome)
-            assertEquals(if (complete) 1 else 0, provider.folderDeletes)
+            val confirmed = complete && !denied
+            assertEquals(if (confirmed) ItemOutcome.DONE else ItemOutcome.FAILED, job.results.first().outcome)
+            assertEquals(if (confirmed) 1 else 0, provider.folderDeletes)
         }
+    }
+
+    @Test fun interruptedMoveDoesNotTreatAnUnavailableDocumentAsDeleted() {
+        val provider = Provider()
+        val (spec, next) = interruptedSafCopy(provider, move = true)
+        next.state.getJSONObject("item1").put("phase", "deleting")
+        provider.excluded = doc("a")
+        FileSystems.register(object : FileSystem by provider {
+            override fun stat(location: Location): Entry {
+                if (location == doc("a")) throw FsException(FsError.IO, "Provider stopped")
+                return provider.stat(location)
+            }
+        })
+        runBlocking { TransferJob.run(spec, next) }
+        val result = next.results.last { it.name == "folder/a" }
+        assertEquals(ItemOutcome.FAILED, result.outcome)
+        assertTrue(result.message.orEmpty().contains("Provider stopped"))
+        assertTrue(doc("a") in provider.bytes)
+        assertEquals("first", Files.readString(root.resolve("folder/a")))
+    }
+
+    @Test fun aProviderFailureDoesNotConfirmAnInterruptedDeletion() {
+        val provider = Provider()
+        val child = doc("child")
+        provider.bytes[child] = byteArrayOf(1)
+        FileSystems.register(provider)
+        val spec = runBlocking { Operations.prepareDelete(listOf(provider.stat(dir))) }
+        provider.excluded = child
+        FileSystems.register(object : FileSystem by provider {
+            override fun stat(location: Location): Entry {
+                if (location == child) throw FsException(FsError.IO, "Provider stopped")
+                return provider.stat(location)
+            }
+        })
+        val job = FakeJobContext(recovered = true, state = JSONObject().put("deleting", "1"))
+        runBlocking { DeleteJob.run(spec, job) }
+        assertEquals(ItemOutcome.FAILED, job.results.first().outcome)
+        assertTrue(job.results.first().message.orEmpty().contains("Provider stopped"))
+        assertEquals(0, provider.folderDeletes)
+        assertTrue(child in provider.bytes)
     }
 
     @Test fun anInterruptedDocumentDeleteNeedsItsTreeRootToConfirmAbsence() {
@@ -771,6 +812,26 @@ class BackendTransferTest {
         assertEquals(0, provider.folderDeletes)
     }
 
+    @Test fun aMoveThatCannotSafelyRemoveAnEmptyFolderSaysWhyItIsKept() {
+        val provider = Provider()
+        FileSystems.register(provider)
+        FileSystems.register(TransferTestFs(root))
+        val spec = JSONObject().put("sources", JSONArray().put(dir.toJson())).put("dest", root.loc().toJson())
+            .put("move", true)
+        val first = FakeJobContext()
+        runBlocking { TransferJob.run(spec, first) }
+        val result = first.results.single()
+        assertEquals(ItemResult("folder", ItemOutcome.DONE,
+            "Source folder kept. This storage cannot guarantee that only an empty folder will be deleted."), result)
+        assertFalse(TransferJob.hasIncompleteItems(first.state))
+        val next = FakeJobContext(recovered = true, state = JSONObject(first.state.toString()))
+        next.results.addAll(first.results)
+        runBlocking { TransferJob.run(spec, next) }
+        assertEquals(first.results, next.results)
+        assertEquals(0, provider.folderDeletes)
+        assertTrue(Files.isDirectory(root.resolve("folder")))
+    }
+
     @Test fun copyMoveKeepsTheSafFolderEvenAfterDeletingItsVerifiedChild() {
         val provider = Provider()
         provider.bytes[doc("child")] = "verified".toByteArray()
@@ -784,6 +845,7 @@ class BackendTransferTest {
         assertTrue(provider.bytes.isEmpty())
         assertEquals(0, provider.folderDeletes)
         assertEquals("retained", job.state.getJSONObject("item0").getString("phase"))
+        assertEquals(ItemOutcome.DONE, job.results.last().outcome)
         assertTrue(job.results.last().message!!.contains("Source folder kept"))
         val next = FakeJobContext(recovered = true, state = job.state)
         next.results.addAll(job.results)

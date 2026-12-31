@@ -303,6 +303,8 @@ class CancelledSignInTest {
         if (end == expected) return Cause.NONE
         // Usually an item that failed. A lost request for the time or mode of a folder only leaves a note.
         val failed = end.results.filter { it.outcome != ItemOutcome.DONE }
+        // Only the folder itself says what was left out with it.
+        assertTrue("$cut: ${end.results}", end.results.all { it.name == "folder" || !Regex(LEFT_OUT).containsMatchIn(it.message.orEmpty()) })
         val cause = (end.results - expected.results.toSet()).filter { it in failed || failed.isEmpty() }
             .map { r -> Cause.entries.firstOrNull { it.message?.matches(r.message.orEmpty()) == true } }.distinct().singleOrNull()
         assertTrue("$cut: ${end.results}", cause != null && (cause != Cause.LOST_REQUEST || cut.inside >= 0))
@@ -374,6 +376,7 @@ class CancelledSignInTest {
         fun contents(side: String, name: String) = "contents of $name in $side" + "!".repeat(NAMES.indexOf(name))
         /** Every place takes minutes, so set FX_EVERY_PLACE for that. */
         val STEP = if (System.getenv("FX_EVERY_PLACE") == null) 5 else 1
+        const val LEFT_OUT = "1 item in it was left out too\\."
         const val ID = "[0-9a-f-]{36}"
     }
 
@@ -385,10 +388,10 @@ class CancelledSignInTest {
         /** The same for an archive or an extracted file. The job uploads it again, and only warns about the first try. */
         ARCHIVE_UPLOAD(Regex("The upload of \\S+ was interrupted and may still appear on the server\\. Check stage \\.fxpart-$ID in \\S+\\.")),
         /** The job asked for a new folder, but did not see it yet. */
-        NEW_FOLDER(Regex("Interrupted folder creation\\. Check folder before retrying\\.")),
+        NEW_FOLDER(Regex("Interrupted folder creation\\. Check folder before retrying\\.( $LEFT_OUT)?")),
         /** Not the question but the lost connection failed a request. */
-        LOST_REQUEST(Regex("(Copied but could not remove the source\\. )?Connection lost(\\. Check \\.fx-stage-$ID\\.)?|Kept because a child could not be deleted" +
-            "|(Source folder kept\\. )?(mode|modification time) not preserved")),
+        LOST_REQUEST(Regex("(Copied but could not remove the source\\. )?Connection lost(\\. Check \\.fx-stage-$ID\\.|\\. $LEFT_OUT)?|Kept because a child could not be deleted" +
+            "|(Source folder kept\\. This storage cannot guarantee that only an empty folder will be deleted\\. )?(mode|modification time) not preserved")),
     }
 
     private fun transfer(from: List<Location>, to: Location, move: Boolean) = Job(TransferJob, JSONObject()

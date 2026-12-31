@@ -138,6 +138,7 @@ object Operations {
         items: List<Entry>, dest: Location, newNames: Boolean = false,
         checkpoint: suspend () -> Unit = { currentCoroutineContext().ensureActive() },
         fs: FileSystem = destinationFs(dest),
+        pauseIfOffline: Boolean = false,
     ): Entry {
         val directory = fs.stat(dest)
         if (directory.type != EntryType.DIRECTORY) invalid("Choose a folder, not a link to a folder")
@@ -155,8 +156,13 @@ object Operations {
             checkpoint()
             if (ancestors.any { aliases(item, it) }) invalid("Cannot transfer a folder into itself")
             if (newNames) continue
-            val parent = FileSystems.of(item.location).parent(item.location)
-            if (parent != null && aliases(FileSystems.of(parent).stat(parent), directory)) invalid(ALIAS)
+            val parent = try {
+                FileSystems.of(item.location).parent(item.location)?.let { FileSystems.of(it).stat(it) }
+            } catch (e: FsException) {
+                if (pauseIfOffline) item.location.checkSourceStorage(e)
+                throw e
+            }
+            if (parent != null && aliases(parent, directory)) invalid(ALIAS)
             if (child(fs, dest, item.name)?.let { aliases(item, it) } == true) invalid(ALIAS)
         }
         return directory
@@ -364,7 +370,7 @@ private fun Entry.recheck(childrenChanged: Boolean = false) {
 private fun Entry.contents(): List<Entry> {
     if (type != EntryType.DIRECTORY) invalid("Expected a folder")
     val listing = FileSystems.of(location).list(location)
-    if (!listing.complete) invalid("Incomplete listing. Kept $name")
+    if (!listing.complete) invalid(listOfNotNull("Incomplete listing. Kept $name", listing.note).joinToString(". "))
     return listing.entries
 }
 
@@ -374,7 +380,7 @@ private suspend fun plan(
     /** Whether a selected folder may have other contents by now. */
     newContents: Boolean = false,
     /** Whether a selected file may have another change time. Its contents were never read, so it is planned as it is now. */
-    newTime: Boolean = false, check: suspend () -> Unit,
+    newTime: Boolean = false, pauseIfOffline: Boolean = false, check: suspend () -> Unit,
 ): JSONArray {
     val result = JSONArray()
     val active = LinkedHashMap<Location, Entry>()
@@ -402,7 +408,15 @@ private suspend fun plan(
         }
         active.remove(location)
     }
-    roots.forEachIndexed { i, root -> visit(root, selected?.get(i), -1, 0) }
+    roots.forEachIndexed { i, root ->
+        try {
+            visit(root, selected?.get(i), -1, 0)
+        } catch (e: FsException) {
+            // A deletion plan runs before submission. Only transfers have a job to resume here.
+            if (pauseIfOffline) root.checkSourceStorage(e)
+            throw e
+        }
+    }
     return result
 }
 
@@ -497,14 +511,14 @@ private fun Item.checkRemoval(): Entry {
 // A deleted SAF ID need no longer pass isChildDocument. Verify every
 // surviving ancestor and require a complete listing of the direct parent.
 // A provider with stable IDs still resolves a child moved to a sibling folder,
-// so a live saved ID keeps the outcome uncertain. A deleted ID can fail the
-// provider's tree check instead of reporting NOT_FOUND, so any failure counts as gone.
+// so a live saved ID keeps the outcome uncertain. If the provider refuses
+// the lookup or stops, the job cannot confirm the deletion either.
 private fun Item.confirmedAbsent(): Boolean {
     if (source.location is Location.Document && parent != null) {
         parent.checkParents()
         parent.source.recheck(childrenChanged = true)
         if (parent.source.contents().any { it.location == source.location || it.name == source.name }) return false
-        return try { fs.stat(source.location); false } catch (_: FsException) { true }
+        return orMissing { fs.stat(source.location) } == null
     }
     checkParents()
     if (orMissing { fs.stat(source.location) } != null) return false
@@ -517,16 +531,31 @@ private fun Item.confirmedAbsent(): Boolean {
  * known to be gone only while the folder it was in, or its document tree, is still there.
  */
 private fun Item.checkStorage() {
-    val location = source.location
-    val holder = if (location is Location.Document) {
-        val id = location.treeUri.substringAfter("/tree/").substringBefore('/')
-        location.copy(documentId = URLDecoder.decode(id.replace("+", "%2B"), "UTF-8"))
-    } else fs.parent(location)
-    if (holder == null || orMissing { fs.stat(holder) }?.isDirectory != true) {
+    if (!source.location.hasStorage(fs)) {
         val prompt = "Storage unavailable. Connect it again and choose Resume. If the folder is gone for good, " +
             "choose Cancel. It is not known whether ${source.name} was deleted."
         throw FsException(FsError.INVALID, prompt, InvalidCheckpoint(prompt))
     }
+}
+
+private fun Location.hasStorage(fs: FileSystem): Boolean {
+    val holder = if (this is Location.Document) {
+        val id = treeUri.substringAfter("/tree/").substringBefore('/')
+        copy(documentId = URLDecoder.decode(id.replace("+", "%2B"), "UTF-8"))
+    } else fs.parent(this)
+    return holder != null && orMissing { fs.stat(holder) }?.isDirectory == true
+}
+
+private fun Location.checkSourceStorage(error: FsException) {
+    if (error.cause is InvalidCheckpoint) throw error
+    if (error.error == FsError.DISCONNECTED) throw FsException(FsError.INVALID, UNREACHABLE, Unreachable())
+    if (error.error != FsError.NOT_FOUND && error.error != FsError.IO) return
+    val available = try { hasStorage(FileSystems.of(this)) } catch (e: FsException) {
+        if (e.cause is InvalidCheckpoint || !e.mayPass()) throw e
+        false
+    }
+    if (!available) unusable("The storage for $name is unavailable. Connect it and choose Resume. " +
+        "If the folder is gone for good, choose Cancel.")
 }
 
 private fun Item.webDavFolder(): WebDavCollections? {
@@ -740,6 +769,14 @@ object ChecksumJob : JobKind {
 object TransferJob : JobKind {
     override val kind = "ops.transfer"
 
+    // The DONE receipt proves the copy was published. A retained file means the move was incomplete.
+    // A retained folder holds nothing of its own. What else is still in it has its own result.
+    override fun hasIncompleteItems(state: JSONObject): Boolean = state.keys().asSequence().any {
+        val receipt = if (it.startsWith("item")) state.optJSONObject(it) else null
+        receipt?.optString("phase") == "retained" &&
+            receipt.optJSONObject("final")?.optString("type") != EntryType.DIRECTORY.name
+    }
+
     override fun onEnded(id: String) = ArchiveAccess.release(id)
 
     override fun onEnded(job: JobSnapshot, state: JSONObject) = NotedItems.jobEnded(job.id, changedNothing(job, state))
@@ -782,12 +819,14 @@ object TransferJob : JobKind {
             val accepted = chosen.accepted(sources)
             val folder = chosen.acceptedFolder(dest)
             folder?.checkSavedFolder(targetFs)
-            val plan = plan(sources, accepted, newContents = !spec.getBoolean("move"), newTime = true, ctx::checkpoint)
+            val plan = plan(sources, accepted, newContents = !spec.getBoolean("move"), newTime = true,
+                pauseIfOffline = true, check = ctx::checkpoint)
             ctx.checkpoint()
             val items = plan.items()
             // Again, because planning many items takes time. A lost folder or server pauses the job, as with a saved plan.
             folder?.checkSavedFolder(targetFs)
-            val directory = Operations.checkDestination(items.filter { it.parent == null }.map { it.source }, dest, spec.newNames(), ctx::checkpoint, targetFs)
+            val directory = Operations.checkDestination(items.filter { it.parent == null }.map { it.source },
+                dest, spec.newNames(), ctx::checkpoint, targetFs, pauseIfOffline = true)
             if (folder?.matches(directory, childrenChanged = true) == false) folder.otherFolder()
             if (items.any { aliases(it.source, directory) }) invalid("Cannot transfer a folder into itself")
             // Outcomes and done lists from the oldest journals lack identity. Carry them as exclusions only.
@@ -1547,6 +1586,10 @@ private class TransferRun(
             val stage = saved?.optString("stageName").orEmpty()
             if (!waiting || stage.isEmpty() || stage !in it) it
             else "${it.trimEnd('.')}. ${Leftovers.unpublished(saved!!.getString("name"))}"
+        }.let {
+            val left = if (outcome == Outcome.DONE) 0 else leftOutWithIt()
+            if (left == 0) it else listOfNotNull(it?.trimEnd('.')?.ifEmpty { null },
+                if (left == 1) "1 item in it was left out too." else "$left items in it were left out too.").joinToString(". ")
         }
         outcomes.put(key, outcome.name)
         count(this)
@@ -1555,6 +1598,20 @@ private class TransferRun(
         notes.clear()
         job.commit(ItemResult(rel, outcome.result, told),
             *listOfNotNull(listOf("outcomes", key), listOf("item$key"), linkChanged).toTypedArray())
+    }
+
+    /**
+     * How many items this folder keeps from being copied. They get no results of their own, because each
+     * result is a write to the journal. An uncertain native move may have moved them.
+     */
+    private fun Item.leftOutWithIt(): Int {
+        if (source.type != EntryType.DIRECTORY || this in directories || this in missing ||
+            parent in skipped || state.optJSONObject("item$key")?.optString("phase") == "moving") return 0
+        val inside = hashSetOf(this)
+        // The plan lists a folder's contents right after it.
+        for (i in index + 1 until plan.size) if (plan[i].parent in inside) inside.add(plan[i]) else break
+        // A copy from before an app update has its result already.
+        return inside.count { it !== this && it.rel !in legacy }
     }
 
     private fun Item.receipt(): JSONObject = state.optJSONObject("item$key")
@@ -1621,8 +1678,8 @@ private class TransferRun(
             val published = move && item.source.type == EntryType.DIRECTORY && item.rel !in legacy &&
                 state.optJSONObject("item${item.key}")?.optString("phase") == "published"
             var unconfirmed: String? = null
-            val removable = published && item !in holdsKept &&
-                item.fs.capabilities(item.source.location).emptyOnlyDelete
+            val capabilities = if (published && item !in holdsKept) item.fs.capabilities(item.source.location) else null
+            val removable = capabilities?.emptyOnlyDelete == true
             val ambiguous = removable && item !in issues && try {
                 item.mayBeItsOwnDestination()
             } catch (e: FsException) {
@@ -1631,25 +1688,42 @@ private class TransferRun(
                 false
             }
             val retain = published && (ambiguous || !removable)
+            // A disconnected server reports no capabilities and gives the reason in its note. Without that,
+            // the folder might have been removed, unless something in it stays.
+            val lost = capabilities?.takeIf {
+                !removable && !it.write && item !in issues && item.source.location is Location.Remote
+            }?.note
+            val why = when {
+                item in holdsKept -> "It contains an item that was kept."
+                item in issues -> "Not every item in it was moved."
+                ambiguous -> "It and the destination folder are both empty and may be the same folder."
+                else -> "This storage cannot guarantee that only an empty folder will be deleted."
+            }
             if (item in directories && item.rel !in legacy && !outcomes.has(item.key)) {
                 try {
                     targetParent(item)
                     val dir = directories.getValue(item)
                     dir.checkDestinationFolder()
                     val note = when {
-                        ambiguous -> "It and the destination folder are both empty and may be the same folder."
+                        ambiguous -> null
                         item.receipt().has("replace") -> "Merged into existing folder. Its metadata was kept."
                         item in issues -> "Folder metadata left unchanged because some children were not copied"
                         else -> metadata(item, dir)
                     }
-                    if (retain) item.retainFolder(note) else item.record(Outcome.DONE, note)
+                    if (lost != null) item.record(Outcome.FAILED, keptFolder(lost, note))
+                    else if (retain) item.retainFolder(why, note) else item.record(Outcome.DONE, note)
                 } catch (e: FsException) {
                     if (e.cause is InvalidCheckpoint) throw e
                     item.record(Outcome.FAILED, e.userMessage)
                 }
             }
             if (outcomes.optString(item.key) == Outcome.DONE.name) {
-                if (retain && item.receipt().optString("phase") != "retained") item.retainFolder(null)
+                if (retain && item.receipt().optString("phase") != "retained") {
+                    if (lost != null) {
+                        issues.add(item)
+                        item.record(Outcome.FAILED, keptFolder(lost, null))
+                    } else item.retainFolder(why, null)
+                }
                 // Only a receipt from an earlier version is still "published" here.
                 if (item.keepsReplacedSource() && item.receipt().optString("phase") == "published") {
                     item.receipt().put("phase", "retained")
@@ -1685,9 +1759,12 @@ private class TransferRun(
         return source.contents().isEmpty() && final.contents().isEmpty()
     }
 
-    private fun Item.retainFolder(note: String?) {
+    private fun keptFolder(why: String, note: String?) =
+        listOfNotNull("Source folder kept. ${why.trimEnd('.')}.", note).joinToString(" ")
+
+    private fun Item.retainFolder(why: String, note: String?) {
         receipt().put("phase", "retained")
-        record(Outcome.DONE, listOfNotNull("Source folder kept", note).joinToString(". "))
+        record(Outcome.DONE, keptFolder(why, note))
     }
 
     /**
@@ -1981,7 +2058,8 @@ private class TransferRun(
             val unchanged = if (replace == null) final == null
                 else final != null && (replace.matches(final) || replace.onlyTimeDiffers(final))
             if (backup != null || !unchanged || stage == null || !(before.matches(stage) || before.onlyTimeDiffers(stage))) {
-                val names = listOfNotNull(name, receipt.getString("stageName"), receipt.opt("backup") as? String)
+                val names = if (dir is Location.Local) listOfNotNull(name, stage?.name, backup?.name)
+                    else listOfNotNull(name, receipt.getString("stageName"), receipt.opt("backup") as? String)
                 // A server can show a moved file late, so a missing backup doesn't mean that nothing is aside.
                 val aside = if (replace == null) "" else if (backup != null) " ${aside(name, backup.name, stage?.name, final)}"
                     else if (dir is Location.Remote) " ${aside(name, receipt.getString("backup"), receipt.getString("stageName"), final)}" else ""
@@ -2040,7 +2118,7 @@ private class TransferRun(
                 registerFolder(item, dir, folder)
             }
             EntryType.FILE, EntryType.SYMLINK -> publish(item, dir, name, replace)
-            else -> item.record(Outcome.SKIPPED, "Special file not copied")
+            else -> item.record(Outcome.FAILED, "Special file not copied")
         }
     }
 
@@ -2253,8 +2331,10 @@ private class TransferRun(
         if (!caps.publishNoReplace) invalid("This destination cannot publish safely")
         if (replace != null && (!caps.recoverableReplace || replace.type == EntryType.DIRECTORY))
             invalid("Cannot replace safely here. Choose Keep both.")
-        if (src.type == EntryType.SYMLINK && (!caps.symlink || src.linkTarget == null))
-            invalid("Cannot preserve this symbolic link")
+        if (src.type == EntryType.SYMLINK) {
+            if (src.linkTarget == null) invalid("The link target could not be read")
+            if (!caps.symlink) invalid("The destination cannot create symbolic links")
+        }
         var owned: Entry? = null
         // The name this attempt asked the backend to create. Creation may succeed even when
         // its result or the following stat is lost, so the name is kept apart from [owned].
