@@ -320,6 +320,15 @@
     ]
   },
   {
+    "name": "Shell icons",
+    "summary": "Android robot (Apache 2.0, CC BY 3.0) • Tux (after CC0 work)",
+    "files": [
+      "notices/shell-icons-NOTICE.txt",
+      "terminal-notices/Apache-2.0.txt"
+    ],
+    "modules": []
+  },
+  {
     "name": "SLF4J",
     "summary": "MIT",
     "files": [

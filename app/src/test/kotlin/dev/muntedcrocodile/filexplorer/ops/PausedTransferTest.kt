@@ -110,6 +110,18 @@ class PausedTransferTest {
         assertEquals(emptyList<String>(), names())
     }
 
+    @Test fun aFullDownloadDestinationIsNotReportedAsAFullServer() {
+        val server = server()
+        FileSystems.register(object : TransferTestFs(root) {
+            override fun writeWithReceipt(location: Location, write: (OutputStream) -> Unit): String? =
+                throw IOException("No space left on device")
+        })
+        val result = run(server.at(source), dest.loc()).results.single()
+        assertEquals(ItemOutcome.FAILED, result.outcome)
+        assertEquals("There is not enough free space for \"film\". Free up space and try again.", result.message)
+        assertEquals(emptyList<String>(), names())
+    }
+
     @Test fun aSecondCutOffIsTheResult() {
         val server = server(1, 2)
         val job = run(server.at(source), dest.loc())

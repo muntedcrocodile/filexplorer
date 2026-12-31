@@ -336,8 +336,13 @@ private fun ViewGroup() {
 private fun EditorGroup(scope: CoroutineScope) {
     val context = LocalContext.current
     var limitMiB by rememberSaveable { mutableStateOf<String?>(null) }
+    var smallLimitKiB by rememberSaveable { mutableStateOf<Long?>(null) }
     LaunchedEffect(Unit) {
-        if (limitMiB == null) limitMiB = withContext(Dispatchers.IO) { (EditorSettings.editLimit(context) shr 20).toString() }
+        if (limitMiB == null) {
+            val bytes = withContext(Dispatchers.IO) { EditorSettings.editLimit(context) }
+            if (bytes < (1L shl 20)) smallLimitKiB = bytes shr 10
+            limitMiB = if (smallLimitKiB == null) (bytes shr 20).toString() else ""
+        }
     }
     val problem = editLimitProblem(limitMiB.orEmpty())
     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -351,10 +356,13 @@ private fun EditorGroup(scope: CoroutineScope) {
                     EditorSettings.setEditLimit(context, limit shl 20)
                     (EditorSettings.editLimit(context) shr 20).toString()
                 }
+                smallLimitKiB = null
             }
         }
     }
-    Text("Larger text files open in a read-only streaming viewer.", color = Fx.muted, fontSize = 10.sp)
+    Text(smallLimitKiB?.let { "Current limit is $it KiB. Enter at least 1 MiB to change it." }
+        ?: "Larger text files open read-only. Smaller files may also open read-only if memory is limited.",
+        color = Fx.muted, fontSize = 10.sp)
     LocationRow("Recovery drafts…", "Unsaved edits kept by the editor") { AppState.push(Overlay.Drafts) }
 }
 

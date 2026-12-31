@@ -25,7 +25,16 @@ class ContentSearchTest {
         val text = "naïve café 🚀"
         val bytes = text.toByteArray()
         assertEquals(Search.Grep(text, bytes.size.toLong()), Search.grep(oneByteReads(bytes), regex("^naïve café 🚀$"), 8192))
-        assertEquals(Search.Grep("a�", 2L), grep("aé", regex("^a.$"), limit = 2))
+        assertEquals(Search.Grep(null, 2L, truncated = true), grep("aé", regex("^a.$"), limit = 2))
+    }
+
+    @Test fun aByteLimitDoesNotMakeTheEndOfALine() {
+        val ends = regex("ERROR$")
+        assertEquals(Search.Grep(null, 5, truncated = true), grep("ERRORS", ends, limit = 5))
+        assertEquals("ERROR", grep("ERROR", ends, limit = 5).hit)
+        assertEquals("ERROR", grep("ERRORS", literal("ERROR"), limit = 5).hit)
+        assertEquals("ERROR", grep("ERRORS", regex("ERROR"), limit = 5).hit)
+        assertEquals("ERROR", grep("ERROR\nmore", ends, limit = 5).hit)
     }
 
     @Test fun binaryAndEmptyInputNeverMatch() {

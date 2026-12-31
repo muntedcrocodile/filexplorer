@@ -15,7 +15,6 @@ import java.io.IOException
 import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.CharBuffer
-import java.nio.charset.CodingErrorAction
 import java.util.concurrent.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
@@ -119,16 +118,27 @@ object Search {
                 if (visited % 200 == 0) emit(SearchEvent.Progress(visited, dir.display, matches))
                 if (!q.includeHidden && e.isHidden) continue
                 val childRel = if (rel.isEmpty()) e.name else "$rel/${e.name}"
-                if (e.type == EntryType.DIRECTORY && depth + 1 < q.maxDepth) queue.add(Triple(e.location, childRel, depth + 1))
+                if (e.type == EntryType.DIRECTORY) {
+                    if (depth + 1 < q.maxDepth) queue.add(Triple(e.location, childRel, depth + 1))
+                    else emit(SearchEvent.Problem(e.location, "Search stopped here at the limit of ${q.maxDepth} levels."))
+                }
                 // Metadata first: it is cheap, and an excluded entry must not count as skipped.
                 if (!passesFilters(e, q)) continue
                 val named = try { match.matches(e.name, Guard({ coroutine.isActive }, nameBudgetNanos)) } catch (_: Guard.Timeout) {
                     // Skipped, never "no match": the summary counts it.
                     emit(SearchEvent.Problem(e.location, TIMED_OUT)); continue
                 }
-                if (!named) continue
+                if (!named || (contentMatcher != null && e.type != EntryType.FILE)) continue
+                val unknown = when {
+                    e.size == null && (q.minSize != null || q.maxSize != null) -> "Size unavailable"
+                    e.modified == null && (q.modifiedAfter != null || q.modifiedBefore != null) -> "Modification time unavailable"
+                    else -> null
+                }
+                if (unknown != null) {
+                    emit(SearchEvent.Problem(e.location, unknown))
+                    continue
+                }
                 if (contentMatcher != null) {
-                    if (e.type != EntryType.FILE) continue
                     val result = try {
                         grep(Stopping.with(coroutine[Job]) { fs.openInput(e.location) }, contentMatcher, q.contentByteLimit, Guard({ coroutine.isActive }, regexBudgetNanos))
                     } catch (x: FsException) {
@@ -141,6 +151,7 @@ object Search {
                     bytesRead += result.read
                     // Skipped, never "no match": the summary counts it.
                     if (result.timedOut) emit(SearchEvent.Problem(e.location, TIMED_OUT))
+                    if (result.binary) emit(SearchEvent.Problem(e.location, "Could not search this file as UTF-8 text."))
                     if (result.truncated) emit(SearchEvent.CutShort(e.location))
                     val hit = result.hit ?: continue
                     if (++matches <= MAX_MATCHES) emit(SearchEvent.Match(e, childRel, dir, hit))
@@ -163,10 +174,10 @@ object Search {
             TypeFilter.LINKS -> if (e.type != EntryType.SYMLINK) return false
             TypeFilter.ANY -> {}
         }
-        if (q.minSize != null && (e.size == null || e.size < q.minSize)) return false
-        if (q.maxSize != null && (e.size == null || e.size > q.maxSize)) return false
-        if (q.modifiedAfter != null && (e.modified == null || e.modified < q.modifiedAfter)) return false
-        if (q.modifiedBefore != null && (e.modified == null || e.modified > q.modifiedBefore)) return false
+        if (q.minSize != null && e.size != null && e.size < q.minSize) return false
+        if (q.maxSize != null && e.size != null && e.size > q.maxSize) return false
+        if (q.modifiedAfter != null && e.modified != null && e.modified < q.modifiedAfter) return false
+        if (q.modifiedBefore != null && e.modified != null && e.modified > q.modifiedBefore) return false
         return true
     }
 
@@ -194,7 +205,7 @@ object Search {
     internal const val NAME_BUDGET_NANOS = 5_000_000_000L
 
     /** [truncated] when nothing was found up to the limit and the file goes on. */
-    internal data class Grep(val hit: String?, val read: Long, val timedOut: Boolean = false, val truncated: Boolean = false)
+    internal data class Grep(val hit: String?, val read: Long, val timedOut: Boolean = false, val truncated: Boolean = false, val binary: Boolean = false)
 
     /** Stop and time limits for one file or name, checked before and, through [Checked], inside each match. */
     internal class Guard(val isActive: () -> Boolean = { true }, val budgetNanos: Long = REGEX_BUDGET_NANOS) {
@@ -240,7 +251,6 @@ object Search {
     internal fun grep(input: InputStream, matcher: ContentMatch, limit: Long, guard: Guard = Guard()): Grep {
         input.use { stream ->
             val decoder = Charsets.UTF_8.newDecoder()
-                .onMalformedInput(CodingErrorAction.REPLACE).onUnmappableCharacter(CodingErrorAction.REPLACE)
             // Undecoded bytes (an incomplete UTF-8 sequence, or the binary-check prefix) stay in [bytes].
             val bytes = ByteBuffer.allocate(64 * 1024)
             val chars = CharBuffer.allocate(64 * 1024)
@@ -252,16 +262,17 @@ object Search {
             fun whole(index: Int) =
                 if (index in 1 until line.length && line[index].isLowSurrogate() && line[index - 1].isHighSurrogate()) index - 1 else index
 
-            fun test(lineEnd: Boolean): String? {
+            fun test(lineEnd: Boolean, following: Char? = null): String? {
                 var end = line.length
                 if (lineEnd && end > 0 && line[end - 1] == '\r') end--
-                // Before the line ends, the last char is only context for the match.
-                val to = if (lineEnd) end else end - 1
+                // Before the line ends, the last char or the lookahead is only context for the match.
+                val to = if (lineEnd || following != null) end else end - 1
                 if (to <= from) return null
                 val text = line.substring(0, end)
-                val at = try { guard.timed { matcher.find(text, from, to, guard) } } catch (_: Guard.Timeout) { throw TimedOut() }
+                val window = if (following == null) text else text + following
+                val at = try { guard.timed { matcher.find(window, from, to, guard) } } catch (_: Guard.Timeout) { throw TimedOut() }
                 if (at >= 0) return snippet(text, at)
-                if (!lineEnd) {
+                if (!lineEnd && following == null) {
                     // Every start before this one had room for the longest match.
                     val next = whole(to - matcher.maxMatch + 1)
                     val start = whole(maxOf(0, next - BEFORE))
@@ -297,24 +308,32 @@ object Search {
                     if (n < 0) { eof = true; break }
                     for (k in start until start + n) {
                         if (read + (k - start) >= BINARY_PREFIX) break
-                        if (bytes.array()[k] == 0.toByte()) return Grep(null, read + n)
+                        if (bytes.array()[k] == 0.toByte()) return Grep(null, read + n, binary = true)
                     }
                     read += n
                     bytes.position(start + n)
                     // Decide text vs binary on the whole prefix before decoding any of it.
                     if (read < BINARY_PREFIX && read < limit && bytes.hasRemaining()) continue
                     bytes.flip()
-                    decoder.decode(bytes, chars, false)
+                    if (decoder.decode(bytes, chars, false).isError) return Grep(null, read, binary = true)
                     bytes.compact()
                     feed()?.let { return Grep(it, read) }
                 }
+                // A file ending exactly at the limit was read whole. A split code point at a
+                // byte limit is not a decoding error or part of the searchable text.
+                val next = ByteArray(1)
+                val more = !eof && stream.read(next, 0, 1) > 0
                 bytes.flip()
-                decoder.decode(bytes, chars, true)
-                decoder.flush(chars)
+                if (decoder.decode(bytes, chars, !more).isError) return Grep(null, read, binary = true)
+                if (!more) decoder.flush(chars)
                 feed()?.let { return Grep(it, read) }
-                if (line.isNotEmpty()) test(lineEnd = true)?.let { return Grep(it, read) }
-                // A file that ends exactly at the limit was read whole.
-                return Grep(null, read, truncated = !eof && stream.read(ByteArray(1), 0, 1) > 0)
+                if (line.isNotEmpty()) {
+                    // Only newline and ASCII word boundaries need context past the limit.
+                    val following = if (!more) null else if (bytes.hasRemaining()) '�' else next[0].toInt().toChar()
+                    val end = following == null || following == '\n'
+                    test(end, following.takeUnless { end })?.let { return Grep(it, read) }
+                }
+                return Grep(null, read, truncated = more)
             } catch (_: TimedOut) {
                 return Grep(null, read, timedOut = true)
             }

@@ -38,6 +38,7 @@ internal class RemoteCancellation(
     private val fence: Any = Any(),
     private val parent: RemoteCancellation? = null,
     private val job: Boolean = false,
+    private val refusals: Long? = null,
 ) {
     companion object {
         val local = ThreadLocal<RemoteCancellation>()
@@ -86,6 +87,9 @@ internal class RemoteCancellation(
 
     /** Whether a job runs the operation. It can pause. */
     val inJob: Boolean get() = outermost.job
+
+    /** The operation asks nothing about a server whose sign-in was given up after this one of [SignIns.refusals]. */
+    val refusalsSeen: Long? get() = outermost.refusals
 
     /** The whole operation asks no more about the connection with this [fingerprint], even where a failed call is tolerated. */
     fun giveUp(fingerprint: String, reason: SignInGivenUp) { outermost.givenUp[fingerprint] = reason }
