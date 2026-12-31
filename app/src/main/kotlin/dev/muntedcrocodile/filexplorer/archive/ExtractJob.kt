@@ -416,7 +416,8 @@ object ExtractJob : JobKind {
                     state.put("copyUsed", true) // so an older build never copies again under this consent
                     ctx.saveState()
                     ctx.progress(0, request.sizeBytes, 0, null, "Copying ${request.name} to app storage")
-                    ArchiveStaging.stage(request) { copied, total ->
+                    // The job that copies it now may be paused, and needs a slot to go on.
+                    ArchiveStaging.stage(request, waitTurn = { ctx.rest(500) }) { copied, total ->
                         ctx.progress(copied, total, 0, null, "Copying ${request.name} to app storage")
                     }
                 }
