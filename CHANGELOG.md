@@ -14,6 +14,7 @@ from another storage app.
   shown in the file list. **Restart** does the same. If that folder is unavailable, the shell
   tries a previous folder or its home folder. **Restart** still appears if the shell ends while
   you are looking at it or cannot start.
+- The Android shell now has the Android robot as its icon, and the Linux shell has Tux, the Linux penguin.
 
 ### Fixed
 
@@ -86,6 +87,8 @@ from another storage app.
   If that happens in the middle of an upload, or while a folder is created on the server, that item can
   still end as a problem after **Resume**. Its source is kept.
 - A file, folder or link with a backslash in its name keeps that name in a new ZIP archive.
+- The editor never finished colouring an HTML or XML file with a slash in an unusual place inside a tag, such
+  as `<a href=/page>`, and kept the processor busy. It now colours such files.
 
 ## [1.0.1] - 2026-12-29
 
