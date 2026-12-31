@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- SPDX-License-Identifier: Apache-2.0 -->
-<!-- Google's Material icon "android", unchanged. It only marks the Android shell. It is never part of FileXplorer's own icon or name. -->
+<!-- Google's Material icon "android". Changed for FileXplorer: converted to an Android vector and coloured white. The shape is the same. -->
+<!-- It only marks the Android shell. It is never part of FileXplorer's own icon or name. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="24dp" android:height="24dp"
     android:viewportWidth="24" android:viewportHeight="24">

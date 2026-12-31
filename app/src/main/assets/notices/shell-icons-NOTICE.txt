@@ -3,7 +3,9 @@ Icons of the Android and Linux shells
 Android shell
 The icon "android" from Google's Material icons, licensed under the Apache License 2.0.
 https://github.com/google/material-design-icons
+Changed for FileXplorer: the file was converted to an Android vector and coloured white. The shape is the same.
 
+Android is a trademark of Google LLC.
 The Android robot is reproduced or modified from work created and shared by Google and used according to terms described in the Creative Commons 3.0 Attribution License.
 https://creativecommons.org/licenses/by/3.0/
 
