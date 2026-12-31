@@ -812,7 +812,7 @@ class BackendTransferTest {
         assertEquals(0, provider.folderDeletes)
     }
 
-    @Test fun aMoveThatCannotSafelyRemoveAnEmptyFolderReportsWhy() {
+    @Test fun aMoveThatCannotSafelyRemoveAnEmptyFolderSaysWhyItIsKept() {
         val provider = Provider()
         FileSystems.register(provider)
         FileSystems.register(TransferTestFs(root))
@@ -821,8 +821,9 @@ class BackendTransferTest {
         val first = FakeJobContext()
         runBlocking { TransferJob.run(spec, first) }
         val result = first.results.single()
-        assertEquals(ItemOutcome.FAILED, result.outcome)
-        assertTrue(result.message.orEmpty(), "empty" in result.message.orEmpty())
+        assertEquals(ItemResult("folder", ItemOutcome.DONE,
+            "Source folder kept. This storage cannot guarantee that only an empty folder will be deleted."), result)
+        assertFalse(TransferJob.hasIncompleteItems(first.state))
         val next = FakeJobContext(recovered = true, state = JSONObject(first.state.toString()))
         next.results.addAll(first.results)
         runBlocking { TransferJob.run(spec, next) }
@@ -843,8 +844,8 @@ class BackendTransferTest {
         assertEquals("verified", Files.readString(root.resolve("folder/child")))
         assertTrue(provider.bytes.isEmpty())
         assertEquals(0, provider.folderDeletes)
-        assertEquals("published", job.state.getJSONObject("item0").getString("phase"))
-        assertEquals(ItemOutcome.FAILED, job.results.last().outcome)
+        assertEquals("retained", job.state.getJSONObject("item0").getString("phase"))
+        assertEquals(ItemOutcome.DONE, job.results.last().outcome)
         assertTrue(job.results.last().message!!.contains("Source folder kept"))
         val next = FakeJobContext(recovered = true, state = job.state)
         next.results.addAll(job.results)

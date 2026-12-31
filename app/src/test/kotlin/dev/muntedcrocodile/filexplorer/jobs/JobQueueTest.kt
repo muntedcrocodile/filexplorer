@@ -36,6 +36,7 @@ import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -367,6 +368,90 @@ class JobQueueTest {
             assertEquals("new", Files.readString(source.resolve("file")))
             assertTrue(end.results.any { it.name == "folder/file" && "Source kept" in it.message.orEmpty() })
             assertEquals(JobStatus.COMPLETED_WITH_ISSUES, end.status)
+            assertEquals(0, end.failedItems)
+            assertEquals("Some originals were kept · Move", jobNotices(listOf(end), setOf(id)).stopped!!.text)
+        }
+    }
+
+    /** A server that cannot promise to delete only an empty folder, such as WebDAV. */
+    private class KeepsFolders : SftpLikeFs() {
+        override fun capabilities(location: Location) = super.capabilities(location).copy(emptyOnlyDelete = false)
+    }
+
+    @Test fun aSourceFolderThatTheStorageCannotRemoveIsNotAProblem() = runBlocking {
+        withTimeout(30_000) {
+            val root = temp.newFolder().toPath()
+            val source = Files.createDirectory(root.resolve("folder"))
+            val inner = Files.createDirectory(source.resolve("inner"))
+            Files.writeString(inner.resolve("file"), "new")
+            val dest = Files.createDirectory(root.resolve("to"))
+            val time = java.nio.file.attribute.FileTime.fromMillis(1_500_000_000_000)
+            Files.setLastModifiedTime(source, time)
+            FileSystems.register(TransferTestFs(root))
+            val server = KeepsFolders().also(FileSystems::register)
+            val spec = JSONObject().put("sources", JSONArray().put(server.at(source).toJson()))
+                .put("dest", dest.loc().toJson()).put("move", true).put("preserveTime", true)
+            val q = JobQueue({ JobJournal(temp.root) }, mapOf(TransferJob.kind to TransferJob),
+                foreground, { error("No Android context") }, owner, matches = { true })
+            q.start()
+            val id = q.submit(TransferJob.kind, "Move", spec)
+            starts.receive().promoted()
+            val end = q.end(id)
+            assertEquals("${end.results}", JobStatus.COMPLETED, end.status)
+            assertTrue("${end.results}", end.results.all { it.outcome == ItemOutcome.DONE })
+            fun message(name: String) = end.results.single { it.name == name }.message.orEmpty()
+            assertTrue(message("folder/inner"), message("folder/inner").startsWith(
+                "Source folder kept. This storage cannot guarantee that only an empty folder will be deleted."))
+            assertTrue(message("folder"), message("folder").startsWith("Source folder kept. It contains an item that was kept."))
+            assertEquals("new", Files.readString(dest.resolve("folder/inner/file")))
+            assertFalse(Files.exists(inner.resolve("file")))
+            assertTrue(Files.isDirectory(inner))
+            assertEquals(time, Files.getLastModifiedTime(dest.resolve("folder")))
+            assertNull(jobNotices(listOf(end), JobWatch().next(listOf(end.copy(status = JobStatus.RUNNING)), false)
+                .next(listOf(end), false).unseen).stopped)
+        }
+    }
+
+    @Test fun aSkippedFileIsNotAProblemButAFailedOneIs() = runBlocking {
+        withTimeout(60_000) {
+            for (keeps in listOf(true, false)) for (fails in listOf(false, true)) {
+                val root = temp.newFolder().toPath()
+                val source = Files.createDirectory(root.resolve("folder"))
+                val dest = Files.createDirectory(root.resolve("to"))
+                val target = Files.createDirectory(dest.resolve("folder"))
+                Files.writeString(source.resolve("file"), "new")
+                Files.writeString(source.resolve("other"), "other")
+                Files.writeString(target.resolve("file"), "old")
+                FileSystems.register(TransferTestFs(root))
+                val server = object : SftpLikeFs() {
+                    override fun capabilities(location: Location) = super.capabilities(location).copy(emptyOnlyDelete = !keeps)
+                    override fun openInput(location: Location, offset: Long) =
+                        if (fails && location.name == "other") throw FsException(FsError.IO, "Unreadable")
+                        else super.openInput(location, offset)
+                }.also(FileSystems::register)
+                val spec = JSONObject().put("sources", JSONArray().put(server.at(source).toJson()))
+                    .put("dest", dest.loc().toJson()).put("move", true)
+                val q = JobQueue({ JobJournal(temp.newFolder()) }, mapOf(TransferJob.kind to TransferJob),
+                    foreground, { error("No Android context") }, owner, matches = { true })
+                q.start()
+                val id = q.submit(TransferJob.kind, "Move", spec)
+                starts.receive().promoted()
+                for ((name, choice) in listOf("folder" to ConflictChoice.REPLACE, "file" to ConflictChoice.SKIP)) {
+                    // The answered question can still show for a moment.
+                    q.jobs.first { list -> list.any { it.id == id && it.question?.existing?.name == name } }
+                        .single { it.id == id }.question!!.answer.complete(ConflictDecision(choice))
+                    starts.receive().promoted()
+                }
+                val end = q.end(id)
+                assertEquals("${end.results}", if (fails) JobStatus.COMPLETED_WITH_ISSUES else JobStatus.COMPLETED, end.status)
+                assertEquals("${end.results}", if (fails) 1 else 0, end.failedItems)
+                assertEquals(1, end.skippedItems)
+                assertEquals("new", Files.readString(source.resolve("file")))
+                assertEquals("old", Files.readString(target.resolve("file")))
+                val folder = end.results.single { it.name == "folder" }
+                assertEquals(ItemOutcome.DONE, folder.outcome)
+                if (keeps) assertTrue(folder.message, folder.message!!.startsWith("Source folder kept. Not every item in it was moved."))
+            }
         }
     }
 

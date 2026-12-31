@@ -33,13 +33,11 @@ from another storage app.
 - Extract shows the full number of skipped files even when there are too many to list.
 - After an interruption, Delete and Move no longer treat a failed document lookup as proof that the
   file was deleted.
-- A move reports a problem if the storage cannot safely delete an empty source folder. The copy and
-  the source folder stay in place.
+- A move that keeps a source folder now says why. This alone does not count as a problem.
 - An incomplete folder listing now gives the reason when available and names up to five unreadable
   local entries.
 - A copy that leaves out a special file now finishes with problems.
-- When a folder cannot be copied, the job lists the files left out with it. Choosing Skip still
-  counts as a skip.
+- When a folder is skipped or cannot be copied, its result says how many items in it were left out.
 - A cancelled upload now names the empty file that may have reserved its name on an SFTP server.
 - After an interrupted Replace on this device, the job no longer asks you to check a temporary file
   that has already been renamed.

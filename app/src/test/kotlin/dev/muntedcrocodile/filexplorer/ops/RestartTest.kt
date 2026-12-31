@@ -588,6 +588,7 @@ class RestartTest {
             val failure = assertThrows(FsException::class.java) { run(chosen, job) }
             val pause = failure.cause as? InvalidCheckpoint
             assertTrue(failure.userMessage, pause != null && "Resume" in pause.prompt)
+            if (!remote) assertTrue(pause!!.prompt, "If the folder is gone for good, choose Cancel" in pause.prompt)
             assertFalse(job.state.has("plan"))
             assertTrue(job.results.isEmpty() && Files.list(case.to).use { it.findAny().isEmpty })
             if (remote) server.offline = false else {

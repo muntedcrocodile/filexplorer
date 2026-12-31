@@ -550,7 +550,8 @@ private fun Location.checkSourceStorage(error: FsException) {
         if (e.cause is InvalidCheckpoint || !e.mayPass()) throw e
         false
     }
-    if (!available) unusable("The storage for $name is unavailable. Connect it and choose Resume, or cancel this job.")
+    if (!available) unusable("The storage for $name is unavailable. Connect it and choose Resume. " +
+        "If the folder is gone for good, choose Cancel.")
 }
 
 private fun Item.webDavFolder(): WebDavCollections? {
@@ -755,9 +756,12 @@ object ChecksumJob : JobKind {
 object TransferJob : JobKind {
     override val kind = "ops.transfer"
 
-    // The DONE receipt proves the copy was published. A retained source means the move was incomplete.
+    // The DONE receipt proves the copy was published. A retained file means the move was incomplete.
+    // A retained folder holds nothing of its own. What else is still in it has its own result.
     override fun hasIncompleteItems(state: JSONObject): Boolean = state.keys().asSequence().any {
-        it.startsWith("item") && state.optJSONObject(it)?.optString("phase") == "retained"
+        val receipt = if (it.startsWith("item")) state.optJSONObject(it) else null
+        receipt?.optString("phase") == "retained" &&
+            receipt.optJSONObject("final")?.optString("type") != EntryType.DIRECTORY.name
     }
 
     override fun onEnded(id: String) = ArchiveAccess.release(id)
@@ -1569,6 +1573,10 @@ private class TransferRun(
             val stage = saved?.optString("stageName").orEmpty()
             if (!waiting || stage.isEmpty() || stage !in it) it
             else "${it.trimEnd('.')}. ${Leftovers.unpublished(saved!!.getString("name"))}"
+        }.let {
+            val left = if (outcome == Outcome.DONE) 0 else leftOutWithIt()
+            if (left == 0) it else listOfNotNull(it?.trimEnd('.')?.ifEmpty { null },
+                if (left == 1) "1 item in it was left out too." else "$left items in it were left out too.").joinToString(". ")
         }
         outcomes.put(key, outcome.name)
         count(this)
@@ -1577,6 +1585,19 @@ private class TransferRun(
         notes.clear()
         job.commit(ItemResult(rel, outcome.result, told),
             *listOfNotNull(listOf("outcomes", key), listOf("item$key"), linkChanged).toTypedArray())
+    }
+
+    /**
+     * How many items this folder keeps from being copied. They get no results of their own, because each
+     * result is a write to the journal. An uncertain native move may have moved them.
+     */
+    private fun Item.leftOutWithIt(): Int {
+        if (source.type != EntryType.DIRECTORY || this in directories || this in missing || rel in legacy ||
+            parent in skipped || state.optJSONObject("item$key")?.optString("phase") == "moving") return 0
+        val inside = hashSetOf(this)
+        // The plan lists a folder's contents right after it.
+        for (i in index + 1 until plan.size) if (plan[i].parent in inside) inside.add(plan[i]) else break
+        return inside.size - 1
     }
 
     private fun Item.receipt(): JSONObject = state.optJSONObject("item$key")
@@ -1616,17 +1637,7 @@ private class TransferRun(
                 } else if (item.parent in skipped) {
                     skipped.add(item)
                     // Its folder failed after a restart, so nothing else would name what the item left.
-                    if (!outcomes.has(item.key)) {
-                        val left = item.withLeftFiles(null)
-                        val parent = requireNotNull(item.parent)
-                        // A successful native move already moved the whole tree.
-                        if (left != null) item.record(Outcome.FAILED, left)
-                        else when (outcomes.optString(parent.key)) {
-                            Outcome.SKIPPED.name -> item.record(Outcome.SKIPPED, "Skipped with ${parent.rel}")
-                            Outcome.FAILED.name, Outcome.CHANGED.name ->
-                                item.record(Outcome.FAILED, "Not copied because ${parent.rel} could not be copied")
-                        }
-                    }
+                    if (!outcomes.has(item.key)) item.withLeftFiles(null)?.let { item.record(Outcome.FAILED, it) }
                 }
                 else if (item.rel in legacy) restoreLegacy(item)
                 else if (!outcomes.has(item.key)) {
@@ -1663,31 +1674,42 @@ private class TransferRun(
                 false
             }
             val retain = published && (ambiguous || !removable)
+            // A disconnected server reports no capabilities and gives the reason in its note. Without that,
+            // the folder might have been removed, unless something in it stays.
+            val lost = capabilities?.takeIf {
+                !removable && !it.write && item !in issues && item.source.location is Location.Remote
+            }?.note
+            val why = when {
+                item in holdsKept -> "It contains an item that was kept."
+                item in issues -> "Not every item in it was moved."
+                ambiguous -> "It and the destination folder are both empty and may be the same folder."
+                else -> "This storage cannot guarantee that only an empty folder will be deleted."
+            }
             if (item in directories && item.rel !in legacy && !outcomes.has(item.key)) {
                 try {
                     targetParent(item)
                     val dir = directories.getValue(item)
                     dir.checkDestinationFolder()
                     val note = when {
-                        item in holdsKept -> "It contains an item that was kept."
-                        ambiguous -> "It and the destination folder are both empty and may be the same folder."
+                        ambiguous -> null
                         item.receipt().has("replace") -> "Merged into existing folder. Its metadata was kept."
                         item in issues -> "Folder metadata left unchanged because some children were not copied"
                         else -> metadata(item, dir)
                     }
-                    if (capabilities != null && !removable) {
-                        // A disconnected server reports no capabilities and supplies the reason in its note.
-                        val reason = capabilities.note?.takeIf { item.source.location is Location.Remote && !capabilities.write }
-                            ?: "This storage cannot guarantee that only an empty folder will be deleted"
-                        item.record(Outcome.FAILED, listOfNotNull("Source folder kept. $reason", note).joinToString(". "))
-                    } else if (retain) item.retainFolder(note) else item.record(Outcome.DONE, note)
+                    if (lost != null) item.record(Outcome.FAILED, keptFolder(lost, note))
+                    else if (retain) item.retainFolder(why, note) else item.record(Outcome.DONE, note)
                 } catch (e: FsException) {
                     if (e.cause is InvalidCheckpoint) throw e
                     item.record(Outcome.FAILED, e.userMessage)
                 }
             }
             if (outcomes.optString(item.key) == Outcome.DONE.name) {
-                if (retain && item.receipt().optString("phase") != "retained") item.retainFolder(null)
+                if (retain && item.receipt().optString("phase") != "retained") {
+                    if (lost != null) {
+                        issues.add(item)
+                        item.record(Outcome.FAILED, keptFolder(lost, null))
+                    } else item.retainFolder(why, null)
+                }
                 // Only a receipt from an earlier version is still "published" here.
                 if (item.keepsReplacedSource() && item.receipt().optString("phase") == "published") {
                     item.receipt().put("phase", "retained")
@@ -1723,9 +1745,12 @@ private class TransferRun(
         return source.contents().isEmpty() && final.contents().isEmpty()
     }
 
-    private fun Item.retainFolder(note: String?) {
+    private fun keptFolder(why: String, note: String?) =
+        listOfNotNull("Source folder kept. ${why.trimEnd('.')}.", note).joinToString(" ")
+
+    private fun Item.retainFolder(why: String, note: String?) {
         receipt().put("phase", "retained")
-        record(Outcome.DONE, listOfNotNull("Source folder kept", note).joinToString(". "))
+        record(Outcome.DONE, keptFolder(why, note))
     }
 
     /**

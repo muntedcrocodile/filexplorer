@@ -57,7 +57,8 @@ internal fun jobNotices(jobs: List<JobSnapshot>, unseen: Set<String> = emptySet(
             when (it.status) {
                 JobStatus.FAILED -> it.error ?: "Failed"
                 JobStatus.PAUSED -> it.current ?: "Paused"
-                else -> "Some items failed"
+                else -> if (it.results.any { result -> result.outcome == ItemOutcome.FAILED }) "Some items failed"
+                    else "Some originals were kept"
             }
         },
     )

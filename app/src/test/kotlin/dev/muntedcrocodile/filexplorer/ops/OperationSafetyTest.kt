@@ -72,13 +72,49 @@ class OperationSafetyTest {
             }
             val next = recovered(first)
             runBlocking { TransferJob.run(spec, next) }
-            assertEquals(listOf("source", "source/file", "source/nested", "source/nested/other"), next.results.map { it.name }.sorted())
-            val outcome = if (skip) ItemOutcome.SKIPPED else ItemOutcome.FAILED
-            assertTrue(next.results.all { it.outcome == outcome && !it.message.isNullOrBlank() })
+            assertEquals(ItemResult("source", if (skip) ItemOutcome.SKIPPED else ItemOutcome.FAILED,
+                (if (skip) "Already exists at destination" else "Cannot create folder") + ". 3 items in it were left out too."),
+                next.results.single())
             val replay = recovered(next)
             runBlocking { TransferJob.run(spec, replay) }
             assertEquals(next.results, replay.results)
             assertEquals("other", Files.readString(nested.resolve("other")))
+        }
+    }
+
+    @Test fun aLargeFolderThatIsLeftOutIsSavedOnceAndCountedInFull() {
+        val files = 3_000
+        repeat(files - 1) { Files.createFile(source.resolve("f$it")) }
+        for (skip in listOf(true, false)) {
+            if (skip) Files.createDirectory(dest.resolve("source")) else Files.delete(dest.resolve("source"))
+            FileSystems.register(object : TransferTestFs(root) {
+                override fun createDirectory(dir: Location, name: String): Location =
+                    throw FsException(FsError.ACCESS_DENIED, "Cannot create folder")
+            })
+            val spec = transfer(source, move = false)
+            var saves = 0
+            var counted = 0 to 0
+            var stopAt = files / 2
+            fun counting(ctx: FakeJobContext) = object : JobContext by ctx {
+                override fun commit(result: ItemResult, vararg paths: List<String>) { saves++; ctx.commit(result) }
+                override fun saveState(vararg paths: List<String>) { saves++ }
+                override fun progress(bytesDone: Long, bytesTotal: Long?, itemsDone: Int, itemsTotal: Int?, current: String?) {
+                    if (itemsTotal == null) return
+                    counted = itemsDone to itemsTotal
+                }
+                override suspend fun checkpoint() { if (counted.first == stopAt) throw CancellationException() }
+            }
+            val first = FakeJobContext { _, _ -> ConflictDecision(ConflictChoice.SKIP) }
+            assertThrows(CancellationException::class.java) { runBlocking { TransferJob.run(spec, counting(first)) } }
+            assertEquals(files / 2 to files + 1, counted)
+            stopAt = -1
+            val next = recovered(first)
+            runBlocking { TransferJob.run(spec, counting(next)) }
+            assertEquals(files + 1 to files + 1, counted)
+            assertTrue("$saves saves", saves < 10)
+            val result = next.results.single()
+            assertEquals(if (skip) ItemOutcome.SKIPPED else ItemOutcome.FAILED, result.outcome)
+            assertTrue(result.message, result.message!!.endsWith(". 3000 items in it were left out too."))
         }
     }
 
