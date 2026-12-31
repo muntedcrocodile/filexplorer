@@ -211,6 +211,8 @@ interface JobKind {
     suspend fun run(spec: JSONObject, ctx: JobContext)
     /** A completed copy can still leave a move unfinished. Read only the saved state. */
     fun hasIncompleteItems(state: JSONObject): Boolean = false
+    /** What a paused job says after a restart if it can't go on any more, or null. Read only what is saved on the device. */
+    fun deadEnd(id: String, spec: JSONObject, state: JSONObject): String? = null
     /** Release job-scoped resources after the final worker exits, including cancellation before launch. */
     fun onTerminal(spec: JSONObject) = Unit
     /** As [onTerminal], for resources held under the job's own [id]. */
@@ -420,7 +422,8 @@ internal class JobQueue(
             val confirmation = if (task.bindings.all(matches)) restart else withRemoteNote(restart)
             val paused = confirmation != null || s.status == JobStatus.PAUSED
             record.snapshot = s.copy(status = if (paused) JobStatus.PAUSED else JobStatus.QUEUED,
-                recovered = false, pausedOnLoad = paused && s.status != JobStatus.PAUSED, current = confirmation ?: s.current)
+                recovered = false, pausedOnLoad = paused && s.status != JobStatus.PAUSED,
+                current = confirmation ?: (if (paused) kinds[s.kind]?.deadEnd(s.id, record.spec, record.state) else null) ?: s.current)
         }
         schedule()
         publish()

@@ -3,6 +3,7 @@ package dev.muntedcrocodile.filexplorer.ops
 
 import dev.muntedcrocodile.filexplorer.archive.ArchiveErrors
 import dev.muntedcrocodile.filexplorer.archive.ArchiveFormat
+import dev.muntedcrocodile.filexplorer.archive.ArchivePasswords
 import dev.muntedcrocodile.filexplorer.archive.ArchiveStaging
 import dev.muntedcrocodile.filexplorer.archive.CreateJob
 import dev.muntedcrocodile.filexplorer.archive.ExtractJob
@@ -111,6 +112,7 @@ class LocalNetworkJobsTest {
         @Volatile var blockedAfterMoves = Int.MAX_VALUE
         /** Reading a file from the server. */
         @Volatile var blockedInput = false
+        @Volatile var onInput: () -> Unit = {}
         /** The next upload loses its connection, and the next one is blocked. */
         @Volatile var lostUpload = false
         /** Blocks the first request after the time of a file was set. */
@@ -188,6 +190,7 @@ class LocalNetworkJobsTest {
             }
             override fun list(path: String) = (folders + files.keys).filter { it != "/" && RemotePaths.parent(it) == path }.map(::stat)
             override fun openInput(path: String, offset: Long): InputStream {
+                onInput()
                 while (blockedInput) blocked(conn).let { if (!LocalNetwork.waited(conn, it)) throw it }
                 return (files[path] ?: throw FsException(FsError.NOT_FOUND, path)).bytes.inputStream().also { it.skip(offset) }
             }
@@ -721,6 +724,137 @@ class LocalNetworkJobsTest {
             }
         } finally { setup.end() }
         for (folder in listOf("a", "b", "c")) assertEquals("one", Files.readString(local.resolve(folder).resolve("one")))
+    }
+
+    private fun again(name: String) = "Approve the copy of $name again: cancel this job and start a new extraction."
+
+    /** An extraction from the server, with an approval for each copy it needs. None is made yet. */
+    private suspend fun Setup.fromServer(nested: Boolean): JSONObject {
+        val inner = Files.readAllBytes(newZip())
+        val bytes = if (!nested) inner else ByteArrayOutputStream().also { out ->
+            java.util.zip.ZipOutputStream(out).use { it.putNextEntry(java.util.zip.ZipEntry("inner.zip")); it.write(inner); it.closeEntry() }
+        }.toByteArray()
+        server.files["/a.zip"] = Node(bytes, 1_600_000_000_000, 1_000)
+        val outer = at("/a.zip")
+        val requests = mutableListOf(ArchiveStaging.needed(outer)!!)
+        val archive = if (nested) Location.Archive(Location.Archive(outer, "inner.zip"), "") else outer
+        if (archive is Location.Archive) {
+            ArchivePasswords.withTab("tab") {
+                ArchiveStaging.stage(ArchiveStaging.needed(outer)!!)
+                requests += ArchiveStaging.needed(archive)!!
+            }
+            assertEquals(archive.container, requests.last().container)
+            // The jobs of these tests are not in the app's own queue.
+            ArchiveStaging.clear()
+            assertEquals(outer, ArchiveStaging.needed(archive)!!.container)
+        }
+        Files.createDirectory(local.resolve("dest"))
+        return ExtractJob.spec(archive, null, local.resolve("dest").loc(), "out", null, copyRequests = requests)
+    }
+
+    /**
+     * Blocks an extraction at each of its connections. The text must say at once whether Resume can
+     * go on: not if the approval of a copy is used and the copy is not there. Returns how many jobs
+     * could go on, and how many could not. On SMB a copy belongs to its job, on WebDAV others may use it.
+     */
+    private fun copyInterrupted(protocol: Protocol, nested: Boolean, restart: Boolean, maxHolds: Int = 16): Pair<Int, Int> = runBlocking {
+        var wentOn = 0
+        var ended = 0
+        val dead = setOf(again("a.zip"), again("inner.zip"))
+        for (blockAt in 0..60) {
+            val server = Server(protocol)
+            val folder = Files.createDirectory(root.resolve("run-${runs.incrementAndGet()}"))
+            val setup = if (server.dav) Setup(server, folder, Http(server).also { closers += it::close }::open) else Setup(server, folder)
+            try {
+                withTimeout(20_000) {
+                    val spec = setup.fromServer(nested)
+                    setup.queue.maxHolds = maxHolds
+                    server.connections.set(0)
+                    server.blockedFrom = blockAt
+                    val id = setup.queue.submit(ExtractJob.kind, "Extract", spec)
+                    var job = setup.until(id) { it.status == JobStatus.PAUSED || it.status.finished }
+                    if (job.status == JobStatus.COMPLETED) return@withTimeout
+                    assertEquals("$blockAt: ${job.error}", JobStatus.PAUSED, job.status)
+                    if (restart) {
+                        setup.restart()
+                        job = setup.queue.jobs.value.single()
+                    }
+                    val text = job.current.orEmpty()
+                    // The first Resume comes without the permission.
+                    val before = server.connections.get()
+                    setup.queue.resume(id)
+                    if (text in dead) {
+                        delay(200) // it pauses again too fast to be seen running
+                        assertEquals("$blockAt", text, setup.until(id) { it.status == JobStatus.PAUSED || it.status.finished }.current)
+                        assertEquals("$blockAt: the server was asked", before, server.connections.get())
+                    } else {
+                        assertTrue("$blockAt: $text", text.endsWith("Choose Resume to allow it and go on."))
+                        while (server.connections.get() == before) delay(5)
+                        assertEquals("$blockAt", text, setup.until(id) { it.status == JobStatus.PAUSED && it.current == text || it.status.finished }.current)
+                    }
+                    server.allow()
+                    setup.queue.resume(id)
+                    if (text in dead) {
+                        delay(200) // it pauses again too fast to be seen running
+                        assertEquals("$blockAt", text, setup.until(id) { it.status == JobStatus.PAUSED || it.status.finished }.current)
+                        assertEquals("$blockAt: copied again", before, server.connections.get())
+                        ended++
+                    } else {
+                        job = setup.until(id) { it.status.finished || it.current in dead }
+                        assertEquals("$blockAt: $text ${job.current} ${job.error}", JobStatus.COMPLETED, job.status)
+                        assertEquals("one", Files.readString(setup.local.resolve("dest/out/one")))
+                        wentOn++
+                    }
+                }
+            } finally { setup.end() }
+            if (server.blockedFrom == blockAt) return@runBlocking wentOn to ended // it had no more connections
+        }
+        error("The extraction never ended")
+    }
+
+    @Test fun aJobInterruptedInACopySaysAtOnceThatItCannotGoOn() {
+        for (nested in listOf(false, true)) for (protocol in SERVERS) {
+            val (wentOn, ended) = copyInterrupted(protocol, nested, restart = true)
+            assertTrue("$protocol, nested $nested: $wentOn went on, $ended did not", wentOn > 1 && ended > 1)
+        }
+    }
+
+    @Test fun aCopyThatFailsWithoutThePermissionSaysThatItNeedsANewApproval() {
+        for (nested in listOf(false, true)) for (protocol in SERVERS) {
+            val (wentOn, ended) = copyInterrupted(protocol, nested, restart = false, maxHolds = 0)
+            assertTrue("$protocol, nested $nested: $wentOn went on, $ended did not", wentOn > 1 && ended > 1)
+        }
+    }
+
+    @Test fun aCopyThatWaitsForThePermissionGoesOnWithoutANewApproval() {
+        for (nested in listOf(false, true)) for (protocol in SERVERS) assertEquals(0, copyInterrupted(protocol, nested, restart = false).second)
+    }
+
+    /** The app ended while bytes arrived, so the job starts by itself afterwards. */
+    @Test fun aJobStoppedInTheMiddleOfACopyAsksForNothing() = runBlocking {
+        for (allowed in listOf(true, false)) {
+            val server = Server(Protocol.SMB)
+            val setup = Setup(server, Files.createDirectory(root.resolve("run-$allowed")))
+            val copying = java.util.concurrent.CountDownLatch(1)
+            val goOn = java.util.concurrent.CountDownLatch(1)
+            try {
+                withTimeout(20_000) {
+                    val spec = setup.fromServer(nested = false)
+                    server.onInput = { copying.countDown(); goOn.await() }
+                    val id = setup.queue.submit(ExtractJob.kind, "Extract", spec)
+                    while (copying.count > 0) delay(5)
+                    if (!allowed) server.blockedFrom = 0
+                    val before = server.connections.get()
+                    setup.restart()
+                    val job = setup.until(id) { it.status == JobStatus.PAUSED || it.status.finished }
+                    assertEquals("allowed $allowed", again("a.zip"), job.current)
+                    assertEquals("allowed $allowed: the server was asked", before, server.connections.get())
+                }
+            } finally {
+                goOn.countDown()
+                setup.end()
+            }
+        }
     }
 
     @Test fun aWaitingJobCanBeCancelledAndOthersRunMeanwhile() = runBlocking {

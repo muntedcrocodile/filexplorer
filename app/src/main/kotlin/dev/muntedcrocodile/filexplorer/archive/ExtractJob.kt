@@ -10,6 +10,7 @@ import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.jobs.ConflictChoice
 import dev.muntedcrocodile.filexplorer.jobs.ConflictDecision
+import dev.muntedcrocodile.filexplorer.jobs.InvalidCheckpoint
 import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
 import dev.muntedcrocodile.filexplorer.jobs.ItemResult
 import dev.muntedcrocodile.filexplorer.jobs.JobContext
@@ -17,6 +18,7 @@ import dev.muntedcrocodile.filexplorer.jobs.JobKind
 import dev.muntedcrocodile.filexplorer.jobs.JobManager
 import dev.muntedcrocodile.filexplorer.jobs.SignOfLife
 import dev.muntedcrocodile.filexplorer.jobs.Transfer
+import dev.muntedcrocodile.filexplorer.remote.LocalNetwork
 import dev.muntedcrocodile.filexplorer.remote.waitsForUser
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -120,6 +122,29 @@ object ExtractJob : JobKind {
 
     override fun onEnded(id: String) = ArchiveAccess.release(id)
 
+    override fun deadEnd(id: String, spec: JSONObject, state: JSONObject): String? = lostCopy(id, spec, state)?.let(::approveAgainText)
+
+    /** Each approved copy, by container. Older records hold a single copyConsent, and copyUsed for the copy it approved. */
+    private fun consents(spec: JSONObject): List<String> =
+        spec.optJSONArray("copyConsents")?.let { a -> (0 until a.length()).map { a.getString(it) } }
+            ?: listOfNotNull(spec.optString("copyConsent").takeIf { it.isNotEmpty() })
+
+    private fun copyUsed(copy: Location, spec: JSONObject, state: JSONObject): Boolean =
+        state.optJSONObject("copiesUsed")?.has(copy.toJson().toString()) == true ||
+            // Older single-consent records only: copyUsed marks their one copy.
+            (!spec.has("copyConsents") && state.has("copyUsed") && spec.optString("copyConsent").let { legacy ->
+                legacy.isNotEmpty() && runCatching { Location.fromJson(JSONArray(legacy).getJSONObject(0)) }.getOrNull() == copy
+            })
+
+    /** An archive whose copy was started, and so has used its approval, but is not there. */
+    private fun lostCopy(id: String, spec: JSONObject, state: JSONObject): Location? = consents(spec).firstNotNullOfOrNull { consent ->
+        runCatching {
+            Location.fromJson(JSONArray(consent).getJSONObject(0)).takeIf { copyUsed(it, spec, state) && !ArchiveStaging.copied(consent, id) }
+        }.getOrNull()
+    }
+
+    private fun approveAgainText(copy: Location) = "Approve the copy of ${copy.name} again: cancel this job and start a new extraction."
+
     /** Parts of the state that have an entry for every file or folder. */
     private val MAPS = setOf("receipts", "directories", "dirMeta", "hardTargets", "planned")
 
@@ -156,10 +181,7 @@ object ExtractJob : JobKind {
         val receipts = state.optJSONObject("receipts") ?: JSONObject().also { state.put("receipts", it) }
         val dirMeta = state.optJSONObject("dirMeta") ?: JSONObject().also { state.put("dirMeta", it) }
         val hardTargets = state.optJSONObject("hardTargets") ?: JSONObject().also { state.put("hardTargets", it) }
-        // Each approved copy, by container. Records from before nested consents hold a
-        // single copyConsent, and copyUsed for the copy it approved.
-        val consents: List<String> = spec.optJSONArray("copyConsents")?.let { a -> (0 until a.length()).map { a.getString(it) } }
-            ?: listOfNotNull(spec.optString("copyConsent").takeIf { it.isNotEmpty() })
+        val consents = consents(spec)
         val copiesUsed = state.optJSONObject("copiesUsed") ?: JSONObject().also { state.put("copiesUsed", it) }
         private val linkTargets = HashSet<String>()
         lateinit var root: String
@@ -207,6 +229,8 @@ object ExtractJob : JobKind {
 
         private suspend fun extractOrFinish() {
             if (maxBytes <= 0 || maxEntries <= 0) throw FsException(FsError.INVALID, "Invalid archive limits")
+            // Before the server is asked for anything: the way there may be blocked, and Resume could not help.
+            if (!state.has("containerVersion")) lostCopy(ctx.id, spec, state)?.let { approveAgain(it, null) }
             correctEarlierSkips()
             val recovered = publication.recover()
             if (!state.has("containerVersion") && (next > 0 || receipts.length() > 0 || recovered != null)) {
@@ -400,43 +424,46 @@ object ExtractJob : JobKind {
         }
 
         private suspend fun resolveArchive(): ArchiveStaging.Resolved {
+            val gone = "Archive changed or the original copy is missing. Start a new extraction."
+            if (state.has("containerVersion") && lostCopy(ctx.id, spec, state) != null) throw FsException(FsError.INVALID, gone)
             repeat(8) {
                 try {
                     return ArchiveStaging.resolve(container)
                 } catch (e: FsException) {
                     if (state.has("containerVersion") &&
                         (ArchiveErrors.stagingNeeded(e) != null || e.error == FsError.NOT_FOUND)) {
-                        throw FsException(FsError.INVALID, "Archive changed or the original copy is missing. Start a new extraction.")
+                        throw FsException(FsError.INVALID, gone)
                     }
                     val needed = ArchiveErrors.stagingNeeded(e) ?: throw e
                     // Each copy needs its own approval, used once; nothing is copied without one.
                     val request = consents.firstNotNullOfOrNull { needed.approved(it) }
-                    if (request == null || copyUsed(needed.container)) approveAgain(needed)
+                    if (request == null || copyUsed(needed.container)) approveAgain(needed.container, StagingNeeded(needed))
                     copiesUsed.put(needed.container.toJson().toString(), true)
                     state.put("copyUsed", true) // so an older build never copies again under this consent
                     ctx.saveState()
                     ctx.progress(0, request.sizeBytes, 0, null, "Copying ${request.name} to app storage")
                     // The job that copies it now may be paused, and needs a slot to go on.
-                    ArchiveStaging.stage(request, waitTurn = { ctx.rest(500) }) { copied, total ->
-                        ctx.progress(copied, total, 0, null, "Copying ${request.name} to app storage")
+                    try {
+                        ArchiveStaging.stage(request, waitTurn = { ctx.rest(500) }) { copied, total ->
+                            ctx.progress(copied, total, 0, null, "Copying ${request.name} to app storage")
+                        }
+                    } catch (e: FsException) {
+                        // Its own text would promise that Resume goes on, but this approval is used.
+                        if (e.cause is InvalidCheckpoint || LocalNetwork.pausing(e) != null) approveAgain(needed.container, e)
+                        throw e
                     }
                 }
             }
             throw FsException(FsError.IO, "Could not prepare ${container.name}")
         }
 
-        private fun copyUsed(copy: Location): Boolean = copiesUsed.has(copy.toJson().toString()) ||
-            // Older single-consent records only: copyUsed marks their one copy.
-            (!spec.has("copyConsents") && state.has("copyUsed") && spec.optString("copyConsent").let { legacy ->
-                legacy.isNotEmpty() && runCatching { Location.fromJson(JSONArray(legacy).getJSONObject(0)) }.getOrNull() == copy
-            })
+        private fun copyUsed(copy: Location): Boolean = copyUsed(copy, spec, state)
 
         /** Pauses without copying. Resume checks again; a new extraction asks for the copy. */
-        private fun approveAgain(needed: ArchiveStaging.Request): Nothing {
-            val prompt = "Approve the copy of ${needed.name} again: cancel this job and start a new extraction."
-            val pause = dev.muntedcrocodile.filexplorer.jobs.ConfirmableCheckpoint(prompt, emptyList())
-            pause.initCause(StagingNeeded(needed))
-            throw FsException(FsError.INVALID, prompt, pause)
+        private fun approveAgain(copy: Location, cause: Throwable?): Nothing {
+            val pause = dev.muntedcrocodile.filexplorer.jobs.ConfirmableCheckpoint(approveAgainText(copy), emptyList())
+            cause?.let(pause::initCause)
+            throw FsException(FsError.INVALID, approveAgainText(copy), pause)
         }
 
         private fun selected(path: String): String? {

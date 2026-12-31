@@ -354,6 +354,15 @@ object ArchiveStaging {
         return generation.takeIf { it.file.isFile && it.file.length() == it.length && identity.revision == it.version }
     }
 
+    /** Whether the copy that [consent] approved is complete, for [job]. Doesn't contact the server. */
+    @Synchronized internal fun copied(consent: String, job: String): Boolean {
+        val parts = JSONArray(consent)
+        val container = Location.fromJson(parts.getJSONObject(0))
+        return listOf(null, JOB + job).any { owner ->
+            staged[Key(container, owner)]?.let { it.version == parts.getString(1) && it.file.isFile && it.file.length() == it.length } == true
+        }
+    }
+
     /** New navigation or extraction requests never reuse a weak source's earlier consent. */
     fun needed(location: Location): Request? {
         val container = if (location is Location.Archive) location.container else location
