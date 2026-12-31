@@ -48,4 +48,19 @@ class SideKeysTest {
         }
         assertEquals("the strip follows the language", View.LAYOUT_DIRECTION_INHERIT, directionBeside(null))
     }
+
+    /** Text whose lines are [line] high in the 810 by 140 that the open keyboard left on a phone, where the keys went away at 33. */
+    private fun place(wanted: KeySide?, line: Int, height: Int = 140) = placeKeys(
+        wanted, 810, height, 30 + 5 * 48, 2 * 34, columns = { (it - 8) * 2 / line },
+        textHeight = { it * line + 8 }, keysHeight = { if (it == 0) 0 else it * 34 + 6 },
+    )
+
+    @Test fun largeTextMovesTheKeysBelowItAndNeverTakesThemAway() {
+        for (side in KeySide.entries) {
+            assertEquals(KeysPlace(side, 0), place(side, 16))
+            for (line in 27..56) assertEquals("$line", KeysPlace(null, 1), place(side, line))
+        }
+        assertEquals("not a single line would be left", KeysPlace(null, 0), place(KeySide.RIGHT, 33, height = 80))
+        assertEquals("as before where the keys belong below", KeysPlace(null, 0), place(null, 33))
+    }
 }

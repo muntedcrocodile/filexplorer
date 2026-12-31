@@ -34,6 +34,20 @@ internal const val LEAST_COLUMNS = 40
 internal fun keysFitBeside(width: Int, height: Int, keysWidth: Int, keysHeight: Int, columns: (width: Int) -> Int): Boolean =
     height >= keysHeight && columns(width - keysWidth) >= LEAST_COLUMNS
 
+/** Where the keys go: on [side] of the text, or below it in [rows] rows. */
+internal data class KeysPlace(val side: KeySide?, val rows: Int)
+
+/**
+ * The place of the keys if [wanted] is the side for them, or null if they belong below the text in any case. If they do
+ * not fit on that side, one row stays below even a single line of text: large text must not take CTRL and the arrows away.
+ */
+internal fun placeKeys(
+    wanted: KeySide?, width: Int, height: Int, keysWidth: Int, keysLeast: Int, columns: (width: Int) -> Int,
+    textHeight: (lines: Int) -> Int, keysHeight: (rows: Int) -> Int,
+): KeysPlace =
+    if (wanted != null && keysFitBeside(width, height, keysWidth, keysLeast, columns)) KeysPlace(wanted, 0)
+    else KeysPlace(null, keyRows(height, textHeight, keysHeight, least = if (wanted == null) 3 else 1))
+
 /**
  * How far the keys stay away from the edge of the window: out of the area where a swipe means Back. [gesture] is that
  * area and [safe] what the page already leaves free there, both from the edge. [least] is the margin without such an area.

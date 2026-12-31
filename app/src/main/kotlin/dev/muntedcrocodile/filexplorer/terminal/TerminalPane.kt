@@ -205,10 +205,13 @@ internal fun TerminalArea(
 
 private fun menuKeyLabel(kind: ShellKind) = "Shell: ${kind.label}"
 
-/** Rows of keys that fit into [height] beside the text. Reading the terminal comes first. */
-internal fun keyRows(height: Int, textHeight: (lines: Int) -> Int, keysHeight: (rows: Int) -> Int): Int = when {
+/**
+ * Rows of keys that fit into [height] below the text. Reading the terminal comes first: one row needs [least] lines of
+ * text above it.
+ */
+internal fun keyRows(height: Int, textHeight: (lines: Int) -> Int, keysHeight: (rows: Int) -> Int, least: Int = 3): Int = when {
     height - keysHeight(2) >= textHeight(5) -> 2
-    height - keysHeight(1) >= textHeight(3) -> 1
+    height - keysHeight(1) >= textHeight(least) -> 1
     else -> 0
 }
 
@@ -284,10 +287,12 @@ internal class TerminalWorkspace(context: Context) : LinearLayout(context) {
         fitHeight = height
         fitSide = side
         fitMargin = margin
-        val beside = side?.takeIf { keysFitBeside(width, height, keys.widthBeside(margin), keys.leastHeightBeside, terminal::columnsIn) }
+        val (beside, rows) = placeKeys(
+            side, width, height, keys.widthBeside(margin), keys.leastHeightBeside, terminal::columnsIn, terminal::heightOf, keys::heightOf,
+        )
         place(beside, margin)
         keys.standBeside(beside, margin, height)
-        if (beside == null) keys.rows = keyRows(height, terminal::heightOf, keys::heightOf)
+        if (beside == null) keys.rows = rows
         onKeys(keys.rows, beside)
     }
 
