@@ -84,9 +84,11 @@ python3 tools/ci/verify_sora_numbers.py app/build/outputs/apk/debug/app-debug.ap
 
 ## The modified Bouncy Castle
 
-FileXplorer leaves six parts out of Bouncy Castle's provider library, `bcprov`. The app uses none of
+FileXplorer leaves seven parts out of Bouncy Castle's provider library, `bcprov`. The app uses none of
 them. For PhotonBeetle, Elephant, GIFT-COFB, Kupyna and Streebog we found no licence for the code
-that they follow. The code that ZUC follows has no licence that we can use. The classes of each part are
+that they follow. The code that ZUC follows has no licence that we can use. Kalyna names a source
+without a licence. One of its authors published a similar version under the MIT licence later, but we
+could not show that it covers this code. The classes of each part are
 listed in [bouncy-castle-removed.txt](../buildSrc/src/main/resources/bouncy-castle-removed.txt).
 
 After Gradle has verified the downloaded library, `StripBouncyCastle` in `buildSrc` removes the classes
@@ -99,12 +101,16 @@ Some names stay behind. None of the app's code reaches them:
 - `BcDefaultDigestProvider` in `bcpkix` can still create the two Streebog digests, which gives
   `NoClassDefFoundError`. Its helper classes stay, because without them none of its other digests would
   work. R8 has a `-dontwarn` rule for exactly these two digests, so it reports any other use.
+- Bouncy Castle asks whether a cipher is a `DSTU7624Engine`, Kalyna's class, before it uses AES in CTR,
+  GCM or CCM mode. So the app has
+  [an empty class with that name](../app/src/main/java/org/bouncycastle/crypto/engines/DSTU7624Engine.java).
+  The question is always answered with no. Without the class, SSH connections would fail.
 - `ecgost12/KeyFactorySpi` has to stay: the provider creates it when it starts.
 
 `assemble` also runs `verify<Variant>BouncyCastle`, which searches the finished APK. It looks for the
-names of the six parts in any package, and for the number tables that their code needs, which stay
-the same when a class gets another name. Kupyna and GIFT-COFB share their tables with ciphers that we
-do ship, so only names can find those two. Release verification runs the same check, and you can check
+names of the seven parts in any package, and for the number tables that their code needs, which stay
+the same when a class gets another name. GIFT-COFB shares its tables with Romulus, which we do ship, so
+only names can find it. The check also makes sure that the class with Kalyna's name is ours. Release verification runs the same check, and you can check
 any APK yourself:
 
 ```bash
@@ -113,7 +119,7 @@ python3 tools/ci/verify_bouncy_castle.py app/build/outputs/apk/debug/app-debug.a
 
 The build fails if the downloaded library is not the reviewed one. After a Bouncy Castle update:
 
-1. Look for the six parts under new names or in new places, also in `bcpkix` and `bcutil`. Compare the
+1. Look for the seven parts under new names or in new places, also in `bcpkix` and `bcutil`. Compare the
    list of classes with the old version, and correct `bouncy-castle-removed.txt`.
 2. Look for new code that follows a source outside Bouncy Castle, and check its licence. Add a notice to
    [BouncyCastle-ports-NOTICE.txt](../app/src/main/assets/notices/BouncyCastle-ports-NOTICE.txt), or add
@@ -124,12 +130,12 @@ The build fails if the downloaded library is not the reviewed one. After a Bounc
    the server and emulator tests. `MinifiedCryptoTest` starts the provider in the minified app.
 
 To put a part back, delete its section from the list and correct the notices. For Streebog, delete the
-two `-dontwarn` rules as well. These tests expect the part to be missing, so they then fail. Take the
+two `-dontwarn` rules as well, and for Kalyna our class. These tests expect the part to be missing, so they then fail. Take the
 part out of them and correct the number of classes:
 
-- `BouncyCastleTest`, a unit test: `removedClassesAreGone` for every part. For Kupyna, ZUC and Streebog
-  also `removedAlgorithmsAreRefused` and `onlyStreebogIsRegisteredWithoutItsClass`.
-- `MinifiedCryptoTest`, on the emulator: for Kupyna, ZUC and Streebog.
+- `BouncyCastleTest`, a unit test: `removedClassesAreGone` for every part. For Kupyna, ZUC,
+  Streebog and Kalyna also `removedAlgorithmsAreRefused` and `onlyStreebogIsRegisteredWithoutItsClass`.
+- `MinifiedCryptoTest`, on the emulator: for Kupyna, ZUC, Streebog and Kalyna.
 - `tools/ci/test_verify_bouncy_castle.py`: for every part. Delete the part from `PARTS` in
   `verify_bouncy_castle.py` too.
 

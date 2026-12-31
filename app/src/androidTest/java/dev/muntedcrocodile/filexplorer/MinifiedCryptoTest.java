@@ -44,7 +44,7 @@ public final class MinifiedCryptoTest {
         for (String name : new String[] {"DH", "ECDH"}) KeyAgreement.getInstance(name, provider);
         for (String name : new String[] {"EC", "RSA", "ML-KEM-768"}) KeyPairGenerator.getInstance(name, provider);
         for (String name : new String[] {"SHA256withECDSA", "SHA512withRSA"}) Signature.getInstance(name, provider);
-        for (String name : new String[] {"AES/CTR/NoPadding", "AES/GCM/NoPadding", "CHACHA"}) Cipher.getInstance(name, provider);
+        for (String name : new String[] {"AES/CTR/NoPadding", "AES/GCM/NoPadding", "AES/CCM/NoPadding", "CHACHA"}) Cipher.getInstance(name, provider);
         for (String name : new String[] {"HmacSHA256", "HmacSHA512", "POLY1305"}) Mac.getInstance(name, provider);
         // Android builds the trust store for WebDAV on this one.
         KeyStore.getInstance("BKS", provider).load(null, null);
@@ -55,6 +55,7 @@ public final class MinifiedCryptoTest {
         }
 
         assertThrows(NoSuchAlgorithmException.class, () -> Cipher.getInstance("ZUC-128", provider));
+        assertThrows(NoSuchAlgorithmException.class, () -> Cipher.getInstance("DSTU7624", provider));
         assertThrows(NoSuchAlgorithmException.class, () -> MessageDigest.getInstance("DSTU7564-256", provider));
         assertThrows(NoSuchAlgorithmException.class, () -> MessageDigest.getInstance("GOST3411-2012-256", provider));
     }

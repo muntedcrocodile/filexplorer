@@ -12,8 +12,11 @@ names alone would miss a class that a library update or R8 renamed. So this sear
 - tables: the constants that the algorithms calculate with. D8 and R8 store them as plain bytes. This
   finds the code of a part whatever everything in it is called, also in another library.
 
-Kupyna and GIFT-COFB share their tables with ciphers that stay, Kalyna and Romulus, so only names can
-find those two. To show that both searches work on this APK, they must find Kalyna.
+GIFT-COFB shares its tables with Romulus, a cipher that stays, so only names can find it. To show that
+both searches work on this APK, they must find Romulus.
+
+An empty class of FileXplorer has the name of Kalyna's engine, because Bouncy Castle asks for that name.
+It has a marker field, and nothing else may be in it.
 """
 import re
 import sys
@@ -32,6 +35,8 @@ class Part(NamedTuple):
     tables: tuple = ()  # (bytes in a number, the first numbers of a table)
 
 
+# Kalyna and Kupyna, by the same authors, calculate with the same tables.
+KALYNA_TABLES = ((1, 'a8435f066b756c5971df879517f0d809'), (1, 'cebbeb92eacb13c1e93ad6b2d29017f8'))
 PARTS = {
     'PhotonBeetle': Part(
         r'photon.?beetle',
@@ -41,7 +46,7 @@ PARTS = {
         tables=((1, 'eeedebe0e2e1e4efe7eae8e5e9ece3e6'), (1, '01828a008b0181098a88090a8b8b8903'))),
     'GIFT-COFB': Part(r'gift.?cofb'),
     # The provider's list of digests and the object identifiers.
-    'Kupyna': Part(r'dstu.?7564|kupyna', r'DSTU7564|dstu7564(digest|mac)_\d+'),
+    'Kupyna': Part(r'dstu.?7564|kupyna', r'DSTU7564|dstu7564(digest|mac)_\d+', KALYNA_TABLES),
     # R8 could give something the short name "zuc", so more has to follow.
     'ZUC': Part(
         r'zuc[ _-]?(\d|iv|mac|engine)',
@@ -62,11 +67,19 @@ PARTS = {
         ((1, 'b1085bda1ecadae9ebcb2f81c0657c1f'),
          (8, 'd01f715b5c7ef8e616fa240980778325a8a42e857ee049c8'),
          (8, 'de553f8c05a811c81906b59631b4f565436e70d6b1964ff7'))),
+    # The provider's list of ciphers, the object identifiers, and the general modes that name the standard.
+    'Kalyna': Part(
+        r'dstu.?7624|kalyna',
+        r'DSTU7624|dstu7624[a-z]+_\d+|dstu7624Engine|Nb = 4 is recommended by DSTU7624 but .*'
+        r'|DSTU7624Engine\.java|Lorg/bouncycastle/crypto/engines/DSTU7624Engine;',
+        KALYNA_TABLES),
 }
 # Hashes that D8 and R8 write into names and notes, where any letters can meet by chance.
 GENERATED = re.compile(r'\$r8\$lambda\$[\w-]{27}$|~~~\{')
-KALYNA = 'Lorg/bouncycastle/crypto/engines/DSTU7624Engine;'
-KALYNA_TABLE = (1, 'a8435f066b756c5971df879517f0d809')
+# Classes on the list whose name FileXplorer uses again, with every member of the new class.
+REPLACED = {'org/bouncycastle/crypto/engines/DSTU7624Engine': ['<init>()V', 'FILEXPLORER_REPLACEMENT:Z']}
+ROMULUS = 'Lorg/bouncycastle/crypto/engines/RomulusEngine;'
+ROMULUS_TABLE = (1, '654c6a424b63436b55755a7a')
 
 
 def removed_parts(text):
@@ -114,8 +127,8 @@ def verify(apk, removed=None):
     with zipfile.ZipFile(apk) as archive:
         files = [archive.read(name) for name in archive.namelist() if re.fullmatch(r'classes\d*\.dex', name)]
     strings, classes = read(files)
-    if KALYNA not in classes or not contains(files, KALYNA_TABLE):
-        raise ValueError('Cannot find Kalyna, which this check uses to show that its searches work')
+    if ROMULUS not in classes or not contains(files, ROMULUS_TABLE):
+        raise ValueError('Cannot find Romulus, which this check uses to show that its searches work')
     # Most strings name no part. One search for all of them is much faster than one for each part.
     anything = re.compile('|'.join(part.names for part in PARTS.values()), re.IGNORECASE)
     strings = sorted(text for text in strings if anything.search(text) and not GENERATED.match(text))
@@ -126,7 +139,11 @@ def verify(apk, removed=None):
             if re.search(part.names, text, re.IGNORECASE) and not re.fullmatch(part.stays, text):
                 problems.append(f'{name}: {text[:200]!r}')
         # Another class may refer to a removed one, but the class itself must not be there.
-        problems += [f'{name}: class {c}' for c in listed if f'L{c};' in classes]
+        problems += [f'{name}: class {c}' for c in listed if f'L{c};' in classes and c not in REPLACED]
+        for c in REPLACED.keys() & set(listed):
+            found = [members for data in files for members in Dex(data).definitions(f'L{c};')]
+            if found != [REPLACED[c]]:
+                problems.append(f'{name}: class {c} is not FileXplorer\'s empty replacement')
         problems += [f'{name}: table {table[1]}' for table in part.tables if contains(files, table)]
     if problems:
         raise ValueError('The APK contains removed parts of Bouncy Castle. See docs/development.md.\n'
