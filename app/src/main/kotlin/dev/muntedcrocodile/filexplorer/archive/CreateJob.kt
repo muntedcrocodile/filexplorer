@@ -330,8 +330,12 @@ object CreateJob : JobKind {
     private class ZipWriter(out: OutputStream) : Writer() {
         private val zip = ZipArchiveOutputStream(out).apply { setUseZip64(Zip64Mode.AsNeeded) }
 
-        private fun entry(name: String, e: Entry, unixMode: Int) = ZipArchiveEntry(name).apply {
-            setUnixMode(unixMode)
+        /** A new entry has DOS rules for its name until it has a Unix mode, so the name is set again after that. */
+        private class NamedEntry(name: String, unixMode: Int) : ZipArchiveEntry(name) {
+            init { setUnixMode(unixMode); setName(name) }
+        }
+
+        private fun entry(name: String, e: Entry, unixMode: Int) = NamedEntry(name, unixMode).apply {
             e.modified?.let { setLastModifiedTime(FileTime.fromMillis(it)) }
         }
 

@@ -8,6 +8,7 @@ import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.jobs.ConflictChoice
 import dev.muntedcrocodile.filexplorer.jobs.ConflictDecision
 import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
+import dev.muntedcrocodile.filexplorer.jobs.ItemResult
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -68,6 +69,52 @@ class ArchiveRoundTripTest {
         try { ExtractJob.run(spec, ctx) } finally { ExtractJob.onTerminal(spec) }
         ctx
     }
+
+    /** Files, a folder and a link, each selected by itself and once more inside a folder. */
+    private fun punctuatedNames(format: ArchiveFormat, password: String? = null) = runBlocking {
+        val files = listOf("back\\slash.txt", "\\first", "last\\", "C:\\x y.txt", "a:b.txt", " spaces  in it ", "it's \"quoted\".txt", "Ärger ß.txt", "😀.txt")
+        val top = Files.createDirectories(root.resolve("names"))
+        for (dir in listOf(top, Files.createDirectories(top.resolve("fol\\der")))) {
+            for (name in files) Files.writeString(dir.resolve(name), "text of $name")
+            Files.createDirectory(dir.resolve("empty\\one"))
+            Files.createSymbolicLink(dir.resolve("li\\nk"), Paths.get("back\\slash.txt"))
+        }
+        fun tree(dir: Path) = Files.walk(dir).use { all ->
+            all.filter { it != dir }.toList().associate { path ->
+                dir.relativize(path).toString() to when {
+                    Files.isSymbolicLink(path) -> "link to ${Files.readSymbolicLink(path)}"
+                    Files.isDirectory(path) -> "folder"
+                    else -> Files.readString(path)
+                }
+            }
+        }
+        val want = tree(top)
+        assertEquals(2 * (files.size + 2) + 1, want.size)
+
+        val out = Files.createDirectories(root.resolve("out"))
+        val sources = Files.list(top).use { all -> all.sorted().toList().map { it.loc() } }   // a link comes after its target
+        val spec = CreateJob.spec(sources, out.loc(), "names", format, password?.let { ArchivePasswords.remember(it.toCharArray()) })
+        val ctx = FakeJobContext()
+        try { CreateJob.run(spec, ctx) } finally { CreateJob.onTerminal(spec) }
+        assertEquals(ctx.results.toString(), listOf(ItemOutcome.DONE), ctx.results.map { it.outcome })
+        assertTrue(ctx.results.toString(), ctx.results.single().message.orEmpty().startsWith("${want.size} items"))
+
+        val archive = Files.move(out.resolve("names"), out.resolve("names." + format.name.lowercase().replace('_', '.'))).loc()
+        fun listed(dir: Location, prefix: String): List<String> = ArchiveFileSystem.list(dir).entries.flatMap {
+            listOf(prefix + it.name) + if (it.isDirectory) listed(it.location, "$prefix${it.name}/") else emptyList()
+        }
+        assertEquals(want.keys.sorted(), listed(archiveRootOf(archive), "").sorted())
+        val dest = root.resolve("dest")
+        val extracted = extract(archive, dest, password = password)
+        assertEquals(emptyList<ItemResult>(), extracted.results.filter { it.outcome != ItemOutcome.DONE })
+        assertEquals(want, tree(dest.resolve("x")))
+    }
+
+    @Test fun zipKeepsPunctuationInNames() = punctuatedNames(ArchiveFormat.ZIP)
+    @Test fun encryptedZipKeepsPunctuationInNames() = punctuatedNames(ArchiveFormat.ZIP, "secret")
+    @Test fun tarKeepsPunctuationInNames() = punctuatedNames(ArchiveFormat.TAR)
+    @Test fun tarGzKeepsPunctuationInNames() = punctuatedNames(ArchiveFormat.TAR_GZ)
+    @Test fun tarXzKeepsPunctuationInNames() = punctuatedNames(ArchiveFormat.TAR_XZ)
 
     private fun checkListing(container: Location, links: Boolean = true, timeSlack: Long = 0) {
         val rootLoc = archiveRootOf(container)
