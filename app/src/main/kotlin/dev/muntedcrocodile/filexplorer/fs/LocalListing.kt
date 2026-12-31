@@ -37,7 +37,7 @@ internal fun listDirectory(path: String, open: () -> DirectoryReader, entry: (St
                     entries.add(entry(name))
                 } catch (e: FsException) {
                     failures++
-                    if (problems.size < 5) problems.add("$name: ${e.userMessage}")
+                    if (problems.size < 5) problems.add(visibleName("$name: ${e.userMessage}"))
                 }
             }
         }
