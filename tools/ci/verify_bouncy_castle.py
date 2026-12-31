@@ -35,7 +35,8 @@ class Part(NamedTuple):
     tables: tuple = ()  # (bytes in a number, the first numbers of a table)
 
 
-# Kalyna and Kupyna, by the same authors, calculate with the same tables.
+# Kalyna and Kupyna, by the same authors, calculate with the same tables. If one of them is put back, only
+# names can find the other.
 KALYNA_TABLES = ((1, 'a8435f066b756c5971df879517f0d809'), (1, 'cebbeb92eacb13c1e93ad6b2d29017f8'))
 PARTS = {
     'PhotonBeetle': Part(
@@ -132,6 +133,8 @@ def verify(apk, removed=None):
     # Most strings name no part. One search for all of them is much faster than one for each part.
     anything = re.compile('|'.join(part.names for part in PARTS.values()), re.IGNORECASE)
     strings = sorted(text for text in strings if anything.search(text) and not GENERATED.match(text))
+    # The tables of a part that is not on the list may be there, also when a removed part shares them.
+    present = {table for name, part in PARTS.items() if name not in removed for table in part.tables}
     problems = []
     for name, listed in removed.items():
         part = PARTS[name]
@@ -144,7 +147,8 @@ def verify(apk, removed=None):
             found = [members for data in files for members in Dex(data).definitions(f'L{c};')]
             if found != [REPLACED[c]]:
                 problems.append(f'{name}: class {c} is not FileXplorer\'s empty replacement')
-        problems += [f'{name}: table {table[1]}' for table in part.tables if contains(files, table)]
+        problems += [f'{name}: table {table[1]}' for table in part.tables
+                     if table not in present and contains(files, table)]
     if problems:
         raise ValueError('The APK contains removed parts of Bouncy Castle. See docs/development.md.\n'
                          + '\n'.join(problems))
