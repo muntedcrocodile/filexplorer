@@ -288,7 +288,7 @@ internal fun cutShortText(files: Int): String = when (files) {
 
 internal fun contentHint(remote: Boolean, archive: Boolean = false): String =
     (if (remote) "Content search downloads data from this location and may read ahead. " else "") +
-        (if (archive) "Search cannot read encrypted files in this archive. Open the file in the editor and use Find. " else "") +
+        (if (archive) "Search cannot read encrypted files in this archive. Extract them and search the copies. If a file opens in the editor, you can use Find there. " else "") +
         "Only the first ${Search.CONTENT_LIMIT_TEXT} of each file is searched."
 
 internal fun unsearchedPlaces(count: Int): String = if (count == 1) "1 place could not be searched" else "$count places could not be searched"

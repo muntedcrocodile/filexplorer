@@ -214,8 +214,8 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
 - Search checks entries up to 64 levels below the starting folder. Start farther down to search
   deeper folders. It lists the first 5,000 matches and counts the rest.
 - Content search reads the first 8 MiB of each file as UTF-8. It skips files that look binary,
-  including many UTF-16 files. Search cannot read encrypted files inside an archive. Open an
-  encrypted text file in the editor and use **Find**.
+  including many UTF-16 files. Search cannot read encrypted files inside an archive. Extract them
+  and search the copies. If a file is small enough to open in the editor, you can use **Find** there.
 - Other apps cannot open a file in FileXplorer through "Open with" or "Share".
 
 **Servers**

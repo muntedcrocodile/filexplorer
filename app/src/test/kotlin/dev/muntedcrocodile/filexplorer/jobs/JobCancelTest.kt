@@ -303,13 +303,49 @@ class JobCancelTest {
         return id
     }
 
-    @Test fun cancellingAStalledDownloadExplainsTheInterruptedRead() = cancelDownload { java.net.SocketException("Socket closed") }
+    @Test fun cancellingAStalledDownloadLeavesNoResult() = cancelDownload { java.net.SocketException("Socket closed") }
 
-    @Test fun cancellingAStalledSmbDownloadExplainsTheInterruptedRead() = cancelDownload {
+    @Test fun cancellingAStalledSmbDownloadLeavesNoResult() = cancelDownload {
         SmbSession.smbError("/dest/file", java.net.SocketException("Socket closed"))
     }
 
-    private fun cancelDownload(failure: () -> Exception) = runBlocking {
+    @Test fun aCancelledDownloadThatLeavesAFileNamesIt() = cancelDownload(
+        dest = { root ->
+            object : TransferTestFs(root) {
+                override fun delete(location: Location) = throw FsException(FsError.IO, "Input/output error")
+            }
+        },
+        check = { job, left ->
+            val result = job.results.single()
+            assertEquals(ItemOutcome.FAILED, result.outcome)
+            assertEquals("Cancelled. Check ${left.single()}.", result.message)
+        },
+    ) { java.net.SocketException("Socket closed") }
+
+    @Test fun aFailedDestinationKeepsItsReasonAfterCancel() = cancelDownload(
+        dest = { root ->
+            object : TransferTestFs(root) {
+                override fun writeWithReceipt(location: Location, write: (OutputStream) -> Unit): String? {
+                    try { write(OutputStream.nullOutputStream()) } catch (_: IOException) {}
+                    throw IOException("No space left on device")
+                }
+            }
+        },
+        check = { job, left ->
+            assertEquals(emptyList<String>(), left)
+            assertEquals("There is not enough free space for \"file\". Free up space and try again.", job.results.single().message)
+        },
+    ) { java.net.SocketException("Socket closed") }
+
+    private fun cancelDownload(
+        dest: (Path) -> TransferTestFs = ::TransferTestFs,
+        check: (JobSnapshot, List<String>) -> Unit = { job, left ->
+            assertEquals(JobStatus.CANCELLED, job.status)
+            assertEquals(emptyList<ItemResult>(), job.results)
+            assertEquals(emptyList<String>(), left)
+        },
+        failure: () -> Exception,
+    ) = runBlocking {
         withTimeout(60_000) {
             val gate = Gate()
             val server = Server().apply {
@@ -318,19 +354,18 @@ class JobCancelTest {
                     try { gate.hold(closed) } catch (e: FsException) { throw failure() }
                 }
             }
-            val dest = temp.newFolder().toPath()
-            FileSystems.register(TransferTestFs(dest))
+            val folder = temp.newFolder().toPath()
+            FileSystems.register(dest(folder))
             val dir = temp.newFolder()
             val q = queue(Journal(dir), transfer())
             val id = q.submit(TransferJob.kind, "Copy", JSONObject()
                 .put("sources", JSONArray().put(server.dir.copy(path = "/dest/file").toJson()))
-                .put("dest", dest.loc().toJson()).put("move", false))
+                .put("dest", folder.loc().toJson()).put("move", false))
             gate.awaitReached()
             q.cancel(id)
             val job = q.settled(id, dir)
             assertEquals("contents", server.text("file"))
-            assertTrue(dest.names().isEmpty())
-            assertEquals("Cancelled", job.results.single().message)
+            check(job, folder.names().sorted())
         }
     }
 

@@ -122,7 +122,7 @@ class SearchSessionTest {
     }
 
     @Test fun onlyArchiveSearchExplainsEncryptedFiles() {
-        assertTrue(contentHint(false, archive = true).contains("Open the file in the editor and use Find"))
+        assertTrue(contentHint(false, archive = true).contains("Extract them and search the copies. If a file opens in the editor"))
         assertFalse(contentHint(false).contains("encrypted"))
     }
 

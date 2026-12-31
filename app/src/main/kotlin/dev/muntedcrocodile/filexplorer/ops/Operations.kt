@@ -51,6 +51,7 @@ import dev.muntedcrocodile.filexplorer.remote.signInGivenUp
 import dev.muntedcrocodile.filexplorer.remote.webDavDeletePrefix
 import dev.muntedcrocodile.filexplorer.remote.webDavIsolationName
 import java.io.File
+import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.net.URLDecoder
@@ -1892,7 +1893,23 @@ private class TransferRun(
         return item.matches(item.fs.stat(item.source.location))
     }
 
-    private suspend fun sourceHash(item: Item) = sha256(item) { item.fs.openInput(item.source.location) }
+    private suspend fun sourceHash(item: Item) = sha256(item) { item.openSource() }
+
+    /** Why the last read of a source on a server failed. It tells a cancelled download from a failed destination. */
+    private var failedRead: Exception? = null
+
+    private fun Item.openSource(): InputStream {
+        failedRead = null
+        val from = source.location
+        val files = this@openSource.fs
+        if (from !is Location.Remote) return files.openInput(from)
+        fun <T> noting(read: () -> T): T = try { read() } catch (e: Exception) { failedRead = e; throw e }
+        val input = noting { files.openInput(from) }
+        return object : FilterInputStream(input) {
+            override fun read() = noting { input.read() }
+            override fun read(b: ByteArray, off: Int, len: Int) = noting { input.read(b, off, len) }
+        }
+    }
 
     private suspend fun transfer(item: Item) {
         val src = item.source
@@ -2251,11 +2268,14 @@ private class TransferRun(
             if (verifying && stage.location is Location.Document) return stage.name
             return removeStage(item, stage)
         }
+        // Cancel closes a stalled read. That is no failure of the item, unless a file stays behind.
         fun checkDownloadCancelled(failure: Exception) {
-            if (!publishing && src.location is Location.Remote && RemoteCancellation.current?.unwinding == true) {
-                val message = cleanup()?.let { withStage("Cancelled", it) } ?: "Cancelled"
-                throw FsException(FsError.CANCELLED, message, failure)
-            }
+            val read = failedRead ?: return
+            if (publishing || RemoteCancellation.current?.unwinding != true ||
+                generateSequence<Throwable>(failure) { it.cause }.none { it === read }) return
+            val left = cleanup()
+            if (left == null && notes.isEmpty()) throw CancellationException("Cancelled")
+            throw FsException(FsError.CANCELLED, left?.let { withStage("Cancelled", it) } ?: "Cancelled", failure)
         }
         /** The complete stage, if publication failed and may have left it. Null if [message] names it already. */
         fun leftStage(message: String?): String? {
@@ -2314,7 +2334,7 @@ private class TransferRun(
                     owned = owned?.current()
                     item.checkParents()
                     if (!copyable(item)) invalid("Item changed. Kept ${src.name}")
-                    val etag = item.fs.openInput(src.location).use { input ->
+                    val etag = item.openSource().use { input ->
                         fs.writeWithReceipt(path) { output ->
                             // The backend's blocking writer calls us synchronously on the IO worker.
                             copied = runBlocking(worker ?: kotlin.coroutines.EmptyCoroutineContext) {
@@ -2433,7 +2453,7 @@ private class TransferRun(
             finish(item, final)
         } catch (failure: FsException) {
             if (failure.cause is InvalidCheckpoint) throw failure
-            if (failure.error == FsError.DISCONNECTED) checkDownloadCancelled(failure)
+            checkDownloadCancelled(failure)
             // The publisher rethrows the source check's own failure only after putting the
             // original back. An unconfirmed rollback arrives wrapped. The stage is still ours.
             if (failure === rejected) publishing = false
