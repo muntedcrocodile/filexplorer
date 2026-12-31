@@ -40,6 +40,17 @@ class SearchRunTest {
         }
     }
 
+    @Test fun theDepthLimitNamesTheFolderThatWasNotSearched() {
+        val dir = tree()
+        try {
+            FileSystems.register(FailingReads(dir))
+            val query = SearchQuery(Location.Local(dir.path), "d.txt", mode = MatchMode.GLOB, maxDepth = 1)
+            val events = runBlocking { Search.run(query).toList() }
+            assertEquals(listOf("sub"), events.filterIsInstance<SearchEvent.Problem>().map { it.location.name })
+            assertEquals(0, events.filterIsInstance<SearchEvent.Finished>().single().matches)
+        } finally { dir.deleteRecursively() }
+    }
+
     private fun tree(): File = Files.createTempDirectory("search-run").toFile().apply {
         for (name in listOf("a.txt", "bad.txt", "c.txt", "sub/d.txt")) File(this, name).apply { parentFile!!.mkdirs(); writeText("needle\n") }
     }
@@ -69,6 +80,24 @@ class SearchRunTest {
         } finally { dir.deleteRecursively() }
     }
 
+    @Test fun missingFilterFactsAreReportedOnlyForCandidates() {
+        val dir = tree()
+        try {
+            FileSystems.register(object : FileSystem by JavaIoFileSystem {
+                override fun handles(location: Location) = location is Location.Local && location.path.startsWith(dir.path)
+                override fun list(dir: Location) = JavaIoFileSystem.list(dir).let { listing ->
+                    listing.copy(entries = listing.entries.map { it.copy(size = null, modified = null) })
+                }
+            })
+            val query = SearchQuery(Location.Local(dir.path), "a.txt", type = TypeFilter.FILES)
+            for (q in listOf(query.copy(minSize = 1), query.copy(modifiedBefore = 50))) {
+                val events = runBlocking { Search.run(q).toList() }
+                assertEquals(listOf("a.txt"), events.filterIsInstance<SearchEvent.Problem>().map { it.location.name })
+                assertEquals(0, events.filterIsInstance<SearchEvent.Finished>().single().matches)
+            }
+        } finally { dir.deleteRecursively() }
+    }
+
     @Test fun foldersThatFailOrAreIncompleteAreReported() {
         val dir = tree()
         try {
@@ -87,6 +116,28 @@ class SearchRunTest {
             assertEquals(listOf(sub to "Not allowed here."), problems { if (it == sub) throw denied else JavaIoFileSystem.list(it) })
             assertEquals(listOf(sub to "2 entries could not be read"),
                 problems { JavaIoFileSystem.list(it).run { if (it == sub) copy(complete = false, note = "2 entries could not be read") else this } })
+        } finally { dir.deleteRecursively() }
+    }
+
+    @Test fun contentSearchReportsMalformedUtf8WithoutZeroBytes() {
+        val dir = tree()
+        try {
+            FileSystems.register(FailingReads(dir))
+            File(dir, "export.txt").writeText("café", Charsets.ISO_8859_1)
+            val query = SearchQuery(Location.Local(dir.path), "export", content = "café")
+            val events = runBlocking { Search.run(query).toList() }
+            assertEquals(listOf("export.txt"), events.filterIsInstance<SearchEvent.Problem>().map { it.location.name })
+        } finally { dir.deleteRecursively() }
+    }
+
+    @Test fun contentSearchReportsAnExportItCannotReadAsText() {
+        val dir = tree()
+        try {
+            FileSystems.register(FailingReads(dir))
+            File(dir, "export.txt").writeText("needle", Charsets.UTF_16)
+            val query = SearchQuery(Location.Local(dir.path), "export", content = "needle")
+            val events = runBlocking { Search.run(query).toList() }
+            assertEquals(listOf("export.txt"), events.filterIsInstance<SearchEvent.Problem>().map { it.location.name })
         } finally { dir.deleteRecursively() }
     }
 
