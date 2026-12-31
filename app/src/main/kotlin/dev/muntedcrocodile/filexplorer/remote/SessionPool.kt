@@ -198,7 +198,8 @@ class SessionPool(
                 lease.close()
                 if (e is FsException && e.cause is WebDavSession.RecoveryRequired) throw e
                 lease.check()
-                if (!mayRetry || !disconnected || !reconnect()) {
+                // A block would stop the next connection too, and the user may just have refused.
+                if (!mayRetry || !disconnected || (e as FsException).cause is LocalNetworkPause || !reconnect()) {
                     // WebDAV also connects in the middle of a session.
                     throw (e as? FsException)?.let { LocalNetwork.blocked(lease.slot.connection, it) } ?: e
                 }

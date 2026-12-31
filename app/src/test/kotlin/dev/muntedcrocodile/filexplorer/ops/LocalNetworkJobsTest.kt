@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.ops
 
+import dev.muntedcrocodile.filexplorer.archive.ArchiveErrors
 import dev.muntedcrocodile.filexplorer.archive.ArchiveFormat
+import dev.muntedcrocodile.filexplorer.archive.ArchiveStaging
 import dev.muntedcrocodile.filexplorer.archive.CreateJob
 import dev.muntedcrocodile.filexplorer.archive.ExtractJob
 import dev.muntedcrocodile.filexplorer.archive.FakeProviderFileSystem
@@ -26,9 +28,11 @@ import dev.muntedcrocodile.filexplorer.jobs.JobSnapshot
 import dev.muntedcrocodile.filexplorer.jobs.JobStatus
 import dev.muntedcrocodile.filexplorer.remote.Connection
 import dev.muntedcrocodile.filexplorer.remote.ConnectionStore
+import dev.muntedcrocodile.filexplorer.remote.HttpAuth
 import dev.muntedcrocodile.filexplorer.remote.InteractiveCredentials
 import dev.muntedcrocodile.filexplorer.remote.LocalNetwork
 import dev.muntedcrocodile.filexplorer.remote.LocalNetworkBlocked
+import dev.muntedcrocodile.filexplorer.remote.LocalNetworkPause
 import dev.muntedcrocodile.filexplorer.remote.Protocol
 import dev.muntedcrocodile.filexplorer.remote.ProtocolSession
 import dev.muntedcrocodile.filexplorer.remote.Remote
@@ -36,15 +40,21 @@ import dev.muntedcrocodile.filexplorer.remote.RemoteFileSystem
 import dev.muntedcrocodile.filexplorer.remote.RemotePaths
 import dev.muntedcrocodile.filexplorer.remote.RemoteStat
 import dev.muntedcrocodile.filexplorer.remote.SessionPool
+import dev.muntedcrocodile.filexplorer.remote.WebDavSession
 import dev.muntedcrocodile.filexplorer.remote.requireStage
 import dev.muntedcrocodile.filexplorer.remote.smbCapabilities
 import dev.muntedcrocodile.filexplorer.remote.webDavCapabilities
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.OkHttpClient
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
@@ -52,14 +62,23 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
+import java.io.Closeable
 import java.io.File
+import java.io.InputStream
 import java.io.OutputStream
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.net.SocketAddress
+import java.net.URLDecoder
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import javax.net.SocketFactory
+import kotlin.concurrent.thread
 
 /**
  * Every kind of job on a server for which Android starts to need the permission in the middle. Each
@@ -90,6 +109,8 @@ class LocalNetworkJobsTest {
         /** WebDAV also connects in the middle of a session: for an upload, or after this many moves. */
         @Volatile var blockedUpload = false
         @Volatile var blockedAfterMoves = Int.MAX_VALUE
+        /** Reading a file from the server. */
+        @Volatile var blockedInput = false
         /** The next upload loses its connection, and the next one is blocked. */
         @Volatile var lostUpload = false
         /** Blocks the first request after the time of a file was set. */
@@ -110,7 +131,47 @@ class LocalNetworkJobsTest {
         }
         private fun blocked(conn: Connection) = LocalNetwork.blocked(conn,
             FsException(FsError.DISCONNECTED, "Cannot reach it", LocalNetworkBlocked(null)))!!
-        fun allow() { blockedFrom = Int.MAX_VALUE; blockedUpload = false; blockedAfterMoves = Int.MAX_VALUE; blockedAfterTime = false }
+        fun allow() { blockedInput = false; blockedFrom = Int.MAX_VALUE; blockedUpload = false; blockedAfterMoves = Int.MAX_VALUE; blockedAfterTime = false }
+
+        /** As a WebDAV server: status, further headers and contents. */
+        fun answer(method: String, path: String, headers: Map<String, String>, body: ByteArray, decode: (String) -> String): Triple<String, String, ByteArray> {
+            fun reply(status: String, extra: String = "", content: String = "") = Triple(status, extra, content.toByteArray())
+            fun tag(path: String) = files[path]?.let { "ETag: \"${it.id}\"\r\n" }.orEmpty()
+            fun exists(path: String) = path in files || path in folders
+            when (method) {
+                "PUT" -> {
+                    if (exists(path)) return reply("412 Precondition Failed")
+                    files[path] = Node(body, 1_600_000_005_000, ++ids)
+                    return reply("201 Created", tag(path))
+                }
+                "MKCOL" -> return if (folders.add(path)) reply("201 Created") else reply("405 Method Not Allowed")
+            }
+            if (!exists(path)) return reply("404 Not Found")
+            fun under(it: String) = it == path || it.startsWith("$path/")
+            return when (method) {
+                "GET" -> Triple("200 OK", tag(path), files.getValue(path).bytes)
+                "DELETE" -> { files.keys.removeAll(::under); folders.removeAll(::under); reply("204 No Content") }
+                "MOVE" -> {
+                    val to = decode(java.net.URI(headers.getValue("destination")).rawPath)
+                    if (exists(to)) return reply("412 Precondition Failed")
+                    for (from in files.keys.filter(::under)) files[to + from.removePrefix(path)] = files.remove(from)!!
+                    for (from in folders.filter(::under)) { folders.remove(from); folders.add(to + from.removePrefix(path)) }
+                    reply("201 Created")
+                }
+                "PROPFIND" -> {
+                    val shown = listOf(path) + if (headers["depth"] == "0") emptyList()
+                        else (folders + files.keys).filter { it != "/" && it != path && RemotePaths.parent(it) == path }
+                    reply("207 Multi-Status", content = shown.joinToString("", "<multistatus xmlns=\"DAV:\">", "</multistatus>") {
+                        val file = files[it]
+                        val props = if (file == null) "<resourcetype><collection/></resourcetype>"
+                            else "<resourcetype/><getcontentlength>${file.bytes.size}</getcontentlength><getetag>\"${file.id}\"</getetag>"
+                        "<response><href>$it${if (file == null && it != "/") "/" else ""}</href><propstat><prop>$props</prop>" +
+                            "<status>HTTP/1.1 200 OK</status></propstat></response>"
+                    })
+                }
+                else -> reply("405 Method Not Allowed")
+            }
+        }
 
         private inner class Session(private val conn: Connection) : ProtocolSession {
             override val alive get() = false
@@ -126,8 +187,10 @@ class LocalNetworkJobsTest {
                     inode = node.id.takeUnless { dav }, etag = "\"${node.id}\"".takeIf { dav })
             }
             override fun list(path: String) = (folders + files.keys).filter { it != "/" && RemotePaths.parent(it) == path }.map(::stat)
-            override fun openInput(path: String, offset: Long) =
-                (files[path] ?: throw FsException(FsError.NOT_FOUND, path)).bytes.inputStream().also { it.skip(offset) }
+            override fun openInput(path: String, offset: Long): InputStream {
+                while (blockedInput) blocked(conn).let { if (!LocalNetwork.waited(conn, it)) throw it }
+                return (files[path] ?: throw FsException(FsError.NOT_FOUND, path)).bytes.inputStream().also { it.skip(offset) }
+            }
             private fun store(path: String) = object : ByteArrayOutputStream() {
                 override fun close() { files[path] = Node(toByteArray(), 1_600_000_005_000, files[path]?.id?.takeUnless { dav } ?: ++ids) }
             }
@@ -166,14 +229,60 @@ class LocalNetworkJobsTest {
         }
     }
 
-    private inner class Setup(val server: Server, val local: Path) {
+    /** The files of [server] behind real HTTP. Every request needs a new connection. */
+    private class Http(private val server: Server) : Closeable {
+        private val listener = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+        private val url = "http://127.0.0.1:${listener.localPort}/".toHttpUrl()
+        private val sockets = object : SocketFactory() {
+            override fun createSocket(): Socket = object : Socket() {
+                override fun connect(endpoint: SocketAddress?, timeout: Int) {
+                    if (server.connections.getAndIncrement() >= server.blockedFrom) throw LocalNetworkBlocked(null)
+                    super.connect(endpoint, timeout)
+                }
+            }
+            override fun createSocket(host: String, port: Int): Socket = error("Not used")
+            override fun createSocket(host: InetAddress, port: Int): Socket = error("Not used")
+            override fun createSocket(host: String, port: Int, local: InetAddress, localPort: Int): Socket = error("Not used")
+            override fun createSocket(host: InetAddress, port: Int, local: InetAddress, localPort: Int): Socket = error("Not used")
+        }
+        private val client = OkHttpClient.Builder().socketFactory(sockets).build()
+        init {
+            thread(isDaemon = true) { runCatching { while (true) listener.accept().use { runCatching { serve(it) } } } }
+        }
+        fun open(conn: Connection): ProtocolSession = WebDavSession(conn, client, url, HttpAuth("", "", "127.0.0.1", listener.localPort))
+        override fun close() = listener.close()
+
+        private fun serve(socket: Socket) {
+            socket.soTimeout = 5_000
+            val input = socket.getInputStream().buffered()
+            fun line(): String {
+                val text = StringBuilder()
+                while (true) { val c = input.read(); if (c < 0 || c == 10) return text.toString().trimEnd('\r'); text.append(c.toChar()) }
+            }
+            val (method, target) = line().split(' ').ifEmpty { return }
+            val headers = generateSequence { line().ifEmpty { null } }
+                .associate { it.substringBefore(':').lowercase() to it.substringAfter(':').trim() }
+            val body = ByteArrayOutputStream()
+            headers["content-length"]?.let { body.write(input.readNBytes(it.toInt())) }
+            if (headers["transfer-encoding"] == "chunked") while (true) {
+                val size = line().toInt(16)
+                body.write(input.readNBytes(size)); line()
+                if (size == 0) break
+            }
+            fun path(raw: String) = URLDecoder.decode(raw, "UTF-8").trimEnd('/').ifEmpty { "/" }
+            val (status, extra, content) = synchronized(server) { server.answer(method, path(target), headers, body.toByteArray(), ::path) }
+            socket.getOutputStream().write(("HTTP/1.1 $status\r\nConnection: close\r\nContent-Length: ${content.size}\r\n$extra\r\n").toByteArray() + content)
+        }
+    }
+
+    private inner class Setup(val server: Server, val local: Path, opener: (Connection) -> ProtocolSession = server::open) {
         private val number = runs.incrementAndGet()
         private val store = ConnectionStore(root.resolve("profiles-$number").toFile(), root.resolve("secrets-$number").toFile(), null).also {
             Remote.init(it)
             it.save(Connection("lan-$number", server.protocol, "NAS", "nas.example", username = "me", share = if (server.dav) "" else "s"))
         }
         val conn = store.get("lan-$number")!!
-        private val pool = SessionPool(store::get, InteractiveCredentials(store), scheduleReaper = false, opener = server::open)
+        private val pool = SessionPool(store::get, InteractiveCredentials(store), scheduleReaper = false, opener = opener)
         private val foreground = object : JobForeground {
             override fun start(session: ForegroundSession) = session.promoted()
             override fun stop(session: ForegroundSession) = Unit
@@ -231,13 +340,15 @@ class LocalNetworkJobsTest {
      * what went wrong. [allowed] is asked about a result that is not as without the block. With
      * [restart] the app ends while the job waits. With no [maxHolds] the job starts over from its checkpoint.
      */
-    private fun sweep(protocol: Protocol, restart: Boolean = false, maxHolds: Int = 16, allowed: (JobSnapshot, Server) -> Boolean = { _, _ -> false }, prepare: Setup.() -> Case): List<String> {
+    private fun sweep(protocol: Protocol, restart: Boolean = false, maxHolds: Int = 16, http: Boolean = false, mayEnd: Boolean = false, allowed: (JobSnapshot, Server) -> Boolean = { _, _ -> false }, prepare: Setup.() -> Case): List<String> {
         val problems = mutableListOf<String>()
         fun JobSnapshot.numbers() = listOf(itemsDone, itemsTotal, bytesDone, bytesTotal)
         var unblocked: JobSnapshot? = null
         fun run(blockAt: Int): Int = runBlocking {
             val server = Server(protocol)
-            val setup = Setup(server, Files.createDirectory(root.resolve("run-${runs.incrementAndGet()}")))
+            val folder = Files.createDirectory(root.resolve("run-${runs.incrementAndGet()}"))
+            val web = if (http) Http(server).also { closers += it::close } else null
+            val setup = if (web == null) Setup(server, folder) else Setup(server, folder, web::open)
             val case = setup.prepare()
             setup.queue.maxHolds = maxHolds
             server.connections.set(0)
@@ -248,6 +359,7 @@ class LocalNetworkJobsTest {
                     var job = setup.until(id) { it.status == JobStatus.PAUSED || it.status.finished }
                     if (blockAt < Int.MAX_VALUE) {
                         if (job.status != JobStatus.PAUSED || "not allowed to connect to devices on your local network" !in job.current.orEmpty()) {
+                            if (mayEnd && allowed(job, server)) return@withTimeout
                             problems += "$blockAt: not paused with the reason, but ${job.status} ${job.current} ${job.results}"
                             return@withTimeout
                         }
@@ -329,7 +441,7 @@ class LocalNetworkJobsTest {
     @Test fun anArchiveOfServerFilesIsCompleteAfterARestart() = createFromServer(restart = true)
     @Test fun anArchiveOfServerFilesIsCompleteIfTooManyJobsWait() = createFromServer(maxHolds = 0)
 
-    private fun createOnServer(protocol: Protocol, restart: Boolean = false, maxHolds: Int = 16) = assertNone(sweep(protocol, restart, maxHolds) {
+    private fun createOnServer(protocol: Protocol, restart: Boolean = false, maxHolds: Int = 16, http: Boolean = false) = assertNone(sweep(protocol, restart, maxHolds, http) {
         val source = Files.writeString(local.resolve("file"), "contents")
         Case(CreateJob, CreateJob.spec(listOf(source.loc()), at("/"), "a.zip", ArchiveFormat.ZIP, null)) {
             assertEquals(setOf("/a.zip"), server.files.keys)
@@ -342,7 +454,7 @@ class LocalNetworkJobsTest {
 
     private val contents = mapOf("f/two" to "f/two", "one" to "one", "three" to "three")
 
-    private fun extract(protocol: Protocol, restart: Boolean = false, maxHolds: Int = 16) = assertNone(sweep(protocol, restart, maxHolds) {
+    private fun extract(protocol: Protocol, restart: Boolean = false, maxHolds: Int = 16, http: Boolean = false) = assertNone(sweep(protocol, restart, maxHolds, http) {
         val zip = local.resolve("a.zip")
         java.util.zip.ZipOutputStream(Files.newOutputStream(zip)).use { out ->
             for (name in listOf("one", "f/two", "three")) {
@@ -370,8 +482,8 @@ class LocalNetworkJobsTest {
             (server.texts() - "/$stage").all { (path, text) -> path == "/$text" }
     }
 
-    private fun copyToServer(protocol: Protocol, restart: Boolean = false, maxHolds: Int = 16) = assertNone(sweep(protocol, restart, maxHolds,
-        { job, server -> (restart || maxHolds == 0) && unresolved(job, server) }) {
+    private fun copyToServer(protocol: Protocol, restart: Boolean = false, maxHolds: Int = 16, http: Boolean = false) = assertNone(sweep(protocol, restart, maxHolds, http,
+        allowed = { job, server -> (restart || maxHolds == 0) && unresolved(job, server) }) {
         val sources = listOf("one", "two").map { Files.writeString(local.resolve(it), it).loc() }
         Case(TransferJob, transfer(sources, at("/"), false)) {
             assertEquals(mapOf("/one" to "one", "/two" to "two"), server.texts())
@@ -521,6 +633,94 @@ class LocalNetworkJobsTest {
             ExtractJob.records = before
         }
         assertEquals(mapOf("/out/one" to "one"), server.texts())
+    }
+
+    @Test fun aCopyToARealWebDavSessionGoesOn() { for (n in listOf(16, 0)) copyToServer(Protocol.WEBDAV, maxHolds = n, http = true) }
+    @Test fun anArchiveMadeInARealWebDavSessionGoesOn() { for (n in listOf(16, 0)) createOnServer(Protocol.WEBDAV, maxHolds = n, http = true) }
+    @Test fun anExtractionToARealWebDavSessionGoesOn() { for (n in listOf(16, 0)) extract(Protocol.WEBDAV, maxHolds = n, http = true) }
+
+    /** A folder that was hidden for its deletion gets its name back, and the result says so. */
+    @Test fun aFolderIsDeletedOrRestoredInARealWebDavSession() {
+        for (n in listOf(16, 0)) assertNone(sweep(Protocol.WEBDAV, maxHolds = n, http = true, allowed = { job, server ->
+            job.results.singleOrNull { it.outcome == ItemOutcome.FAILED }?.message.orEmpty().startsWith("Deletion interrupted. Restored /f from ") &&
+                server.folders == setOf("/", "/f")
+        }) {
+            server.folders += "/f"
+            server.put("/f/1", "text")
+            Case(DeleteJob, runBlocking { Operations.prepareDelete(listOf(FileSystems.of(at("/f")).stat(at("/f")))) }) {
+                assertEquals(setOf("/"), server.folders)
+                assertEquals(emptyMap<String, String>(), server.texts())
+            }
+        })
+    }
+
+    /** Once the new file is in place, a block of the last cleanup ends the item, and it names the old file. */
+    @Test fun aReplaceInARealWebDavSessionKeepsOneOfTheFiles() {
+        for (n in listOf(16, 0)) assertNone(sweep(Protocol.WEBDAV, maxHolds = n, http = true, mayEnd = true, allowed = { job, server ->
+            val failed = job.results.single().message.orEmpty()
+            val left = server.texts()
+            job.status.finished && setOf("old", "new one").any { it in left.values } &&
+                left.keys.all { it == "/one" || it.removePrefix("/") in failed }
+        }) {
+            server.put("/one", "old")
+            val source = Files.writeString(local.resolve("one"), "new one").loc()
+            Case(TransferJob, transfer(listOf(source), at("/"), false)) { assertEquals(mapOf("/one" to "new one"), server.texts()) }
+        })
+    }
+
+    /** One tap leads to one question, also if an open session needs another connection. */
+    @Test fun aRefusalInAnOpenSessionIsNotFollowedByAnotherQuestion() = runBlocking {
+        val server = Server(Protocol.WEBDAV)
+        val web = Http(server).also { closers += it::close }
+        val setup = Setup(server, Files.createDirectory(root.resolve("run"))) { conn ->
+            LocalNetwork.connecting(conn) { web.open(conn).also { it.stat("/") } }
+        }
+        val folder = setup.at("/")
+        LocalNetwork.hosts.set(1)
+        val questions = AtomicInteger()
+        val answers = launch(Dispatchers.Default) {
+            LocalNetwork.question.collect { if (it != null) { questions.incrementAndGet(); it.answer.complete(false) } }
+        }
+        try {
+            withTimeout(20_000) {
+                withContext(Dispatchers.IO) { FileSystems.of(folder).list(folder) }
+                server.blockedFrom = 0
+                val e = withContext(Dispatchers.IO + LocalNetwork.tapped()) {
+                    runCatching { FileSystems.of(folder).list(folder) }.exceptionOrNull() as FsException
+                }
+                assertTrue("${e.cause}", e.cause is LocalNetworkPause)
+                assertEquals(1, questions.get())
+            }
+        } finally {
+            answers.cancel()
+            LocalNetwork.hosts.set(0)
+        }
+    }
+
+    /** The one that copies the archive waits for the permission. The others must not keep it from its turn. */
+    @Test fun extractionsOfTheSameArchiveTakeTurns() = runBlocking {
+        val server = Server(Protocol.SMB)
+        val setup = Setup(server, Files.createDirectory(root.resolve("run")))
+        server.files["/a.zip"] = Node(Files.readAllBytes(setup.newZip()), 1_600_000_000_000, 1_000)
+        val zip = setup.at("/a.zip")
+        val local = Files.createDirectory(setup.local.resolve("dest"))
+        try {
+            withTimeout(20_000) {
+                val specs = listOf("a", "b", "c").map { folder ->
+                    val request = ArchiveErrors.stagingNeeded(runCatching { ArchiveStaging.resolve(zip) }.exceptionOrNull()!!)!!
+                    ExtractJob.spec(zip, null, local.loc(), folder, null, copyRequests = listOf(request))
+                }
+                server.blockedInput = true
+                val first = setup.queue.submit(ExtractJob.kind, "Extract", specs[0])
+                setup.until(first) { it.status == JobStatus.PAUSED }
+                val others = specs.drop(1).map { setup.queue.submit(ExtractJob.kind, "Extract", it) }
+                for (id in others) setup.until(id) { "Copying" in it.current.orEmpty() }
+                server.allow()
+                setup.queue.resume(first)
+                for (id in others + first) setup.until(id) { it.status.finished }.let { assertEquals("${it.error}", JobStatus.COMPLETED, it.status) }
+            }
+        } finally { setup.end() }
+        for (folder in listOf("a", "b", "c")) assertEquals("one", Files.readString(local.resolve(folder).resolve("one")))
     }
 
     @Test fun aWaitingJobCanBeCancelledAndOthersRunMeanwhile() = runBlocking {

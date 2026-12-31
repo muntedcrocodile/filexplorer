@@ -275,7 +275,12 @@ class WebDavSession internal constructor(
     private fun execute(req: Request, path: String): Response {
         if (closed) throw FsException(FsError.DISCONNECTED, "The connection was closed")
         dropIdleConnections()
-        return try { http.newCall(req).execute() } catch (e: Exception) { throw networkError(path, e) }
+        val sent = req.tag(Sent::class.java) ?: Sent()
+        return try {
+            http.newCall(req.newBuilder().tag(Sent::class.java, sent).build()).execute()
+        } catch (e: Exception) {
+            throw notSent(networkError(path, e), sent)
+        }
     }
 
     private inline fun <T> call(req: Request, path: String, block: (Response) -> T): T = execute(req, path).use(block)
@@ -543,10 +548,13 @@ class WebDavSession internal constructor(
     /** Whether a request got a connection, so that some of it may have reached the server. */
     private class Sent { @Volatile var value = false }
 
+    /** [error], or the block that kept the request from being sent. Named here, before other code wraps it. */
+    private fun notSent(error: FsException, sent: Sent): FsException =
+        (if (sent.value) null else LocalNetwork.blocked(conn, error)) ?: error
+
     private fun uploadFailure(path: String, e: Throwable, sent: Sent): FsException {
-        val error = networkError(path, e)
-        if (error.error != FsError.DISCONNECTED) return error
-        if (!sent.value) LocalNetwork.blocked(conn, error)?.let { return it }
+        val error = notSent(networkError(path, e), sent)
+        if (error.error != FsError.DISCONNECTED || error.cause is LocalNetworkPause) return error
         return FsException(FsError.IO, "Upload not confirmed. Check $path on the server before retrying.", error)
     }
 
