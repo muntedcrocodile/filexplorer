@@ -24,9 +24,15 @@ internal fun sortDescription(key: SortKey, settings: ViewSettings): String = "So
 internal val maxEditLimitMiB = EditorSettings.MAX_EDIT_LIMIT shr 20
 
 /** Why the digits typed as the edit limit cannot be used, or null. */
-internal fun editLimitProblem(text: String): String? =
-    if (text.isEmpty() || (text.toLongOrNull() ?: Long.MAX_VALUE) <= maxEditLimitMiB) null
-    else "The largest edit limit is $maxEditLimitMiB MiB."
+internal fun editLimitProblem(text: String): String? {
+    if (text.isEmpty()) return null
+    val limit = text.toLongOrNull() ?: Long.MAX_VALUE
+    return when {
+        limit < 1 -> "Enter at least 1 MiB."
+        limit > maxEditLimitMiB -> "The largest edit limit is $maxEditLimitMiB MiB."
+        else -> null
+    }
+}
 
 internal const val CLEAR_FAILED = "Could not clear the cache. Try again."
 

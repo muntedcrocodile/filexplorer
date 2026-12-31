@@ -7,7 +7,7 @@ from fake_smoke import SmokeApp
 
 LOST = "Connection lost"
 WAITING = "Connection lost. Trying to put the old big.bin back."
-OFFER = "big.bin may be missing on the server. When the server can be reached, choose Resume to put the old file back."
+OFFER = "big.bin may be missing on the server. When the server can be reached, choose Resume to try to restore the old file. Check the job result."
 PATIENCE = 30                     # looks until the job pauses
 
 
@@ -46,7 +46,9 @@ class ReplaceApp(SmokeApp):
             job["waits"] += 1
             if job["waits"] > PATIENCE and not self.bad("a cut-off Replace never pauses"):
                 silent = self.bad("a cut-off Replace pauses without a word")
-                job.update(status="Paused", waits=0, late=True, working="" if silent else OFFER)
+                backup = self.files(job)[3]
+                message = f"{OFFER} The old file may be hidden as {backup.name} in {backup.parent.name}."
+                job.update(status="Paused", waits=0, late=True, working="" if silent else message)
             return
         late = job.pop("late", False)
         del job["waits"]
