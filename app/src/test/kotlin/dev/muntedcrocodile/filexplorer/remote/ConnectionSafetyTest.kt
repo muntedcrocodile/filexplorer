@@ -333,6 +333,27 @@ class ConnectionSafetyTest {
             "\n-----END CERTIFICATE-----"
     }
 
+    @Test fun onlyACheckedCertificateGoesIntoTheForm() {
+        val ca = normalizeCa(certificate())
+        val form = ConnectionForm(profile.copy(protocol = Protocol.WEBDAV, caCertificatePem = ca), isNew = false)
+        val field = CertificateField(form.settings)
+        for (text in listOf("typed-text", "-----BEGIN PRIVATE KEY-----\ntyped-text", ca + "typed-text")) {
+            field.change(text)
+            assertEquals(text, field.text)
+            assertFalse(field.checked)
+            assertEquals(ca, form.settings.value.caCertificatePem)
+            assertFalse("typed-text" in form.settings.value.toString())
+        }
+        // Another editor for the same form starts with the last certificate that was checked.
+        assertEquals(ca, CertificateField(form.settings).text)
+        field.change(certificate(1))
+        assertTrue(field.checked)
+        assertEquals(normalizeCa(certificate(1)), form.settings.value.caCertificatePem)
+        field.change("")
+        assertTrue(field.checked)
+        assertEquals("", form.settings.value.caCertificatePem)
+    }
+
     @Test fun trustChangesDropCredentialsWithoutRebindingLocations() {
         val s = store()
         val dav = profile.copy(protocol = Protocol.WEBDAV)

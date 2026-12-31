@@ -127,7 +127,12 @@ private fun JobRow(j: JobSnapshot, open: Boolean, toggle: () -> Unit) {
         Text(progress.joinToString(" · "), color = color, fontSize = 10.sp)
         // The unavailable note is dropped once the connection matches again; confirmations stay.
         (if (stale.isEmpty()) withoutRemoteNote(j.current) else j.current)?.let {
-            Text(visibleText(it), color = Fx.muted, fontSize = 10.sp, maxLines = if (j.status == JobStatus.PAUSED) 3 else 1)
+            val lines = when {
+                j.status != JobStatus.PAUSED -> 1
+                open -> Int.MAX_VALUE
+                else -> 3
+            }
+            Text(visibleText(it), color = Fx.muted, fontSize = 10.sp, maxLines = lines)
         }
         if (!j.status.finished) {
             val frac = j.bytesTotal?.takeIf { it > 0 }?.let { j.bytesDone.toFloat() / it }

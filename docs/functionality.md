@@ -89,7 +89,7 @@ as refined by [ADR-0018](adr/0018-bind-identity-where-available-and-recheck-the-
 - Bind operations to identity wherever the backend gives evidence (inode or file ID, ETag, endpoint identity). Otherwise act on the chosen address after the strongest available re-check (type, size, modification time or ETag) immediately before the effect. Never silently overwrite. On SFTP, refuse known symlinks and non-regular files at the pre-check and disclose that a path component can change between the re-check and the open. Use every available check, never invent identity/durability or silently downgrade after a failed strong check. Moves retain their sources when required durability proof is missing; unknown outcomes are not replayed.
 - Some SFTP servers replace an existing file even when asked not to. FileXplorer tries this on each server with its own empty files. Where the server cannot guarantee that a new name is free, a move from a server or document provider copies the file, keeps the source and says why. Where the server refuses nothing, as `rclone serve sftp` does, FileXplorer does not create, copy, save or rename files on it, and says that no file was changed ([ADR-0013](adr/0013-publish-siblings-without-overwriting.md#sftp-servers-and-occupied-names)).
 - Preserve symbolic links as links during recursive copies rather than following them; fail explicitly when the destination cannot represent them. Normally copy hard-linked files independently unless explicitly creating a hard link.
-- Search recursively by filename, including hidden entries, with literal/glob/regex matching, metadata filters, optional text-content search, cancellation, streamed results, and complete location addresses. Do not follow links or recursively search archive contents by default; disclose remote-content download costs.
+- Search recursively by filename, including hidden entries, with literal/glob/regex matching, metadata filters, optional text-content search, cancellation, streamed results, and complete location addresses. Do not follow links or recursively search archive contents by default; disclose remote-content download costs. Inside an open archive, content search cannot read encrypted files. Extract them and search the copies, or use Find for a file that is small enough to open in the editor.
 - Say which places a search could not read, and how many files were searched only in their first 8 MiB. List the first 5,000 matches and count the rest.
 - Keep each tab's last search, in memory only, until a new search in that tab, the tab closes or its connection changes. Across all tabs, drop the oldest searches once they hold more than 10,000 matches.
 
@@ -98,7 +98,7 @@ as refined by [ADR-0018](adr/0018-bind-identity-where-available-and-recheck-the-
 - Browse and extract ZIP, 7z, TAR, TAR.GZ, TAR.XZ, and TAR.BZ2.
 - Create ZIP, TAR, TAR.GZ, and TAR.XZ (not TAR.BZ2), read/write encrypted ZIP, and extract encrypted 7z.
 - Explicitly account for temporary downloads needed for remote/seek-dependent archive access.
-- Reject archive paths escaping the destination, including escapes through links. Do not create device/socket/FIFO entries. Report every entry that is left out as failed, so that the job ends as completed with problems; only a conflict the user chose to skip counts as skipped. Extract a hard link as a copy of the file where the destination cannot link. Enforce configurable expansion/count limits. Nested archives may be opened explicitly without automatic recursive extraction.
+- Reject archive paths escaping the destination, including escapes through links. Do not create device/socket/FIFO entries. Count each omitted entry as a failure unless the user chose to skip a conflict. A job with failures ends as completed with problems. List up to 400 failures and 97 chosen skips by name and count the rest in the summary. Extract a hard link as a copy of the file where the destination cannot link. Enforce configurable expansion/count limits. Nested archives may be opened explicitly without automatic recursive extraction.
 - RAR, multipart archives, direct modification of existing archives, and encrypted 7z creation are outside the agreed v1 scope.
 
 ## Editor
@@ -106,7 +106,7 @@ as refined by [ADR-0018](adr/0018-bind-identity-where-available-and-recheck-the-
 - Code/config editor with line numbers, syntax highlighting, literal/regex find and replace, go-to-line, undo/redo, encoding/newline controls, and explicit Save.
 - Edit local, provider-backed, and remote files; preserve encoding/newlines, retain recovery drafts, detect external changes, and never silently overwrite newer external edits.
 - Stage replacement and use atomic replacement where supported. Explicitly disclose backend limitations when saving cannot be atomic.
-- Binary files are read-only. Start with a configurable 16 MiB editing limit, stream larger files in a read-only viewer, and bound enormous-line handling.
+- Binary files are read-only. The edit limit starts at 16 MiB and can be changed in Settings. Larger text files open in a read-only viewer. Smaller files can also open read-only if memory is limited, a line is too long or there are too many lines.
 - Default to UTF-8; support UTF-16/BOM and a legacy-encoding selector. Preserve BOM, encoding, and newline style without automatic lossy decoding or normalization.
 
 ## Terminal
