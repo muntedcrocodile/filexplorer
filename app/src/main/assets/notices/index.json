@@ -350,6 +350,7 @@
   {
     "name": "Shell icons",
     "summary": "Android robot (Apache 2.0, CC BY 3.0) • Tux (after CC0 work)",
+    "licence": "Apache-2.0 AND CC0-1.0",
     "files": [
       "notices/shell-icons-NOTICE.txt",
       "terminal-notices/Apache-2.0.txt"
