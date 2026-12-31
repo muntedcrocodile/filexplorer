@@ -14,6 +14,7 @@ from another storage app.
   again starts a new one in the folder of the file list. Before, you had to tap **Restart**, which
   used the last folder of the shell, also if you had opened another one since. That button now does
   the same, and still shows if the shell ends while you look at it or could not be started.
+- The Android shell now has the Android robot as its icon, and the Linux shell has Tux, the Linux penguin.
 
 ### Fixed
 
@@ -66,6 +67,8 @@ from another storage app.
   If that happens in the middle of an upload, or while a folder is created on the server, that item can
   still end as a problem after **Resume**. Its source is kept.
 - A file, folder or link with a backslash in its name keeps that name in a new ZIP archive.
+- The editor never finished colouring an HTML or XML file with a slash in an unusual place inside a tag, such
+  as `<a href=/page>`, and kept the processor busy. It now colours such files.
 
 ## [1.0.1] - 2026-12-29
 
