@@ -101,15 +101,78 @@ PCRE2 independently.
 End
 
 ============================================================================
-pcre2_ucd.c, pcre2_ucptables.c and the other source files of the library
+The source files of the library
 ============================================================================
 
-                       Written by Philip Hazel
-     Original API code Copyright (c) 1997-2012 University of Cambridge
-          New API code Copyright (c) 2015-2024 University of Cambridge
+pcre2_auto_possess.c, pcre2_convert.c, pcre2_match_data.c, pcre2_substitute.c, pcre2_ucd.c,
+pcre2_ucp.h, pcre2_ucptables.c:
+  Written by Philip Hazel
+  Original API code Copyright (c) 1997-2012 University of Cambridge
+  New API code Copyright (c) 2016-2022 University of Cambridge
 
-pcre2_jit_neon_inc.h, pcre2_jit_simd_inc.h:
-            This module by Zoltan Herczeg and Sebastian Pop
+pcre2_chkdint.c:
+  Written by Philip Hazel
+  Copyright (c) 2023 University of Cambridge
+
+pcre2_compile.c, pcre2_context.c, pcre2_dfa_match.c, pcre2_error.c, pcre2_find_bracket.c,
+pcre2_internal.h, pcre2_intmodedep.h, pcre2_jit_match.c, pcre2_study.c, pcre2_substring.c,
+pcre2_xclass.c, pcre2posix.h:
+  Written by Philip Hazel
+  Original API code Copyright (c) 1997-2012 University of Cambridge
+  New API code Copyright (c) 2016-2023 University of Cambridge
+
+pcre2_config.c, pcre2_maketables.c, pcre2_serialize.c, pcre2_valid_utf.c:
+  Written by Philip Hazel
+  Original API code Copyright (c) 1997-2012 University of Cambridge
+  New API code Copyright (c) 2016-2020 University of Cambridge
+
+pcre2_extuni.c, pcre2_script_run.c, pcre2_tables.c:
+  Written by Philip Hazel
+  Original API code Copyright (c) 1997-2012 University of Cambridge
+  New API code Copyright (c) 2016-2021 University of Cambridge
+
+pcre2_jit_compile.c:
+  Written by Philip Hazel
+  This module by Zoltan Herczeg
+  Original API code Copyright (c) 1997-2012 University of Cambridge
+  New API code Copyright (c) 2016-2021 University of Cambridge
+
+pcre2_jit_misc.c, pcre2_newline.c, pcre2_ord2utf.c:
+  Written by Philip Hazel
+  Original API code Copyright (c) 1997-2012 University of Cambridge
+  New API code Copyright (c) 2016 University of Cambridge
+
+pcre2_jit_neon_inc.h:
+  Written by Philip Hazel
+  This module by Zoltan Herczeg and Sebastian Pop
+  Original API code Copyright (c) 1997-2012 University of Cambridge
+  New API code Copyright (c) 2016-2019 University of Cambridge
+
+pcre2_jit_simd_inc.h:
+  Written by Philip Hazel
+  This module by Zoltan Herczeg
+  Original API code Copyright (c) 1997-2012 University of Cambridge
+  New API code Copyright (c) 2016-2019 University of Cambridge
+
+pcre2_match.c:
+  Written by Philip Hazel
+  Original API code Copyright (c) 1997-2012 University of Cambridge
+  New API code Copyright (c) 2015-2024 University of Cambridge
+
+pcre2_pattern_info.c:
+  Written by Philip Hazel
+  Original API code Copyright (c) 1997-2012 University of Cambridge
+  New API code Copyright (c) 2016-2018 University of Cambridge
+
+pcre2_string_utils.c:
+  Written by Philip Hazel
+  Original API code Copyright (c) 1997-2012 University of Cambridge
+  New API code Copyright (c) 2018-2021 University of Cambridge
+
+pcre2.h:
+  Copyright (c) 2016-2024 University of Cambridge
+
+The terms in all of these files:
 
 Redistribution and use in source and binary forms, with or without
 modification, are permitted provided that the following conditions are met:
