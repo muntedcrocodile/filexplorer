@@ -355,7 +355,9 @@ class ConcurrentSignInTest {
         // The one that asked is refused. The others learn why, and a job pauses on that cause.
         val results = answers.map { it.get(10, TimeUnit.SECONDS) }
         assertEquals(listOf<Any?>(false), results.filter { it !is FsException })
-        for (failure in results.filterIsInstance<FsException>()) assertTrue(failure.cause is SignInGivenUp)
+        for (failure in results.filterIsInstance<FsException>()) assertEquals(
+            "You did not trust the server's identity, so the connection was not made. Choose Resume to check the key again.",
+            (failure.cause as SignInGivenUp).prompt)
         noMoreQuestions(1)
         assertEquals(0, RemotePrompts.trustGateCount)
         // A later try asks again.

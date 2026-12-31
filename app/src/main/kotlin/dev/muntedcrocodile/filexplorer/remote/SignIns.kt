@@ -78,7 +78,7 @@ internal class SignIns {
  */
 internal class SignInGivenUp(private val reason: String, val cancelled: Boolean) :
     InvalidCheckpoint(if (reason == SIGN_IN_UNANSWERED) "Nobody answered the sign-in question in time. Choose Resume to be asked again."
-        else "${reason.trimEnd('.')}. Choose Resume to sign in.") {
+        else "${reason.trimEnd('.')}. Choose Resume to ${if (reason == KEY_NOT_TRUSTED) "check the key again" else "sign in"}.") {
     fun toError() = FsException(FsError.AUTH, reason, this)
 }
 

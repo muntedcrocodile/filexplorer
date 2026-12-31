@@ -324,7 +324,7 @@ object Ssh {
             } catch (failure: Exception) {
                 throw networkError(conn, failure)
             }
-            if (!trusted) throw FsException(FsError.AUTH, "You did not trust the server's identity, so the connection was not made.", e)
+            if (!trusted) throw FsException(FsError.AUTH, KEY_NOT_TRUSTED, e)
             open(conn.copy(hostKey = seen))
         }
         try {
