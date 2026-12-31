@@ -16,7 +16,9 @@
       "notices/PublicSuffixList-MPL-2.0.txt",
       "notices/apk-tools-libfetch-NOTICE.txt",
       "notices/netbase-copyright.txt",
-      "notices/busybox-bzip2-LICENSE.txt"
+      "notices/busybox-NOTICES.txt",
+      "notices/busybox-bzip2-LICENSE.txt",
+      "notices/sora-editor-LGPL-2.1.txt"
     ],
     "modules": []
   },
