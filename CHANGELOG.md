@@ -38,6 +38,7 @@ from another storage app.
   If that happens in the middle of an upload, or while a folder is created on the server, that item can
   still end as a problem after **Resume**. Its source is kept.
 - A file, folder or link with a backslash in its name keeps that name in a new ZIP archive.
+- A new ZIP archive with a password reports a file whose name ends with a backslash as not added.
 
 ## [1.0.1] - 2026-12-29
 
