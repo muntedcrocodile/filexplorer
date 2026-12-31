@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.terminal
 
-import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
@@ -11,6 +10,7 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -24,7 +24,8 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.lifecycle.compose.LifecycleStartEffect
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.fs.visibleName
 import dev.muntedcrocodile.filexplorer.fs.visibleText
@@ -144,8 +145,11 @@ object SshSessions {
         if (!wasOnScreen && session.hasEnded) session.restart()
     }
 
-    /** Call it when the terminal leaves the screen. [recreating]: Android only replaces the Activity, and the terminal is back at once. */
-    internal fun left(recreating: Boolean) { if (!recreating) onScreen = null }
+    /**
+     * Call it when another page or tab takes the place of the terminal. [activityEnded]: only the Activity went away, as
+     * when the phone is turned or Android needs the memory. The user finds the same terminal again.
+     */
+    internal fun left(activityEnded: Boolean) { if (!activityEnded) onScreen = null }
 
     fun get(tabId: String): SshSession? = sessions[tabId]
     fun close(tabId: String) { sessions.remove(tabId)?.close() }
@@ -159,6 +163,23 @@ internal fun sshStatus(address: String, connected: Boolean, exit: Int?): String?
     else -> "Could not connect"
 }
 
+/**
+ * Tells [SshSessions] when the terminal comes on screen and leaves it. Going to the home screen and coming back is
+ * neither: a new shell could ask for the password, and the user only came back to the app.
+ * False until a shell that ended before has been started again, so that its end does not flash up.
+ */
+@Composable
+internal fun sshTerminalEntered(tabId: String, session: SshSession): Boolean {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    var entered by remember(session) { mutableStateOf(false) }
+    DisposableEffect(session) {
+        SshSessions.entered(tabId, session)
+        entered = true
+        onDispose { SshSessions.left(activityEnded = lifecycle.currentState == Lifecycle.State.DESTROYED) }
+    }
+    return entered
+}
+
 /** Terminal pane for an SFTP tab: a real remote PTY shell over SSH. */
 @Composable
 fun SshTerminalPane(tabId: String, location: Location.Remote, modifier: Modifier = Modifier, low: Boolean = false) {
@@ -166,17 +187,7 @@ fun SshTerminalPane(tabId: String, location: Location.Remote, modifier: Modifier
     val error by session.error.collectAsState()
     val exit by session.exitCode.collectAsState()
     val connected by session.connected.collectAsState()
-    val activity = LocalActivity.current
-    // False until a shell that ended before has been started again, so that its end does not flash up.
-    var entered by remember(session) { mutableStateOf(false) }
-    LifecycleStartEffect(session) {
-        SshSessions.entered(tabId, session)
-        entered = true
-        onStopOrDispose {
-            entered = false
-            SshSessions.left(recreating = activity?.isChangingConfigurations == true)
-        }
-    }
+    val entered = sshTerminalEntered(tabId, session)
     Column(modifier.background(Fx.bg).imePadding()) {
         if (!low) Text("SSH ${location.label} · Start folder: ${visibleName(session.startPath.toString())} · not synchronised with the explorer",
             color = Fx.muted, fontSize = 10.sp, maxLines = 1,

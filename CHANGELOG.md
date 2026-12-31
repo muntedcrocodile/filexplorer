@@ -20,8 +20,9 @@ from another storage app.
 
 - With the phone on its side, a program in the terminal hears of one new size when the keyboard opens
   or closes, not of many while it slides.
-- After `exit` in an SSH terminal, reopening the terminal starts a new shell, as **Reconnect** does. If the
-  connection failed or was lost, **Reconnect** still waits for you.
+- After `exit` in an SSH terminal, opening the terminal again from another page or tab starts a new shell, as
+  **Reconnect** does. If you only left the app and came back, or the connection failed or was lost,
+  **Reconnect** still waits for you.
 - After `exit` or **End local shells**, reopening the terminal starts a new shell in the folder
   shown in the file list. **Restart** does the same. If that folder is unavailable, the shell
   tries a previous folder or its home folder. **Restart** still appears if the shell ends while
