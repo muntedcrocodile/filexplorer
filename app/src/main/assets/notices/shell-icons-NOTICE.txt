@@ -1,0 +1,16 @@
+Icons of the Android and Linux shells
+
+Android shell
+The icon "android" from Google's Material icons, licensed under the Apache License 2.0.
+https://github.com/google/material-design-icons
+
+The Android robot is reproduced or modified from work created and shared by Google and used according to terms described in the Creative Commons 3.0 Attribution License.
+https://creativecommons.org/licenses/by/3.0/
+
+The robot only marks the Android shell. It is not part of FileXplorer's own icon or name.
+
+Linux shell
+Tux, the Linux penguin, drawn for FileXplorer after the version by Garrett LeSage.
+https://github.com/garrett/Tux
+Garrett LeSage's version is dedicated to the public domain (CC0 1.0). It follows the original Tux by Larry Ewing.
+https://creativecommons.org/publicdomain/zero/1.0/
