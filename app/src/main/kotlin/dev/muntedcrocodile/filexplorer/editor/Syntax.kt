@@ -473,7 +473,8 @@ private class Lexer(val s: Syntax, val line: CharSequence, startState: Int) {
                 c == '/' && i + 1 < n && line[i + 1] == '>' -> { emit(i, Tok.TAG); i += 2; state = ST_NORMAL; return }
                 c == '"' -> { emit(i, Tok.STRING); i++; state = ST_ATTR_DQ; return }
                 c == '\'' -> { emit(i, Tok.STRING); i++; state = ST_ATTR_SQ; return }
-                c.isWhitespace() || c == '=' -> { emit(i, Tok.PLAIN); i++ }
+                // A slash can also be in a value without quotes, or at the end of a line.
+                c.isWhitespace() || c == '=' || c == '/' -> { emit(i, Tok.PLAIN); i++ }
                 else -> { emit(i, Tok.ATTR); while (i < n && !line[i].isWhitespace() && line[i] !in "=>/\"'") i++ }
             }
         }
