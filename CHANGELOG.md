@@ -23,7 +23,7 @@ from another storage app.
 - After an interrupted replacement, Jobs explains which copies to keep while you check them.
 - Opening a symbolic link over SFTP now suggests opening the file it points to.
 - The connection form explains when FileXplorer asks for a password or key with **Remember** off.
-- The editor now says that whole-word search uses ASCII word boundaries.
+- **Word** in the editor's search now says which characters count as part of a word: A to Z, 0 to 9 and _.
 - Search inside an archive now explains how to find text in an encrypted file.
 - Search now explains that a server can send more than the first 8 MiB checked in each file.
 - The connection form keeps its settings when Android recreates the screen. Re-enter any unsaved
