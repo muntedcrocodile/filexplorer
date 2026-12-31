@@ -74,6 +74,20 @@ class VerifyBouncyCastleTest(unittest.TestCase):
             verify(apk(dex({ROMULUS: LEFT, **EMPTY, 'Lorg/bouncycastle/crypto/engines/Zuc128Engine;': ['a:I']})
                        + ROMULUS_CODE + code), removed)
 
+    def test_kupyna_or_kalyna_can_be_put_back_alone(self):
+        code = b''.join(bytes.fromhex(table) for _, table in PARTS['Kalyna'].tables)
+        kupyna = {'Lorg/bouncycastle/crypto/digests/DSTU7564Digest;': ['a:I'], **EMPTY}
+        kalyna = {ENGINE: ['processBlock(II)I']}
+        for back, classes, other in (('Kupyna', kupyna, 'DSTU7624WrapEngine'), ('Kalyna', kalyna, 'DSTU7564Mac')):
+            with self.subTest(back):
+                removed = removed_parts(REMOVED.read_text())
+                del removed[back]
+                with contextlib.redirect_stdout(io.StringIO()):
+                    verify(apk(dex({ROMULUS: LEFT, **classes}) + ROMULUS_CODE + code), removed)
+                # The names of the other part are still searched for.
+                with self.assertRaisesRegex(ValueError, other):
+                    verify(apk(dex({ROMULUS: LEFT, **classes, 'La;': [f'{other}:I']}) + ROMULUS_CODE + code), removed)
+
     def test_rejects_an_app_in_which_the_searches_find_nothing(self):
         for content in (dex({'La;': ['a:I']}) + ROMULUS_CODE, dex({ROMULUS: ['a:I'], **EMPTY})):
             with self.assertRaisesRegex(ValueError, 'Cannot find Romulus'):
