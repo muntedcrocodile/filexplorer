@@ -55,7 +55,7 @@ private const val EPERM = 1
 private const val ENOENT = 2
 private const val EACCES = 13
 
-private fun listingError(path: String, e: DirectoryReadException) = when (e.code) {
+internal fun listingError(path: String, e: DirectoryReadException) = when (e.code) {
     EACCES, EPERM -> FsException(FsError.ACCESS_DENIED, "Android does not allow this app to list $path", e)
     ENOENT -> FsException(FsError.NOT_FOUND, "Not found: $path", e)
     else -> FsException(FsError.IO, "Cannot read directory $path", e)

@@ -198,6 +198,9 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
     /** The height in which [lines] lines of text fit, in pixels, at the current text size. */
     fun heightOf(lines: Int): Int = lines * renderer.fontLineSpacing + 2 * pad
 
+    /** How many characters fit side by side into [width] pixels at the current text size. */
+    fun columnsIn(width: Int): Int = ((width - 2 * pad) / renderer.fontWidth).toInt()
+
     /** Called after a pinch changed the text size. */
     var onTextSize: (() -> Unit)? = null
 
@@ -213,7 +216,7 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
     private fun updateSize() {
         val s = session ?: return
         if (width <= 0 || height <= 0) return
-        val cols = ((width - 2 * pad) / renderer.fontWidth).toInt()
+        val cols = columnsIn(width)
         val rows = (height - 2 * pad) / renderer.fontLineSpacing
         if (cols <= 0 || rows <= 0) return
         announcer?.collect(s.emulator) // resizing rearranges the rows

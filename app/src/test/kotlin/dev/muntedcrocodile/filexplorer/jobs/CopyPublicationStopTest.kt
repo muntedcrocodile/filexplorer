@@ -131,6 +131,8 @@ class CopyPublicationStopTest {
                 return 0
             }
             override fun link(from: String, to: String) = 1 // EPERM
+            override fun names(dir: String) = File(dir).list().orEmpty().toSet()
+            override fun ignoresCase(dir: String) = false
             override fun fail(path: String, code: Int): Nothing = throw FsException(FsError.IO, "$path: $code")
             override fun reserve(name: String, directory: Boolean): Reservation {
                 val file = File(name)

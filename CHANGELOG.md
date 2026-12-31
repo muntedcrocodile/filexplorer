@@ -8,8 +8,18 @@ from another storage app.
 
 ## [Unreleased]
 
+### Added
+
+- With the phone on its side and the keyboard open, the extra keys of the terminal stand beside the
+  text, in two rows of larger keys. The terminal shows more lines, with fewer characters in each.
+  **•••** changes six of the keys to `/`, `-`, HOME, END, PGUP and PGDN, and back. The keys are on the
+  right, and **Settings > Terminal** moves them to the left. If there is too little room, for example
+  in a split screen, they stay below the text.
+
 ### Changed
 
+- With the phone on its side, a program in the terminal hears of one new size when the keyboard opens
+  or closes, not of many while it slides.
 - After `exit` or **End local shells**, reopening the terminal starts a new shell in the folder
   shown in the file list. **Restart** does the same. If that folder is unavailable, the shell
   tries a previous folder or its home folder. **Restart** still appears if the shell ends while
@@ -31,6 +41,9 @@ from another storage app.
 
 ### Fixed
 
+- On shared storage, renaming a file or folder so that only upper and lower case change, such as
+  `Report.txt` to `report.txt`, works. Before, it was refused with "already exists". The item is called
+  `report (renaming).txt` for a moment, and keeps that name if the app is stopped just then.
 - After a connection loss, expand the paused job to see where the old file may be hidden.
   **Resume** can try to restore it.
 - A message now says when a job has been added to Jobs, even if it is still waiting to start.
