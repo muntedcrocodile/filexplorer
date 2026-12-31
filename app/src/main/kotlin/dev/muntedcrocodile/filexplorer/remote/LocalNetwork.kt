@@ -3,6 +3,8 @@ package dev.muntedcrocodile.filexplorer.remote
 
 import android.content.Context
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.Build
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
@@ -72,8 +74,9 @@ internal object LocalNetwork {
     private const val ANDROID_17 = 37
 
     /**
-     * [LOCAL] needs the permission. [PERHAPS] may be local, or may be reached through a VPN, which
-     * Android's documentation excludes. Try it and explain a failure.
+     * [LOCAL] is on the network that Android uses by default, so it needs the permission. [PERHAPS]
+     * may be local too, or may be reached through a VPN or mobile data, which Android's
+     * documentation excludes. Try it and explain a failure.
      */
     enum class Reach { LOCAL, PERHAPS, ELSEWHERE }
 
@@ -82,9 +85,13 @@ internal object LocalNetwork {
 
     /** Whether Android restricts this app now. The permission can be revoked at any time. */
     @Volatile var missing: () -> Boolean = { false }
-    @Volatile var connected: (InetAddress) -> Boolean = { directlyConnected(it) }
-    /** Whether a VPN may be on. It can carry even the addresses of the phone's own Wi-Fi network. */
-    @Volatile var tunnelled: () -> Boolean = { interfaces().any { it.isPointToPoint } }
+    /**
+     * The addresses, with their prefix lengths, of the network that Android uses by default now. Empty
+     * if that is not a Wi-Fi or Ethernet network, or not known.
+     */
+    @Volatile var defaultNetwork: () -> List<Pair<InetAddress, Int>> = { emptyList() }
+    /** Whether any network of the phone has this address in its range. */
+    @Volatile var nearby: (InetAddress) -> Boolean = { directlyConnected(it) }
 
     /** How many [LocalNetworkPromptHost]s can show a question. */
     val hosts = AtomicInteger()
@@ -100,6 +107,16 @@ internal object LocalNetwork {
             needed(Build.VERSION.SDK_INT, app.applicationInfo.targetSdkVersion) {
                 app.checkSelfPermission(PERMISSION) == PackageManager.PERMISSION_GRANTED
             }
+        }
+        val connections = app.getSystemService(ConnectivityManager::class.java)
+        defaultNetwork = {
+            runCatching {
+                val network = connections.activeNetwork
+                val kind = connections.getNetworkCapabilities(network)
+                val local = kind != null && !kind.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+                    (kind.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) || kind.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))
+                if (!local) null else connections.getLinkProperties(network)?.linkAddresses?.map { it.address to it.prefixLength }
+            }.getOrNull().orEmpty()
         }
     }
 
@@ -135,18 +152,17 @@ internal object LocalNetwork {
 
     fun reach(address: InetAddress): Reach {
         if (address.isLoopbackAddress || address.isAnyLocalAddress) return Reach.ELSEWHERE
-        if (address.isLinkLocalAddress || address.isMulticastAddress) return Reach.LOCAL
         val bytes = address.address
         val first = bytes[0].toInt() and 0xff
         val listed = if (address is Inet4Address) {
-            address.isSiteLocalAddress || (first == 100 && (bytes[1].toInt() and 0xc0) == 64) // 100.64.0.0/10
+            address.isSiteLocalAddress || address.isLinkLocalAddress || address.isMulticastAddress || (first == 100 && (bytes[1].toInt() and 0xc0) == 64) // 100.64.0.0/10
         } else {
-            (first and 0xfe) == 0xfc // fc00::/7. Android lists only directly connected IPv6 networks, so this is a guess.
+            address.isLinkLocalAddress || address.isMulticastAddress || (first and 0xfe) == 0xfc // fc00::/7. Android lists only directly connected IPv6 networks, so this is a guess.
         }
         // Android's IPv4 ranges are fixed, so a network with public addresses is not local.
         if (address is Inet4Address && !listed) return Reach.ELSEWHERE
-        if (connected(address)) return if (tunnelled()) Reach.PERHAPS else Reach.LOCAL
-        return if (listed) Reach.PERHAPS else Reach.ELSEWHERE
+        if (defaultNetwork().any { (own, bits) -> samePrefix(address, own, bits) }) return Reach.LOCAL
+        return if (listed || nearby(address)) Reach.PERHAPS else Reach.ELSEWHERE
     }
 
     /** On the same network as a Wi-Fi or Ethernet interface. A VPN is a point-to-point interface. */

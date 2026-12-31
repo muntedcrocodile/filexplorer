@@ -69,17 +69,20 @@ class LocalNetworkTest {
 
     @Before fun homeNetwork() {
         LocalNetwork.missing = { true }
-        LocalNetwork.connected = { it == lan }
-        LocalNetwork.tunnelled = { false }
+        LocalNetwork.defaultNetwork = home
+        LocalNetwork.nearby = { false }
     }
 
     @After fun reset() {
         LocalNetwork.missing = { false }
-        LocalNetwork.connected = { false }
+        LocalNetwork.defaultNetwork = { emptyList() }
+        LocalNetwork.nearby = { false }
         LocalNetwork.hosts.set(0)
         LocalNetwork.question.value?.answer?.complete(false)
     }
 
+    /** The phone's Wi-Fi, which is also its default network. */
+    private val home = { listOf(ip("192.168.1.7") to 24, ip("fe80::7") to 64, ip("2001:db8:1::7") to 64) }
     private fun ip(address: String) = InetAddress.getByName(address)
     private fun blockedAt(address: InetAddress) = FsException(FsError.DISCONNECTED, "Cannot reach it",
         LocalNetwork.failure(address, SocketTimeoutException("connect timed out")))
@@ -98,28 +101,39 @@ class LocalNetworkTest {
     }
 
     @Test fun addressesAreSortedByWhatAndroidDocuments() {
-        for (a in listOf("192.168.1.20", "169.254.3.4", "fe80::1", "224.0.0.251", "ff02::fb"))
+        for (a in listOf("192.168.1.20", "192.168.1.254", "fe80::1", "2001:db8:1::5"))
             assertEquals(a, LocalNetwork.Reach.LOCAL, LocalNetwork.reach(ip(a)))
         // Listed ranges that a VPN or another route may serve.
-        for (a in listOf("10.0.0.1", "172.16.0.1", "172.31.255.254", "192.168.2.1", "100.64.0.1", "100.127.255.254", "fd12::1", "fc00::1"))
+        for (a in listOf("10.0.0.1", "172.16.0.1", "172.31.255.254", "192.168.2.1", "100.64.0.1", "100.127.255.254", "fd12::1", "fc00::1",
+            "169.254.3.4", "224.0.0.251", "ff02::fb"))
             assertEquals(a, LocalNetwork.Reach.PERHAPS, LocalNetwork.reach(ip(a)))
         for (a in listOf("127.0.0.1", "127.8.8.8", "::1", "8.8.8.8", "172.32.0.1", "100.63.255.255", "100.128.0.1", "192.169.0.1", "2001:db8::1"))
             assertEquals(a, LocalNetwork.Reach.ELSEWHERE, LocalNetwork.reach(ip(a)))
         // Android counts every directly connected IPv6 network, but of IPv4 only the ranges above.
-        LocalNetwork.connected = { true }
-        for (a in listOf("8.8.8.8", "172.32.0.1", "100.128.0.1", "192.169.0.1"))
+        LocalNetwork.defaultNetwork = { listOf(ip("8.8.8.1") to 24, ip("192.169.0.7") to 16) }
+        LocalNetwork.nearby = { true }
+        for (a in listOf("8.8.8.8", "192.169.0.1", "127.0.0.1"))
             assertEquals(a, LocalNetwork.Reach.ELSEWHERE, LocalNetwork.reach(ip(a)))
-        assertEquals(LocalNetwork.Reach.LOCAL, LocalNetwork.reach(ip("10.0.0.1")))
-        assertEquals(LocalNetwork.Reach.LOCAL, LocalNetwork.reach(ip("2001:db8::1")))
-        assertEquals(LocalNetwork.Reach.ELSEWHERE, LocalNetwork.reach(ip("127.0.0.1")))
     }
 
-    @Test fun aVpnMayCarryTheAddressesOfTheOwnNetwork() {
-        LocalNetwork.tunnelled = { true }
-        assertEquals(LocalNetwork.Reach.PERHAPS, LocalNetwork.reach(lan))
-        LocalNetwork.connected = { true }
-        assertEquals(LocalNetwork.Reach.PERHAPS, LocalNetwork.reach(ip("2001:db8::1")))
-        assertEquals(LocalNetwork.Reach.LOCAL, LocalNetwork.reach(ip("fe80::1")))
+    /** The Wi-Fi is up and has the same range, but the phone's traffic goes another way, or nobody knows which. */
+    @Test fun onlyTheDefaultNetworkMakesAnAddressCertain() {
+        LocalNetwork.nearby = { true }
+        for (ranges in listOf(emptyList(), listOf(ip("10.20.0.3") to 30))) {
+            LocalNetwork.defaultNetwork = { ranges }
+            for (a in listOf(lan, ip("fe80::1"), ip("2001:db8:1::5")))
+                assertEquals("$a", LocalNetwork.Reach.PERHAPS, LocalNetwork.reach(a))
+            val pause = LocalNetwork.blocked(conn, blockedAt(lan))!!.cause as LocalNetworkPause
+            assertFalse(pause.certain)
+        }
+        LocalNetwork.defaultNetwork = home
+        assertEquals(LocalNetwork.Reach.LOCAL, LocalNetwork.reach(lan))
+        assertTrue((LocalNetwork.blocked(conn, blockedAt(lan))!!.cause as LocalNetworkPause).certain)
+    }
+
+    @Test fun aCertainAddressIsRefusedAtOnce() {
+        val e = assertThrows(LocalNetworkBlocked::class.java) { LocalNetworkSocket().use { it.connect(InetSocketAddress(lan, 9), 5000) } }
+        assertNull("Refused before any packet", e.cause)
     }
 
     @Test fun prefixesCompareBitByBit() {

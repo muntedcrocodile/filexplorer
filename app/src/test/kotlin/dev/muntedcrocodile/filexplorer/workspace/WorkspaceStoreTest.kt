@@ -37,8 +37,7 @@ class WorkspaceStoreTest {
         val conn = Connection("lan", Protocol.SFTP, "NAS", "192.168.1.20")
         val tries = AtomicInteger()
         LocalNetwork.missing = { true }
-        LocalNetwork.connected = { true }
-        LocalNetwork.tunnelled = { false }
+        LocalNetwork.defaultNetwork = { listOf(java.net.InetAddress.getByName("192.168.1.2") to 24) }
         LocalNetwork.hosts.set(1)
         try {
             val store = WorkspaceStore(scope) { _, _ ->
@@ -79,7 +78,7 @@ class WorkspaceStoreTest {
         } finally {
             scope.cancel()
             LocalNetwork.missing = { false }
-            LocalNetwork.connected = { false }
+            LocalNetwork.defaultNetwork = { emptyList() }
             LocalNetwork.hosts.set(0)
         }
     }
