@@ -58,11 +58,12 @@ internal class SignIns {
 }
 
 /**
- * The sign-in that this one waited for was given up. A job pauses on this cause instead of failing,
- * because the question was not its own.
+ * The user cancelled the question or did not answer it in time, or the sign-in that this one waited
+ * for was given up. A job pauses on this cause instead of failing.
  */
 internal class SignInGivenUp(private val reason: String, val cancelled: Boolean) :
-    InvalidCheckpoint("${reason.trimEnd('.')}. Choose Resume to sign in.") {
+    InvalidCheckpoint(if (reason == SIGN_IN_UNANSWERED) "Nobody answered the sign-in question in time. Choose Resume to be asked again."
+        else "${reason.trimEnd('.')}. Choose Resume to sign in.") {
     fun toError() = FsException(FsError.AUTH, reason, this)
 }
 
