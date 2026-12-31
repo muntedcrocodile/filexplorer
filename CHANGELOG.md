@@ -14,9 +14,38 @@ from another storage app.
   again starts a new one in the folder of the file list. Before, you had to tap **Restart**, which
   used the last folder of the shell, also if you had opened another one since. That button now does
   the same, and still shows if the shell ends while you look at it or could not be started.
+- The Android shell now has the Android robot as its icon, and the Linux shell has Tux, the Linux penguin.
 
 ### Fixed
 
+- A move that leaves the original in place after Replace now finishes with problems. If the
+  server disconnects while the job checks whether it can remove a folder, the job says so.
+- Content search reports files with invalid UTF-8 and no longer treats the size limit as the end
+  of a line.
+- Copy and Move say whether the link target could not be read or the destination cannot create
+  links.
+- Search names folders where it stopped at the depth limit.
+- When a Windows share rejects a file name, Paste and Extract now say which name it rejected.
+- If a job pauses for confirmation while the app restarts in the background, it now sends a
+  notification.
+- Content search names files it cannot search as UTF-8 text.
+- Search lists files that were only searched up to the size limit.
+- Search names files whose size or modification time it needs but cannot read.
+- Extract shows the full number of skipped files even when there are too many to list.
+- After an interruption, Delete and Move no longer treat a failed document lookup as proof that the
+  file was deleted.
+- A move that keeps a source folder now says why. This alone does not count as a problem.
+- An incomplete folder listing now gives the reason when available and names up to five unreadable
+  local entries.
+- A copy that leaves out a special file now finishes with problems.
+- When a folder is skipped or cannot be copied, its result says how many items in it were left out.
+- A cancelled upload now names the empty file that may have reserved its name on an SFTP server.
+- After an interrupted Replace on this device, the job no longer asks you to check a temporary file
+  that has already been renamed.
+- Extract counts a file only once when its upload fails and a partial file may still appear on the
+  server.
+- A copy or move waits for the source storage to reconnect if it goes away before the job has a
+  plan.
 - "Do this for all conflicts in this job" still holds when the job goes on after the app was closed or
   restarted. Before, the job asked again. It still asks again about the file of that question if the file
   has changed since. A job that was started in 1.0.1 asks once more.
@@ -39,6 +68,8 @@ from another storage app.
   If that happens in the middle of an upload, or while a folder is created on the server, that item can
   still end as a problem after **Resume**. Its source is kept.
 - A file, folder or link with a backslash in its name keeps that name in a new ZIP archive.
+- The editor never finished colouring an HTML or XML file with a slash in an unusual place inside a tag, such
+  as `<a href=/page>`, and kept the processor busy. It now colours such files.
 
 ## [1.0.1] - 2026-12-29
 

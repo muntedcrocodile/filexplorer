@@ -6,6 +6,8 @@ import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.ops.isExternalStorage
+import dev.muntedcrocodile.filexplorer.remote.Protocol
+import dev.muntedcrocodile.filexplorer.remote.Remote
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -21,6 +23,8 @@ internal object Leftovers {
     /** True or false when [name] in [dir] was looked up, null when nobody could tell. */
     fun interface Lookup {
         fun exists(dir: Location, name: String): Boolean?
+        /** Only a known nonempty file can be ruled out as an SFTP name reservation. */
+        fun mayBeEmpty(dir: Location.Remote, name: String): Boolean = true
         /** False when another folder now has the address of [saved], the job's own snapshot of its folder. */
         fun sameFolder(saved: JSONObject): Boolean = true
     }
@@ -41,6 +45,14 @@ internal object Leftovers {
             }
         } catch (_: Exception) {
             null
+        }
+
+        override fun mayBeEmpty(dir: Location.Remote, name: String): Boolean = try {
+            val fs = FileSystems.of(dir)
+            val entry = fs.stat(fs.child(dir, name))
+            !entry.isDirectory && (entry.size == null || entry.size == 0L)
+        } catch (_: Exception) {
+            true
         }
 
         override fun sameFolder(saved: JSONObject): Boolean {
@@ -164,7 +176,11 @@ internal object Leftovers {
             val names = ArrayList<String>()
             // Without a backup, the final name of a replacement is either the restored original
             // or the complete new file. Without a stage, a new file is complete.
-            if (saved != false || (partial && staged != false && final != false)) names.add(name)
+            // Some SFTP servers reserve the final name with an empty file before renaming.
+            // After a crash the saved connection can be gone, so its protocol may be unknown.
+            val claimed = !replacing && staged != false && final != false && dir is Location.Remote &&
+                dir.mayClaimName() && lookup.mayBeEmpty(dir, name)
+            if (saved != false || claimed || (partial && staged != false && final != false)) names.add(name)
             if (staged != false) names.add("stage $stage")
             if (saved != false) names.add("backup $backup")
             if (names.isEmpty()) return null
@@ -179,6 +195,11 @@ internal object Leftovers {
         private val place = place(dir, dirName)
 
         private fun result(message: String) = ItemResult(label, ItemOutcome.FAILED, STOPPED + message)
+    }
+
+    private fun Location.Remote.mayClaimName(): Boolean {
+        val profile = runCatching { Remote.store.get(connectionId) }.getOrNull()
+        return profile == null || profile.fingerprint != fingerprint || profile.protocol == Protocol.SFTP
     }
 
     private fun JSONObject.string(key: String) = (opt(key) as? String)?.takeIf { it.isNotEmpty() }
