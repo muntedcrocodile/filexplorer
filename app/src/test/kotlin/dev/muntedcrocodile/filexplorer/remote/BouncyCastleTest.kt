@@ -65,10 +65,12 @@ class BouncyCastleTest {
     @Test fun removedClassesAreGone() {
         val classes = File("../buildSrc/src/main/resources/bouncy-castle-removed.txt").readLines()
             .filter { it.startsWith("org/") }.map { it.replace('/', '.') }
-        assertEquals(113, classes.size)
-        // AES asks for this one by name, so an empty class of ours takes its place.
-        val replaced = "org.bouncycastle.crypto.engines.DSTU7624Engine"
-        assertEquals(listOf("FILEXPLORER_REPLACEMENT"), Class.forName(replaced).declaredFields.map { it.name })
+        assertEquals(129, classes.size)
+        // Bouncy Castle needs these two by name, so empty classes of ours take their place.
+        val replaced = setOf("org.bouncycastle.crypto.engines.DSTU7624Engine", "org.bouncycastle.pqc.legacy.bike.BIKEEngine")
+        for (name in replaced) assertEquals(listOf("FILEXPLORER_REPLACEMENT"), Class.forName(name).declaredFields.map { it.name })
+        // The list of all post-quantum keys names BIKE too, and must still load.
+        Class.forName("org.bouncycastle.pqc.crypto.util.Utils")
         for (name in classes - replaced) assertThrows(name, ClassNotFoundException::class.java) { Class.forName(name, false, javaClass.classLoader) }
     }
 
@@ -86,6 +88,9 @@ class BouncyCastleTest {
         refused("DSTU7624") { Cipher.getInstance(it, provider) }
         refused("DSTU7624GMAC") { Mac.getInstance(it, provider) }
         refused("DSTU7624") { KeyGenerator.getInstance(it, provider) }
+        for (name in listOf("BIKE", "BIKE128", "BIKE192", "BIKE256")) refused(name) { Cipher.getInstance(it, provider) }
+        refused("BIKE") { KeyPairGenerator.getInstance(it, provider) }
+        refused("BIKE") { KeyGenerator.getInstance(it, provider) }
         for (name in listOf("HMACDSTU7564-256", "HMACGOST3411-2012-256", "HMACGOST3411-2012-512")) refused(name) { Mac.getInstance(it, provider) }
         for (name in listOf("ECGOST3410-2012-256", "ECGOST3410-2012-512")) {
             refused(name) { Signature.getInstance(it, provider) }
@@ -99,7 +104,7 @@ class BouncyCastleTest {
         assertTrue(missing.isNotEmpty())
         val streebog = Regex("GOST3411\\\$(Digest|HashMac|KeyGenerator)2012_|ecgost12\\.(ECGOST2012SignatureSpi|KeyAgreementSpi\\\$ECVKO)(256|512)")
         assertEquals(emptyList<String>(), missing.filterNot { streebog.containsMatchIn(it.className) }.map { "${it.type} ${it.algorithm}" })
-        val removed = Regex("(?i)zuc|7564|7624|kalyna|3411-?2012|photon|elephant|cofb")
+        val removed = Regex("(?i)zuc|7564|7624|kalyna|3411-?2012|photon|elephant|cofb|bike")
         assertEquals(emptyList<String>(), (provider.services - missing.toSet()).filter { removed.containsMatchIn(it.algorithm + it.className) }
             .map { "${it.type} ${it.algorithm}" })
     }
