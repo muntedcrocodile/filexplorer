@@ -10,10 +10,10 @@ from another storage app.
 
 ### Changed
 
-- If the shell on the phone has ended, by `exit` or by **End local shells**, opening its terminal
-  again starts a new one in the folder of the file list. Before, you had to tap **Restart**, which
-  used the last folder of the shell, also if you had opened another one since. That button now does
-  the same, and still shows if the shell ends while you look at it or could not be started.
+- After `exit` or **End local shells**, reopening the terminal starts a new shell in the folder
+  shown in the file list. **Restart** does the same. If that folder is unavailable, the shell
+  tries a previous folder or its home folder. **Restart** still appears if the shell ends while
+  you are looking at it or cannot start.
 - The Android shell now has the Android robot as its icon, and the Linux shell has Tux, the Linux penguin.
 
 ### Fixed
@@ -21,6 +21,26 @@ from another storage app.
 - On shared storage, renaming a file or folder so that only upper and lower case change, such as
   `Report.txt` to `report.txt`, works. Before, it was refused with "already exists". The item is called
   `report (renaming).txt` for a moment, and keeps that name if the app is stopped just then.
+- After a connection loss, expand the paused job to see where the old file may be hidden.
+  **Resume** can try to restore it.
+- A message now says when a job has been added to Jobs, even if it is still waiting to start.
+- After an interrupted replacement, Jobs explains which copies to keep while you check them.
+- Opening a symbolic link over SFTP now suggests opening the file it points to.
+- The connection form explains when FileXplorer asks for a password or key with **Remember** off.
+- **Word** in the editor's search now says which characters count as part of a word: A to Z, 0 to 9 and _.
+- Search inside an archive now says how to search encrypted files: extract them and search the copies, or use
+  Find for a file that opens in the editor.
+- Search now explains that a server can send more than the first 8 MiB checked in each file.
+- The connection form keeps its settings when Android recreates the screen. Re-enter any unsaved
+  password, private key or passphrase.
+- Screen readers can announce “Connecting…” as the connection row changes.
+- **Edit limit** no longer accepts 0 MiB. If you entered 0 before, Settings shows the 64 KiB limit in use.
+- A failed server transfer now explains connection errors alongside any file names you need to check.
+- A stalled download from a server that you cancel no longer counts as a failed item, unless a file stays
+  behind. The result then names that file.
+- When a document provider cannot finish saving a file, the message explains the storage problem.
+- **Test connection** now gives a plain error message if the test fails unexpectedly.
+- If a server folder disappears while you create an item, the message names the folder to check.
 - A move that leaves the original in place after Replace now finishes with problems. If the
   server disconnects while the job checks whether it can remove a folder, the job says so.
 - Content search reports files with invalid UTF-8 and no longer treats the size limit as the end

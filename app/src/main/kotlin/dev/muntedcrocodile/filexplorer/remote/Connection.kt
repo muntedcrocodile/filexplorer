@@ -118,7 +118,7 @@ data class Connection(
         if (tmuxSession.isNotEmpty() && !tmuxSession.all { it.isLetterOrDigit() || it in "-_." }) add("The tmux session name may only use letters, digits, '-', '_' and '.'")
         if (startPath.isNotBlank() && !startPath.startsWith("/")) add("The start folder must begin with /")
         if (caCertificatePem.isNotEmpty() && runCatching { normalizedCa }.isFailure) {
-            add("Use only PEM certificates up to 256 KiB. Do not include private keys.")
+            add(CERTIFICATE_PROBLEM)
         }
         if (protocol == Protocol.WEBDAV && !basePath.startsWith("/")) add("The server folder must begin with /")
     }

@@ -349,12 +349,12 @@ class PutBackTest {
         }
     }
 
-    @Test fun anEmptyPlaceholderIsExplained() {
+    @Test fun aFileAtTheNormalNameIsKeptAlongsideHiddenCopies() {
         val server = server(Kind.SFTPGO, 2 to Fate.LOST)
         val run = server.run()
         assertEquals(hash(ByteArray(0)), server.name())
         assertTrue(run.message, "The old file may be ${run.hidden("backup")}, the new one ${run.hidden("stageName")}. Both are hidden. $SHOW " +
-            "If file is missing, rename one of them to file. If file is empty, delete it first." in run.message)
+            "If file is missing, rename one of them to file. Keep file and the hidden copies until you know which ones you need." in run.message)
     }
 
     /** The new file's own RENAME arrives late, after somebody removed the placeholder. The old file must not be in its way. */
@@ -425,7 +425,9 @@ class PutBackTest {
         for (kind in Kind.entries - Kind.SFTPGO) {
             val server = server(kind, 1 to Fate.LOST)
             val first = server.run { }
-            assertEquals("$kind", "file may be missing on the server. When the server can be reached, choose Resume to put the old file back.", first.paused)
+            val pause = requireNotNull(first.paused)
+            assertTrue(pause, "choose Resume to try to restore the old file" in pause)
+            assertTrue(pause, first.hidden("backup") in pause && "/d" in pause)
             assertTrue("$kind", first.job.results.isEmpty())
             assertEquals("$kind", listOf(2, 5, 10, 20, 30, 30, 30).map { it * 1000L }, first.rests)
             val offline = server.run(JSONObject(first.job.state.toString())) { }

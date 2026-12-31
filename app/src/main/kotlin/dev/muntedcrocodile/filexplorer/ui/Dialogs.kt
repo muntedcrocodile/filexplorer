@@ -105,7 +105,7 @@ internal fun startFileJob(label: String, submit: suspend () -> String) {
     actionScope.launch {
         try {
             submit()
-            AppState.show("$label started (see Jobs)")
+            AppState.show("$label added to Jobs")
         } catch (e: IOException) {
             AppState.show(e.message ?: "Could not save the job")
         } catch (e: FsException) {
@@ -485,8 +485,8 @@ private fun DetailsDialog(req: DialogRequest.Details, close: () -> Unit) {
             DetailAction.RENAME -> AppState.dialog = DialogRequest.Rename(e, req.tabId)
             DetailAction.COPY, DetailAction.CUT -> folder?.let { close(); noteItems(action == DetailAction.CUT, listOf(e), it, req.tabId) }
             DetailAction.DELETE -> AppState.dialog = DialogRequest.Delete(listOf(e), req.tabId)
-            DetailAction.SHA256 -> { close(); startFileJob("Checksum job") { Operations.checksum(listOf(e.location), "SHA-256", req.tabId) } }
-            DetailAction.SHA512 -> { close(); startFileJob("Checksum job") { Operations.checksum(listOf(e.location), "SHA-512", req.tabId) } }
+            DetailAction.SHA256 -> { close(); startFileJob("Checksum") { Operations.checksum(listOf(e.location), "SHA-256", req.tabId) } }
+            DetailAction.SHA512 -> { close(); startFileJob("Checksum") { Operations.checksum(listOf(e.location), "SHA-512", req.tabId) } }
             DetailAction.CHMOD -> AppState.dialog = DialogRequest.Chmod(listOf(e), req.tabId)
             DetailAction.CHOWN -> AppState.dialog = DialogRequest.Chown(listOf(e), req.tabId)
             DetailAction.SYMLINK -> AppState.dialog = DialogRequest.Link(e, false, req.tabId)
