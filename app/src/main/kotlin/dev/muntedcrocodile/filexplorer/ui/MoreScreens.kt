@@ -215,6 +215,11 @@ internal class SearchSession(
         status = "Stopped: ${foundSoFar()} found so far" + cutShortText(cutShort) + "; the rest was not searched" + firstOnly()
     }
 
+    private fun problem(event: SearchEvent.Problem) {
+        problemCount++
+        if (problems.size < MAX_PROBLEMS) problems.add(event)
+    }
+
     fun start(q: SearchQuery, s: dev.muntedcrocodile.filexplorer.workspace.ViewSettings, typed: SearchForm = SearchForm()) {
         if (running) return
         val current = ++generation
@@ -231,11 +236,11 @@ internal class SearchSession(
                         when (ev) {
                             is SearchEvent.Match -> { results.add(ev); found = maxOf(found, results.size) }
                             is SearchEvent.Progress -> { found = ev.matches; status = "Searching… ${ev.visited} checked · ${visibleName(ev.current)}" }
-                            is SearchEvent.Problem -> {
-                                problemCount++
-                                if (problems.size < MAX_PROBLEMS) problems.add(ev)
+                            is SearchEvent.Problem -> problem(ev)
+                            is SearchEvent.CutShort -> {
+                                cutShort++
+                                problem(SearchEvent.Problem(ev.location, "Only the first ${Search.CONTENT_LIMIT_TEXT} was searched."))
                             }
-                            is SearchEvent.CutShort -> cutShort++
                             is SearchEvent.Finished -> {
                                 found = ev.matches
                                 val rootProblem = nothingSearched(q.root, ev, problems)
@@ -286,8 +291,9 @@ internal fun cutShortText(files: Int): String = when (files) {
     else -> ", $files large files searched only in their first ${Search.CONTENT_LIMIT_TEXT}"
 }
 
-internal fun contentHint(remote: Boolean): String =
-    (if (remote) "Content search downloads each candidate file (up to ${Search.CONTENT_LIMIT_TEXT} each) from this location. " else "") +
+internal fun contentHint(remote: Boolean, archive: Boolean = false): String =
+    (if (remote) "Content search downloads data from this location and may read ahead. " else "") +
+        (if (archive) "Search cannot read encrypted files in this archive. Extract them and search the copies. If a file opens in the editor, you can use Find there. " else "") +
         "Only the first ${Search.CONTENT_LIMIT_TEXT} of each file is searched."
 
 internal fun unsearchedPlaces(count: Int): String = if (count == 1) "1 place could not be searched" else "$count places could not be searched"
@@ -401,7 +407,7 @@ fun SearchScreen(route: Overlay.Search, onClose: () -> Unit) {
                             keyboardOptions = searchKey.copy(keyboardType = KeyboardType.Number), keyboardActions = searchOnKey)
                     OutlinedTextField(content, { content = it }, singleLine = true, label = { Text("Containing text (optional)") }, modifier = Modifier.fillMaxWidth(),
                         keyboardOptions = searchKey, keyboardActions = searchOnKey)
-                    if (content.isNotEmpty()) Text(contentHint(remote), color = if (remote) Fx.warn else Fx.muted, fontSize = 10.sp)
+                    if (content.isNotEmpty()) Text(contentHint(remote, root is Location.Archive), color = if (remote) Fx.warn else Fx.muted, fontSize = 10.sp)
                 }
             }
             session.root?.takeIf { it != root }?.let { from ->

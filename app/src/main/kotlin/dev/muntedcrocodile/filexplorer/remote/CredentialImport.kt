@@ -23,6 +23,8 @@ internal fun readCredential(input: InputStream): String {
 private const val BEGIN = "-----BEGIN CERTIFICATE-----"
 private const val END = "-----END CERTIFICATE-----"
 
+internal const val CERTIFICATE_PROBLEM = "Use only PEM certificates up to 256 KiB. Do not include private keys."
+
 /** Accept only whitespace-separated X.509 certificates, never a general PEM bundle. */
 internal fun normalizeCa(text: String): String {
     require(text.length <= MAX_IMPORT)

@@ -3,6 +3,7 @@ package dev.muntedcrocodile.filexplorer.remote
 
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
+import dev.muntedcrocodile.filexplorer.ui.Overlay
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -31,6 +32,22 @@ class ConnectionsScreenTest {
     private val pin = TrustedHostKey("ssh-ed25519", "SHA256:abc")
     private val saved = Connection("a", Protocol.SFTP, "Home", "host", port = 2222, username = "me", hostKey = pin)
     private val blank = Connection("b", Protocol.SFTP, "", "")
+
+    @Test fun theSameScreenKeepsTheOriginalConnectionAndUnfinishedFields() {
+        val screen = Overlay.Connections()
+        val form = ConnectionForm(saved, isNew = false)
+        screen.editing.value = form
+        form.settings.value = saved.copy(label = "Changed", startPath = "/notes")
+        form.port.value = ""
+        val reopened = screen.editing.value!!
+        assertSame(saved, reopened.initial)
+        assertEquals("Changed", reopened.settings.value.label)
+        assertEquals("/notes", reopened.settings.value.startPath)
+        assertEquals("", reopened.port.value)
+        assertNull(Overlay.Connections().editing.value)
+        screen.editing.value = ConnectionForm(blank, isNew = true)
+        assertEquals("", screen.editing.value!!.port.value)
+    }
 
     // ---- One attempt at a time ----
 
@@ -212,9 +229,16 @@ class ConnectionsScreenTest {
         for (state in listOf(TestState.Running, TestState.Note("x"))) assertEquals(state, testShown(state, null, form))
     }
 
+    @Test fun unexpectedTestFailuresNeverShowExceptionText() {
+        for (failure in listOf(IllegalArgumentException("raw"), IllegalStateException("raw"))) {
+            assertEquals(TestState.Problem("Could not test the connection. Try again."),
+                testFinished(Result.failure(failure), sameSettings = true))
+        }
+    }
+
     @Test fun missingFieldIsReportedAtTheTest() {
         assertEquals(TestState.Problem("Enter the server address"),
-            testFinished(Result.failure(IllegalArgumentException("Enter the server address")), sameSettings = true))
+            testFinished(Result.failure(FsException(FsError.INVALID, "Enter the server address")), sameSettings = true))
         assertEquals(TestState.Problem("Could not test the connection. Try again."),
             testFinished(Result.failure(IOException("EIO")), sameSettings = true))
     }

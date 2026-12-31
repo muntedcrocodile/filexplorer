@@ -26,14 +26,14 @@ class IncompleteWalkTest {
         val root = temp.root.absolutePath + "/"
         FileSystems.register(object : FileSystem by JavaIoFileSystem {
             override fun handles(location: Location) = location is Location.Local && location.path.startsWith(root)
-            override fun list(dir: Location) = JavaIoFileSystem.list(dir).copy(complete = dir != partial)
+            override fun list(dir: Location) = JavaIoFileSystem.list(dir).copy(complete = dir != partial, note = "Still loading")
         })
         val spec = JSONObject().put("sources", JSONArray(listOf(source.toJson())))
             .put("dest", dest.toPath().loc().toJson()).put("move", true)
         val failure = assertThrows(FsException::class.java) {
             runBlocking { TransferJob.run(spec, FakeJobContext()) }
         }
-        assertEquals("Incomplete listing. Kept partial", failure.message)
+        assertEquals("Incomplete listing. Kept partial. Still loading", failure.message)
         assertTrue(visible.isFile)
         assertTrue(dest.listFiles()!!.isEmpty())
     }

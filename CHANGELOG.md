@@ -10,13 +10,62 @@ from another storage app.
 
 ### Changed
 
-- If the shell on the phone has ended, by `exit` or by **End local shells**, opening its terminal
-  again starts a new one in the folder of the file list. Before, you had to tap **Restart**, which
-  used the last folder of the shell, also if you had opened another one since. That button now does
-  the same, and still shows if the shell ends while you look at it or could not be started.
+- After `exit` or **End local shells**, reopening the terminal starts a new shell in the folder
+  shown in the file list. **Restart** does the same. If that folder is unavailable, the shell
+  tries a previous folder or its home folder. **Restart** still appears if the shell ends while
+  you are looking at it or cannot start.
+- The Android shell now has the Android robot as its icon, and the Linux shell has Tux, the Linux penguin.
 
 ### Fixed
 
+- After a connection loss, expand the paused job to see where the old file may be hidden.
+  **Resume** can try to restore it.
+- A message now says when a job has been added to Jobs, even if it is still waiting to start.
+- After an interrupted replacement, Jobs explains which copies to keep while you check them.
+- Opening a symbolic link over SFTP now suggests opening the file it points to.
+- The connection form explains when FileXplorer asks for a password or key with **Remember** off.
+- **Word** in the editor's search now says which characters count as part of a word: A to Z, 0 to 9 and _.
+- Search inside an archive now says how to search encrypted files: extract them and search the copies, or use
+  Find for a file that opens in the editor.
+- Search now explains that a server can send more than the first 8 MiB checked in each file.
+- The connection form keeps its settings when Android recreates the screen. Re-enter any unsaved
+  password, private key or passphrase.
+- Screen readers can announce “Connecting…” as the connection row changes.
+- **Edit limit** no longer accepts 0 MiB. If you entered 0 before, Settings shows the 64 KiB limit in use.
+- A failed server transfer now explains connection errors alongside any file names you need to check.
+- A stalled download from a server that you cancel no longer counts as a failed item, unless a file stays
+  behind. The result then names that file.
+- When a document provider cannot finish saving a file, the message explains the storage problem.
+- **Test connection** now gives a plain error message if the test fails unexpectedly.
+- If a server folder disappears while you create an item, the message names the folder to check.
+- A move that leaves the original in place after Replace now finishes with problems. If the
+  server disconnects while the job checks whether it can remove a folder, the job says so.
+- Content search reports files with invalid UTF-8 and no longer treats the size limit as the end
+  of a line.
+- Copy and Move say whether the link target could not be read or the destination cannot create
+  links.
+- Search names folders where it stopped at the depth limit.
+- When a Windows share rejects a file name, Paste and Extract now say which name it rejected.
+- If a job pauses for confirmation while the app restarts in the background, it now sends a
+  notification.
+- Content search names files it cannot search as UTF-8 text.
+- Search lists files that were only searched up to the size limit.
+- Search names files whose size or modification time it needs but cannot read.
+- Extract shows the full number of skipped files even when there are too many to list.
+- After an interruption, Delete and Move no longer treat a failed document lookup as proof that the
+  file was deleted.
+- A move that keeps a source folder now says why. This alone does not count as a problem.
+- An incomplete folder listing now gives the reason when available and names up to five unreadable
+  local entries.
+- A copy that leaves out a special file now finishes with problems.
+- When a folder is skipped or cannot be copied, its result says how many items in it were left out.
+- A cancelled upload now names the empty file that may have reserved its name on an SFTP server.
+- After an interrupted Replace on this device, the job no longer asks you to check a temporary file
+  that has already been renamed.
+- Extract counts a file only once when its upload fails and a partial file may still appear on the
+  server.
+- A copy or move waits for the source storage to reconnect if it goes away before the job has a
+  plan.
 - "Do this for all conflicts in this job" still holds when the job goes on after the app was closed or
   restarted. Before, the job asked again. It still asks again about the file of that question if the file
   has changed since. A job that was started in 1.0.1 asks once more.
@@ -31,12 +80,17 @@ from another storage app.
 - A server without a saved password asks once when two parts of the app sign in at the same time,
   such as the file list and the terminal. Before, it asked twice, and the second one failed with
   "Credentials changed. Sign in again." Cancelling the question now ends both. A job that waited
-  for it pauses, and **Resume** signs in. A WebDAV server that lets anyone open its top folder can
+  for it pauses, and **Resume** signs in. The question does not come back until you choose **Retry**
+  or **Resume**, or open the folder again. A WebDAV server that lets anyone open its top folder can
   still ask twice.
 - If you cancel the sign-in question of a copy, move, deletion, new archive or extraction, or don't answer
   it within 10 minutes, the job pauses and **Resume** asks again. Before, it failed or ended with problems.
   If that happens in the middle of an upload, or while a folder is created on the server, that item can
   still end as a problem after **Resume**. Its source is kept.
+- A file, folder or link with a backslash in its name keeps that name in a new ZIP archive.
+- A new ZIP archive with a password reports a file whose name ends with a backslash as not added.
+- The editor never finished colouring an HTML or XML file with a slash in an unusual place inside a tag, such
+  as `<a href=/page>`, and kept the processor busy. It now colours such files.
 
 ## [1.0.1] - 2026-12-29
 

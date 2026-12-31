@@ -75,6 +75,37 @@ class TransferRecoveryTest {
         recovered.results
     }
 
+    @Test fun aLocalReplacementInterruptedAfterRenameNamesOnlyTheFilesStillThere() {
+        class Killed : Error()
+        FileSystems.register(object : TransferTestFs(root) {
+            override fun replaceRecoverably(
+                staged: Location, expected: Entry, backupName: String, expectedStage: Entry?,
+                verifyOriginal: PublicationVerifier?, verifyPublished: PublicationVerifier?,
+                beforeRollback: (() -> Unit)?, onCommitted: ((Entry) -> Unit)?,
+            ): Location {
+                rename(expected.location, backupName)
+                rename(staged, expected.name)
+                throw Killed()
+            }
+        })
+        Files.writeString(source.resolve("file"), "payload")
+        Files.writeString(dest.resolve("file"), "original")
+        val spec = move("file")
+        val first = FakeJobContext()
+        assertThrows(Killed::class.java) { runBlocking { TransferJob.run(spec, first) } }
+        val receipt = first.state.getJSONObject("item0")
+        val backup = receipt.getString("backup")
+        val stage = receipt.getString("stageName")
+        assertFalse(Files.exists(dest.resolve(stage)))
+        val result = resume(spec, Snapshot(first.state)).single()
+        assertEquals(ItemOutcome.FAILED, result.outcome)
+        val message = result.message.orEmpty()
+        assertTrue(message, "file" in message && backup in message && stage !in message)
+        assertEquals("original", Files.readString(dest.resolve(backup)))
+        assertEquals("payload", Files.readString(dest.resolve("file")))
+        assertEquals("payload", Files.readString(source.resolve("file")))
+    }
+
     @Test fun onlySuccessfulCopiesAreDeletedAfterInterruption() {
         Files.writeString(source.resolve("copied"), "payload")
         Files.writeString(source.resolve("skipped"), "original")
@@ -489,7 +520,7 @@ class TransferRecoveryTest {
         assertEquals("keep", Files.readString(dest.resolve("Photos (1)/old")))
     }
 
-    @Test fun missingLegacyDestinationReportsOneFailureAndKeepsSubtree() {
+    @Test fun missingLegacyDestinationReportsTheFolderAndKeepsItsContents() {
         Files.createDirectory(source.resolve("Photos"))
         Files.writeString(source.resolve("Photos/new"), "pending")
         Files.createDirectory(dest.resolve("Photos"))
@@ -497,8 +528,8 @@ class TransferRecoveryTest {
             .put("renamed", JSONObject().put("Photos", "Photos (1)"))
 
         val results = resume(move("Photos"), Snapshot(legacy))
-        assertEquals("Photos", results.single().name)
-        assertEquals(ItemOutcome.FAILED, results.single().outcome)
+        assertEquals(ItemResult("Photos", ItemOutcome.FAILED,
+            "Recovery could not confirm this folder. Sources kept. 1 item in it was left out too."), results.single())
         Files.createDirectory(dest.resolve("Photos (1)"))
         assertEquals(results, resume(move("Photos"), Snapshot(legacy, results)))
         assertEquals("pending", Files.readString(source.resolve("Photos/new")))

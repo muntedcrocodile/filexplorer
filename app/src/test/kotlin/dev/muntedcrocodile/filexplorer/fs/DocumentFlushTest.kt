@@ -126,6 +126,15 @@ class DocumentFlushTest {
         }
     }
 
+    @Test fun aFailedFlushExplainsTheStorageProblem() {
+        for ((code, failure) in listOf(5 to Failure.STORAGE, 30 to Failure.READ_ONLY, 28 to Failure.FULL,
+            122 to Failure.FULL, 999 to Failure.STORAGE)) {
+            val output = documentOutput(ByteArrayOutputStream(), { code }, { fail("supported") })
+            val error = assertThrows(FsException::class.java) { output.close() }
+            assertEquals(failure.text(""), error.userMessage)
+        }
+    }
+
     @Test fun closingTwiceFlushesOnce() {
         var flushes = 0
         val output = documentOutput(ByteArrayOutputStream(), { flushes++; 0 }, { fail("supported") })

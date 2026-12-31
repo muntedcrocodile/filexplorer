@@ -28,6 +28,7 @@ import dev.muntedcrocodile.filexplorer.remote.RemoteCredentials
 import dev.muntedcrocodile.filexplorer.remote.RemoteFileSystem
 import dev.muntedcrocodile.filexplorer.remote.RemoteStat
 import dev.muntedcrocodile.filexplorer.remote.SessionPool
+import dev.muntedcrocodile.filexplorer.remote.SmbSession
 import dev.muntedcrocodile.filexplorer.remote.TrustedHostKey
 import dev.muntedcrocodile.filexplorer.remote.WebDavCollections
 import dev.muntedcrocodile.filexplorer.remote.sftpCapabilities
@@ -212,6 +213,7 @@ class JobCancelTest {
         @Volatile var looked: (() -> Boolean) -> Unit = {}
         @Volatile var renamed: (String, String, () -> Boolean) -> Unit = { _, _, _ -> }
         @Volatile var renaming: (String, String, () -> Boolean) -> Unit = { _, _, _ -> }
+        @Volatile var reading: (() -> Boolean) -> Unit = {}
         @Volatile var opened: (String, () -> Boolean) -> Unit = { _, _ -> }
         @Volatile var wrote: (String, () -> Boolean) -> Unit = { _, _ -> }
         val dir = Location.Remote(id, "/dest", "Example", profile.fingerprint)
@@ -241,7 +243,12 @@ class JobCancelTest {
             }
             override fun openInput(path: String, offset: Long): InputStream = call {
                 opened(path) { !alive }
-                files.getValue(path).first.inputStream()
+                object : java.io.ByteArrayInputStream(files.getValue(path).first) {
+                    override fun read(b: ByteArray, off: Int, len: Int): Int {
+                        reading { !alive }
+                        return super.read(b, off, len)
+                    }
+                }
             }
             override fun createFile(path: String): Unit = call { files[path] = byteArrayOf() to clock.incrementAndGet() }
             override fun openOutput(path: String, append: Boolean): OutputStream = call {
@@ -294,6 +301,87 @@ class JobCancelTest {
         journal.cancelled.await()
         gate.open()
         return id
+    }
+
+    @Test fun cancellingAStalledDownloadLeavesNoResult() = cancelDownload { java.net.SocketException("Socket closed") }
+
+    @Test fun cancellingAStalledSmbDownloadLeavesNoResult() = cancelDownload {
+        SmbSession.smbError("/dest/file", java.net.SocketException("Socket closed"))
+    }
+
+    @Test fun aCancelledDownloadThatLeavesAFileNamesIt() = cancelDownload(
+        dest = { root ->
+            object : TransferTestFs(root) {
+                override fun delete(location: Location) = throw FsException(FsError.IO, "Input/output error")
+            }
+        },
+        check = { job, left ->
+            val result = job.results.single()
+            assertEquals(ItemOutcome.FAILED, result.outcome)
+            assertEquals("Cancelled. Check ${left.single()}.", result.message)
+        },
+    ) { java.net.SocketException("Socket closed") }
+
+    @Test fun aFailedDestinationKeepsItsReasonAfterCancel() = cancelDownload(
+        dest = { root ->
+            object : TransferTestFs(root) {
+                override fun writeWithReceipt(location: Location, write: (OutputStream) -> Unit): String? {
+                    try { write(OutputStream.nullOutputStream()) } catch (_: IOException) {}
+                    throw IOException("No space left on device")
+                }
+            }
+        },
+        check = { job, left ->
+            assertEquals(emptyList<String>(), left)
+            assertEquals("There is not enough free space for \"file\". Free up space and try again.", job.results.single().message)
+        },
+    ) { java.net.SocketException("Socket closed") }
+
+    private fun cancelDownload(
+        dest: (Path) -> TransferTestFs = ::TransferTestFs,
+        check: (JobSnapshot, List<String>) -> Unit = { job, left ->
+            assertEquals(JobStatus.CANCELLED, job.status)
+            assertEquals(emptyList<ItemResult>(), job.results)
+            assertEquals(emptyList<String>(), left)
+        },
+        failure: () -> Exception,
+    ) = runBlocking {
+        withTimeout(60_000) {
+            val gate = Gate()
+            val server = Server().apply {
+                put("file", "contents")
+                reading = { closed ->
+                    try { gate.hold(closed) } catch (e: FsException) { throw failure() }
+                }
+            }
+            val folder = temp.newFolder().toPath()
+            FileSystems.register(dest(folder))
+            val dir = temp.newFolder()
+            val q = queue(Journal(dir), transfer())
+            val id = q.submit(TransferJob.kind, "Copy", JSONObject()
+                .put("sources", JSONArray().put(server.dir.copy(path = "/dest/file").toJson()))
+                .put("dest", folder.loc().toJson()).put("move", false))
+            gate.awaitReached()
+            q.cancel(id)
+            val job = q.settled(id, dir)
+            assertEquals("contents", server.text("file"))
+            check(job, folder.names().sorted())
+        }
+    }
+
+    @Test fun anInterruptedUploadNamesTheStageAndExplainsTheConnectionLoss() = runBlocking {
+        withTimeout(60_000) {
+            val server = Server().apply { wrote = { _, _ -> throw java.net.SocketException("raw") } }
+            val q = queue(Journal(temp.newFolder()), transfer())
+            val file = source()
+            val id = q.submit(listOf(file), server.dir)
+            val job = q.jobs.first { list -> list.any { it.id == id && it.status.finished } }.single { it.id == id }
+            val message = job.results.single().message!!
+            assertTrue(message, "Source kept" in message && ".fx-stage-" in message)
+            assertTrue(message, "The connection to the server was lost" in message)
+            assertFalse(message, "raw" in message)
+            assertEquals("new contents", Files.readString(file))
+        }
     }
 
     @Test fun remoteCancelBetweenBackupAndInstallPutsTheOriginalBack() = runBlocking {
