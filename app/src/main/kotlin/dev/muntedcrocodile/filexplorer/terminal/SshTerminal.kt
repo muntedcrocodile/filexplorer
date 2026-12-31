@@ -154,7 +154,7 @@ fun SshTerminalPane(tabId: String, location: Location.Remote, modifier: Modifier
                     modifier = Modifier.clickable(role = Role.Button) { session.restart() }.padding(4.dp))
             }
         }
-        TerminalArea(Modifier.weight(1f).fillMaxWidth()) { it.bind(session.terminal) }
+        TerminalArea(Modifier.weight(1f).fillMaxWidth(), low) { it.bind(session.terminal) }
     }
 }
 
