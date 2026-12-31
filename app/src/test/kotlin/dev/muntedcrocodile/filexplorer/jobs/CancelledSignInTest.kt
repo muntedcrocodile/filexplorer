@@ -30,6 +30,11 @@ import dev.muntedcrocodile.filexplorer.remote.Secrets
 import dev.muntedcrocodile.filexplorer.remote.SessionPool
 import dev.muntedcrocodile.filexplorer.remote.signIn
 import dev.muntedcrocodile.filexplorer.remote.withRemoteCancellation
+import dev.muntedcrocodile.filexplorer.workspace.WorkspaceStore
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
@@ -397,6 +402,94 @@ class CancelledSignInTest {
 
     private fun Path.sources() = listOf("a", "folder", "z").map { resolve("from/$it").loc() }
     private fun Server.sources() = listOf("a", "folder", "z").map { at("/from/$it") }
+
+    /**
+     * The app was stopped during a copy from the server. After its start the open folder and the job need the
+     * sign-in at the same time.
+     */
+    private fun afterARestart(reply: PromptAnswer, listFirst: Boolean) = runBlocking {
+        val here = Files.createTempDirectory(root, "restart")
+        val to = Files.createDirectories(here.resolve("local/to"))
+        val disk = here.resolve("disk")
+        Files.createDirectories(disk.resolve("from/folder"))
+        for (name in NAMES) Files.writeString(disk.resolve("from/$name"), contents("disk", name))
+        val foreground = object : JobForeground {
+            override fun start(session: ForegroundSession) = session.promoted()
+            override fun stop(session: ForegroundSession) = Unit
+        }
+        val kind = TransferJob.kind
+        val jobs = here.resolve("jobs")
+
+        val before = Server(disk, Cut(between = 8))
+        before.store.password("right")
+        val spec = withRemoteCancellation { transfer(before.sources(), to.loc(), move = false) }.spec
+        val stopped = JobQueue({ JobJournal(here.resolve("old").toFile()) }, mapOf(kind to WithoutWaits(TransferJob)), foreground, { error("No Android context") })
+        stopped.start()
+        val id = stopped.submit(kind, "Job", spec)
+        await({ "no question before the stop: ${stopped.jobs.value}" }) { question() != null }
+        here.resolve("old").toFile().copyRecursively(jobs.toFile())
+        answer(question()!!, PromptAnswer.Cancel)
+        await({ "still running" }) { stopped.jobs.value.single().status == JobStatus.PAUSED }
+        before.pool.shutdown()
+
+        val server = Server(disk, Cut())
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val workspace = WorkspaceStore(scope, { to.toString() })
+        val refreshing = RefreshingJob(WithoutWaits(TransferJob)) { workspace.refreshShowing(null) }
+        val queue = JobQueue({ JobJournal(jobs.toFile()) }, mapOf(kind to refreshing), foreground, { error("No Android context") })
+        fun now() = queue.jobs.value.singleOrNull { it.id == id }
+        var tab = ""
+        fun shown() = workspace.dirs.value[tab]
+        fun nothingAsked(what: String) = repeat(30) { Thread.sleep(10); assertEquals(what, null, question()) }
+        fun open() { tab = workspace.openTab(server.at("/from")) }
+        try {
+            if (listFirst) { open(); await({ "the list does not ask" }) { question() != null } }
+            queue.start()
+            await({ "not restored" }) { now() != null }
+            if (now()!!.status == JobStatus.PAUSED) queue.resume(id)
+            if (!listFirst) { await({ "the job does not ask: ${now()}" }) { question() != null }; open() }
+            await({ "the job does not run: ${now()}" }) { now()!!.status == JobStatus.RUNNING }
+            Thread.sleep(100)
+            assertEquals("one question for both", 1, RemotePrompts.pending.value.count { it.id !in seen })
+
+            answer(question()!!, reply)
+            await({ "the job hangs: ${now()}" }) { question() != null || now()!!.status == JobStatus.PAUSED && shown()?.loading == false }
+            nothingAsked("a second question after the first was given up")
+            assertEquals(JobStatus.PAUSED, now()!!.status)
+            assertEquals(FsError.AUTH, shown()?.error?.error)
+            workspace.refreshShowing(null)
+            nothingAsked("a refresh by the app asked")
+            assertEquals(FsError.AUTH, shown()?.error?.error)
+
+            workspace.refresh(tab)
+            await({ "Retry does not ask" }) { question() != null }
+            // A refresh by the app does not take the question of the user away.
+            workspace.refreshShowing(null)
+            Thread.sleep(100)
+            await({ "the question of Retry is gone" }) { question() != null }
+            answer(question()!!, PromptAnswer.Cancel)
+            await({ "still loading" }) { shown()?.loading == false }
+            nothingAsked("a question after the cancelled Retry")
+
+            queue.resume(id)
+            await({ "Resume does not ask: ${now()}" }) { question() != null }
+            answer(question()!!, PromptAnswer.Text("right", false))
+            await({ "not finished: ${now()}" }) { now()!!.status.finished }
+            await({ "not listed: ${shown()}" }) { shown()?.loading == false && shown()?.error == null }
+            assertEquals(listOf("a", "folder", "z"), shown()!!.entries.map { it.name }.sorted())
+            nothingAsked("a question after the sign-in")
+            assertEquals("${now()}", JobStatus.COMPLETED, now()!!.status)
+            for (name in NAMES) assertEquals(contents("disk", name), Files.readString(to.resolve(name)))
+        } finally {
+            scope.cancel()
+            server.pool.shutdown()
+        }
+    }
+
+    @Test fun cancelAfterARestartWithTheListFirst() = afterARestart(PromptAnswer.Cancel, listFirst = true)
+    @Test fun cancelAfterARestartWithTheJobFirst() = afterARestart(PromptAnswer.Cancel, listFirst = false)
+    @Test fun noAnswerAfterARestartWithTheListFirst() = afterARestart(PromptAnswer.TimedOut, listFirst = true)
+    @Test fun noAnswerAfterARestartWithTheJobFirst() = afterARestart(PromptAnswer.TimedOut, listFirst = false)
 
     @Test fun copyToTheServer() = everywhere { server, local -> transfer(local.sources(), server.at("/to"), move = false) }
     @Test fun copyFromTheServer() = everywhere { server, local -> transfer(server.sources(), local.resolve("to").loc(), move = false) }

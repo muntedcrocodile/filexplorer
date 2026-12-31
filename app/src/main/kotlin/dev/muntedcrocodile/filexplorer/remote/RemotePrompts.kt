@@ -219,7 +219,12 @@ class InteractiveCredentials(private val store: ConnectionStore) : RemoteCredent
         it.toError()
     }
 
-    private fun checkMayAsk(c: Connection) { RemoteCancellation.current?.givenUp(c.fingerprint)?.let { throw it.toError() } }
+    private fun checkMayAsk(c: Connection) {
+        val scope = RemoteCancellation.current ?: return
+        scope.givenUp(c.fingerprint)?.let { throw it.toError() }
+        val end = store.signIns.refused(c, since = scope.refusalsSeen ?: return) ?: return
+        if (end.refusal != null && store.snapshot(c).revision == end.revision) throw givenUp(c, end.refusal, end.cancelled)
+    }
 
     override fun ended(c: Connection, failure: Throwable?) {
         val mine = turn ?: return
