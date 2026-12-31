@@ -87,6 +87,7 @@ from another storage app.
   If that happens in the middle of an upload, or while a folder is created on the server, that item can
   still end as a problem after **Resume**. Its source is kept.
 - A file, folder or link with a backslash in its name keeps that name in a new ZIP archive.
+- A new ZIP archive with a password reports a file whose name ends with a backslash as not added.
 - The editor never finished colouring an HTML or XML file with a slash in an unusual place inside a tag, such
   as `<a href=/page>`, and kept the processor busy. It now colours such files.
 
