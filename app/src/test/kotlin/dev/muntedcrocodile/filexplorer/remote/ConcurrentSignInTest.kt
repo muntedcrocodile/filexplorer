@@ -4,6 +4,7 @@ package dev.muntedcrocodile.filexplorer.remote
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.jobs.ForegroundSession
+import dev.muntedcrocodile.filexplorer.jobs.InvalidCheckpoint
 import dev.muntedcrocodile.filexplorer.jobs.JobContext
 import dev.muntedcrocodile.filexplorer.jobs.JobForeground
 import dev.muntedcrocodile.filexplorer.jobs.JobJournal
@@ -152,6 +153,11 @@ class ConcurrentSignInTest {
                 val failure = one.failure() as FsException
                 assertEquals(FsError.AUTH, failure.error)
                 assertEquals(answer == PromptAnswer.Cancel, isSignInCancelled(failure))
+                // What a tab shows, and what a job that pauses shows.
+                val timeout = answer == PromptAnswer.TimedOut
+                assertEquals(if (timeout) "server: Sign-in was not answered in time. Try again." else null, openProblem(current, failure)?.text)
+                assertEquals(if (timeout) "Nobody answered the sign-in question in time. Choose Resume to be asked again."
+                    else "Sign-in was cancelled. Choose Resume to sign in.", (failure.cause as InvalidCheckpoint).prompt)
             }
             noMoreQuestions(1)
         }
