@@ -28,6 +28,10 @@ class ViewTextTest {
         assertEquals("Sort by Size", sortDescription(SortKey.SIZE, ViewSettings()))
     }
 
+    @Test fun zeroIsNotAnEditLimit() {
+        for (text in listOf("0", "00")) assertEquals("Enter at least 1 MiB.", editLimitProblem(text))
+    }
+
     @Test fun anEditLimitAboveTheLargestIsRefusedNotChanged() {
         for (text in listOf("", "1", "16", "128")) assertNull(text, editLimitProblem(text))
         for (text in listOf("129", "500", "99999999999999999999")) assertEquals("The largest edit limit is 128 MiB.", editLimitProblem(text))

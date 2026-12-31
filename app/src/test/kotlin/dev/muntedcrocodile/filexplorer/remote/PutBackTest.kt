@@ -211,6 +211,8 @@ class PutBackTest {
     private class Run(val job: FakeJobContext, val rests: List<Long>, val texts: List<String>, val paused: String?) {
         val message get() = job.results.single().message.orEmpty()
         fun hidden(key: String): String = job.state.getJSONObject("item0").getString(key)
+        /** The text of the pause, which must also name the folder. */
+        fun pausedWithoutPlace(): String? = paused?.replaceFirst(Regex(" Check the job result\\. Look in \\S*/d\\."), "")
         fun hiddenFiles() = "The old file may be ${hidden("backup")}, the new one ${hidden("stageName")}. Both are hidden. $SHOW"
     }
 
@@ -354,12 +356,12 @@ class PutBackTest {
         }
     }
 
-    @Test fun anEmptyPlaceholderIsExplained() {
+    @Test fun aFileAtTheNormalNameIsKeptAlongsideHiddenCopies() {
         val server = server(Kind.SFTPGO, 2 to Fate.LOST)
         val run = server.run()
         assertEquals(hash(ByteArray(0)), server.name())
         assertTrue(run.message, "The old file may be ${run.hidden("backup")}, the new one ${run.hidden("stageName")}. Both are hidden. $SHOW " +
-            "If file is missing, rename one of them to file. If file is empty, delete it first." in run.message)
+            "If file is missing, rename one of them to file. Keep file and the hidden copies until you know which ones you need." in run.message)
     }
 
     /** The new file's own RENAME arrives late, after somebody removed the placeholder. The old file must not be in its way. */
@@ -430,8 +432,8 @@ class PutBackTest {
         for (kind in Kind.entries - Kind.SFTPGO) {
             val server = server(kind, 1 to Fate.LOST)
             val first = server.run { }
-            assertEquals("$kind", "file may be missing on the server. When the server can be reached, choose Resume to put the old file back. " +
-                first.hiddenFiles(), first.paused)
+            assertEquals("$kind", "file may be missing on the server. When the server can be reached, choose Resume to try to restore the old file. " +
+                first.hiddenFiles(), first.pausedWithoutPlace())
             assertTrue("$kind", first.job.results.isEmpty())
             assertEquals("$kind", listOf(2, 5, 10, 20, 30, 30, 30).map { it * 1000L }, first.rests)
             val offline = server.run(JSONObject(first.job.state.toString())) { }
@@ -452,7 +454,7 @@ class PutBackTest {
             server.before[at] = { server.blocked = true }
             val first = server.run { }
             assertEquals(what, "file may be missing on the server. FileXplorer could not reach 127.0.0.1. It is not allowed to connect to " +
-                "devices on your local network. Choose Resume to allow it and put the old file back. " + first.hiddenFiles(), first.paused)
+                "devices on your local network. Choose Resume to allow it and try to restore the old file. " + first.hiddenFiles(), first.pausedWithoutPlace())
             assertEquals(what, emptyList<Long>(), first.rests)
             val again = server.run(JSONObject(first.job.state.toString())) { }
             assertTrue("$what: ${again.paused}", "not allowed to connect to devices on your local network" in again.paused!!)

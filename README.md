@@ -52,17 +52,17 @@ Screenshots: remove this comment's markers once the files exist.
   between the phone and servers. You can also copy files out of an archive. Paste first checks
   whether the files have changed.
 - **File operations.** Copy, move, delete, checksum, extract and compress run as jobs that
-  you can pause, resume or cancel, with a result for each item. If a name is taken, you
-  choose replace, skip or keep both. When a move has to copy a file, the copy is compared
+  you can pause, resume or cancel. **Jobs** shows up to 500 results per job, with failures and
+  skipped items first. If a name is taken, you choose replace, skip or keep both. When a move has to copy a file, the copy is compared
   by SHA-256 before the original is deleted.
 - **Archives.** Open ZIP, 7z, TAR, TAR.GZ, TAR.BZ2 and TAR.XZ like folders, including
   password-protected ZIP and 7z. Create ZIP (optionally with AES-256 encryption), TAR,
   TAR.GZ and TAR.XZ.
 - **Text editor.** Syntax highlighting, find and replace with regular expressions, go to
-  line, undo and redo. It keeps the file's encoding and line endings, saves drafts, and
-  notices when the file changes elsewhere. Very large and binary files open in read-only
-  text and hex viewers.
-- **Search.** Find files by name, type, size, age or the text inside them.
+  line, undo and redo. It keeps the encoding and line endings of text it can open, saves drafts,
+  and notices when the file changes elsewhere. Large files can open read-only. Binary files and
+  some older text encodings open in the hex viewer, where you cannot choose an encoding.
+- **Search.** Find files by name, type, size, age or the UTF-8 text inside them.
 - **File details.** Change permissions, create links, and see inode, device and block
   information where the storage provides it.
 
@@ -182,12 +182,15 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
 - An interrupted copy cannot carry on from the middle of a file. The app starts that file
   again or reports it as failed, and keeps the original.
 - After a restart, Android can give storage and new files other internal values, although nobody
-  changed them. A copy or move goes on, with these limits. Nothing is lost:
-  - A delete job keeps the files that are left. Start it again.
+  changed them. Check unfinished jobs in **Jobs** after a restart.
+  - A deletion waits for you to choose **Resume** to confirm the remaining work. If the job
+    asks for a new confirmation, select the remaining files and confirm again.
   - Creating or extracting an archive can fail. What was already extracted stays. Start it again.
+  - A copy or move can continue after a restart. If a source is missing when the job first
+    checks its files, the job can fail. Make the source available and start a new job.
   - A file that a copy or move was to replace can stay as it was. The result says so.
   - If the restart cuts off the upload of a file to a server, or the replacement of a file, the job
-    does not finish that file. The result names the files that are left and where they are.
+    does not finish that file. The result lists names to check. Some of those files may already be gone.
   - **Do this for all conflicts in this job** still holds. The job asks again if the restart came before
     the answer was saved, if the file it had asked about has changed since, or if the job was started in
     1.0.1 or earlier.
@@ -209,12 +212,18 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
 - Android limits how long background transfers may run. A long job can pause until you
   open the app and resume it.
 - Without root, the app cannot see other apps' private data or change a local file's owner.
-- Search lists the first 5,000 matches and counts the rest. It searches only the first 8 MiB
-  of each file's contents.
+- Search checks entries up to 64 levels below the starting folder. Start farther down to search
+  deeper folders. It lists the first 5,000 matches and counts the rest.
+- Content search reads the first 8 MiB of each file as UTF-8. It skips files that look binary,
+  including many UTF-16 files. Search cannot read encrypted files inside an archive. Extract them
+  and search the copies. If a file is small enough to open in the editor, you can use **Find** there.
 - Other apps cannot open a file in FileXplorer through "Open with" or "Share".
 
 **Servers**
 
+- Very large server folders can fail to open or show only some entries. SFTP and SMB allow up
+  to 200,000 entries or 32 MB of listing text, whichever comes first. WebDAV limits the response
+  to 10,000 entries and 4 MiB. Split large folders on the server if necessary.
 - SMB needs version 3 and an account, not guest access. WebDAV needs HTTPS, and some
   changes also need the server to supply strong ETags.
 - If a server stops answering during an upload, **Cancel** can take about 30 seconds. The result names
@@ -226,7 +235,8 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
   ask for the password twice when two of its parts open the server at the same time.
 - To make thumbnails, the app reads the images, videos and PDFs you scroll past in a
   server folder, up to 25 MiB each, on mobile data too. This cannot be turned off.
-- Searching file contents on a server downloads up to 8 MiB of each file it checks.
+- Content search checks the first 8 MiB of each file. The server can send more data if the
+  connection reads ahead.
 
 **Terminal**
 

@@ -61,7 +61,7 @@ class PasteStarterTest {
             starter.tap(note, dest)
         }
         assertEquals(listOf<Location>(dest), started)
-        assertEquals(listOf("Copy started (see Jobs)"), said)
+        assertEquals(listOf("Copy added to Jobs"), said)
     }
 
     @Test fun pasteCanBeUsedAgainAfterwards() {

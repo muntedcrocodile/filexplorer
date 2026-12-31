@@ -15,6 +15,8 @@ import dev.muntedcrocodile.filexplorer.remote.LocalNetwork
 import java.io.File
 import java.util.UUID
 import dev.muntedcrocodile.filexplorer.remote.Remote
+import dev.muntedcrocodile.filexplorer.remote.RemoteCancellation
+import dev.muntedcrocodile.filexplorer.remote.SignIns
 import dev.muntedcrocodile.filexplorer.remote.withRemoteCancellation
 import kotlin.coroutines.EmptyCoroutineContext
 import kotlinx.coroutines.CancellationException
@@ -146,6 +148,8 @@ open class WorkspaceStore internal constructor(
     private val _dirs = MutableStateFlow<Map<String, DirState>>(emptyMap())
     val dirs = _dirs.asStateFlow()
     private val loads = mutableMapOf<String, Job>()
+    /** By tab: the last given-up sign-in when the user asked for its list. */
+    private val refusalsSeen = mutableMapOf<String, Long>()
     private var started = false
     private var file: File? = null
     private val writer = WorkspaceWriter(scope) { writeWorkspace(checkNotNull(file), it) }
@@ -273,6 +277,7 @@ open class WorkspaceStore internal constructor(
         for (id in dirs.value.keys - visible) {
             tickets.remove(id)
             loads.remove(id)?.cancel()
+            refusalsSeen.remove(id)
             _dirs.value = dirs.value - id
         }
         for (id in visible) {
@@ -407,18 +412,24 @@ open class WorkspaceStore internal constructor(
         if (reveals.value[id] === reveal) _reveals.value = reveals.value - id
     }
 
-    /** [tapped] only for a bookmark or Retry that the user has just tapped: then the app may ask for access to the local network. */
+    /**
+     * [automatic]: the user did not ask for it, so it does not repeat a sign-in question that was given up.
+     * If it replaces a load that the user asked for, a question from before that may still come again.
+     * [tapped] only for a bookmark or Retry that the user has just tapped: then the app may ask for access to the local network.
+     */
     @Synchronized
-    fun refresh(tabId: String, tapped: Boolean = false) {
+    fun refresh(tabId: String, automatic: Boolean = false, tapped: Boolean = false) {
         val tab = state.value.tab(tabId) ?: return
         if (tabId != state.value.active && tabId != state.value.split) return
         val location = tab.location
-        loads.remove(tabId)?.cancel()
+        val replaced = loads.remove(tabId)?.also { it.cancel() }
+        val seen = if (!automatic) SignIns.refusals else if (replaced != null) refusalsSeen[tabId] ?: 0 else 0
+        refusalsSeen[tabId] = seen
         val previous = dirs.value[tabId]?.takeIf { it.location == location }
         _dirs.value = dirs.value + (tabId to (previous?.copy(loading = true, error = null) ?: DirState(location)))
         val load = scope.launch(if (tapped) LocalNetwork.tapped() else EmptyCoroutineContext, CoroutineStart.LAZY) {
             val result = try {
-                val listing = withRemoteCancellation { ArchivePasswords.withTab(tabId) { list(tabId, location).distinct() } }
+                val listing = withRemoteCancellation(RemoteCancellation(refusals = seen)) { ArchivePasswords.withTab(tabId) { list(tabId, location).distinct() } }
                 DirState(location, false, listing.entries, listing.totalBlocks, listing.complete, listing.note, null, System.currentTimeMillis())
             } catch (e: FsException) {
                 DirState(location, false, error = LocalNetwork.inTab(e), loadedAt = System.currentTimeMillis())
@@ -452,7 +463,7 @@ open class WorkspaceStore internal constructor(
 
     /** Refreshes every tab showing [location] (after an operation changed it). */
     fun refreshShowing(location: Location?) {
-        for (t in state.value.tabs) if (location == null || t.location == location) refresh(t.id)
+        for (t in state.value.tabs) if (location == null || t.location == location) refresh(t.id, automatic = true)
     }
 
     // --- tabs ----------------------------------------------------------------

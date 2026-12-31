@@ -7,6 +7,7 @@ import dev.muntedcrocodile.filexplorer.jobs.InvalidCheckpoint
 import java.util.concurrent.CancellationException
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ExecutionException
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * One sign-in at a time per connection, so that a folder, a terminal and a job that start together
@@ -45,15 +46,29 @@ internal class SignIns {
     }
 
     private val turns = mutableMapOf<String, Turn>()
+    /** How the last turn of a connection ended for good, with its number, until one is accepted. */
+    private val refused = mutableMapOf<String, Pair<Long, End>>()
     internal val count get() = synchronized(turns) { turns.size }
     private fun key(c: Connection) = "${c.id}:${c.fingerprint}"
 
     /** Null if [turn] now has the connection. Otherwise the turn that has it. */
     fun take(c: Connection, turn: Turn): Turn? = synchronized(turns) { turns.putIfAbsent(key(c), turn) }
 
+    /** The refusal that came after the one with the number [since], see [refusals]. */
+    fun refused(c: Connection, since: Long): End? = synchronized(turns) { refused[key(c)]?.takeIf { it.first > since }?.second }
+
     fun finish(c: Connection, turn: Turn, end: End) {
-        synchronized(turns) { turns.remove(key(c), turn) }
+        synchronized(turns) {
+            turns.remove(key(c), turn)
+            if (end.accepted) refused.remove(key(c)) else if (end.refusal != null) refused[key(c)] = numbers.incrementAndGet() to end
+        }
         turn.end.complete(end)
+    }
+
+    companion object {
+        private val numbers = AtomicLong()
+        /** The number of the last refusal, of any connection. */
+        val refusals: Long get() = numbers.get()
     }
 }
 

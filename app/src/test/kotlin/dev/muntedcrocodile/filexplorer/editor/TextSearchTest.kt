@@ -27,6 +27,14 @@ class TextSearchTest {
         assertEquals(listOf(0, 11), starts(TextSearch.findAll(text, SearchQuery("^va[lr]\\b", regex = true))))
     }
 
+    @Test fun wordBoundariesUseAsciiForBothKindsOfSearch() {
+        for (regex in listOf(false, true)) {
+            val query = SearchQuery("t", regex = regex, wholeWord = true)
+            assertEquals(listOf(1), starts(TextSearch.findAll("été _t t2", query)))
+            assertEquals(0, TextSearch.findAll("été", query.copy(text = "été")).count)
+        }
+    }
+
     @Test fun regexFollowsTheRulesOfFileSearch() {
         val text = "été 12 ٣!"
         fun found(pattern: String) = starts(TextSearch.findAll(text, SearchQuery(pattern, regex = true)))

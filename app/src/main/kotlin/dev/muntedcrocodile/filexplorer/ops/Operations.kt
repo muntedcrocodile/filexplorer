@@ -17,6 +17,8 @@ import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.fs.ReservedNames
+import dev.muntedcrocodile.filexplorer.fs.THE_SERVER
+import dev.muntedcrocodile.filexplorer.fs.errorText
 import dev.muntedcrocodile.filexplorer.fs.joinPath
 import dev.muntedcrocodile.filexplorer.fs.primaryStorage
 import dev.muntedcrocodile.filexplorer.fs.sameFolderValidator
@@ -52,6 +54,7 @@ import dev.muntedcrocodile.filexplorer.remote.waitsForUser
 import dev.muntedcrocodile.filexplorer.remote.webDavDeletePrefix
 import dev.muntedcrocodile.filexplorer.remote.webDavIsolationName
 import java.io.File
+import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.net.URLDecoder
@@ -1979,7 +1982,23 @@ private class TransferRun(
         return item.matches(item.fs.stat(item.source.location))
     }
 
-    private suspend fun sourceHash(item: Item) = sha256(item) { item.fs.openInput(item.source.location) }
+    private suspend fun sourceHash(item: Item) = sha256(item) { item.openSource() }
+
+    /** Why the last read of a source on a server failed. It tells a cancelled download from a failed destination. */
+    private var failedRead: Exception? = null
+
+    private fun Item.openSource(): InputStream {
+        failedRead = null
+        val from = source.location
+        val files = this@openSource.fs
+        if (from !is Location.Remote) return files.openInput(from)
+        fun <T> noting(read: () -> T): T = try { read() } catch (e: Exception) { failedRead = e; throw e }
+        val input = noting { files.openInput(from) }
+        return object : FilterInputStream(input) {
+            override fun read() = noting { input.read() }
+            override fun read(b: ByteArray, off: Int, len: Int) = noting { input.read(b, off, len) }
+        }
+    }
 
     private suspend fun transfer(item: Item) {
         val src = item.source
@@ -2161,7 +2180,7 @@ private class TransferRun(
 
     /** As [Leftovers.aside]. A lost connection can leave the empty file that claimed the name on some servers. */
     private fun aside(name: String, old: String, new: String?, final: Entry?) = Leftovers.aside(name, old, new) +
-        if (final?.type == EntryType.FILE && final.size == 0L) " If $name is empty, delete it first." else ""
+        if (final?.type == EntryType.FILE && final.size == 0L) " Keep $name and the hidden copies until you know which ones you need." else ""
 
     /** What a replacement has at its three names. */
     private data class Look(val backup: Entry?, val final: Entry?, val stage: Entry?)
@@ -2229,13 +2248,16 @@ private class TransferRun(
                 if (restores == MAX_RESTORES || (e.cause as? LocalNetworkPause)?.certain == true) break
             }
         }
+        val dir = if (item.parent == null) destination else directories[item.parent]
+        val place = Leftovers.place(dir?.location, dir?.name)
         val blocked = last?.cause as? LocalNetworkPause
         val prompt = "$name may be missing on the server. " + when (blocked?.certain) {
-            null -> "When the server can be reached, choose Resume to put the old file back."
-            true -> "${blocked.reason} Choose Resume to allow it and put the old file back."
+            null -> "When the server can be reached, choose Resume to try to restore the old file."
+            true -> "${blocked.reason} Choose Resume to allow it and try to restore the old file."
             false -> "FileXplorer can't reach it. It may also need your permission to connect to devices on your local network. " +
-                "Choose Resume to put the old file back."
-        } + " " + Leftovers.aside(null, receipt.getString("backup"), receipt.getString("stageName"))
+                "Choose Resume to try to restore the old file."
+        } + " Check the job result." + (if (place.isEmpty()) "" else " Look$place.") + " " +
+            Leftovers.aside(null, receipt.getString("backup"), receipt.getString("stageName"))
         throw FsException(FsError.INVALID, prompt, InvalidCheckpoint(prompt)).apply { last?.let(::addSuppressed) }
     }
 
@@ -2353,6 +2375,15 @@ private class TransferRun(
             if (verifying && stage.location is Location.Document) return stage.name
             return removeStage(item, stage)
         }
+        // Cancel closes a stalled read. That is no failure of the item, unless a file stays behind.
+        fun checkDownloadCancelled(failure: Exception) {
+            val read = failedRead ?: return
+            if (publishing || RemoteCancellation.current?.unwinding != true ||
+                generateSequence<Throwable>(failure) { it.cause }.none { it === read }) return
+            val left = cleanup()
+            if (left == null && notes.isEmpty()) throw CancellationException("Cancelled")
+            throw FsException(FsError.CANCELLED, left?.let { withStage("Cancelled", it) } ?: "Cancelled", failure)
+        }
         /** The complete stage, if publication failed and may have left it. Null if [message] names it already. */
         fun sent() { RemoteCancellation.current?.unsent = null }
         fun leftStage(message: String?): String? {
@@ -2421,7 +2452,7 @@ private class TransferRun(
                     owned = owned?.current()
                     item.checkParents()
                     if (!copyable(item)) invalid("Item changed. Kept ${src.name}")
-                    val etag = item.fs.openInput(src.location).use { input ->
+                    val etag = item.openSource().use { input ->
                         fs.writeWithReceipt(path) { output ->
                             sent()
                             // The backend's blocking writer calls us synchronously on the IO worker.
@@ -2542,6 +2573,7 @@ private class TransferRun(
         } catch (failure: FsException) {
             sent()
             if (failure.cause is InvalidCheckpoint) throw failure
+            checkDownloadCancelled(failure)
             // The publisher rethrows the source check's own failure only after putting the
             // original back. An unconfirmed rollback arrives wrapped. The stage is still ours.
             if (failure === rejected) publishing = false
@@ -2595,10 +2627,13 @@ private class TransferRun(
             throw failure
         } catch (failure: IOException) {
             sent()
-            (cleanup() ?: leftStage(failure.message))?.let { throw IOException(withStage(failure.message, it), failure) }
+            checkDownloadCancelled(failure)
+            val problem = if (!publishing && (dir is Location.Remote || src.location is Location.Remote))
+                IOException(errorText(failure, src.name, THE_SERVER.takeIf { dir is Location.Remote }), failure) else failure
+            (cleanup() ?: leftStage(problem.message))?.let { throw IOException(withStage(problem.message, it), problem) }
             // A write to a server can still take effect after it was found missing (ADR-0013).
             watch.clean = !publishing && dir !is Location.Remote
-            throw failure
+            throw problem
         } finally {
             sent()
             cleanup()

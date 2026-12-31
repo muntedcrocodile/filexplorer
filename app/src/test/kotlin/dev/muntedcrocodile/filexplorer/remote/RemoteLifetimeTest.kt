@@ -2,6 +2,7 @@
 package dev.muntedcrocodile.filexplorer.remote
 
 import com.sun.net.httpserver.HttpServer
+import dev.muntedcrocodile.filexplorer.fs.Failure
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
 import kotlinx.coroutines.*
@@ -385,6 +386,23 @@ class RemoteLifetimeTest {
         assertFalse(stale.alive)
         assertNull(pool.current(conn.id))
         pool.shutdown()
+    }
+
+    @Test fun missingParentOnCreateNamesTheFolder() {
+        val pool = SessionPool({ conn }, creds, scheduleReaper = false, opener = {
+            object : ProtocolSession by session() {
+                override fun createFile(path: String) = throw FsException(Failure.GONE, path)
+                override fun mkdir(path: String) = throw FsException(Failure.GONE, path)
+            }
+        })
+        try {
+            val fs = RemoteFileSystem(pool)
+            val parent = root.copy(path = "/gone")
+            for (create in listOf(fs::createFile, fs::createDirectory)) {
+                val error = assertThrows(FsException::class.java) { create(parent, "new") }
+                assertEquals(Failure.GONE.text("/gone"), error.userMessage)
+            }
+        } finally { pool.shutdown() }
     }
 
     @Test fun staleOrUnboundLocationsFailBeforeAcquisition() {
