@@ -265,7 +265,7 @@ class AliasedTransferTest {
             .map { Files.readString(it) }.sorted()
         assertEquals(listOf("contents A", "contents C, longer"), survivors)
         assertEquals("contents C, longer", Files.readString(pending))
-        assertEquals(folderChanged, job.last("x/sub/x").message)
+        assertEquals("$folderChanged 1 item in it was left out too.", job.last("x/sub/x").message)
     }
 
     /** The server and local storage have no identity in common, but the planned entry matches. */
@@ -482,7 +482,7 @@ class AliasedTransferTest {
         assertEquals("The file to replace may be x/sub/x/${EitherForm.DECOMPOSED}, $stillToMove",
             job.last("x/${EitherForm.COMPOSED}").message)
         assertEquals("contents C, longer", Files.readString(pending))
-        assertEquals(folderChanged, job.last("x/sub/x").message)
+        assertEquals("$folderChanged 1 item in it was left out too.", job.last("x/sub/x").message)
     }
 
     /** Documents identified by inode. A renamed document keeps its ID and reports its new name. */

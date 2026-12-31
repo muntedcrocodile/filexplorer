@@ -131,6 +131,11 @@ class SearchSessionTest {
         ended(part, SearchEvent.Finished(2, 0, 0)) {
             assertEquals("Finished: 2 checked, 0 found, 1 large file searched only in its first 8 MiB", it.status)
         }
+        val other = SearchEvent.CutShort(Location.Local("/data/other.log"))
+        ended(part, other, SearchEvent.Finished(2, 0, 0)) {
+            assertEquals(listOf(part.location, other.location), it.problems.map { problem -> problem.location })
+            assertTrue(it.problems.all { problem -> "8 MiB" in problem.message })
+        }
         ended(part, part, part, SearchEvent.Finished(3, 0, 0)) {
             assertEquals("Finished: 3 checked, 0 found, 3 large files searched only in their first 8 MiB", it.status)
         }

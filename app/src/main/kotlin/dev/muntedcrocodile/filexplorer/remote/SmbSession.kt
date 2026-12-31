@@ -383,7 +383,7 @@ internal fun validateSmbName(name: String) {
     validateName(name)
     if (name.length > 255 || name.any { it.isISOControl() || it in "\\:\"<>|?*" } || name.last() in ". " ||
         reservedDevice.matches(name.substringBefore('.').trimEnd(' '))) {
-        throw FsException(FsError.INVALID, "Invalid Windows file name")
+        throw FsException(FsError.INVALID, "Invalid Windows file name: $name")
     }
 }
 
