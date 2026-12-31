@@ -13,6 +13,8 @@ import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.jobs.CancelStatus
 import dev.muntedcrocodile.filexplorer.jobs.JobManager
 import dev.muntedcrocodile.filexplorer.ops.PasteCheck
+import dev.muntedcrocodile.filexplorer.remote.ConnectionForm
+import dev.muntedcrocodile.filexplorer.remote.Remote
 import dev.muntedcrocodile.filexplorer.workspace.Workspace
 import dev.muntedcrocodile.filexplorer.workspace.remoteOrigin
 import kotlinx.coroutines.CoroutineScope
@@ -30,7 +32,12 @@ sealed interface Overlay {
     data class Editor(val location: Location, val tabId: String? = null) : Overlay
     data class Search(val root: Location, val tabId: String) : Overlay { internal val session = AppState.searches.open(tabId) }
     /** With [edit], the settings of that saved connection, or the list if it is gone. */
-    data class Connections(val edit: String? = null) : Overlay
+    data class Connections(val edit: String? = null) : Overlay {
+        internal val editing by lazy {
+            val initial = edit?.let { Remote.store.get(it) }
+            mutableStateOf(initial?.let { ConnectionForm(it, isNew = false, direct = true) })
+        }
+    }
     data object Drafts : Overlay
     data object About : Overlay
 }
