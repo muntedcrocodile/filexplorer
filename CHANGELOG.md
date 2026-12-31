@@ -56,6 +56,7 @@ from another storage app.
   it within 10 minutes, the job pauses and **Resume** asks again. Before, it failed or ended with problems.
   If that happens in the middle of an upload, or while a folder is created on the server, that item can
   still end as a problem after **Resume**. Its source is kept.
+- A file, folder or link with a backslash in its name keeps that name in a new ZIP archive.
 
 ## [1.0.1] - 2026-12-29
 
