@@ -525,6 +525,85 @@ class RestartTest {
         }
     }
 
+    @Test fun aDisconnectWhileCheckingTheSourceParentBeforeSavingThePlanPausesAMove() {
+        val case = case(move = true)
+        val fs = object : SftpLikeFs() {
+            var offline = true
+            override fun stat(location: Location): Entry {
+                if (offline && location == at(case.from)) throw FsException(FsError.DISCONNECTED, "Offline")
+                return super.stat(location)
+            }
+        }
+        FileSystems.register(fs)
+        val spec = case.pasted().apply {
+            remove("accepted")
+            put("sources", JSONArray().put(fs.at(case.from.resolve("a")).toJson()))
+        }
+        val chosen = Case(case.dir, case.from, case.to, spec)
+        val job = FakeJobContext()
+        val failure = assertThrows(FsException::class.java) { run(chosen, job) }
+        assertTrue(failure.userMessage, failure.cause is InvalidCheckpoint)
+        assertFalse(job.state.has("plan"))
+        assertTrue(Files.exists(case.from.resolve("a")))
+        assertFalse(Files.exists(case.to.resolve("a")))
+        fs.offline = false
+        run(chosen, job)
+        assertEquals("text a", Files.readString(case.to.resolve("a")))
+        assertFalse(Files.exists(case.from.resolve("a")))
+    }
+
+    @Test fun aDisconnectedServerExplainsWhyTheSourceFolderWasKept() {
+        val case = case(move = true, files = emptyList())
+        val fs = object : SftpLikeFs() {
+            override fun capabilities(location: Location) =
+                dev.muntedcrocodile.filexplorer.fs.Capabilities(note = "Not connected: Server offline", mayOverwrite = true)
+        }
+        FileSystems.register(fs)
+        case.spec.put("sources", JSONArray().put(fs.at(case.from).toJson()))
+        val job = FakeJobContext()
+        run(case, job)
+        assertTrue(Files.isDirectory(case.from))
+        assertTrue(Files.isDirectory(case.to.resolve("from")))
+        val result = job.results.single()
+        assertEquals(ItemOutcome.FAILED, result.outcome)
+        assertTrue(result.message.orEmpty(), "Server offline" in result.message.orEmpty())
+    }
+
+    @Test fun aJobWithoutAPlanWaitsForTheSourceStorage() {
+        for (move in listOf(false, true)) for (remote in listOf(false, true)) {
+            val case = case(move, volume = card)
+            val spec = case.pasted()
+            if (remote) {
+                spec.remove("accepted")
+                spec.put("sources", JSONArray(listOf("a", "b").map { server.at(case.from.resolve(it)).toJson() }))
+                server.offline = true
+            } else {
+                // The card disappears as the job plans its second source.
+                phone.onLookAt = {
+                    if (it == case.from.resolve("b")) Files.move(case.from, case.dir.resolve("away"))
+                }
+            }
+            val chosen = Case(case.dir, case.from, case.to, spec)
+            val job = FakeJobContext(recovered = true)
+            val failure = assertThrows(FsException::class.java) { run(chosen, job) }
+            val pause = failure.cause as? InvalidCheckpoint
+            assertTrue(failure.userMessage, pause != null && "Resume" in pause.prompt)
+            if (!remote) assertTrue(pause!!.prompt, "If the folder is gone for good, choose Cancel" in pause.prompt)
+            assertFalse(job.state.has("plan"))
+            assertTrue(job.results.isEmpty() && Files.list(case.to).use { it.findAny().isEmpty })
+            if (remote) server.offline = false else {
+                phone.onLookAt = {}
+                Files.move(case.dir.resolve("away"), case.from)
+            }
+            for (name in listOf("a", "b")) assertEquals("text $name", Files.readString(case.from.resolve(name)))
+            run(chosen, job)
+            for (name in listOf("a", "b")) {
+                assertEquals("text $name", Files.readString(case.to.resolve(name)))
+                assertEquals(!move, Files.exists(case.from.resolve(name)))
+            }
+        }
+    }
+
     @Test fun aJobWithoutAPlanPausesIfAFileLiesWhereItsFolderWas() =
         pausesAndGoesOn(remote = false, "The folder to is not the one this job used before.",
             lose = { Files.move(it.to, it.dir.resolve("away")); write(it.to, "a file") },

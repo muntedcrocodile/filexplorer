@@ -11,6 +11,7 @@ import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
 import dev.muntedcrocodile.filexplorer.jobs.JobContext
+import dev.muntedcrocodile.filexplorer.jobs.Leftovers
 import dev.muntedcrocodile.filexplorer.remote.RemoteNotes
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
@@ -196,6 +197,22 @@ class SftpPublicationTransferTest {
         assertThrows(CancellationException::class.java) { runBlocking { TransferJob.run(spec, job) } }
         assertEquals(2, names(to).size)
         return spec to FakeJobContext(recovered = true, state = JSONObject(job.state.toString()))
+    }
+
+    @Test fun cancellationAfterClaimingANameReportsTheEmptyFileAndTheStage() {
+        val fs = object : SftpLikeFs() {
+            override fun publishNoReplace(staged: Location, newName: String, onCreated: (Entry) -> Unit): Location {
+                Files.createFile(to.resolve(newName))
+                throw CancellationException("Stopped before rename")
+            }
+        }
+        val (spec, next) = dieAfterLinking(fs)
+        for (lookup in listOf(Leftovers.UNKNOWN, Leftovers.STORAGE)) {
+            val message = Leftovers.find(spec, next.state, emptyList(), lookup).single().message.orEmpty()
+            assertTrue(message, "a.txt" in message && ".fx-stage-" in message)
+        }
+        assertEquals(0L, Files.size(target))
+        assertEquals("contents", Files.readString(source))
     }
 
     @Test fun recoveryAcceptsAStageAndItsPublishedNameAsOneFile() {
