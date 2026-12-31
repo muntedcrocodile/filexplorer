@@ -1,14 +1,16 @@
 {
   "part of the app, or of a program under GPL 3.0": [
-    "0BSD", "AGPL-3.0-or-later", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", "BSD-3-Clause",
-    "BSL-1.0", "CC0-1.0", "GPL-2.0-or-later", "GPL-3.0-only", "GPL-3.0-or-later", "HPND-Markus-Kuhn", "ISC",
-    "LGPL-2.0-or-later", "LGPL-2.1-or-later", "LGPL-3.0-or-later", "MIT", "MPL-2.0", "NCSA", "PSF-2.0",
-    "Unicode-3.0", "Unlicense", "X11", "Zlib"
+    "0BSD", "AGPL-3.0-or-later", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "Brian-Gladman-2-Clause",
+    "BSD-2-Clause", "BSD-3-Clause", "BSD-4-Clause-UC", "BSL-1.0", "bzip2-1.0.6", "CC0-1.0", "GPL-2.0-or-later",
+    "GPL-3.0-only", "GPL-3.0-or-later", "HPND-Markus-Kuhn", "ISC", "LGPL-2.0-or-later", "LGPL-2.1-or-later",
+    "LGPL-3.0-or-later", "LicenseRef-BIKE", "LicenseRef-Cryptix", "LicenseRef-Netcat", "LicenseRef-Serpent-S-boxes",
+    "LicenseRef-Steagall-UTF8", "MIT", "MPL-2.0", "NCSA", "NTP", "PSF-2.0", "Unicode-3.0", "Unlicense", "X11",
+    "Zlib"
   ],
   "part of a program under GPL 2.0 only": [
-    "0BSD", "BSD-2-Clause", "BSD-3-Clause", "BSL-1.0", "CC0-1.0", "GPL-2.0-only", "GPL-2.0-or-later", "ISC",
-    "LGPL-2.0-or-later", "LGPL-2.1-or-later", "MIT", "MPL-2.0", "PSF-2.0", "Unicode-3.0",
-    "Unlicense", "X11", "Zlib"
+    "0BSD", "BSD-2-Clause", "BSD-3-Clause", "BSD-4-Clause-UC", "BSL-1.0", "bzip2-1.0.6", "CC0-1.0", "GPL-2.0-only",
+    "GPL-2.0-or-later", "ISC", "LGPL-2.0-or-later", "LGPL-2.1-or-later", "LicenseRef-Netcat", "MIT", "MPL-2.0",
+    "NTP", "PSF-2.0", "Unicode-3.0", "Unlicense", "X11", "Zlib"
   ],
   "accepted in the Linux system": [
     {

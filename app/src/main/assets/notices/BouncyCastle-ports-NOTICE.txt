@@ -50,7 +50,8 @@ SQIsign
 
   The file COPYING.LGPL named above is notices/LGPL-3.0.txt here. That licence
   adds permissions to the GNU General Public License, version 3, which is in
-  notices/GPL-3.0.txt. Dpe.java follows the DPE Library. Its source is in the
+  notices/GPL-3.0.txt. The header of the DPE Library itself says "either version 3 of
+  the License, or (at your option) any later version". Dpe.java follows the DPE Library. Its source is in the
   Bouncy Castle source: https://github.com/bcgit/bc-java
 
 MAYO

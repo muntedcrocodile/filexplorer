@@ -11,8 +11,8 @@
   {
     "name": "Alpine Linux 3.25.1",
     "summary": "GPL 2.0, MIT, BSD, Apache 2.0, MPL 2.0 and zlib • each package under its own licence",
-    "licence": "GPL-2.0-only AND MIT AND BSD-3-Clause AND Apache-2.0 AND MPL-2.0 AND Zlib AND X11",
-    "separate": true,
+    "licence": "GPL-2.0-only AND LGPL-2.1-or-later AND MIT AND ISC AND NTP AND BSD-3-Clause AND BSD-4-Clause-UC AND bzip2-1.0.6 AND LicenseRef-Netcat AND Apache-2.0 AND MPL-2.0 AND Zlib AND X11",
+    "separate": "packages",
     "files": [
       "filexplorer-linux/notices/SOURCES.txt",
       "filexplorer-linux/notices/system-licences.txt",
@@ -154,7 +154,7 @@
   {
     "name": "Bouncy Castle",
     "summary": "MIT • modified • third-party notices",
-    "licence": "MIT AND Apache-2.0 AND BSD-2-Clause AND BSD-3-Clause AND NCSA AND GPL-3.0-only AND LGPL-3.0-or-later",
+    "licence": "MIT AND Apache-2.0 AND GPL-3.0-only AND LGPL-3.0-or-later AND Brian-Gladman-2-Clause AND LicenseRef-BIKE AND LicenseRef-Cryptix AND LicenseRef-Serpent-S-boxes AND LicenseRef-Steagall-UTF8",
     "files": [
       "notices/BouncyCastle-LICENSE.txt",
       "notices/BouncyCastle-Serpent-NOTICE.txt",
@@ -172,7 +172,7 @@
   {
     "name": "FileXplorer terminfo",
     "summary": "Apache 2.0",
-    "licence": "AGPL-3.0-or-later",
+    "licence": "Apache-2.0",
     "files": [
       "terminal-notices/PROVENANCE.md",
       "terminal-notices/Apache-2.0.txt"
@@ -182,7 +182,7 @@
   {
     "name": "fish 4.10.0, changed",
     "summary": "GPL 2.0, LGPL 2.0, MIT and BSD • Rust crates under their own licences",
-    "licence": "GPL-2.0-only AND LGPL-2.0-or-later AND MIT AND BSD-3-Clause AND PSF-2.0",
+    "licence": "GPL-2.0-only AND LGPL-2.0-or-later AND MIT AND BSD-2-Clause AND BSD-3-Clause AND PSF-2.0 AND Unicode-3.0",
     "separate": true,
     "files": [
       "filexplorer-fish/notices/fish-licence.txt",

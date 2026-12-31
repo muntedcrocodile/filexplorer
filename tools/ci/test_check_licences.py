@@ -19,11 +19,11 @@ def crates(*lines):
         [*lines, 'Rust standard library 1.0: MIT OR Apache-2.0, and the licences of its packages below']), 'texts'])
 
 
-def system(*extra, libapk='GPL-2.0-only'):
+def system(*extra, libapk='GPL-2.0-only', needs=''):
     ssl = 'D:so:libcrypto.so.3 so:libssl.so.3'
     return '\n\n'.join([
         'P:apk-tools\nL:GPL-2.0-only\nD:libapk=3 so:libapk.so.3', f'P:libapk\nL:{libapk}\n{ssl}\np:so:libapk.so.3=3',
-        f'P:ssl_client\nL:GPL-2.0-only\n{ssl}', 'P:libcrypto3\nL:Apache-2.0\np:so:libcrypto.so.3=3',
+        f'P:ssl_client\nL:GPL-2.0-only\n{ssl} {needs}', 'P:libcrypto3\nL:Apache-2.0\np:so:libcrypto.so.3=3',
         'P:libssl3\nL:Apache-2.0\np:so:libssl.so.3=3', *extra]) + '\n\n'
 
 
@@ -63,13 +63,31 @@ class CheckLicencesTest(unittest.TestCase):
     def test_linux_packages(self):
         self.assertEqual([], check_linux(system(), RULE))
         self.assertRegex(check_linux(system('P:new\nL:EPL-1.0'), RULE)[0], 'new is under EPL-1.0')
-        self.assertRegex(check_linux(system('P:new\nL:GPL-2.0-only\nD:so:libssl.so.3'), RULE)[0], 'new loads libssl3')
-        self.assertRegex(check_linux(system('P:new\nL:GPL-2.0-only\nD:so:libgone.so'), RULE)[0], 'no licence')
+        self.assertRegex(check_linux(system('P:new\nL:GPL-2.0-only\nD:so:libssl.so.3'), RULE)[0], r'new \(GPL-2\.0-only\), libcrypto3|new \(GPL-2\.0-only\), libssl3')
+        self.assertRegex(check_linux(system('P:new\nL:GPL-2.0-only\nD:so:libgone.so'), RULE)[0], 'no package has it')
         self.assertEqual([], check_linux(system('P:new\nL:MIT\nD:so:libssl.so.3'), RULE))
+
+    def test_a_program_and_its_libraries_need_one_choice(self):
+        # Each licence is allowed somewhere, but these do not go together in one program.
+        both = 'GPL-2.0-only AND Apache-2.0'
+        self.assertEqual([f'Linux system: new is under {both}, which does not fit'],
+                         check_linux(system(f'P:new\nL:{both}'), RULE))
+        old = 'P:old\nL:GPL-2.0-only\np:so:old.so=1'
+        self.assertEqual(['Linux system: new and what it loads do not go together: libssl3 (Apache-2.0), old (GPL-2.0-only)'],
+                         check_linux(system(old, 'P:new\nL:MIT\nD:so:old.so so:libssl.so.3'), RULE))
+        self.assertEqual([], check_linux(system(old, 'P:new\nL:MIT\nD:so:old.so'), RULE))
+        # The exception covers only the libraries that it names.
+        self.assertRegex(check_linux(system('P:libnew\nL:Apache-2.0\np:so:new.so=1', needs='so:new.so'), RULE)[0],
+                         r'ssl_client and what it loads.*libnew \(Apache-2\.0\)')
+
+    def test_a_separate_program_needs_one_choice(self):
+        entry = {'name': 'x', 'modules': [], 'licence': 'GPL-2.0-only AND Apache-2.0'}
+        self.assertRegex(check_app([entry | {'separate': True}], RULE)[0], 'does not fit')
+        self.assertEqual([], check_app([entry | {'separate': 'packages'}], RULE))
 
     def test_an_exception_that_is_not_needed_must_go(self):
         self.assertEqual({'apk-tools', 'libapk', 'ssl_client'}, {n for rule in RULE[ACCEPTED] for n in rule['packages']})
-        self.assertRegex(check_linux(system(libapk='MIT'), RULE)[0], 'libapk no longer loads libcrypto3')
+        self.assertRegex(check_linux(system(libapk='MIT'), RULE)[0], 'libapk no longer needs an exception for libcrypto3')
 
     def test_the_message_says_what_to_do(self):
         with tempfile.TemporaryDirectory() as folder:

@@ -4,10 +4,11 @@
 
     check_licences.py [--fish CRATES.txt] [--atuin CRATES.txt] [--linux SYSTEM.tar]
 
-- The app: every entry of app/src/main/assets/notices/index.json. An entry with "separate" is a program of
-  its own, which may also be under GPL 2.0 only.
+- The app: every entry of app/src/main/assets/notices/index.json. An entry with "separate": true is a program
+  of its own, which may also be under GPL 2.0 only. "separate": "packages" is a list of such programs.
 - fish and atuin: every Rust crate, from the lists that the build writes.
-- The Linux system: every package with the libraries that it loads, from the package database.
+- The Linux system: every package with the libraries that it loads, from the package database. One choice of
+  licences has to fit a program and all of its libraries.
 
 tools/ci/licences.json has the licences that go together, and the combinations that we accept although
 they don't. This reads what a package says about its licence. Whether that is true, a person has to check.
@@ -80,13 +81,24 @@ def check(name, licence, allowed, where):
         return [f'{where}: {name}: {error}']
 
 
+def choices(rules):
+    """The licences that go together: either everything fits GPL 3.0, or everything fits GPL 2.0 only."""
+    return [set(rules[GPL3]), set(rules[GPL2])]
+
+
 def check_app(index, rules):
     problems = []
     for entry in index:
-        allowed = {*rules[GPL3], 'GPL-2.0-only'} if entry.get('separate') else set(rules[GPL3])
-        if entry.get('separate') and entry['modules']:
-            problems.append(f'App: {entry["name"]} is a library of the app, so it cannot be separate')
-        problems += check(entry['name'], entry.get('licence'), allowed, 'App')
+        name, licence, separate = entry['name'], entry.get('licence'), entry.get('separate')
+        if separate and entry['modules']:
+            problems.append(f'App: {name} is a library of the app, so it cannot be separate')
+        if separate == 'packages':
+            # Many programs in one entry, so its licences need not go together. check_linux checks each program.
+            allowed = [set().union(*choices(rules))]
+        else:
+            allowed = choices(rules) if separate else [set(rules[GPL3])]
+        found = [check(name, licence, licences, 'App') for licences in allowed]
+        problems += min(found, key=len)
     return problems
 
 
@@ -110,23 +122,34 @@ def packages(database):
 def check_linux(database, rules):
     found, problems, used = packages(database), [], set()
     accepted = {(name, library) for rule in rules[ACCEPTED] for name in rule['packages'] for library in rule['with']}
+    fitting = {}  # {name: the choices that the package fits by itself}
     for name, (licence, _) in found.items():
-        problems += check(name, licence, {*rules[GPL3], 'GPL-2.0-only'}, 'Linux system')
-        if not licence or fits(licence, set(rules[GPL3])):
-            continue
-        # A program under GPL 2.0 only, with everything that is loaded into it.
+        wrong = [check(name, licence, allowed, 'Linux system') for allowed in choices(rules)]
+        fitting[name] = {number for number, problem in enumerate(wrong) if not problem}
+        problems += min(wrong, key=len)
+    for name in found:
+        # A program with everything that is loaded into it. One choice has to fit all of it.
         loaded, todo = set(), [name]
         while todo:
             for library in found.get(todo.pop(), ('', set()))[1] - loaded:
                 loaded.add(library)
                 todo.append(library)
-        for library in sorted(loaded):
-            if (name, library) in accepted:
-                used.add((name, library))
-            else:
-                problems += check(f'{name} loads {library}, and {library}', found.get(library, ('',))[0], set(rules[GPL2]),
-                                  'Linux system')
-    problems += [f'Linux system: {name} no longer loads {library}. Remove the exception from tools/ci/licences.json'
+        problems += [f'Linux system: {name} loads {library}, and no package has it' for library in sorted(loaded - set(found))]
+        # Packages that fit no choice are reported above.
+        together = {part for part in {name, *loaded} if fitting.get(part)}
+
+        def fit(parts):
+            return set.intersection(*(fitting[part] for part in parts)) if parts else {0}
+        if fit(together):
+            continue
+        exceptions = {library for library in together if (name, library) in accepted}
+        if fit(together - exceptions):
+            used |= {(name, library) for library in exceptions if not fit(together - exceptions | {library})}
+            continue
+        parts = ', '.join(f'{part} ({found[part][0]})' for part in sorted(together, key=lambda part: (part != name, part))
+                          if len(fitting[part]) == 1)
+        problems.append(f'Linux system: {name} and what it loads do not go together: {parts}')
+    problems += [f'Linux system: {name} no longer needs an exception for {library}. Remove it from tools/ci/licences.json'
                  for name, library in sorted(accepted - used)]
     return problems
 
