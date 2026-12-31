@@ -5,6 +5,7 @@ import androidx.test.platform.app.InstrumentationRegistry;
 
 import org.junit.Test;
 
+import java.security.KeyFactory;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.KeyStore;
@@ -57,8 +58,14 @@ public final class MinifiedCryptoTest {
         assertThrows(NoSuchAlgorithmException.class, () -> Cipher.getInstance("ZUC-128", provider));
         assertThrows(NoSuchAlgorithmException.class, () -> Cipher.getInstance("DSTU7624", provider));
         assertThrows(NoSuchAlgorithmException.class, () -> MessageDigest.getInstance("DSTU7564-256", provider));
-        assertThrows(NoSuchAlgorithmException.class, () -> KeyPairGenerator.getInstance("BIKE", provider));
         assertThrows(NoSuchAlgorithmException.class, () -> MessageDigest.getInstance("GOST3411-2012-256", provider));
+
+        // Bouncy Castle offers BIKE only in its second provider, for post-quantum methods.
+        Provider postQuantum = (Provider) app.loadClass("org.bouncycastle.pqc.jcajce.provider.BouncyCastlePQCProvider")
+                .getConstructor().newInstance();
+        KeyFactory.getInstance("NTRU", postQuantum);
+        assertThrows(NoSuchAlgorithmException.class, () -> KeyFactory.getInstance("BIKE", postQuantum));
+        assertThrows(NoSuchAlgorithmException.class, () -> KeyPairGenerator.getInstance("BIKE", postQuantum));
     }
 
     private static byte[] agree(Provider provider, KeyPair ours, KeyPair theirs) throws Exception {

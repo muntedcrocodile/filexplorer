@@ -26,6 +26,7 @@ import org.bouncycastle.openssl.jcajce.JcaPKCS8Generator
 import org.bouncycastle.openssl.jcajce.JceOpenSSLPKCS8EncryptorBuilder
 import org.bouncycastle.openssl.jcajce.JcePEMEncryptorBuilder
 import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder
+import org.bouncycastle.pqc.jcajce.provider.BouncyCastlePQCProvider
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -38,6 +39,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.StringWriter
 import java.math.BigInteger
+import java.security.KeyFactory
 import java.security.KeyPair
 import java.security.KeyPairGenerator
 import java.security.KeyStore
@@ -89,14 +91,19 @@ class BouncyCastleTest {
         refused("DSTU7624") { Cipher.getInstance(it, provider) }
         refused("DSTU7624GMAC") { Mac.getInstance(it, provider) }
         refused("DSTU7624") { KeyGenerator.getInstance(it, provider) }
-        for (name in listOf("BIKE", "BIKE128", "BIKE192", "BIKE256")) refused(name) { Cipher.getInstance(it, provider) }
-        refused("BIKE") { KeyPairGenerator.getInstance(it, provider) }
-        refused("BIKE") { KeyGenerator.getInstance(it, provider) }
         for (name in listOf("HMACDSTU7564-256", "HMACGOST3411-2012-256", "HMACGOST3411-2012-512")) refused(name) { Mac.getInstance(it, provider) }
         for (name in listOf("ECGOST3410-2012-256", "ECGOST3410-2012-512")) {
             refused(name) { Signature.getInstance(it, provider) }
             refused(name) { KeyAgreement.getInstance(it, provider) }
         }
+        // Bouncy Castle offers BIKE only in its second provider, for post-quantum methods.
+        val postQuantum = BouncyCastlePQCProvider()
+        KeyFactory.getInstance("NTRU", postQuantum)
+        for (name in listOf("BIKE", "BIKE128", "BIKE192", "BIKE256")) refused(name) { Cipher.getInstance(it, postQuantum) }
+        refused("BIKE") { KeyFactory.getInstance(it, postQuantum) }
+        refused("BIKE") { KeyPairGenerator.getInstance(it, postQuantum) }
+        refused("BIKE") { KeyGenerator.getInstance(it, postQuantum) }
+        assertEquals(emptyList<String>(), postQuantum.services.filter { "BIKE" in (it.algorithm + it.className).uppercase() }.map { "${it.type} ${it.algorithm}" })
     }
 
     /** Fails if an update registers a removed algorithm under a new class, or if a class that something needs is gone. */
