@@ -127,10 +127,10 @@ class BarStateTest {
     }
 
     @Test fun theStartSaysWhatWasLeftOut() {
-        assertEquals("Copy started (see Jobs)", pastedText(Pasted("j", emptyList()), false))
-        assertEquals("Copy started (see Jobs). 1 item was left out.", pastedText(Pasted("j", listOf(silent)), false))
-        assertEquals("Move started (see Jobs). 1 item was left out and stays where it is.", pastedText(Pasted("j", listOf(silent)), true))
-        assertEquals("Move started (see Jobs). 2 items were left out and stay where they are.", pastedText(Pasted("j", listOf(silent, silent)), true))
+        assertEquals("Copy added to Jobs", pastedText(Pasted("j", emptyList()), false))
+        assertEquals("Copy added to Jobs. 1 item was left out.", pastedText(Pasted("j", listOf(silent)), false))
+        assertEquals("Move added to Jobs. 1 item was left out and stays where it is.", pastedText(Pasted("j", listOf(silent)), true))
+        assertEquals("Move added to Jobs. 2 items were left out and stay where they are.", pastedText(Pasted("j", listOf(silent, silent)), true))
     }
 
     @Test fun theHeaderScrollsOnlyInALowPaneWithLargeText() {

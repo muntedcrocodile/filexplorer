@@ -22,7 +22,7 @@ HIDDEN = re.compile(r"\.fx-(?:stage|backup)-[0-9A-Za-z-]+")
 RESTORED = re.compile(r"Restored big\.bin|The original should be back")
 LOST, PAUSED, STOPPED = HOWS = ("lost", "paused", "stop")
 HOW = {LOST: "a lost connection that comes back while the job waits", PAUSED: "a lost connection that comes back only after the job has paused", STOPPED: "a force-stop"}
-OFFER = "choose Resume to put the old file back"
+OFFER = "choose Resume to try to restore the old file"
 
 
 def phase_of(there, old, new):

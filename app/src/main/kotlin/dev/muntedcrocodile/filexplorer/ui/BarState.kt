@@ -121,13 +121,13 @@ internal fun checkTitle(check: PasteCheck, cut: Boolean) = when {
     else -> "Some items are different since ${verb(cut)}"
 }
 
-/** Said once the job has started. The reasons were in the question. */
+/** Said once the job has been queued. The reasons were in the question. */
 internal fun pastedText(pasted: Pasted, cut: Boolean): String {
-    val started = "${if (cut) "Move" else "Copy"} started (see Jobs)"
+    val added = "${if (cut) "Move" else "Copy"} added to Jobs"
     val left = pasted.leftOut.size
-    if (left == 0) return started
+    if (left == 0) return added
     val one = left == 1
-    return "$started. ${count(left, "item")} ${if (one) "was" else "were"} left out" +
+    return "$added. ${count(left, "item")} ${if (one) "was" else "were"} left out" +
         if (cut) " and ${if (one) "stays where it is." else "stay where they are."}" else "."
 }
 

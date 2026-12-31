@@ -398,7 +398,6 @@ internal fun documentListing(
 // Linux errno values. OsConstants reads as 0 in host tests.
 private const val EBADF = 9
 private const val EINVAL = 22
-private const val ENOSPC = 28
 private const val ENOSYS = 38
 private const val EOPNOTSUPP = 95
 
@@ -421,8 +420,13 @@ internal fun documentOutput(out: OutputStream, fsync: () -> Int, onUnsupported: 
                 when (val errno = fsync()) {
                     0 -> {}
                     EBADF, EINVAL, ENOSYS, EOPNOTSUPP -> onUnsupported()
-                    ENOSPC -> throw FsException(FsError.IO, "The destination is out of space")
-                    else -> throw FsException(FsError.IO, "The destination could not store the file (error $errno)")
+                    else -> {
+                        val reason = when (val failure = errnoFailure(errno)) {
+                            Failure.FULL, Failure.READ_ONLY, Failure.STORAGE_GONE -> failure
+                            else -> Failure.STORAGE
+                        }
+                        throw FsException(FsError.IO, reason.text(""))
+                    }
                 }
             }
         }

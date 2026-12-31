@@ -121,14 +121,25 @@ class SearchSessionTest {
         assertEquals(0, it.problemCount)
     }
 
+    @Test fun onlyArchiveSearchExplainsEncryptedFiles() {
+        assertTrue(contentHint(false, archive = true).contains("Extract them and search the copies. If a file opens in the editor"))
+        assertFalse(contentHint(false).contains("encrypted"))
+    }
+
     @Test fun largeFilesReadOnlyInPartAreSaid() {
         val part = SearchEvent.CutShort(Location.Local("/data/big.log"))
         ended(part, SearchEvent.Finished(2, 0, 0)) {
             assertEquals("Finished: 2 checked, 0 found, 1 large file searched only in its first 8 MiB", it.status)
         }
+        val other = SearchEvent.CutShort(Location.Local("/data/other.log"))
+        ended(part, other, SearchEvent.Finished(2, 0, 0)) {
+            assertEquals(listOf(part.location, other.location), it.problems.map { problem -> problem.location })
+            assertTrue(it.problems.all { problem -> "8 MiB" in problem.message })
+        }
         ended(part, part, part, SearchEvent.Finished(3, 0, 0)) {
             assertEquals("Finished: 3 checked, 0 found, 3 large files searched only in their first 8 MiB", it.status)
         }
+        assertTrue(contentHint(true).contains("may read ahead"))
         for (remote in listOf(true, false)) assertTrue(contentHint(remote).endsWith("Only the first 8 MiB of each file is searched."))
         assertEquals(8L * 1024 * 1024, Search.CONTENT_LIMIT)
     }
