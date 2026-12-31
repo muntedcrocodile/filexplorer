@@ -24,7 +24,8 @@ from another storage app.
   expired, is not valid yet, was made for another address, comes from an authority that the phone
   does not know, or was signed by the server itself. Before, most of these only said "not trusted".
 - On Android 17 and later, Android refuses a WebDAV server whose public certificate is missing from
-  the public logs of certificates. The message says so.
+  the public logs of certificates, if the connection has no certificate authority of its own. The
+  message says so.
 
 ### Fixed
 
