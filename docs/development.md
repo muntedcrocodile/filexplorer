@@ -135,8 +135,9 @@ Some names stay behind. None of the app's code reaches them:
 `assemble` also runs `verify<Variant>BouncyCastle`, which searches the finished APK. It looks for the
 names of the seven parts in any package, and for the number tables that their code needs, which stay
 the same when a class gets another name. GIFT-COFB shares its tables with Romulus, which we do ship, so
-only names can find it. The check also makes sure that the class with Kalyna's name is ours. Release verification runs the same check, and you can check
-any APK yourself:
+only names can find it. Kupyna and Kalyna share theirs too, so if you put one of them back, only names
+can find the other. The check also makes sure that the class with Kalyna's name is ours. Release
+verification runs the same check, and you can check any APK yourself:
 
 ```bash
 python3 tools/ci/verify_bouncy_castle.py app/build/outputs/apk/debug/app-debug.apk
