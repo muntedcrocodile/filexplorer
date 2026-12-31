@@ -33,6 +33,14 @@ class LetterCaseRenameTest {
         var idle: Set<String> = emptySet()
         /** Whether the first rename accepts another spelling of the same entry, and does nothing. */
         var acceptsOwnName = false
+        /**
+         * Android keeps a name that was looked up, and knows other spellings of it only for A to Z. An older kernel
+         * believes such a name even after the entry was renamed under another spelling. Then it counts as taken.
+         */
+        var remembersNames = false
+        /** This name counts as taken in every rename to it. */
+        var refused: String? = null
+        private val remembered = HashMap<String, Long>()
         private var dead = false
         val history = mutableListOf(files.toMap())
         val asked = mutableListOf<String>()
@@ -55,24 +63,32 @@ class LetterCaseRenameTest {
             }
         }
 
+        /** The entry that a lookup of this spelling reports. */
+        private fun lookup(path: String): Long? = remembered[name(path)] ?: find(path)?.let(files::getValue)?.also {
+            if (remembersNames && name(path).any { c -> c.code > 127 }) remembered[name(path)] = it
+        }
+
         private fun put(from: String, to: String) {
+            lookup(from)
             val source = find(from) ?: throw FsException(FsError.NOT_FOUND, "Not found: $from")
             val target = find(to)
             if (name(to) in idle || target != null && files[target] == files[source]) return
             val inode = files.remove(source)!!
             if (target != null) files.remove(target)
             files[name(to)] = inode
+            remembered.remove(name(from))
+            remembered.remove(name(to))
         }
 
         override fun stat(name: String) = call {
-            val found = find(name) ?: throw FsException(FsError.NOT_FOUND, "Not found: $name")
-            Entry(Location.Local(name), name(name), type, size = 0, inode = files[found], device = 7)
+            val found = lookup(name) ?: throw FsException(FsError.NOT_FOUND, "Not found: $name")
+            Entry(Location.Local(name), name(name), type, size = 0, inode = found, device = 7)
         }
         override fun noReplace(from: String, to: String) = call {
             asked += name(to)
             when {
                 acceptsOwnName && find(to) == find(from) -> 0
-                find(to) != null -> 17
+                name(to) == refused || lookup(to) != null -> 17
                 !exclusive -> 22
                 else -> { put(from, to); 0 }
             }
@@ -81,7 +97,7 @@ class LetterCaseRenameTest {
             throw FsException(if (code == 17) FsError.EXISTS else FsError.IO, "Already exists: ${name(path)}")
         override fun link(from: String, to: String) = 1
         override fun reserve(name: String, directory: Boolean) = call {
-            if (find(name) != null) fail(name, 17)
+            if (name(name) == refused || lookup(name) != null) fail(name, 17)
             files[name(name)] = RESERVED
             Reservation(7, RESERVED, directory)
         }
@@ -91,7 +107,7 @@ class LetterCaseRenameTest {
         override fun rename(from: String, to: String) { call { put(from, to) } }
         override fun names(dir: String) = call { files.keys.toSet() }
         override fun ignoresCase(dir: String) = ignoring
-        override fun unlink(name: String, directory: Boolean) { call { files.remove(find(name)) } }
+        override fun unlink(name: String, directory: Boolean) { call { files.remove(find(name)); remembered.remove(name(name)) } }
 
         fun respell(to: String = NEW, from: String = OLD) = renamePublic("/d/$from", "/d/$to")
         /** The only name of the entry that is renamed. */
@@ -173,6 +189,48 @@ class LetterCaseRenameTest {
             } else assertEquals(OLD, storage.nameOfEntry())
         }
         assertTrue("$told", told.containsAll(listOf("still named", "has its old name", "is now named")))
+    }
+
+    @Test fun otherLettersThanAToZGetTheNewSpellingToo() {
+        val names = listOf("Ärger.txt" to "ärger.txt", "ärger" to "ÄRGER", "Éa.txt" to "éA.txt", "Ж" to "ж", "a.txt" to "A.TXT")
+        for (type in types) for (remembers in listOf(true, false)) for ((old, new) in names) {
+            fun storage() = Storage(true, old to 1L, "other" to 2L, type = type).apply { remembersNames = remembers }
+            val storage = storage()
+            storage.respell(from = old, to = new)
+            assertEquals(mapOf(new to 1L, "other" to 2L), storage.files)
+            // And back, with what the storage remembers from the first time.
+            storage.respell(from = new, to = old)
+            assertEquals(mapOf(old to 1L, "other" to 2L), storage.files)
+
+            // A kill or another app's entry under the new name, at every call.
+            val middle = middleNames(new, type == EntryType.DIRECTORY).first()
+            val calls = storage().apply { respell(from = old, to = new) }.calls
+            for (step in 1..calls) {
+                val killed = storage().apply { before = { if (it == step) throw Killed() } }
+                assertThrows(Killed::class.java) { killed.respell(from = old, to = new) }
+                assertTrue("$step ${killed.files}", killed.nameOfEntry() in listOf(old, new, middle) && killed.files["other"] == 2L)
+                val taken = storage()
+                var placed = false
+                taken.before = { if (it == step && taken.find(new) == null) { taken.files[new] = 3L; placed = true } }
+                val failure = runCatching { taken.respell(from = old, to = new) }.exceptionOrNull()
+                assertEquals("$step", if (placed) 1 else 0, taken.files.values.count { it == 3L })
+                assertFalse("$step", RESERVED in taken.files.values)
+                if (failure == null) assertEquals(new, taken.nameOfEntry())
+                else assertTrue("$step ${failure.message}", "\"${taken.nameOfEntry()}\"" in failure.message!!)
+            }
+        }
+    }
+
+    @Test fun aRefusedSpellingNamesBothAndTheOldNameThatIsLeft() {
+        for (type in types) {
+            val storage = Storage(true, "Ärger.txt" to 1L, type = type)
+            // The storage keeps saying that the new spelling is taken, and the folder doesn't list it.
+            storage.refused = "ärger.txt"
+            val failure = assertThrows(FsException::class.java) { storage.respell(from = "Ärger.txt", to = "ärger.txt") }
+            assertEquals("The storage takes \"Ärger.txt\" and \"ärger.txt\" as the same name and refused the change. " +
+                "The item has its old name \"Ärger.txt\" again", failure.userMessage)
+            assertEquals(mapOf("Ärger.txt" to 1L), storage.files)
+        }
     }
 
     private fun assertRefused(storage: Storage, said: String, vararg left: Pair<String, Long>) {

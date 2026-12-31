@@ -596,7 +596,7 @@ private fun LocalMoveOps.moveReserved(from: String, to: String) {
  * without doing it. So the entry goes through a visible name in between, see [respell].
  */
 internal fun LocalMoveOps.renamePublic(from: String, to: String) {
-    val onlyCase = from != to && from.equals(to, ignoreCase = true)
+    val onlyCase = from != to && ArchivePaths.folded(from) == ArchivePaths.folded(to)
     val refused = try {
         movePublic(from, to)
         if (!onlyCase || isRespelled(from, to)) return
@@ -648,15 +648,15 @@ private fun LocalMoveOps.hasMoved(entry: Entry, from: String, to: String) =
 
 /**
  * As [moveExclusive], and fails if the storage reports success but the folder does not list the change.
- * The name that was reserved for it is then free again.
+ * The name that was reserved for it is then free again. [via] is the spelling of [from] to rename.
  */
-private fun LocalMoveOps.moveListed(entry: Entry, from: String, to: String) {
+private fun LocalMoveOps.moveListed(entry: Entry, from: String, to: String, via: String = from) {
     val storage = this
     var reserved: Reservation? = null
     val noting = object : LocalMoveOps by storage {
         override fun reserve(name: String, directory: Boolean) = storage.reserve(name, directory).also { reserved = it }
     }
-    noting.moveExclusive(from, to)
+    noting.moveExclusive(via, to)
     if (hasMoved(entry, from, to)) return
     val left = present(to)
     if (left != null && reserved?.matches(left) == true) unlink(to, entry.type == EntryType.DIRECTORY)
@@ -679,11 +679,15 @@ private fun LocalMoveOps.respell(from: String, to: String, entry: Entry) {
         return FsException((cause as? FsException)?.error ?: FsError.IO, "$reason. $state", cause)
     }
 
+    // The kernel remembers each name that was looked up, here also [to]. Android corrects that for another spelling only
+    // in the letters A to Z. Under any other, [to] would still count as taken after [from] was renamed. A rename of [to]
+    // itself, which leads to the same entry, makes the kernel forget it.
+    val via = if (differsOnlyInAscii(old, new)) from else to
     val middle = middleNames(new, entry.type == EntryType.DIRECTORY).map { joinPath(dir, it) }.firstOrNull { path ->
         var failure: FsException? = null
         // A name that another job of the app is moving to counts as taken.
         val free = ReservedNames.tryHold(path) {
-            try { moveListed(entry, from, path) } catch (e: FsException) { failure = e }
+            try { moveListed(entry, from, path, via) } catch (e: FsException) { failure = e }
         }
         val e = failure
         when {
@@ -706,9 +710,15 @@ private fun LocalMoveOps.respell(from: String, to: String, entry: Entry) {
             val name = middle.substringAfterLast('/')
             if (!moved(middle, from)) throw failed(e, if (isAt(middle)) "The item is now named \"$name\"" else "Check \"$name\", \"$old\" and \"$new\"")
         }
-        throw failed(e, "The item has its old name \"$old\" again")
+        // Both spellings led to this item, so no other one has the name.
+        val cause = if ((e as? FsException)?.error != FsError.EXISTS) e
+            else FsException(FsError.EXISTS, "The storage takes \"$old\" and \"$new\" as the same name and refused the change", e)
+        throw failed(cause, "The item has its old name \"$old\" again")
     }
 }
+
+private fun differsOnlyInAscii(a: String, b: String) =
+    a.length == b.length && a.indices.all { a[it] == b[it] || a[it].code < 128 && b[it].code < 128 }
 
 private const val NAME_BYTES = 255
 
