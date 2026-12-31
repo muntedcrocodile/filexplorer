@@ -45,6 +45,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -132,10 +133,26 @@ internal fun formProblem(error: Throwable, fallback: String): String = when (err
     else -> fallback
 }
 
-/** Only the settings outlive the activity. Typed credentials stay in ConnectionEditor. */
+/** Only the settings outlive the activity. Typed credentials and unchecked text stay in ConnectionEditor. */
 internal class ConnectionForm(val initial: Connection, val isNew: Boolean, val direct: Boolean = false) {
     val settings = mutableStateOf(initial)
     val port = mutableStateOf(if (isNew) "" else initial.port.toString())
+}
+
+/** The certificate field of an editor. [settings] gets its text only once it is a certificate, or empty. */
+internal class CertificateField(private val settings: MutableState<Connection>) {
+    var text by mutableStateOf(settings.value.caCertificatePem)
+        private set
+    /** Whether [settings] holds what the field shows. */
+    var checked by mutableStateOf(true)
+        private set
+
+    fun change(new: String) {
+        text = new
+        val pem = runCatching { normalizeCa(new) }.getOrNull()
+        checked = pem != null
+        if (pem != null) settings.value = settings.value.copy(caCertificatePem = pem)
+    }
 }
 
 /** The connection that Save would store for the form's fields. */
@@ -379,6 +396,7 @@ private fun ConnectionEditor(editor: ConnectionForm, onDone: () -> Unit) {
     val isNew = editor.isNew
     var c by editor.settings
     var portText by editor.port
+    val certificate = remember(initial.id) { CertificateField(editor.settings) }
     var password by remember(initial.id) { mutableStateOf("") }
     var privateKey by remember(initial.id) { mutableStateOf("") }
     var passphrase by remember(initial.id) { mutableStateOf("") }
@@ -415,21 +433,21 @@ private fun ConnectionEditor(editor: ConnectionForm, onDone: () -> Unit) {
         onDone()
     }
     fun close() {
-        if (connectionFormChanged(initial, current(), typedSecrets())) discarding = true else leave()
+        if (!certificate.checked || connectionFormChanged(initial, current(), typedSecrets())) discarding = true else leave()
     }
     BackHandler(onBack = ::close)
 
-    // Hints use raw equality so recomposition never parses a certificate on the UI thread.
-    val known = if (current().fingerprint == initial.fingerprint && c.caCertificatePem == initial.caCertificatePem)
+    // Recomposition only compares. A certificate is parsed when its field changes.
+    val known = if (certificate.checked && current().fingerprint == initial.fingerprint && c.caCertificatePem == initial.caCertificatePem)
         stored else Secrets()
     fun changeCa(pem: String) {
-        if (pem == c.caCertificatePem) return
+        if (pem == certificate.text) return
         revision++
         tests.cancel()
         test = testAfterEndpointChange(test)
         // What was typed stays: the server is the same. A saved password is not used with another certificate.
         fileProblem = null
-        c = c.copy(caCertificatePem = pem)
+        certificate.change(pem)
     }
     fun changeEndpoint(next: Connection, port: String = portText) {
         revision++
@@ -438,7 +456,8 @@ private fun ConnectionEditor(editor: ConnectionForm, onDone: () -> Unit) {
         password = ""
         privateKey = ""
         passphrase = ""
-        c = next.copy(hostKey = null, caCertificatePem = "")
+        c = next.copy(hostKey = null)
+        certificate.change("")
         portText = port
     }
 
@@ -474,6 +493,11 @@ private fun ConnectionEditor(editor: ConnectionForm, onDone: () -> Unit) {
     }
     fun startTest() {
         val started = form()
+        if (!certificate.checked) {
+            tested = started
+            test = TestState.Problem(CERTIFICATE_PROBLEM)
+            return showTestResult()
+        }
         val (conn, input) = started
         problems = emptyList()
         test = TestState.Running
@@ -505,6 +529,10 @@ private fun ConnectionEditor(editor: ConnectionForm, onDone: () -> Unit) {
             Text(if (isNew) "New connection" else "Edit ${initial.label}", style = MaterialTheme.typography.titleMedium,
                 modifier = Modifier.weight(1f).semantics { heading() })
             TextButton(enabled = !saving && !testing, onClick = {
+                if (!certificate.checked) {
+                    problems = listOf(CERTIFICATE_PROBLEM)
+                    return@TextButton
+                }
                 val conn = current()
                 val input = typedSecrets()
                 problems = emptyList()
@@ -591,7 +619,7 @@ private fun ConnectionEditor(editor: ConnectionForm, onDone: () -> Unit) {
                     Field("Start folder (optional)", c.startPath, { c = c.copy(startPath = it) }, hint = "inside the folder above")
                     Text("Always uses HTTPS. Certificates are checked against the device's trusted authorities.",
                         style = MaterialTheme.typography.bodySmall, color = Fx.muted)
-                    Field("Private certificate authority (optional)", c.caCertificatePem, ::changeCa, multiline = true,
+                    Field("Private certificate authority (optional)", certificate.text, ::changeCa, multiline = true,
                         hint = "-----BEGIN CERTIFICATE----- … only if your server uses its own certificate authority")
                     OutlinedButton(onClick = { pickCa.launch(arrayOf("*/*")) }) { Text("Load certificate from a file") }
                     FileProblem(fileProblem)
