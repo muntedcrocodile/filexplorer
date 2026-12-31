@@ -185,6 +185,8 @@ class RemotePublicationTest {
         fun attrs(type: FileMode.Type, size: Long = 7) = FileAttributes.Builder().withType(type).withSize(size).build()
         val regular = attrs(FileMode.Type.REGULAR)
         requireRegular(regular, regular)
+        val link = assertThrows(FsException::class.java) { requireRegular(attrs(FileMode.Type.SYMLINK)) }
+        assertEquals("This is a symbolic link. Open the file it points to if it still exists.", link.userMessage)
         for (type in listOf(FileMode.Type.FIFO_SPECIAL, FileMode.Type.SOCKET_SPECIAL, FileMode.Type.CHAR_SPECIAL,
             FileMode.Type.BLOCK_SPECIAL, FileMode.Type.SYMLINK, FileMode.Type.DIRECTORY)) {
             assertThrows(FsException::class.java) { requireRegular(attrs(type)) }
@@ -486,6 +488,16 @@ class RemotePublicationTest {
             val methods = listOf("MOVE", "COPY", "DELETE", "MKCOL", "PUT")
             assertEquals(methods.flatMap { method -> List(if (stale) 2 else 1) { method } }, mutations.map { it.method })
             assertTrue(mutations.all { it.headers.getFirst("Authorization").startsWith("Digest ") })
+        }
+    }
+
+    @Test fun webDavCreatePointsToTheParentWhenTheServerCannotFindIt() {
+        for (code in listOf(404, 409, 410)) withServer({ Reply(code) }) { session ->
+            for (create in listOf(session::mkdir, session::createFile)) {
+                val error = assertThrows(FsException::class.java) { create("/parent/new") }
+                assertEquals(if (code == 409) FsError.IO else FsError.NOT_FOUND, error.error)
+                assertEquals("Check that the folder \"/parent\" still exists. Refresh and try again.", error.userMessage)
+            }
         }
     }
 

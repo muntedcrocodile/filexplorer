@@ -285,8 +285,8 @@ private fun MoreMenu(open: Boolean, close: () -> Unit, tab: Tab, content: PaneCo
         val single = now.singleOrNull()
         when (action) {
             DetailAction.RENAME -> single?.let { AppState.dialog = DialogRequest.Rename(it, tab.id) }
-            DetailAction.SHA256 -> startFileJob("Checksum job") { Operations.checksum(now.map { it.location }, "SHA-256", tab.id) }
-            DetailAction.SHA512 -> startFileJob("Checksum job") { Operations.checksum(now.map { it.location }, "SHA-512", tab.id) }
+            DetailAction.SHA256 -> startFileJob("Checksum") { Operations.checksum(now.map { it.location }, "SHA-256", tab.id) }
+            DetailAction.SHA512 -> startFileJob("Checksum") { Operations.checksum(now.map { it.location }, "SHA-512", tab.id) }
             DetailAction.CHMOD -> AppState.dialog = DialogRequest.Chmod(now, tab.id)
             DetailAction.CHOWN -> AppState.dialog = DialogRequest.Chown(now, tab.id)
             DetailAction.SYMLINK -> single?.let { AppState.dialog = DialogRequest.Link(it, false, tab.id) }
