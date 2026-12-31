@@ -104,6 +104,7 @@ When you add a package:
 2. Add an entry to `index.json`. `licence` is an [SPDX expression](https://spdx.org/licenses/) for everything
    in the package. For terms without an SPDX name, write `LicenseRef-` and a name, and add it to
    `licences.json`. `separate` is only for programs that the app starts, never for a library.
+   For a package of the Linux system, add what its own metadata leaves out to `licences.json`.
 3. Add the licence texts and notices that it asks for, and name them in the entry.
 
 If the licence does not fit, use another package or leave the part out. The exceptions in `licences.json` are

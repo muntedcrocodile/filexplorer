@@ -5,7 +5,7 @@
     check_licences.py [--fish CRATES.txt] [--atuin CRATES.txt] [--linux SYSTEM.tar]
 
 - The app: every entry of app/src/main/assets/notices/index.json. An entry with "separate": true is a program
-  of its own, which may also be under GPL 2.0 only. "separate": "packages" is a list of such programs.
+  of its own, which may also be under GPL 2.0 only. "separate": "packages" is the Linux system.
 - fish and atuin: every Rust crate, from the lists that the build writes.
 - The Linux system: every package with the libraries that it loads, from the package database. One choice of
   licences has to fit a program and all of its libraries.
@@ -22,8 +22,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 INDEX = ROOT / 'app/src/main/assets/notices/index.json'
 RULES = Path(__file__).with_name('licences.json')
-GPL3, GPL2, ACCEPTED = ('part of the app, or of a program under GPL 3.0', 'part of a program under GPL 2.0 only',
+GPL3, GPL2, INSIDE, ACCEPTED = ('part of the app, or of a program under GPL 3.0', 'part of a program under GPL 2.0 only',
+                                'also inside a package of the Linux system',
                         'accepted in the Linux system')
+# Only the entry of the Linux system may list many programs, because check_linux checks each of them.
+LINUX = 'filexplorer-linux/notices/system-licences.txt'
 HELP = '''Read the licence in the source of the package first, not only what its metadata says. Then:
 - Is it compatible after all? Correct the entry, or add the licence to the right list in tools/ci/licences.json.
 - Is it not? Use another package, or leave the part out.
@@ -92,8 +95,10 @@ def check_app(index, rules):
         name, licence, separate = entry['name'], entry.get('licence'), entry.get('separate')
         if separate and entry['modules']:
             problems.append(f'App: {name} is a library of the app, so it cannot be separate')
+        if separate == 'packages' and LINUX not in entry['files']:
+            problems.append(f'App: {name} has "packages", which is only for the Linux system')
         if separate == 'packages':
-            # Many programs in one entry, so its licences need not go together. check_linux checks each program.
+            # Its licences need not go together.
             allowed = [set().union(*choices(rules))]
         else:
             allowed = choices(rules) if separate else [set(rules[GPL3])]
@@ -121,6 +126,12 @@ def packages(database):
 
 def check_linux(database, rules):
     found, problems, used = packages(database), [], set()
+    # What the package database leaves out: work by others inside a package.
+    for name, licence in rules[INSIDE].items():
+        if name in found:
+            found[name] = (f'({found[name][0]}) AND {licence}' if found[name][0] else '', found[name][1])
+        else:
+            problems.append(f'Linux system: {name} is not there. Remove it from "{INSIDE}" in tools/ci/licences.json')
     accepted = {(name, library) for rule in rules[ACCEPTED] for name in rule['packages'] for library in rule['with']}
     fitting = {}  # {name: the choices that the package fits by itself}
     for name, (licence, _) in found.items():

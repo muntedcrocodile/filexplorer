@@ -8,9 +8,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from check_licences import ACCEPTED, GPL2, GPL3, INDEX, RULES, check_app, check_crates, check_linux, fits, main
+from check_licences import (ACCEPTED, GPL2, GPL3, INDEX, INSIDE, LINUX, RULES, check_app, check_crates, check_linux, fits,
+                            main)
 
 RULE = json.loads(RULES.read_text())
+REAL = RULE[INSIDE]
+# The packages of these tests have only the licences that they name.
+RULE = RULE | {INSIDE: {}}
 APP, FISH = set(RULE[GPL3]), set(RULE[GPL2])
 
 
@@ -83,7 +87,24 @@ class CheckLicencesTest(unittest.TestCase):
     def test_a_separate_program_needs_one_choice(self):
         entry = {'name': 'x', 'modules': [], 'licence': 'GPL-2.0-only AND Apache-2.0'}
         self.assertRegex(check_app([entry | {'separate': True}], RULE)[0], 'does not fit')
-        self.assertEqual([], check_app([entry | {'separate': 'packages'}], RULE))
+        self.assertEqual([], check_app([entry | {'separate': 'packages', 'files': [LINUX]}], RULE))
+        # No other entry gets out of the check that way.
+        self.assertRegex(check_app([entry | {'separate': 'packages', 'files': []}], RULE)[0], 'only for the Linux system')
+
+    def test_licences_inside_a_package_count(self):
+        def problems(licence, *extra):
+            return check_linux(system('P:musl\nL:MIT', *extra), RULE | {INSIDE: {'musl': licence}})
+        self.assertEqual([], problems('BSD-2-Clause'))
+        self.assertEqual(['Linux system: musl is under (MIT) AND EPL-1.0, which does not fit'], problems('EPL-1.0'))
+        self.assertRegex(check_linux(system('P:busybox\nL:GPL-2.0-only'), RULE | {INSIDE: {'busybox': 'Apache-2.0'}})[0],
+                         'busybox is under .* does not fit')
+        self.assertRegex(check_linux(system(), RULE | {INSIDE: {'gone': 'MIT'}})[0], 'gone is not there')
+
+    def test_the_entry_of_the_linux_system_names_what_is_inside_its_packages(self):
+        entry, = (e for e in json.loads(INDEX.read_text()) if e.get('separate') == 'packages')
+        self.assertEqual({'busybox', 'libapk', 'musl'}, set(REAL))
+        self.assertEqual(set(), {part for licence in REAL.values() for part in licence.split(' AND ')}
+                         - set(entry['licence'].split(' AND ')))
 
     def test_an_exception_that_is_not_needed_must_go(self):
         self.assertEqual({'apk-tools', 'libapk', 'ssl_client'}, {n for rule in RULE[ACCEPTED] for n in rule['packages']})
@@ -95,8 +116,9 @@ class CheckLicencesTest(unittest.TestCase):
             text.write_text(crates('good 1: MIT'))
             with tarfile.open(tar, 'w') as archive:
                 entry = tarfile.TarInfo('lib/apk/db/installed')
-                entry.size = len(system())
-                archive.addfile(entry, io.BytesIO(system().encode()))
+                database = system('P:busybox\nL:GPL-2.0-only', 'P:musl\nL:MIT').encode()
+                entry.size = len(database)
+                archive.addfile(entry, io.BytesIO(database))
             with contextlib.redirect_stdout(io.StringIO()) as output:
                 main(['--fish', str(text), '--atuin', str(text), '--linux', str(tar)])
             self.assertIn('the app, fish, atuin, the Linux system', output.getvalue())
