@@ -28,6 +28,9 @@ from another storage app.
 
 ### Fixed
 
+- On shared storage, renaming a file or folder so that only upper and lower case change, such as
+  `Report.txt` to `report.txt`, works. Before, it was refused with "already exists". The item is called
+  `report (renaming).txt` for a moment, and keeps that name if the app is stopped just then.
 - After a connection loss, expand the paused job to see where the old file may be hidden.
   **Resume** can try to restore it.
 - A message now says when a job has been added to Jobs, even if it is still waiting to start.
