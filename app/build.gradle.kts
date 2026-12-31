@@ -128,6 +128,21 @@ androidComponents.onVariants { variant ->
     apkRuntimeModules.addAll(modules)
 }
 
+// Licences of the libraries, of the Rust crates and of the packages in the Linux system. A task of its own
+// only because it runs a program. verifyRuntimeLicences makes sure that every library has an entry.
+val checkLicences by tasks.registering(Exec::class) {
+    description = "Check that the licences of everything in the APK go together."
+    dependsOn(":shell-runtime:buildPackagedFish", ":shell-runtime:buildPackagedLinux")
+    val programs = project(":shell-runtime").layout.buildDirectory.get().asFile
+    commandLine("python3", rootProject.file("tools/ci/check_licences.py"))
+    args("--fish", programs.resolve("fish/assets/filexplorer-fish/notices/fish-crates.txt"))
+    // The emulator build has fish only.
+    if (!emulatorSmoke) {
+        args("--atuin", programs.resolve("atuin/assets/filexplorer-atuin/notices/atuin-crates.txt"))
+        args("--linux", programs.resolve("linux/assets/filexplorer-linux/system.tar"))
+    }
+}
+
 val verifyRuntimeLicences by tasks.registering {
     group = "verification"
     description = "Check runtime artifacts and bundled licence texts against the About list."
@@ -136,7 +151,7 @@ val verifyRuntimeLicences by tasks.registering {
         file("src/main/assets"),
         project(":terminal").file("src/main/assets"),
     ) + listOf("terminfo", "fish", "atuin", "linux").map { project(":shell-runtime").layout.buildDirectory.dir("$it/assets").get().asFile }
-    dependsOn(":shell-runtime:buildTerminfo", ":shell-runtime:buildPackagedFish", ":shell-runtime:buildPackagedLinux")
+    dependsOn(checkLicences, ":shell-runtime:buildTerminfo", ":shell-runtime:buildPackagedFish", ":shell-runtime:buildPackagedLinux")
     inputs.property("runtime", apkRuntimeModules)
     inputs.files(roots)
     doLast {
@@ -157,7 +172,7 @@ val verifyRuntimeLicences by tasks.registering {
         val stale = if (emulatorSmoke) emptySet() else modules - resolved
         check(missing.isEmpty() && stale.isEmpty()) {
             "Update app/src/main/assets/notices/index.json and its licence texts. " +
-                "Missing: $missing. Stale: $stale."
+                "Missing: $missing. Stale: $stale. See docs/development.md, \"Licences of packages\"."
         }
         for (path in paths) {
             // The emulator build has fish only.

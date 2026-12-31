@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
+import contextlib
+import io
+import json
+import tarfile
+import tempfile
+import unittest
+from pathlib import Path
+
+from check_licences import ACCEPTED, GPL2, GPL3, INDEX, RULES, check_app, check_crates, check_linux, fits, main
+
+RULE = json.loads(RULES.read_text())
+APP, FISH = set(RULE[GPL3]), set(RULE[GPL2])
+
+
+def crates(*lines):
+    return '\n\n'.join(['Rust crates in this program', '\n'.join(
+        [*lines, 'Rust standard library 1.0: MIT OR Apache-2.0, and the licences of its packages below']), 'texts'])
+
+
+def system(*extra, libapk='GPL-2.0-only'):
+    ssl = 'D:so:libcrypto.so.3 so:libssl.so.3'
+    return '\n\n'.join([
+        'P:apk-tools\nL:GPL-2.0-only\nD:libapk=3 so:libapk.so.3', f'P:libapk\nL:{libapk}\n{ssl}\np:so:libapk.so.3=3',
+        f'P:ssl_client\nL:GPL-2.0-only\n{ssl}', 'P:libcrypto3\nL:Apache-2.0\np:so:libcrypto.so.3=3',
+        'P:libssl3\nL:Apache-2.0\np:so:libssl.so.3=3', *extra]) + '\n\n'
+
+
+class CheckLicencesTest(unittest.TestCase):
+    def test_reads_expressions(self):
+        for expression in ('MIT', 'EPL-1.0 OR MIT', 'MIT/Apache-2.0', '(MIT OR EPL-1.0) AND Zlib', 'EPL-1.0 AND CDDL-1.0 OR MIT',
+                           'Apache-2.0 WITH LLVM-exception'):
+            self.assertTrue(fits(expression, APP), expression)
+        for expression in ('EPL-1.0', 'MIT AND EPL-1.0', '(MIT OR Zlib) AND CDDL-1.0', 'GPL-2.0-only',
+                           'GPL-2.0-only WITH Classpath-exception-2.0'):
+            self.assertFalse(fits(expression, APP), expression)
+        for expression in ('', 'MIT AND', '(MIT', 'MIT Zlib', 'MIT WITH', 'OR MIT'):
+            with self.assertRaises(ValueError, msg=expression):
+                fits(expression, APP)
+
+    def test_the_index_of_this_commit_fits(self):
+        self.assertEqual([], check_app(json.loads(INDEX.read_text()), RULE))
+
+    def test_a_library_must_fit_the_app(self):
+        def problems(**entry):
+            return check_app([{'name': 'x', 'modules': ['a:b']} | entry], RULE)
+        self.assertEqual([], problems(licence='MIT'))
+        self.assertRegex(problems(licence='EPL-1.0')[0], 'x is under EPL-1.0')
+        self.assertRegex(problems(licence='GPL-2.0-only')[0], 'does not fit')
+        self.assertRegex(problems()[0], 'no licence')
+        self.assertRegex(problems(licence='GPL-2.0-only', separate=True)[0], 'cannot be separate')
+        self.assertEqual([], problems(licence='GPL-2.0-only', separate=True, modules=[]))
+
+    def test_a_crate_must_fit_its_program(self):
+        self.assertEqual([], check_crates('atuin', crates('a 1: Apache-2.0'), APP))
+        # Apache 2.0 alone does not go with fish, which is under GPL 2.0 only.
+        self.assertRegex(check_crates('fish', crates('a 1: Apache-2.0', 'b 1: MIT'), FISH)[0], 'fish: a 1 is under Apache-2.0')
+        self.assertRegex(check_crates('atuin', crates('a 1: see its licence file'), APP)[0], 'a 1: Cannot read')
+        with self.assertRaisesRegex(SystemExit, 'another form'):
+            check_crates('atuin', 'Rust crates\n\na 1: MIT\n\ntexts', APP)
+
+    def test_linux_packages(self):
+        self.assertEqual([], check_linux(system(), RULE))
+        self.assertRegex(check_linux(system('P:new\nL:EPL-1.0'), RULE)[0], 'new is under EPL-1.0')
+        self.assertRegex(check_linux(system('P:new\nL:GPL-2.0-only\nD:so:libssl.so.3'), RULE)[0], 'new loads libssl3')
+        self.assertRegex(check_linux(system('P:new\nL:GPL-2.0-only\nD:so:libgone.so'), RULE)[0], 'no licence')
+        self.assertEqual([], check_linux(system('P:new\nL:MIT\nD:so:libssl.so.3'), RULE))
+
+    def test_an_exception_that_is_not_needed_must_go(self):
+        self.assertEqual({'apk-tools', 'libapk', 'ssl_client'}, {n for rule in RULE[ACCEPTED] for n in rule['packages']})
+        self.assertRegex(check_linux(system(libapk='MIT'), RULE)[0], 'libapk no longer loads libcrypto3')
+
+    def test_the_message_says_what_to_do(self):
+        with tempfile.TemporaryDirectory() as folder:
+            text, tar = Path(folder, 'crates.txt'), Path(folder, 'system.tar')
+            text.write_text(crates('good 1: MIT'))
+            with tarfile.open(tar, 'w') as archive:
+                entry = tarfile.TarInfo('lib/apk/db/installed')
+                entry.size = len(system())
+                archive.addfile(entry, io.BytesIO(system().encode()))
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                main(['--fish', str(text), '--atuin', str(text), '--linux', str(tar)])
+            self.assertIn('the app, fish, atuin, the Linux system', output.getvalue())
+            text.write_text(crates('bad 1: EPL-1.0'))
+            with self.assertRaises(SystemExit) as stopped:
+                main(['--fish', str(text)])
+        self.assertRegex(str(stopped.exception), r'(?s)bad 1 is under EPL-1\.0.*Use another package.*Licences of packages')
+
+
+if __name__ == '__main__':
+    unittest.main()

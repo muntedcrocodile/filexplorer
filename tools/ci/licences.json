@@ -1,0 +1,20 @@
+{
+  "part of the app, or of a program under GPL 3.0": [
+    "0BSD", "AGPL-3.0-or-later", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", "BSD-3-Clause",
+    "BSL-1.0", "CC0-1.0", "GPL-2.0-or-later", "GPL-3.0-only", "GPL-3.0-or-later", "HPND-Markus-Kuhn", "ISC",
+    "LGPL-2.0-or-later", "LGPL-2.1-or-later", "LGPL-3.0-or-later", "MIT", "MPL-2.0", "NCSA", "PSF-2.0",
+    "Unicode-3.0", "Unlicense", "X11", "Zlib"
+  ],
+  "part of a program under GPL 2.0 only": [
+    "0BSD", "BSD-2-Clause", "BSD-3-Clause", "BSL-1.0", "CC0-1.0", "GPL-2.0-only", "GPL-2.0-or-later", "ISC",
+    "LGPL-2.0-or-later", "LGPL-2.1-or-later", "MIT", "MPL-2.0", "PSF-2.0", "Unicode-3.0",
+    "Unlicense", "X11", "Zlib"
+  ],
+  "accepted in the Linux system": [
+    {
+      "packages": ["apk-tools", "libapk", "ssl_client"],
+      "with": ["libcrypto3", "libssl3"],
+      "reason": "GPL 2.0 only and OpenSSL 3 under Apache 2.0, which the Free Software Foundation considers incompatible. Alpine Linux ships the same combination. The maintainer decided on 2026-12-31 to leave it like Alpine, and to change it if somebody objects."
+    }
+  ]
+}

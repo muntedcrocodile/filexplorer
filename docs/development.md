@@ -88,6 +88,25 @@ APK. Release verification checks the finished APK, and you can check any APK you
 python3 tools/ci/verify_sora_numbers.py app/build/outputs/apk/debug/app-debug.apk
 ```
 
+## Licences of packages
+
+Everything that is part of the app must be compatible with GPL 3.0. The build stops when a library has no
+entry in [index.json](../app/src/main/assets/notices/index.json), or when a licence does not fit. The second
+check is [check_licences.py](../tools/ci/check_licences.py). It also covers the Rust crates in fish and
+atuin, and the packages in the Linux system with the libraries that they load. The licences that fit are in
+[licences.json](../tools/ci/licences.json).
+
+When you add a package:
+
+1. Read the licence in its source, also in the headers of single files. The metadata can be wrong. Look for
+   code that was copied from elsewhere.
+2. Add an entry to `index.json`. `licence` is an [SPDX expression](https://spdx.org/licenses/) for everything
+   in the package. `separate` is only for programs that the app starts, never for a library.
+3. Add the licence texts and notices that it asks for, and name them in the entry.
+
+If the licence does not fit, use another package or leave the part out. The exceptions in `licences.json` are
+decisions of the maintainer. The build also stops when one of them is no longer needed.
+
 ## The modified Bouncy Castle
 
 FileXplorer leaves seven parts out of Bouncy Castle's provider library, `bcprov`. The app uses none of
