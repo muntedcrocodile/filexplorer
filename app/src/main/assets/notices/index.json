@@ -9,11 +9,14 @@
   },
   {
     "name": "Alpine Linux 3.25.1",
-    "summary": "GPL 2.0, MIT, Apache 2.0, MPL 2.0 and zlib • each package under its own licence",
+    "summary": "GPL 2.0, MIT, BSD, Apache 2.0, MPL 2.0 and zlib • each package under its own licence",
     "files": [
       "filexplorer-linux/notices/SOURCES.txt",
       "filexplorer-linux/notices/system-licences.txt",
-      "notices/PublicSuffixList-MPL-2.0.txt"
+      "notices/PublicSuffixList-MPL-2.0.txt",
+      "notices/apk-tools-libfetch-NOTICE.txt",
+      "notices/netbase-copyright.txt",
+      "notices/busybox-bzip2-LICENSE.txt"
     ],
     "modules": []
   },
@@ -124,9 +127,12 @@
   },
   {
     "name": "atuin 18.29.0, changed",
-    "summary": "MIT • Rust crates under their own licences",
+    "summary": "MIT • SQLite (public domain) • Rust crates under their own licences",
     "files": [
       "filexplorer-atuin/notices/atuin-licence.txt",
+      "notices/atuin-bash-preexec-LICENSE.txt",
+      "notices/atuin-fiat-crypto-NOTICE.txt",
+      "terminal-notices/Apache-2.0.txt",
       "filexplorer-atuin/notices/atuin-sources.txt",
       "filexplorer-atuin/notices/atuin-crates.txt"
     ],
@@ -160,9 +166,11 @@
   },
   {
     "name": "fish 4.10.0, changed",
-    "summary": "GPL 2.0 and others • Rust crates under their own licences",
+    "summary": "GPL 2.0, LGPL 2.0, MIT and BSD • Rust crates under their own licences",
     "files": [
       "filexplorer-fish/notices/fish-licence.txt",
+      "notices/fish-LICENSES.txt",
+      "notices/fish-PCRE2-LICENSE.txt",
       "filexplorer-fish/notices/fish-sources.txt",
       "filexplorer-fish/notices/fish-crates.txt"
     ],
@@ -296,6 +304,7 @@
     "files": [
       "filexplorer-linux/notices/proot-COPYING.txt",
       "filexplorer-linux/notices/talloc-LICENSE.txt",
+      "notices/GPL-3.0.txt",
       "filexplorer-linux/notices/SOURCES.txt"
     ],
     "modules": []
