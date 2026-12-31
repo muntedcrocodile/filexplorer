@@ -39,6 +39,7 @@ import java.io.File
 import java.io.StringWriter
 import java.math.BigInteger
 import java.security.KeyPair
+import java.security.KeyPairGenerator
 import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.NoSuchAlgorithmException
