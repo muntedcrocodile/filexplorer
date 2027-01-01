@@ -1,21 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.terminal
 
-import com.termux.terminal.TerminalEmulator
-import com.termux.terminal.TerminalSessionClient
-import com.termux.terminal.TerminalTestCase.MockTerminalOutput
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
 /** A selection can be older than the screen it is read from: the size and the rows may have changed. */
 class SelectedTextRangeTest {
-    private fun newEmulator(columns: Int, rows: Int, text: String): TerminalEmulator {
-        val emulator = TerminalEmulator(MockTerminalOutput(), columns, rows, 200, object : TerminalSessionClient {})
-        val bytes = text.toByteArray()
-        emulator.append(bytes, bytes.size)
-        return emulator
-    }
-
     @Test fun columnsBeyondANarrowerScreenAreEmpty() {
         val emulator = newEmulator(80, 8, "x".repeat(100))
         assertEquals("xxxxxx", emulator.getSelectedText(70, 0, 75, 0))

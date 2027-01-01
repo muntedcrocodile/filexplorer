@@ -14,26 +14,18 @@ class ProgramClipboardTest {
     private val programs = ProgramClipboard({ onScreen }, { clipboard = it }, { told.add(it) }, { task, _ -> later.addLast(task) })
 
     private val posted = ArrayDeque<Runnable>()
-    private val answers = mutableListOf<String>()
-    private lateinit var emit: (ByteArray, Int) -> Unit
+    private val program = FakeTransport()
     private val session = TerminalSession(60, 10).apply {
         post = { posted.addLast(it) }
         clock = { 0 }
         addListener(object : TerminalSession.Listener {
             override fun onCopyToClipboard(text: String) = programs.set(text)
         })
-        attach(object : TerminalTransport {
-            override fun start(cols: Int, rows: Int, onOutput: (bytes: ByteArray, length: Int) -> Unit, onExit: (code: Int) -> Unit) {
-                emit = onOutput
-            }
-            override fun write(bytes: ByteArray, offset: Int, length: Int) { answers.add(String(bytes, offset, length)) }
-            override fun resize(cols: Int, rows: Int) {}
-            override fun close() {}
-        })
+        attach(program)
     }
 
     private fun output(text: String) {
-        text.toByteArray().let { emit(it, it.size) }
+        program.output(text)
         while (posted.isNotEmpty()) posted.removeFirst().run()
     }
     private fun copy(text: String) = output("\u001b]52;c;" + Base64.getEncoder().encodeToString(text.toByteArray()) + "\u0007")
@@ -75,7 +67,7 @@ class ProgramClipboardTest {
 
     @Test fun aRequestToReadGetsNoAnswerAndChangesNothing() {
         for (which in listOf("c", "p", "", "cs0")) for (end in listOf("\u0007", "\u001b\\")) output("\u001b]52;$which;?$end")
-        assertEquals(emptyList<String>(), answers)
+        assertEquals(emptyList<String>(), program.input)
         assertEquals("the user's own text", clipboard)
         assertEquals(emptyList<Int>(), told)
     }

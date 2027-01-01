@@ -2,8 +2,6 @@
 package dev.muntedcrocodile.filexplorer.terminal
 
 import com.termux.terminal.TerminalEmulator
-import com.termux.terminal.TerminalSessionClient
-import com.termux.terminal.TerminalTestCase.MockTerminalOutput
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
@@ -14,9 +12,7 @@ class TerminalReflowTest {
     private val away = "\u001b[8;1H"
 
     private fun widened(text: String): String {
-        val emulator = TerminalEmulator(MockTerminalOutput(), 20, 8, 200, object : TerminalSessionClient {})
-        val bytes = text.toByteArray()
-        emulator.append(bytes, bytes.size)
+        val emulator = newEmulator(20, 8, text)
         emulator.resize(40, 8)
         return emulator.screen.transcriptText.trim()
     }
@@ -52,10 +48,8 @@ class TerminalReflowTest {
         assertEquals("$long\nnext", widened("$long\r\nnext\u001b[?1049h\u001b[H\u001b[2Jother\u001b[?1049l"))
 
     @Test fun narrowerAndWiderAgainGivesTheSameLines() {
-        val emulator = TerminalEmulator(MockTerminalOutput(), 20, 8, 200, object : TerminalSessionClient {})
         val lines = (1..300).map { "$it:" + "y".repeat(it % 50) }
-        val bytes = lines.joinToString("\r\n").toByteArray()
-        emulator.append(bytes, bytes.size)
+        val emulator = newEmulator(20, 8, lines.joinToString("\r\n"))
         for (columns in listOf(9, 60, 13, 80)) emulator.resize(columns, 8)
         assertEquals(lines.takeLast(20), emulator.screen.transcriptText.trim().lines().takeLast(20))
     }
@@ -86,9 +80,7 @@ class TerminalReflowTest {
     }
 
     @Test fun theCursorKeepsItsPlaceInTheText() {
-        val emulator = TerminalEmulator(MockTerminalOutput(), 20, 8, 200, object : TerminalSessionClient {})
-        val bytes = "one two three 4.\u001b[1;13H".toByteArray() // On the last e of "three".
-        emulator.append(bytes, bytes.size)
+        val emulator = newEmulator(20, 8, "one two three 4.\u001b[1;13H") // On the last e of "three".
         emulator.resize(10, 8)
         assertEquals(listOf(1, 2), listOf(emulator.cursorRow, emulator.cursorCol))
         assertEquals("one two three 4.", emulator.screen.transcriptText.trim())
@@ -101,9 +93,7 @@ class TerminalReflowTest {
 
     /** The cursor is on the first row of a full screen, and the text right of it takes another row when narrower. */
     private fun narrowedWithCursorOnTop(start: String): TerminalEmulator {
-        val emulator = TerminalEmulator(MockTerminalOutput(), 20, 8, 200, object : TerminalSessionClient {})
-        val bytes = "${start}one two three 4.\r\n${(2..8).joinToString("\r\n") { "row $it" }}\u001b[1;3H".toByteArray()
-        emulator.append(bytes, bytes.size)
+        val emulator = newEmulator(20, 8, "${start}one two three 4.\r\n${(2..8).joinToString("\r\n") { "row $it" }}\u001b[1;3H")
         emulator.resize(10, 8)
         return emulator
     }
@@ -122,13 +112,11 @@ class TerminalReflowTest {
     /** A shell like fish waits with [command] typed. After a resize it goes up by the rows it drew before and draws again. */
     private fun turned(output: String, command: String, from: Int, sizes: List<Pair<Int, Int>>): String {
         var columns = from
-        val emulator = TerminalEmulator(MockTerminalOutput(), columns, 8, 200, object : TerminalSessionClient {})
-        fun show(text: String) = text.toByteArray().let { emulator.append(it, it.size) }
-        show("$output$prompt$command")
+        val emulator = newEmulator(columns, 8, "$output$prompt$command")
         for ((width, height) in sizes) {
             emulator.resize(width, height)
             val up = (2 + command.length - 1) / columns
-            show("\r" + "\u001b[A".repeat(up) + "\u001b[J$prompt$command")
+            emulator.show("\r" + "\u001b[A".repeat(up) + "\u001b[J$prompt$command")
             columns = width
         }
         return emulator.screen.transcriptText.trim()
@@ -157,12 +145,10 @@ class TerminalReflowTest {
     @Test fun aPromptThatIsNotDrawnBetweenTwoSizesKeepsAllItsRows() {
         val command = "x".repeat(70)
         for (between in listOf(20 to 3, 40 to 2, 9 to 3)) {
-            val emulator = TerminalEmulator(MockTerminalOutput(), 20, 8, 200, object : TerminalSessionClient {})
-            fun show(text: String) = text.toByteArray().let { emulator.append(it, it.size) }
-            show("one\r\nlast\r\n$prompt$command")
+            val emulator = newEmulator(20, 8, "one\r\nlast\r\n$prompt$command")
             emulator.resize(between.first, between.second)
             emulator.resize(40, 8)
-            show("\r" + "\u001b[A".repeat(3) + "\u001b[J$prompt$command")
+            emulator.show("\r" + "\u001b[A".repeat(3) + "\u001b[J$prompt$command")
             assertEquals("$between", "one\nlast\n> $command", emulator.screen.transcriptText.trim())
         }
     }
@@ -170,11 +156,9 @@ class TerminalReflowTest {
     /** The last row scrolls the prompt away. The shell goes back to it, reaches only the top, and counts from there. */
     @Test fun aPromptThatTheShellCouldNotReachIsNotShownTwice() {
         for (job in listOf("", "job done\r\n")) {
-            val emulator = TerminalEmulator(MockTerminalOutput(), 20, 4, 200, object : TerminalSessionClient {})
-            fun show(text: String) = text.toByteArray().let { emulator.append(it, it.size) }
-            show("one\r\nlast\r\n$prompt${"x".repeat(90)}\r\u001b[4A$job")
+            val emulator = newEmulator(20, 4, "one\r\nlast\r\n$prompt${"x".repeat(90)}\r\u001b[4A$job")
             emulator.resize(40, 8)
-            show("\r\u001b[J$prompt${"x".repeat(90)}")
+            emulator.show("\r\u001b[J$prompt${"x".repeat(90)}")
             val shown = emulator.screen.transcriptText.trim()
             if (job.isEmpty()) assertEquals("one\nlast\n> ${"x".repeat(90)}", shown)
             else assertEquals(shown, 1, shown.lines().count { it.startsWith("job done") })
@@ -192,9 +176,7 @@ class TerminalReflowTest {
     }
 
     @Test fun aPromptThatNobodyDrawsAgainIsJoinedAgain() {
-        val emulator = TerminalEmulator(MockTerminalOutput(), 20, 8, 200, object : TerminalSessionClient {})
-        val bytes = "$prompt$long".toByteArray()
-        emulator.append(bytes, bytes.size)
+        val emulator = newEmulator(20, 8, "$prompt$long")
         emulator.promptEnded()
         emulator.resize(40, 8)
         assertEquals("> $long", emulator.screen.transcriptText.trim())
