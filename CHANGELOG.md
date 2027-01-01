@@ -8,6 +8,10 @@ from another storage app.
 
 ## [Unreleased]
 
+### Changed
+
+- An APK whose icon is nested extremely deeply gets no preview.
+
 ### Fixed
 
 - The form for a connection keeps the password, key and certificate that you entered when you change the user name,

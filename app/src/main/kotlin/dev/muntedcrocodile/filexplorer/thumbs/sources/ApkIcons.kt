@@ -39,8 +39,11 @@ object IconGuard {
      */
     const val MAX_VECTORS = 4
 
-    /** Deepest XML nesting followed. */
+    /** Deepest chain of references followed from one file to another. */
     const val MAX_DEPTH = 6
+
+    /** Deepest nesting of elements in one XML file. The framework inflates and draws each level in a call of its own. */
+    const val MAX_NESTING = 50
 
     /** Most parser events read from one XML file. */
     const val MAX_XML_EVENTS = 10_000
@@ -115,8 +118,12 @@ internal interface IconXml : Closeable {
     fun next(): IconEvent?
 }
 
-/** The start of element [name], or any other event when that is null. */
-internal data class IconEvent(val name: String?, val attributes: List<IconAttribute> = emptyList())
+/** The start of element [name], or any other event when that is null. [isEnd] marks the end of an element. */
+internal data class IconEvent(
+    val name: String?,
+    val attributes: List<IconAttribute> = emptyList(),
+    val isEnd: Boolean = false,
+)
 
 /** [reference] is the resource an attribute points at, or 0. */
 internal data class IconAttribute(
@@ -159,11 +166,14 @@ internal class IconWalk(private val resources: IconResources, private var pixels
 
     private fun safeElements(xml: IconXml, depth: Int): Boolean {
         var events = 0
+        var nesting = 0
         var atRoot = true
         while (true) {
             val event = xml.next() ?: return true
             if (++events > IconGuard.MAX_XML_EVENTS) return false
+            if (event.isEnd) nesting--
             if (event.name != null) {
+                if (++nesting > IconGuard.MAX_NESTING) return false
                 if (event.name == "adaptive-icon" && !(atRoot && depth == 0)) return false
                 // <drawable class="adaptive-icon"> is inflated as that element. Real icons don't use it.
                 if (event.name == "drawable") return false
@@ -261,6 +271,7 @@ private class PackageIconXml(private val parser: XmlResourceParser) : IconXml {
                 isNumber = parser.getAttributeIntValue(i, 0) == parser.getAttributeIntValue(i, 1),
             )
         })
+        XmlPullParser.END_TAG -> IconEvent(null, isEnd = true)
         else -> IconEvent(null)
     }
 
