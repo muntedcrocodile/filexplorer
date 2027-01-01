@@ -5,15 +5,13 @@ import android.content.Context
 import dev.muntedcrocodile.filexplorer.jobs.JobManager
 import dev.muntedcrocodile.filexplorer.remote.Remote
 import dev.muntedcrocodile.filexplorer.thumbs.ThumbnailPipeline
-import dev.muntedcrocodile.filexplorer.thumbs.Thumbnails
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
-import java.io.File
 
 /** The remote thumbnail parts, wired. Create after `Remote.register` and `JobManager.start`. */
-class RemoteThumbnails(private val app: Context) {
+class RemoteThumbnails(app: Context) {
     private val store = Remote.store
     private val sessions = PoolThumbSessions.create(store)
     private val borrower = PoolIdleSessionBorrower(sessions)
@@ -35,7 +33,6 @@ class RemoteThumbnails(private val app: Context) {
      */
     fun startInvalidation(pipeline: ThumbnailPipeline, scope: CoroutineScope): Job {
         scope.launch(Dispatchers.IO) { temp.purge() }
-        val disk = RemoteThumbDiskScopes(File(app.cacheDir, Thumbnails.DIR), pipeline::clearScope)
         return RemoteThumbInvalidation(
             connections = store.connections,
             scopes = scopes,
@@ -43,9 +40,9 @@ class RemoteThumbnails(private val app: Context) {
                 borrower.interrupt(id)
                 sessions.invalidate(id)
                 borrower.forget(id)
-                disk.wipe(id)
+                pipeline.clearScope(id)
             },
-            wipeAll = disk::wipeAll,
+            wipeAll = pipeline::clearRemote,
             reconnect = borrower::reconnect,
         ).start(scope)
     }
