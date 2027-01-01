@@ -17,6 +17,8 @@ import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.io.IOException
 
+internal fun DraftStore.text(draft: Draft): String? = open(draft)?.text
+
 class DraftClaimTest {
     @get:Rule val temp = TemporaryFolder()
 
@@ -142,6 +144,17 @@ class DraftClaimTest {
         assertEquals(listOf("second 2"), texts(dir))
     }
 
+    @Test fun ofTwoDraftsWithTheSameTextTheOpenedOneIsReplaced() {
+        val store = DraftStore(temp.newFolder())
+        val location = Location.Local("/note")
+        val a = store.keep(location, "same")
+        val b = store.keep(location, "same", now = 2)
+        DraftClaim(store, location).apply { adopt(store.recover(location, a.id)!!.draft) }.write("edited")
+        assertEquals(setOf("same", "edited"), store.list().map { store.text(it) }.toSet())
+        assertNull(store.find(location, a.id))
+        assertNotNull(store.find(location, b.id))
+    }
+
     @Test fun restoredSetAsideDraftIsReplacedOnlyByItsEditor() {
         val dir = temp.newFolder()
         val location = Location.Local("/note")
@@ -149,7 +162,7 @@ class DraftClaimTest {
         val a = store.keep(location, "A")
         store.keep(location, "B", now = 2)
         val opened = store.recover(location, a.id)!!
-        val claim = DraftClaim(store, location).apply { adopt(store.source(opened)) }
+        val claim = DraftClaim(store, location).apply { adopt(opened.draft) }
         claim.write("A edited")
         assertEquals(listOf("A edited", "B"), texts(dir))
         assertEquals("A edited", store.text(store.find(location)!!))

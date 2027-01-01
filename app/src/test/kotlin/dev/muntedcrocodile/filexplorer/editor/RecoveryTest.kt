@@ -121,8 +121,8 @@ class RecoveryTest {
         fun current() = store.recover(loc, store.list().single { it.key == store.keyFor(loc) }.id)
         val recovered = current()!!
         assertEquals("old", recovered.text)
-        assertEquals(NewlineStyle.CR, recovered.draftNewline)
-        assertTrue(recovered.recovered)
+        assertEquals(NewlineStyle.CR, recovered.draft!!.newline)
+        assertEquals(draft, recovered.draft)
         file.delete()
         assertEquals("old", current()!!.text)
         store.save(loc, null, TextEncoding.UTF8, NewlineStyle.LF, "new")

@@ -106,7 +106,7 @@ private fun EditorHost(location: Location, selected: Draft?, onClose: () -> Unit
             is Loading.Ready -> when (val o = s.opened) {
                 is Opened.Binary -> HexViewer(o.location, o.size, onClose)
                 is Opened.LargeText -> LargeTextViewer(o.location, o.size, o.encoding, editLimit, onClose)
-                is Opened.Text, is Opened.UnknownEncoding -> key(o.location) {
+                is Opened.Text, is Opened.UnknownEncoding -> key(o) {
                     TextEditor(o, editLimit, onClose, onReplaced = { state = Loading.Ready(it) })
                 }
             }
