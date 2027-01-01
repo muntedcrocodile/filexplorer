@@ -49,7 +49,7 @@ class ExifThumbnailTest {
             Jpeg.tiff(thumbOffset = 3),
             Jpeg.tiff(thumbLength = 0xFFFF_FFFFL), // huge: never allocated
             Jpeg.tiff(thumbLength = 2),
-            Jpeg.tiff(thumbOffset = 57), // does not start with SOI
+            Jpeg.tiff(thumbOffset = 57, thumbLength = 4), // inside the segment, but does not start with SOI
             Jpeg.tiff(thumbLength = Jpeg.THUMB.size + 100L), // runs past the APP1 segment
         )
         for ((i, tiff) in cases.withIndex()) assertEquals("case $i", Result.None, ExifThumbnail.find(headOf(Jpeg.file(tiff))))

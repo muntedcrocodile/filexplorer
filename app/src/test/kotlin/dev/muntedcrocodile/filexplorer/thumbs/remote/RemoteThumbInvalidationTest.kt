@@ -119,6 +119,15 @@ class RemoteThumbInvalidationTest {
         assertFalse(text.contains(a.fingerprint))
     }
 
+    /** A tile of the new server may load while the files of the old one are being deleted. */
+    @Test fun whatIsRecordedDuringAWipeStays() {
+        val scopes = trusted()
+        scopes.record(loc(a))
+        val moved = a.copy(host = "moved")
+        scopes.wipe("a", current = null) { scopes.record(loc(moved)) }
+        assertEquals(mapOf("a" to setOf(DiskThumbCache.sha256(moved.fingerprint))), scopes().recorded)
+    }
+
     // ---- a missing or unreadable record wipes every remote scope ----
 
     @Test fun aMissingRecordWipesEveryRemoteScopeOnce() = runBlocking {
