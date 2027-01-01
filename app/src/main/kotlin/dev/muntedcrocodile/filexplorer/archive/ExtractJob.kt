@@ -112,6 +112,8 @@ object ExtractJob : JobKind {
     private class Interrupted(cause: Exception) : Exception(cause)
 
     override suspend fun run(spec: JSONObject, ctx: JobContext) {
+        // Before anything asks a server, such as the one of the destination: the way there may be blocked, and Resume could not help.
+        if (!ctx.state.has("containerVersion")) lostCopy(ctx.id, spec, ctx.state)?.let { approveAgain(it, null) }
         val passwordRef = spec.optString("passwordRef").takeIf { it.isNotEmpty() }
         remoteArchiveJob(ctx) { ArchivePasswords.withJob(ctx.id) { Run(spec, ChangedSaves(ctx, MAPS), passwordRef).execute() } }
     }
@@ -146,6 +148,13 @@ object ExtractJob : JobKind {
         .firstOrNull { (copy, approvals) -> copyUsed(copy, spec, state) && approvals.none { ArchiveStaging.copied(it, id) } }?.key
 
     private fun approveAgainText(copy: Location) = "Approve the copy of ${copy.name} again: cancel this job and start a new extraction."
+
+    /** Pauses without copying. Resume checks again; a new extraction asks for the copy. */
+    private fun approveAgain(copy: Location, cause: Throwable?): Nothing {
+        val pause = dev.muntedcrocodile.filexplorer.jobs.ConfirmableCheckpoint(approveAgainText(copy), emptyList())
+        cause?.let(pause::initCause)
+        throw FsException(FsError.INVALID, approveAgainText(copy), pause)
+    }
 
     /** Parts of the state that have an entry for every file or folder. */
     private val MAPS = setOf("receipts", "directories", "dirMeta", "hardTargets", "planned")
@@ -231,8 +240,6 @@ object ExtractJob : JobKind {
 
         private suspend fun extractOrFinish() {
             if (maxBytes <= 0 || maxEntries <= 0) throw FsException(FsError.INVALID, "Invalid archive limits")
-            // Before the server is asked for anything: the way there may be blocked, and Resume could not help.
-            if (!state.has("containerVersion")) lostCopy(ctx.id, spec, state)?.let { approveAgain(it, null) }
             correctEarlierSkips()
             val recovered = publication.recover()
             if (!state.has("containerVersion") && (next > 0 || receipts.length() > 0 || recovered != null)) {
@@ -460,13 +467,6 @@ object ExtractJob : JobKind {
         }
 
         private fun copyUsed(copy: Location): Boolean = copyUsed(copy, spec, state)
-
-        /** Pauses without copying. Resume checks again; a new extraction asks for the copy. */
-        private fun approveAgain(copy: Location, cause: Throwable?): Nothing {
-            val pause = dev.muntedcrocodile.filexplorer.jobs.ConfirmableCheckpoint(approveAgainText(copy), emptyList())
-            cause?.let(pause::initCause)
-            throw FsException(FsError.INVALID, approveAgainText(copy), pause)
-        }
 
         private fun selected(path: String): String? {
             val sel = selection ?: return path

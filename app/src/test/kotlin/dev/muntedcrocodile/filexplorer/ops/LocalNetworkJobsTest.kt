@@ -43,6 +43,7 @@ import dev.muntedcrocodile.filexplorer.remote.RemoteStat
 import dev.muntedcrocodile.filexplorer.remote.SessionPool
 import dev.muntedcrocodile.filexplorer.remote.WebDavSession
 import dev.muntedcrocodile.filexplorer.remote.requireStage
+import dev.muntedcrocodile.filexplorer.remote.sftpCapabilities
 import dev.muntedcrocodile.filexplorer.remote.smbCapabilities
 import dev.muntedcrocodile.filexplorer.remote.webDavCapabilities
 import kotlinx.coroutines.Dispatchers
@@ -86,7 +87,7 @@ import kotlin.concurrent.thread
  * request of the app needs a new connection here, and each run blocks from another one on.
  */
 class LocalNetworkJobsTest {
-    private val root = TestEnv.init()
+    private val root = TestEnv.init().also { ArchiveStaging.init(it.resolve("archive-copies").toFile()) }
     private val closers = mutableListOf<() -> Unit>()
     private val runs = AtomicInteger()
 
@@ -112,7 +113,11 @@ class LocalNetworkJobsTest {
         @Volatile var blockedAfterMoves = Int.MAX_VALUE
         /** Reading a file from the server. */
         @Volatile var blockedInput = false
-        @Volatile var onInput: () -> Unit = {}
+        /** Runs in the middle of a file that is read from the server. */
+        @Volatile var halfWay: (() -> Unit)? = null
+        /** The file that is being read loses its connection, and with [offline] there is no new one. */
+        @Volatile var lost = false
+        @Volatile var offline = false
         /** The next upload loses its connection, and the next one is blocked. */
         @Volatile var lostUpload = false
         /** Blocks the first request after the time of a file was set. */
@@ -128,6 +133,7 @@ class LocalNetworkJobsTest {
 
         @Synchronized fun open(conn: Connection): ProtocolSession {
             onConnect()
+            if (offline) throw FsException(FsError.DISCONNECTED, "Cannot reach it")
             if (connections.getAndIncrement() >= blockedFrom) throw blocked(conn)
             return Session(conn)
         }
@@ -179,20 +185,26 @@ class LocalNetworkJobsTest {
             override val alive get() = false
             override fun close() {}
             override val moveChangesValidators get() = false
-            override fun capabilities() = if (dav) webDavCapabilities() else smbCapabilities("3.1.1").copy(chmod = chmod)
+            override fun capabilities() = if (dav) webDavCapabilities()
+                else if (protocol == Protocol.SFTP) sftpCapabilities(posixRename = true, hardlink = true) else smbCapabilities("3.1.1").copy(chmod = chmod)
             override fun setMode(path: String, mode: Int) { modes += path }
             override fun stat(path: String): RemoteStat {
                 if (blockedAfterMoves <= 0) throw blocked(conn)
                 if (path in folders) return RemoteStat(path, RemotePaths.name(path), EntryType.DIRECTORY)
                 val node = files[path] ?: throw FsException(FsError.NOT_FOUND, "Not found: $path")
                 return RemoteStat(path, RemotePaths.name(path), EntryType.FILE, node.bytes.size.toLong(), node.time,
-                    inode = node.id.takeUnless { dav }, etag = "\"${node.id}\"".takeIf { dav })
+                    inode = node.id.takeIf { protocol == Protocol.SMB }, etag = "\"${node.id}\"".takeIf { dav })
             }
             override fun list(path: String) = (folders + files.keys).filter { it != "/" && RemotePaths.parent(it) == path }.map(::stat)
             override fun openInput(path: String, offset: Long): InputStream {
-                onInput()
                 while (blockedInput) blocked(conn).let { if (!LocalNetwork.waited(conn, it)) throw it }
-                return (files[path] ?: throw FsException(FsError.NOT_FOUND, path)).bytes.inputStream().also { it.skip(offset) }
+                return (files[path] ?: throw FsException(FsError.NOT_FOUND, path)).bytes.let { bytes ->
+                    val stop = halfWay ?: return bytes.inputStream().also { it.skip(offset) }
+                    val half = bytes.size / 2
+                    java.io.SequenceInputStream(bytes.inputStream(0, half), object : java.io.FilterInputStream(bytes.inputStream(half, bytes.size - half)) {
+                        override fun read(b: ByteArray, off: Int, len: Int): Int { stop(); return super.read(b, off, len) }
+                    })
+                }
             }
             private fun store(path: String) = object : ByteArrayOutputStream() {
                 override fun close() { files[path] = Node(toByteArray(), 1_600_000_005_000, files[path]?.id?.takeUnless { dav } ?: ++ids) }
@@ -286,8 +298,10 @@ class LocalNetworkJobsTest {
         }
         val conn = store.get("lan-$number")!!
         private val pool = SessionPool(store::get, InteractiveCredentials(store), scheduleReaper = false, opener = opener)
+        @Volatile var service: ForegroundSession? = null
+            private set
         private val foreground = object : JobForeground {
-            override fun start(session: ForegroundSession) = session.promoted()
+            override fun start(session: ForegroundSession) { service = session; session.promoted() }
             override fun stop(session: ForegroundSession) = Unit
         }
         private val journal = root.resolve("jobs-$number").toFile()
@@ -306,6 +320,7 @@ class LocalNetworkJobsTest {
         suspend fun restart() {
             val copy = File(journal.path + "-restarted")
             journal.copyRecursively(copy)
+            ArchiveStaging.init(root.resolve("archive-copies").toFile()) // finds complete copies only
             before = queue
             queue = queueOver(copy)
             queue.loaded.first { it }
@@ -732,7 +747,7 @@ class LocalNetworkJobsTest {
      * An extraction from the server, with an approval for each copy it needs. None is made yet. If the
      * archive [changed] after the user approved its copy, there is an approval for each version.
      */
-    private suspend fun Setup.fromServer(nested: Boolean, changed: Boolean = false): JSONObject {
+    private suspend fun Setup.fromServer(nested: Boolean, changed: Boolean = false, toServer: Boolean = false): JSONObject {
         val inner = Files.readAllBytes(newZip())
         val bytes = if (!nested) inner else ByteArrayOutputStream().also { out ->
             java.util.zip.ZipOutputStream(out).use { it.putNextEntry(java.util.zip.ZipEntry("inner.zip")); it.write(inner); it.closeEntry() }
@@ -757,7 +772,7 @@ class LocalNetworkJobsTest {
             assertEquals(outer, ArchiveStaging.needed(archive)!!.container)
         }
         Files.createDirectory(local.resolve("dest"))
-        return ExtractJob.spec(archive, null, local.resolve("dest").loc(), "out", null, copyRequests = requests)
+        return ExtractJob.spec(archive, null, if (toServer) at("/") else local.resolve("dest").loc(), "out", null, copyRequests = requests)
     }
 
     /**
@@ -765,17 +780,18 @@ class LocalNetworkJobsTest {
      * go on: not if the approval of a copy is used and the copy is not there. Returns how many jobs
      * could go on, and how many could not. On SMB a copy belongs to its job, on WebDAV others may use it.
      */
-    private fun copyInterrupted(protocol: Protocol, nested: Boolean, restart: Boolean, maxHolds: Int = 16, changed: Boolean = false): Pair<Int, Int> = runBlocking {
+    private fun copyInterrupted(protocol: Protocol, nested: Boolean, restart: Boolean, maxHolds: Int = 16, changed: Boolean = false,
+        toServer: Boolean = false): Pair<Int, Int> = runBlocking {
         var wentOn = 0
         var ended = 0
         val dead = setOf(again("a.zip"), again("inner.zip"))
-        for (blockAt in 0..60) {
+        for (blockAt in 0..200) {
             val server = Server(protocol)
             val folder = Files.createDirectory(root.resolve("run-${runs.incrementAndGet()}"))
             val setup = if (server.dav) Setup(server, folder, Http(server).also { closers += it::close }::open) else Setup(server, folder)
             try {
                 withTimeout(20_000) {
-                    val spec = setup.fromServer(nested, changed)
+                    val spec = setup.fromServer(nested, changed, toServer)
                     setup.queue.maxHolds = maxHolds
                     server.connections.set(0)
                     server.blockedFrom = blockAt
@@ -796,9 +812,9 @@ class LocalNetworkJobsTest {
                         assertEquals("$blockAt", text, setup.until(id) { it.status == JobStatus.PAUSED || it.status.finished }.current)
                         assertEquals("$blockAt: the server was asked", before, server.connections.get())
                     } else {
-                        assertTrue("$blockAt: $text", text.endsWith("Choose Resume to allow it and go on."))
+                        assertTrue("$protocol $blockAt: $text", "Choose Resume to allow it and go on." in text)
                         while (server.connections.get() == before) delay(5)
-                        assertEquals("$blockAt", text, setup.until(id) { it.status == JobStatus.PAUSED && it.current == text || it.status.finished }.current)
+                        assertEquals("$protocol $blockAt", JobStatus.PAUSED, setup.until(id) { it.status == JobStatus.PAUSED || it.status.finished }.status)
                     }
                     server.allow()
                     setup.queue.resume(id)
@@ -809,8 +825,8 @@ class LocalNetworkJobsTest {
                         ended++
                     } else {
                         job = setup.until(id) { it.status.finished || it.current in dead }
-                        assertEquals("$blockAt: $text ${job.current} ${job.error}", JobStatus.COMPLETED, job.status)
-                        assertEquals("one", Files.readString(setup.local.resolve("dest/out/one")))
+                        assertEquals("$protocol $blockAt: $text ${job.current} ${job.error}", JobStatus.COMPLETED, job.status)
+                        assertEquals("one", if (toServer) server.texts()["/out/one"] else Files.readString(setup.local.resolve("dest/out/one")))
                         wentOn++
                     }
                 }
@@ -824,6 +840,13 @@ class LocalNetworkJobsTest {
         for (nested in listOf(false, true)) for (protocol in SERVERS) {
             val (wentOn, ended) = copyInterrupted(protocol, nested, restart = true)
             assertTrue("$protocol, nested $nested: $wentOn went on, $ended did not", wentOn > 1 && ended > 1)
+        }
+    }
+
+    @Test fun theSameHoldsForADestinationOnTheServer() {
+        for (protocol in SERVERS + Protocol.SFTP) {
+            val (wentOn, ended) = copyInterrupted(protocol, nested = false, restart = true, toServer = true)
+            assertTrue("$protocol: $wentOn went on, $ended did not", wentOn > 1 && ended > 1)
         }
     }
 
@@ -843,30 +866,79 @@ class LocalNetworkJobsTest {
         for (nested in listOf(false, true)) for (protocol in SERVERS) assertEquals(0, copyInterrupted(protocol, nested, restart = false).second)
     }
 
-    /** The app ended while bytes arrived, so the job starts by itself afterwards. */
-    @Test fun aJobStoppedInTheMiddleOfACopyAsksForNothing() = runBlocking {
-        for (allowed in listOf(true, false)) {
-            val server = Server(Protocol.SMB)
-            val setup = Setup(server, Files.createDirectory(root.resolve("run-$allowed")))
+    /**
+     * Stops an extraction in the middle of the copy's bytes with [cut], which also lets the copy go
+     * on. With the destination on the phone and on the server, where the job looks at it as well.
+     */
+    private fun cutOff(cut: suspend Setup.(id: String, case: String, goOn: () -> Unit) -> Unit) = runBlocking {
+        for (protocol in listOf(Protocol.SFTP, Protocol.SMB)) for (toServer in listOf(true, false)) {
+            val server = Server(protocol)
+            val setup = Setup(server, Files.createDirectory(root.resolve("run-${runs.incrementAndGet()}")))
             val copying = java.util.concurrent.CountDownLatch(1)
             val goOn = java.util.concurrent.CountDownLatch(1)
             try {
                 withTimeout(20_000) {
-                    val spec = setup.fromServer(nested = false)
-                    server.onInput = { copying.countDown(); goOn.await() }
+                    val spec = setup.fromServer(nested = false, toServer = toServer)
+                    server.halfWay = { copying.countDown(); goOn.await(); if (server.lost) throw FsException(FsError.DISCONNECTED, "Connection reset") }
                     val id = setup.queue.submit(ExtractJob.kind, "Extract", spec)
                     while (copying.count > 0) delay(5)
-                    if (!allowed) server.blockedFrom = 0
-                    val before = server.connections.get()
-                    setup.restart()
-                    val job = setup.until(id) { it.status == JobStatus.PAUSED || it.status.finished }
-                    assertEquals("allowed $allowed", again("a.zip"), job.current)
-                    assertEquals("allowed $allowed: the server was asked", before, server.connections.get())
+                    setup.cut(id, "$protocol, to the server $toServer", goOn::countDown)
                 }
             } finally {
                 goOn.countDown()
                 setup.end()
             }
+        }
+    }
+
+    private suspend fun Setup.cancelled(id: String, case: String) {
+        queue.cancel(id)
+        val job = until(id) { it.status.finished }
+        assertEquals(case, JobStatus.CANCELLED, job.status)
+        assertEquals(case, null, job.current)
+        assertEquals(case, "Cancelled. Completed items were kept.", job.error)
+    }
+
+    /** The app or the phone ended while bytes arrived, so the job starts by itself afterwards. */
+    @Test fun aJobStoppedInTheMiddleOfACopyAsksForNothing() {
+        for (allowed in listOf(false, true)) cutOff { id, case, _ ->
+            if (!allowed) server.blockedFrom = 0
+            val before = server.connections.get()
+            restart()
+            val job = until(id) { it.status == JobStatus.PAUSED || it.status.finished }
+            assertEquals("$case, allowed $allowed", again("a.zip"), job.current)
+            assertEquals("$case, allowed $allowed: the server was asked", before, server.connections.get())
+            cancelled(id, case)
+        }
+    }
+
+    @Test fun aJobThatAndroidStopsInTheMiddleOfACopySaysThatItCannotGoOn() = cutOff { id, case, goOn ->
+        service!!.unavailable("Open the app and resume.")
+        assertEquals(case, again("a.zip"), until(id) { it.status == JobStatus.PAUSED || it.status.finished }.current)
+        goOn()
+        queue.resume(id)
+        delay(200) // it pauses again too fast to be seen running
+        assertEquals(case, again("a.zip"), until(id) { it.status == JobStatus.PAUSED || it.status.finished }.current)
+        cancelled(id, case)
+    }
+
+    @Test fun aJobCancelledInTheMiddleOfACopyIsJustCancelled() = cutOff { id, case, goOn ->
+        queue.cancel(id)
+        goOn()
+        cancelled(id, case)
+    }
+
+    /** It ends, so there is no Resume, and it does not copy again by itself. */
+    @Test fun aJobThatLosesTheConnectionInTheMiddleOfACopyFails() {
+        for (back in listOf(true, false)) cutOff { id, case, goOn ->
+            server.lost = true
+            server.offline = !back
+            val before = server.connections.get()
+            goOn()
+            val job = until(id) { it.status == JobStatus.PAUSED || it.status.finished }
+            assertEquals("$case: ${job.current}", JobStatus.FAILED, job.status)
+            assertEquals("$case, back $back", "Connection reset", job.error)
+            assertEquals("$case, back $back: copied again", before, server.connections.get())
         }
     }
 
