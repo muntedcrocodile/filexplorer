@@ -146,4 +146,56 @@ class PagingAndSyntaxTest {
         assertEquals(Syntax.SHELL, Syntax.detect(".bashrc"))
         assertEquals(Syntax.PLAIN, Syntax.detect("README"))
     }
+
+    @Test fun everyLanguageIsKnownByItsNames() {
+        for ((language, names) in mapOf(
+            "C" to "a.c a.h", "C++" to "a.cc a.cpp a.cxx a.c++ a.hh a.hpp a.hxx a.h++ a.ino", "Java" to "a.java",
+            "Kotlin" to "a.kt build.gradle.kts", "Python" to "a.py a.pyw a.pyi",
+            "Shell" to "a.sh a.bash a.zsh a.ksh a.mksh a.ash a.dash a.fish a.bashrc a.zshrc a.profile .envrc CMakeLists.txt " +
+                ".bashrc .bash_profile .bash_logout .zshrc .zprofile .zshenv .profile .kshrc .mkshrc",
+            "JavaScript" to "a.js a.mjs a.cjs a.jsx", "TypeScript" to "a.ts a.mts a.cts a.tsx",
+            "JSON" to "a.json a.jsonc a.json5 a.geojson a.webmanifest", "YAML" to "a.yaml a.yml", "TOML" to "a.toml",
+            "INI" to "a.ini a.cfg a.conf a.properties a.prop a.desktop a.service a.gitconfig a.editorconfig a.env " +
+                ".gitconfig .editorconfig .npmrc .gitmodules .env .env.local .env.sh",
+            "XML" to "a.xml a.xsd a.xsl a.xslt a.svg a.plist a.pom a.xaml a.csproj", "HTML" to "a.html a.htm a.xhtml a.vue",
+            "CSS" to "a.css a.scss a.less", "Markdown" to "a.md a.markdown a.mdown a.mkd", "Go" to "a.go", "Rust" to "a.rs", "SQL" to "a.sql",
+            "Makefile" to "Makefile GNUmakefile BSDmakefile a.mk a.mak",
+            "Dockerfile" to "Dockerfile Containerfile Dockerfile.dev Dockerfile.sh a.dockerfile .env.dockerfile",
+            "Plain text" to "a.txt kt bashrc env a.zprofile a.npmrc a. README a.kt.bak",
+        )) for (name in names.split(' ')) assertEquals(name, language, Syntax.detect(name).name)
+        for ((language, interpreter) in listOf("JavaScript" to "env node", "Makefile" to "make -f", "Plain text" to "env perl", "Shell" to "fish")) {
+            assertEquals(language, Syntax.detect("tool", "#!/usr/bin/$interpreter").name)
+        }
+    }
+
+    @Test fun eachScannerSplitsALineAsExpected() {
+        fun check(name: String, line: String, vararg expected: Pair<String, Tok>) =
+            assertEquals("$name: $line", expected.toList(), kinds(Syntax.detect(name), line))
+        check("a.ini", "  [a b] c", "  " to Tok.PLAIN, "[a b]" to Tok.HEADING, " c" to Tok.PLAIN)
+        check("a.ini", "[open", "[open" to Tok.HEADING)
+        check("a.ini", "; a=1", "; a=1" to Tok.COMMENT)
+        check("a.ini", " a'='b: 2", " " to Tok.PLAIN, "a'='b" to Tok.KEY, ": " to Tok.PLAIN, "2" to Tok.NUMBER)
+        check("a.ini", "=yes", "=" to Tok.PLAIN, "yes" to Tok.LITERAL)
+        check("a.yaml", "- - a: b", "- - " to Tok.PLAIN, "a" to Tok.KEY, ": b" to Tok.PLAIN)
+        check("a.yaml", "a:b: no", "a:b" to Tok.KEY, ": " to Tok.PLAIN, "no" to Tok.LITERAL)
+        check("a.yaml", "'x: y': 1", "'x: y'" to Tok.KEY, ": " to Tok.PLAIN, "1" to Tok.NUMBER)
+        check("a.yaml", "it's: 1", "it's" to Tok.KEY, ": " to Tok.PLAIN, "1" to Tok.NUMBER)
+        check("a.yaml", "a # b: c", "a " to Tok.PLAIN, "# b: c" to Tok.COMMENT)
+        check("a.yaml", "--- true", "---" to Tok.KEYWORD, " " to Tok.PLAIN, "true" to Tok.LITERAL)
+        check("Makefile", "all: x", "all" to Tok.FUNCTION, ": x" to Tok.PLAIN)
+        check("Makefile", "A ?= 1", "A " to Tok.KEY, "?= " to Tok.PLAIN, "1" to Tok.NUMBER)
+        check("Dockerfile", "  Run x", "  " to Tok.PLAIN, "Run" to Tok.KEYWORD, " x" to Tok.PLAIN)
+        check("a.xml", "<?x?>a&lt;b& c", "<?x?>" to Tok.META, "a" to Tok.PLAIN, "&lt;" to Tok.LITERAL, "b& c" to Tok.PLAIN)
+        check("a.xml", "<!-- a --><b", "<!-- a -->" to Tok.COMMENT, "<b" to Tok.TAG)
+        check("a.xml", "<![CDATA[x]]>y", "<![CDATA[x]]>" to Tok.STRING, "y" to Tok.PLAIN)
+        check("a.md", "- a `b` [c](d) **e", "-" to Tok.KEYWORD, " a " to Tok.PLAIN, "`b`" to Tok.STRING, " " to Tok.PLAIN,
+            "[c](d)" to Tok.ATTR, " " to Tok.PLAIN, "**" to Tok.KEYWORD, "e" to Tok.PLAIN)
+        check("a.rs", "#[a] 'b 'c'", "#[a] 'b 'c'" to Tok.META)
+        check("a.rs", "x #[a] 'b 'c'", "x " to Tok.PLAIN, "#[a]" to Tok.META, " " to Tok.PLAIN, "'b" to Tok.META, " " to Tok.PLAIN, "'c'" to Tok.STRING)
+        check("a.sh", "a#b \${c\${d}}e '\\'#", "a#b " to Tok.PLAIN, "\${c\${d}}" to Tok.VARIABLE, "e " to Tok.PLAIN, "'\\'" to Tok.STRING, "#" to Tok.PLAIN)
+        check("a.js", "f(0x1e+2, 1e+2)", "f" to Tok.FUNCTION, "(" to Tok.PLAIN, "0x1e" to Tok.NUMBER, "+" to Tok.PLAIN, "2" to Tok.NUMBER,
+            ", " to Tok.PLAIN, "1e+2" to Tok.NUMBER, ")" to Tok.PLAIN)
+        check("a.css", "a-b: c /* d", "a-b" to Tok.KEY, ": c " to Tok.PLAIN, "/* d" to Tok.COMMENT)
+        check("a.sql", "SELECT 1 -- x", "SELECT" to Tok.KEYWORD, " " to Tok.PLAIN, "1" to Tok.NUMBER, " " to Tok.PLAIN, "-- x" to Tok.COMMENT)
+    }
 }

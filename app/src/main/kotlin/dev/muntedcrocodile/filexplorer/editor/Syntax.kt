@@ -25,15 +25,16 @@ enum class SyntaxMode { CODE, MARKUP, MARKDOWN, INI, YAML, MAKE, DOCKER, PLAIN }
  */
 class Syntax(
     val name: String,
+    /** Whole names, and endings as `*.c`. All in lower case. */
+    files: String = "",
     val mode: SyntaxMode = SyntaxMode.CODE,
     keywords: String = "",
     types: String = "",
     literals: String = "true false null",
-    val lineComments: List<String> = emptyList(),
-    val blockComment: Pair<String, String>? = null,
+    lineComments: String = "//",
     val quotes: String = "\"'",
     /** Quotes that may span lines (Python/Kotlin triple quotes, JS template literals). */
-    val multiline: List<String> = emptyList(),
+    multiline: String = "",
     val caseInsensitive: Boolean = false,
     /** '@' for annotations/decorators, '#' for C preprocessor lines. */
     val metaPrefix: Char? = null,
@@ -47,10 +48,15 @@ class Syntax(
     val hashNeedsSpace: Boolean = false,
     val identExtra: String = "_",
 ) {
-    private fun words(s: String) = s.split(' ', '\n').filter { it.isNotBlank() }.map { if (caseInsensitive) it.lowercase() else it }.toHashSet()
-    val keywords: Set<String> = words(keywords)
-    val types: Set<String> = words(types)
-    val literals: Set<String> = words(literals)
+    private fun words(s: String) = s.split(' ').filter { it.isNotEmpty() }
+    val keywords: Set<String> = words(keywords).toHashSet()
+    val types: Set<String> = words(types).toHashSet()
+    val literals: Set<String> = words(literals).toHashSet()
+    val multiline = words(multiline)
+    val lineComments = words(lineComments)
+    /** All languages here that have no # comments have these. */
+    val blockComments = "#" !in this.lineComments
+    private val files = words(files)
 
     fun tokenize(line: CharSequence, state: Int): LineTokens = Lexer(this, line, state).run()
 
@@ -60,80 +66,54 @@ class Syntax(
         private const val C_KW = "auto break case const continue default do else enum extern for goto if inline register restrict return sizeof static struct switch typedef union volatile while"
         private const val C_TYPES = "char double float int long short signed unsigned void bool size_t ssize_t int8_t int16_t int32_t int64_t uint8_t uint16_t uint32_t uint64_t uintptr_t intptr_t FILE"
 
-        val PLAIN = Syntax("Plain text", SyntaxMode.PLAIN, literals = "")
-        val C = Syntax("C", keywords = C_KW, types = C_TYPES, literals = "NULL true false", lineComments = listOf("//"), blockComment = "/*" to "*/", metaPrefix = '#')
-        val CPP = Syntax("C++", keywords = "$C_KW alignas alignof and asm catch class co_await co_return co_yield concept consteval constexpr constinit decltype delete explicit export friend mutable namespace new noexcept not operator or override final private protected public requires static_assert static_cast dynamic_cast reinterpret_cast const_cast template this throw try typeid typename using virtual",
-            types = "$C_TYPES wchar_t char8_t char16_t char32_t std string vector map auto", literals = "true false nullptr NULL", lineComments = listOf("//"), blockComment = "/*" to "*/", metaPrefix = '#')
-        val JAVA = Syntax("Java", keywords = "abstract assert break case catch class const continue default do else enum exports extends final finally for goto if implements import instanceof interface module native new non-sealed package permits private protected public record requires return sealed static strictfp super switch synchronized this throw throws transient try var void volatile while yield",
-            types = "boolean byte char double float int long short String Object Integer Long List Map Set", lineComments = listOf("//"), blockComment = "/*" to "*/", multiline = listOf("\"\"\""), metaPrefix = '@')
-        val KOTLIN = Syntax("Kotlin", keywords = "abstract actual annotation as break by catch class companion const constructor continue crossinline data delegate do dynamic else enum expect external field file final finally for fun get if import in infix init inline inner interface internal is lateinit noinline object open operator out override package param private property protected public receiver reified return sealed set setparam super suspend tailrec this throw try typealias typeof val value var vararg when where while",
-            types = "Any Boolean Byte Char Double Float Int Long Nothing Short String Unit Array List Map Set MutableList MutableMap", lineComments = listOf("//"), blockComment = "/*" to "*/", multiline = listOf("\"\"\""), metaPrefix = '@')
-        val PYTHON = Syntax("Python", keywords = "and as assert async await break case class continue def del elif else except finally for from global if import in is lambda match nonlocal not or pass raise return try while with yield",
-            types = "int float str bytes bool list dict set tuple object type self cls", literals = "True False None", lineComments = listOf("#"), multiline = listOf("\"\"\"", "'''"), metaPrefix = '@')
-        val SHELL = Syntax("Shell", keywords = "if then else elif fi for while until do done case esac in function select time return local export readonly declare typeset unset shift exit break continue source alias eval exec trap set",
-            literals = "true false", lineComments = listOf("#"), variablePrefix = '$', hashNeedsSpace = true, identExtra = "_-")
-        val JS = Syntax("JavaScript", keywords = "async await break case catch class const continue debugger default delete do else export extends finally for from function get if import in instanceof let new of return set static super switch this throw try typeof var void while with yield",
-            types = "Array Object String Number Boolean Promise Map Set Symbol BigInt Date RegExp Error JSON Math console window document", literals = "true false null undefined NaN Infinity", lineComments = listOf("//"), blockComment = "/*" to "*/", multiline = listOf("`"), metaPrefix = '@')
-        val TS = Syntax("TypeScript", keywords = "${JS_KW} abstract as declare enum implements interface keyof namespace private protected public readonly satisfies type is infer",
-            types = "any boolean never number object string symbol unknown void bigint Array Object String Number Boolean Promise Map Set Record Partial", literals = "true false null undefined NaN Infinity", lineComments = listOf("//"), blockComment = "/*" to "*/", multiline = listOf("`"), metaPrefix = '@')
-        val JSON = Syntax("JSON", lineComments = listOf("//"), blockComment = "/*" to "*/", quotes = "\"", stringKeys = true)
-        val YAML = Syntax("YAML", SyntaxMode.YAML, literals = "true false null yes no on off ~", lineComments = listOf("#"), hashNeedsSpace = true)
-        val TOML = Syntax("TOML", SyntaxMode.INI, literals = "true false inf nan", lineComments = listOf("#"), multiline = listOf("\"\"\"", "'''"))
-        val INI = Syntax("INI", SyntaxMode.INI, literals = "true false yes no on off", lineComments = listOf(";", "#"))
-        val XML = Syntax("XML", SyntaxMode.MARKUP)
-        val HTML = Syntax("HTML", SyntaxMode.MARKUP)
-        val CSS = Syntax("CSS", keywords = "important inherit initial unset auto none", literals = "", blockComment = "/*" to "*/", metaPrefix = '@', identExtra = "_-")
-        val MARKDOWN = Syntax("Markdown", SyntaxMode.MARKDOWN, literals = "")
-        val GO = Syntax("Go", keywords = "break case chan const continue default defer else fallthrough for func go goto if import interface map package range return select struct switch type var",
-            types = "bool byte complex64 complex128 error float32 float64 int int8 int16 int32 int64 rune string uint uint8 uint16 uint32 uint64 uintptr any", literals = "true false nil iota", lineComments = listOf("//"), blockComment = "/*" to "*/", multiline = listOf("`"))
-        val RUST = Syntax("Rust", keywords = "as async await break const continue crate dyn else enum extern fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait type unsafe use where while macro_rules",
-            types = "bool char f32 f64 i8 i16 i32 i64 i128 isize str u8 u16 u32 u64 u128 usize String Vec Option Result Box Some None Ok Err", literals = "true false", lineComments = listOf("//"), blockComment = "/*" to "*/", quotes = "\"'", metaPrefix = '#', strictCharQuote = true)
-        val SQL = Syntax("SQL", keywords = "select from where and or not insert into values update set delete create table view index drop alter add column primary key foreign references join inner left right outer full on as group by order having limit offset union all distinct case when then else end exists in is like between begin commit rollback transaction with returning default unique check constraint if replace trigger",
-            types = "int integer bigint smallint real double float numeric decimal text varchar char boolean blob date time timestamp serial", literals = "true false null", lineComments = listOf("--"), blockComment = "/*" to "*/", quotes = "'\"`", caseInsensitive = true)
-        val DOCKERFILE = Syntax("Dockerfile", SyntaxMode.DOCKER, keywords = "from as run cmd label maintainer expose env add copy entrypoint volume user workdir arg onbuild stopsignal healthcheck shell",
-            literals = "", lineComments = listOf("#"), variablePrefix = '$', caseInsensitive = true)
-        val MAKEFILE = Syntax("Makefile", SyntaxMode.MAKE, keywords = "ifeq ifneq ifdef ifndef else endif include -include sinclude define endef export unexport override vpath",
-            literals = "", lineComments = listOf("#"), variablePrefix = '$', identExtra = "_-.")
-
         private const val JS_KW = "async await break case catch class const continue debugger default delete do else export extends finally for from function get if import in instanceof let new of return set static super switch this throw try typeof var void while with yield"
 
-        private val byExtension: Map<String, Syntax> = buildMap {
-            fun put(s: Syntax, vararg ext: String) = ext.forEach { put(it, s) }
-            put(C, "c", "h")
-            put(CPP, "cc", "cpp", "cxx", "c++", "hh", "hpp", "hxx", "h++", "ino")
-            put(JAVA, "java")
-            put(KOTLIN, "kt", "kts")
-            put(PYTHON, "py", "pyw", "pyi")
-            put(SHELL, "sh", "bash", "zsh", "ksh", "mksh", "ash", "dash", "fish", "bashrc", "zshrc", "profile", "envrc")
-            put(JS, "js", "mjs", "cjs", "jsx")
-            put(TS, "ts", "mts", "cts", "tsx")
-            put(JSON, "json", "jsonc", "json5", "geojson", "webmanifest")
-            put(YAML, "yaml", "yml")
-            put(TOML, "toml")
-            put(INI, "ini", "cfg", "conf", "properties", "prop", "desktop", "service", "gitconfig", "editorconfig", "env")
-            put(XML, "xml", "xsd", "xsl", "xslt", "svg", "plist", "pom", "xaml", "csproj")
-            put(HTML, "html", "htm", "xhtml", "vue")
-            put(CSS, "css", "scss", "less")
-            put(MARKDOWN, "md", "markdown", "mdown", "mkd")
-            put(GO, "go")
-            put(RUST, "rs")
-            put(SQL, "sql")
-            put(MAKEFILE, "mk", "mak")
-        }
+        val PLAIN = Syntax("Plain text", mode = SyntaxMode.PLAIN, literals = "")
+        val C = Syntax("C", "*.c *.h", keywords = C_KW, types = C_TYPES, literals = "NULL true false", metaPrefix = '#')
+        val CPP = Syntax("C++", "*.cc *.cpp *.cxx *.c++ *.hh *.hpp *.hxx *.h++ *.ino", keywords = "$C_KW alignas alignof and asm catch class co_await co_return co_yield concept consteval constexpr constinit decltype delete explicit export friend mutable namespace new noexcept not operator or override final private protected public requires static_assert static_cast dynamic_cast reinterpret_cast const_cast template this throw try typeid typename using virtual",
+            types = "$C_TYPES wchar_t char8_t char16_t char32_t std string vector map auto", literals = "true false nullptr NULL", metaPrefix = '#')
+        val JAVA = Syntax("Java", "*.java", keywords = "abstract assert break case catch class const continue default do else enum exports extends final finally for goto if implements import instanceof interface module native new non-sealed package permits private protected public record requires return sealed static strictfp super switch synchronized this throw throws transient try var void volatile while yield",
+            types = "boolean byte char double float int long short String Object Integer Long List Map Set", multiline = "\"\"\"", metaPrefix = '@')
+        val KOTLIN = Syntax("Kotlin", "*.kt *.kts", keywords = "abstract actual annotation as break by catch class companion const constructor continue crossinline data delegate do dynamic else enum expect external field file final finally for fun get if import in infix init inline inner interface internal is lateinit noinline object open operator out override package param private property protected public receiver reified return sealed set setparam super suspend tailrec this throw try typealias typeof val value var vararg when where while",
+            types = "Any Boolean Byte Char Double Float Int Long Nothing Short String Unit Array List Map Set MutableList MutableMap", multiline = "\"\"\"", metaPrefix = '@')
+        val PYTHON = Syntax("Python", "*.py *.pyw *.pyi", keywords = "and as assert async await break case class continue def del elif else except finally for from global if import in is lambda match nonlocal not or pass raise return try while with yield",
+            types = "int float str bytes bool list dict set tuple object type self cls", literals = "True False None", lineComments = "#", multiline = "\"\"\" '''", metaPrefix = '@')
+        val SHELL = Syntax("Shell", "*.sh *.bash *.zsh *.ksh *.mksh *.ash *.dash *.fish *.bashrc *.zshrc *.profile *.envrc cmakelists.txt .bash_profile .bash_logout .zprofile .zshenv .kshrc .mkshrc", keywords = "if then else elif fi for while until do done case esac in function select time return local export readonly declare typeset unset shift exit break continue source alias eval exec trap set",
+            literals = "true false", lineComments = "#", variablePrefix = '$', hashNeedsSpace = true, identExtra = "_-")
+        val JS = Syntax("JavaScript", "*.js *.mjs *.cjs *.jsx", keywords = JS_KW,
+            types = "Array Object String Number Boolean Promise Map Set Symbol BigInt Date RegExp Error JSON Math console window document", literals = "true false null undefined NaN Infinity", multiline = "`", metaPrefix = '@')
+        val TS = Syntax("TypeScript", "*.ts *.mts *.cts *.tsx", keywords = "$JS_KW abstract as declare enum implements interface keyof namespace private protected public readonly satisfies type is infer",
+            types = "any boolean never number object string symbol unknown void bigint Array Object String Number Boolean Promise Map Set Record Partial", literals = "true false null undefined NaN Infinity", multiline = "`", metaPrefix = '@')
+        val JSON = Syntax("JSON", "*.json *.jsonc *.json5 *.geojson *.webmanifest", quotes = "\"", stringKeys = true)
+        val YAML = Syntax("YAML", "*.yaml *.yml", SyntaxMode.YAML, literals = "true false null yes no on off ~", lineComments = "#", hashNeedsSpace = true)
+        val TOML = Syntax("TOML", "*.toml", SyntaxMode.INI, literals = "true false inf nan", lineComments = "#", multiline = "\"\"\" '''")
+        val INI = Syntax("INI", "*.ini *.cfg *.conf *.properties *.prop *.desktop *.service *.gitconfig *.editorconfig *.env .npmrc .gitmodules", SyntaxMode.INI, literals = "true false yes no on off", lineComments = "; #")
+        val XML = Syntax("XML", "*.xml *.xsd *.xsl *.xslt *.svg *.plist *.pom *.xaml *.csproj", SyntaxMode.MARKUP)
+        val HTML = Syntax("HTML", "*.html *.htm *.xhtml *.vue", SyntaxMode.MARKUP)
+        val CSS = Syntax("CSS", "*.css *.scss *.less", lineComments = "", keywords = "important inherit initial unset auto none", literals = "", metaPrefix = '@', identExtra = "_-")
+        val MARKDOWN = Syntax("Markdown", "*.md *.markdown *.mdown *.mkd", SyntaxMode.MARKDOWN, literals = "")
+        val GO = Syntax("Go", "*.go", keywords = "break case chan const continue default defer else fallthrough for func go goto if import interface map package range return select struct switch type var",
+            types = "bool byte complex64 complex128 error float32 float64 int int8 int16 int32 int64 rune string uint uint8 uint16 uint32 uint64 uintptr any", literals = "true false nil iota", multiline = "`")
+        val RUST = Syntax("Rust", "*.rs", keywords = "as async await break const continue crate dyn else enum extern fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait type unsafe use where while macro_rules",
+            types = "bool char f32 f64 i8 i16 i32 i64 i128 isize str u8 u16 u32 u64 u128 usize String Vec Option Result Box Some None Ok Err", literals = "true false", metaPrefix = '#', strictCharQuote = true)
+        val SQL = Syntax("SQL", "*.sql", keywords = "select from where and or not insert into values update set delete create table view index drop alter add column primary key foreign references join inner left right outer full on as group by order having limit offset union all distinct case when then else end exists in is like between begin commit rollback transaction with returning default unique check constraint if replace trigger",
+            types = "int integer bigint smallint real double float numeric decimal text varchar char boolean blob date time timestamp serial", literals = "true false null", lineComments = "--", quotes = "'\"`", caseInsensitive = true)
+        val DOCKERFILE = Syntax("Dockerfile", "dockerfile containerfile *.dockerfile", SyntaxMode.DOCKER, keywords = "from as run cmd label maintainer expose env add copy entrypoint volume user workdir arg onbuild stopsignal healthcheck shell",
+            literals = "", lineComments = "#", variablePrefix = '$', caseInsensitive = true)
+        val MAKEFILE = Syntax("Makefile", "*.mk *.mak makefile gnumakefile bsdmakefile", SyntaxMode.MAKE, keywords = "ifeq ifneq ifdef ifndef else endif include -include sinclude define endef export unexport override vpath",
+            literals = "", lineComments = "#", variablePrefix = '$', identExtra = "_-.")
+
+        private val byFile = listOf(
+            C, CPP, JAVA, KOTLIN, PYTHON, SHELL, JS, TS, JSON, YAML, TOML, INI, XML, HTML, CSS, MARKDOWN, GO, RUST, SQL, DOCKERFILE, MAKEFILE,
+        ).flatMap { syntax -> syntax.files.map { it to syntax } }.toMap()
 
         /** Picks a syntax from the file name, falling back to a `#!` interpreter line. */
         fun detect(fileName: String, firstLine: String? = null): Syntax {
             val lower = fileName.lowercase()
-            when {
-                lower == "dockerfile" || lower == "containerfile" || lower.startsWith("dockerfile.") || lower.endsWith(".dockerfile") -> return DOCKERFILE
-                lower == "makefile" || lower == "gnumakefile" || lower == "bsdmakefile" -> return MAKEFILE
-                lower == "cmakelists.txt" -> return SHELL
-                lower in setOf(".bashrc", ".bash_profile", ".bash_logout", ".zshrc", ".zprofile", ".zshenv", ".profile", ".kshrc", ".mkshrc") -> return SHELL
-                lower in setOf(".gitconfig", ".editorconfig", ".npmrc", ".gitmodules") -> return INI
-                lower == ".env" || lower.startsWith(".env.") -> return INI
-            }
-            val ext = lower.substringAfterLast('.', "")
-            byExtension[ext]?.let { if (lower.contains('.')) return it }
+            val known = byFile[lower] ?: byFile["*." + lower.substringAfterLast('.', "")]
+            if (known == DOCKERFILE || lower.startsWith("dockerfile.")) return DOCKERFILE
+            if (lower.startsWith(".env.")) return INI
+            if (known != null) return known
             val shebang = firstLine?.takeIf { it.startsWith("#!") }?.lowercase() ?: return PLAIN
             return when {
                 SyntaxPattern.SHELL.regex.containsMatchIn(shebang) -> SHELL
@@ -167,6 +147,16 @@ private class Lexer(val s: Syntax, val line: CharSequence, startState: Int) {
         return true
     }
 
+    /** The first place from [from] on where [test] fails. */
+    private inline fun skip(from: Int, test: (Char) -> Boolean): Int {
+        var k = from
+        while (k < n && test(line[k])) k++
+        return k
+    }
+
+    /** Behind the next [end] from [from] on, or the end of the line. */
+    private fun behind(end: Char, from: Int) = minOf(n, skip(from) { it != end } + 1)
+
     private fun identStart(c: Char) = c.isLetter() || c == '_'
     private fun identPart(c: Char) = c.isLetterOrDigit() || s.identExtra.indexOf(c) >= 0
 
@@ -180,7 +170,7 @@ private class Lexer(val s: Syntax, val line: CharSequence, startState: Int) {
             SyntaxMode.PLAIN -> emit(0, Tok.PLAIN)
             SyntaxMode.MARKUP -> markup()
             SyntaxMode.MARKDOWN -> markdown()
-            SyntaxMode.INI -> { lineKey('=', ':'); code() }
+            SyntaxMode.INI -> { lineKey(); code() }
             SyntaxMode.YAML -> { yamlKey(); code() }
             SyntaxMode.MAKE -> { makeTarget(); code() }
             SyntaxMode.DOCKER -> { dockerInstruction(); code() }
@@ -196,16 +186,14 @@ private class Lexer(val s: Syntax, val line: CharSequence, startState: Int) {
         if (state == ST_BLOCK) { emit(0, Tok.COMMENT); if (!closeBlock()) return }
         if (state >= ST_MULTI) { emit(0, Tok.STRING); if (!closeMulti(s.multiline[state - ST_MULTI])) return }
         if (s.metaPrefix == '#' && i == 0) {
-            val first = (0 until n).firstOrNull { !line[it].isWhitespace() }
-            if (first != null && line[first] == '#') { emit(first, Tok.META); if (first > 0) out.add(0, Token(0, Tok.PLAIN)); i = n; return }
+            val first = skip(0) { it.isWhitespace() }
+            if (at("#", first)) { emit(first, Tok.META); if (first > 0) out.add(0, Token(0, Tok.PLAIN)); i = n; return }
         }
         while (i < n) {
             val c = line[i]
             if (c.isWhitespace()) { emit(i, Tok.PLAIN); i++; continue }
             // comments
-            s.blockComment?.let { (open, _) ->
-                if (at(open)) { emit(i, Tok.COMMENT); i += open.length; state = ST_BLOCK; if (!closeBlock()) return; continue }
-            }
+            if (s.blockComments && at("/*")) { emit(i, Tok.COMMENT); i += 2; state = ST_BLOCK; if (!closeBlock()) return; continue }
             if (s.lineComments.any { at(it) } && (!s.hashNeedsSpace || c != '#' || i == 0 || line[i - 1].isWhitespace())) {
                 emit(i, Tok.COMMENT); i = n; return
             }
@@ -220,15 +208,14 @@ private class Lexer(val s: Syntax, val line: CharSequence, startState: Int) {
             if (s.quotes.indexOf(c) >= 0) { string(c); continue }
             if (s.variablePrefix == c && i + 1 < n) { variable(); continue }
             if (s.metaPrefix == c && c != '#' && i + 1 < n && identStart(line[i + 1])) {
-                emit(i, Tok.META); i++
-                while (i < n && (identPart(line[i]) || line[i] == '.')) i++
+                emit(i, Tok.META)
+                i = skip(i + 1) { identPart(it) || it == '.' }
                 continue
             }
             if (s.metaPrefix == '#' && c == '#' && s.strictCharQuote && i + 1 < n && (line[i + 1] == '[' || line[i + 1] == '!')) {
                 // Rust attribute #[...]
                 emit(i, Tok.META)
-                val close = indexOf(']', i)
-                i = if (close < 0) n else close + 1
+                i = behind(']', i)
                 continue
             }
             if (c.isDigit() || (c == '.' && i + 1 < n && line[i + 1].isDigit())) { number(); continue }
@@ -239,13 +226,15 @@ private class Lexer(val s: Syntax, val line: CharSequence, startState: Int) {
 
     private fun indexOf(ch: Char, from: Int): Int { for (k in from until n) if (line[k] == ch) return k; return -1 }
 
-    private fun closeBlock(): Boolean {
-        val close = s.blockComment!!.second
-        while (i < n) {
-            if (at(close)) { i += close.length; state = ST_NORMAL; return true }
-            i++
-        }
-        return false
+    private fun closeBlock() = closeAt("*/")
+
+    /** Goes behind [end], or to the end of the line and returns false. */
+    private fun closeAt(end: String): Boolean {
+        while (i < n && !at(end)) i++
+        if (i == n) return false
+        i += end.length
+        state = ST_NORMAL
+        return true
     }
 
     private fun closeMulti(q: String): Boolean {
@@ -262,8 +251,8 @@ private class Lexer(val s: Syntax, val line: CharSequence, startState: Int) {
         if (q == '\'' && s.strictCharQuote) {
             val m = SyntaxPattern.CHAR_LITERAL.regex.matchAt(line, i)
             if (m == null) {
-                emit(i, Tok.META); i++
-                while (i < n && identPart(line[i])) i++
+                emit(i, Tok.META)
+                i = skip(i + 1, ::identPart)
                 return
             }
             emit(i, Tok.STRING); i = m.range.last + 1; return
@@ -280,9 +269,7 @@ private class Lexer(val s: Syntax, val line: CharSequence, startState: Int) {
         }
         if (i > n) i = n
         if (s.stringKeys) {
-            var k = i
-            while (k < n && line[k].isWhitespace()) k++
-            if (k < n && line[k] == ':') { out[out.size - 1] = Token(start, Tok.KEY) }
+            if (at(":", skip(i) { it.isWhitespace() })) out[out.size - 1] = Token(start, Tok.KEY)
         }
     }
 
@@ -299,7 +286,7 @@ private class Lexer(val s: Syntax, val line: CharSequence, startState: Int) {
                     i++
                 }
             }
-            identPart(c) -> while (i < n && (line[i].isLetterOrDigit() || line[i] == '_')) i++
+            identPart(c) -> i = skip(i) { it.isLetterOrDigit() || it == '_' }
             else -> i++ // $?, $#, $@, $1 ...
         }
     }
@@ -317,17 +304,16 @@ private class Lexer(val s: Syntax, val line: CharSequence, startState: Int) {
 
     private fun word() {
         val start = i
-        while (i < n && identPart(line[i])) i++
+        i = skip(i, ::identPart)
         val raw = line.subSequence(start, i).toString()
         val w = if (s.caseInsensitive) raw.lowercase() else raw
-        var j = i
-        while (j < n && line[j] == ' ') j++
+        val next = skip(i) { it == ' ' }
         val kind = when {
             w in s.keywords -> Tok.KEYWORD
             w in s.literals -> Tok.LITERAL
             w in s.types -> Tok.TYPE
-            j < n && line[j] == '(' -> Tok.FUNCTION
-            s === Syntax.CSS && j < n && line[j] == ':' -> Tok.KEY
+            at("(", next) -> Tok.FUNCTION
+            s === Syntax.CSS && at(":", next) -> Tok.KEY
             else -> Tok.PLAIN
         }
         emit(start, kind)
@@ -336,57 +322,53 @@ private class Lexer(val s: Syntax, val line: CharSequence, startState: Int) {
     // ---- key/value formats ----
 
     /** INI/TOML/properties: `[section]` headings and `key = value` keys. */
-    private fun lineKey(vararg separators: Char) {
+    private fun lineKey() {
         if (state != ST_NORMAL) return
-        var k = 0
-        while (k < n && line[k].isWhitespace()) k++
-        if (k >= n) return
-        if (s.lineComments.any { at(it, k) }) return
-        if (line[k] == '[') {
-            emit(k, Tok.HEADING)
-            val close = indexOf(']', k)
-            i = if (close < 0) n else close + 1
-            if (k > 0) out.add(0, Token(0, Tok.PLAIN))
+        val start = skip(0) { it.isWhitespace() }
+        if (s.lineComments.any { at(it, start) }) return
+        if (at("[", start)) {
+            emit(start, Tok.HEADING)
+            i = behind(']', start)
+            if (start > 0) out.add(0, Token(0, Tok.PLAIN))
             return
         }
-        var e = k
-        var quote: Char? = null
-        while (e < n) {
-            val c = line[e]
-            if (quote != null) { if (c == quote) quote = null }
-            else if (c == '"' || c == '\'') quote = c
-            else if (separators.indexOf(c) >= 0) break
-            e++
-        }
-        if (e < n && e > k) {
-            if (k > 0) emit(0, Tok.PLAIN)
-            emit(k, Tok.KEY)
-            emit(e, Tok.PLAIN)
-            i = e + 1
-        }
+        val end = keyEnd(start, quoteInside = true) { line[it] == '=' || line[it] == ':' }
+        if (end < n && end > start) key(start, end)
     }
 
     private fun yamlKey() {
         if (state != ST_NORMAL) return
-        var k = 0
-        while (k < n && line[k] == ' ') k++
-        if (at("---", k) || at("...", k)) { emit(k, Tok.KEYWORD); i = k + 3; return }
-        while (k + 1 < n && line[k] == '-' && line[k + 1] == ' ') { k += 2; while (k < n && line[k] == ' ') k++ }
-        if (k >= n || line[k] == '#') return
-        var e = k
-        var quote: Char? = null
-        while (e < n) {
-            val c = line[e]
-            if (quote != null) { if (c == quote) quote = null }
-            else if ((c == '"' || c == '\'') && e == k) quote = c
-            else if (c == ':' && (e + 1 >= n || line[e + 1] == ' ')) break
-            else if (c == '#' && e > 0 && line[e - 1] == ' ') return
-            e++
+        var start = skip(0) { it == ' ' }
+        if (at("---", start) || at("...", start)) { emit(start, Tok.KEYWORD); i = start + 3; return }
+        while (at("- ", start)) start = skip(start + 2) { it == ' ' }
+        if (start >= n || line[start] == '#') return
+        val end = keyEnd(start, quoteInside = false) {
+            line[it] == ':' && (it + 1 >= n || line[it + 1] == ' ') || line[it] == '#' && it > 0 && line[it - 1] == ' '
         }
-        if (e < n && e > k) {
-            if (k > 0) emit(0, Tok.PLAIN)
-            emit(k, Tok.KEY); emit(e, Tok.PLAIN); i = e + 1
-        } else i = k
+        when {
+            at("#", end) -> Unit
+            end < n && end > start -> key(start, end)
+            else -> i = start
+        }
+    }
+
+    /** The first place where [isEnd] holds outside quotes. [quoteInside]: they can also start inside the key. */
+    private inline fun keyEnd(start: Int, quoteInside: Boolean, isEnd: (Int) -> Boolean): Int {
+        var quote: Char? = null
+        for (k in start until n) {
+            val c = line[k]
+            if (quote != null) { if (c == quote) quote = null }
+            else if ((c == '"' || c == '\'') && (quoteInside || k == start)) quote = c
+            else if (isEnd(k)) return k
+        }
+        return n
+    }
+
+    private fun key(start: Int, end: Int) {
+        if (start > 0) emit(0, Tok.PLAIN)
+        emit(start, Tok.KEY)
+        emit(end, Tok.PLAIN)
+        i = end + 1
     }
 
     private fun makeTarget() {
@@ -404,10 +386,8 @@ private class Lexer(val s: Syntax, val line: CharSequence, startState: Int) {
 
     private fun dockerInstruction() {
         if (state != ST_NORMAL) return
-        var k = 0
-        while (k < n && line[k].isWhitespace()) k++
-        var e = k
-        while (e < n && line[e].isLetter()) e++
+        val k = skip(0) { it.isWhitespace() }
+        val e = skip(k) { it.isLetter() }
         if (e > k && line.subSequence(k, e).toString().lowercase() in s.keywords) {
             if (k > 0) emit(0, Tok.PLAIN)
             emit(k, Tok.KEYWORD); i = e
@@ -421,19 +401,17 @@ private class Lexer(val s: Syntax, val line: CharSequence, startState: Int) {
             when (state) {
                 ST_MARKUP_COMMENT -> {
                     emit(i, Tok.COMMENT)
-                    while (i < n && !at("-->")) i++
-                    if (i < n) { i += 3; state = ST_NORMAL }
+                    closeAt("-->")
                 }
                 ST_CDATA -> {
                     emit(i, Tok.STRING)
-                    while (i < n && !at("]]>")) i++
-                    if (i < n) { i += 3; state = ST_NORMAL }
+                    closeAt("]]>")
                 }
                 ST_TAG -> insideTag()
                 ST_ATTR_DQ, ST_ATTR_SQ -> {
                     val q = if (state == ST_ATTR_DQ) '"' else '\''
                     emit(i, Tok.STRING)
-                    while (i < n && line[i] != q) i++
+                    i = skip(i) { it != q }
                     if (i < n) { i++; state = ST_TAG }
                 }
                 else -> {
@@ -443,13 +421,12 @@ private class Lexer(val s: Syntax, val line: CharSequence, startState: Int) {
                         at("<![CDATA[") -> { state = ST_CDATA; emit(i, Tok.STRING); i += 9 }
                         at("<?") || at("<!") -> {
                             emit(i, Tok.META)
-                            val close = indexOf('>', i)
-                            if (close < 0) i = n else i = close + 1
+                            i = behind('>', i)
                         }
                         c == '<' && i + 1 < n && (line[i + 1].isLetter() || line[i + 1] == '/') -> {
                             emit(i, Tok.TAG); i++
                             if (line[i] == '/') i++
-                            while (i < n && (identPart(line[i]) || line[i] == ':' || line[i] == '-' || line[i] == '.')) i++
+                            i = skip(i) { identPart(it) || it in ":-." }
                             state = ST_TAG
                         }
                         c == '&' -> {
@@ -497,20 +474,18 @@ private class Lexer(val s: Syntax, val line: CharSequence, startState: Int) {
             when {
                 c == '`' -> {
                     emit(i, Tok.STRING)
-                    val close = indexOf('`', i + 1)
-                    i = if (close < 0) n else close + 1
+                    i = behind('`', i + 1)
                 }
                 c == '[' -> {
                     val close = indexOf(']', i)
                     if (close > 0 && close + 1 < n && line[close + 1] == '(') {
                         emit(i, Tok.ATTR)
-                        val paren = indexOf(')', close)
-                        i = if (paren < 0) n else paren + 1
+                        i = behind(')', close)
                     } else { emit(i, Tok.PLAIN); i++ }
                 }
                 c == '*' || c == '_' -> {
-                    emit(i, Tok.KEYWORD); i++
-                    while (i < n && (line[i] == '*' || line[i] == '_')) i++
+                    emit(i, Tok.KEYWORD)
+                    i = skip(i) { it == '*' || it == '_' }
                 }
                 else -> { emit(i, Tok.PLAIN); i++ }
             }
