@@ -2823,6 +2823,27 @@ private class TransferRun(
         if (sourceHash(item) != item.receipt().getString("hash")) invalid("Source changed. Original kept.")
     }
 
+    /** For a source that is already gone: why its copy can't be called complete, or null. Always reads a file. */
+    private suspend fun copyProblem(item: Item): String? {
+        val copy = item.receipt().getJSONObject("final").entry()
+        fun unread(why: String?) = "The source is gone, but the copy of ${copy.name} could not be checked. $why"
+        val own = try {
+            val now = orMissing { fs.stat(copy.location) }
+                ?: return "Neither the source nor the copy of ${copy.name} can be found."
+            copy.type == now.type && when (now.type) {
+                EntryType.FILE -> sha256(item) { fs.openInput(copy.location) } == item.receipt().getString("hash")
+                EntryType.DIRECTORY -> copy.matches(now, childrenChanged = true)
+                else -> copy.linkTarget == now.linkTarget
+            }
+        } catch (e: FsException) {
+            if (e.cause is InvalidCheckpoint) throw e
+            return unread(e.userMessage)
+        } catch (e: IOException) {
+            return unread(e.message)
+        }
+        return if (own) null else "The source is gone, but ${copy.name} is not the complete copy that this job made. Check it."
+    }
+
     private suspend fun removeSource(item: Item, unconfirmed: String? = null) {
         val receipt = item.receipt()
         val phase = receipt.getString("phase")
@@ -2837,10 +2858,9 @@ private class TransferRun(
             if (phase == "deleting") {
                 if (!item.confirmedAbsent())
                     invalid("Interrupted deletion. The current source was kept.")
-                val copy = receipt.getJSONObject("final").entry()
-                if (orMissing { fs.stat(copy.location) } == null) {
+                copyProblem(item)?.let {
                     issues.add(item)
-                    return item.record(Outcome.FAILED, "Neither the source nor the copy of ${copy.name} can be found.")
+                    return item.record(Outcome.FAILED, it)
                 }
             } else {
                 unconfirmed?.let { invalid(it) }
