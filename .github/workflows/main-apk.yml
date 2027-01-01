@@ -234,6 +234,8 @@ jobs:
           python3 tools/ci/require_tests.py app/build/outputs/androidTest-results/connected MinifiedSmokeTest
       - name: Require that the app neither hung nor crashed
         # Dialogs about other apps are answered in the test, so the device's log is checked for this one.
+        # Also after a failed test: a hang is then named as the cause.
+        if: success() || (failure() && hashFiles('app/build/outputs/smoke-device.log') != '')
         run: python3 tools/ci/require_no_app_failure.py app/build/outputs/smoke-device.log
       - name: Print failed test details
         # Artifact storage may be unavailable; keep failure messages in the log.
