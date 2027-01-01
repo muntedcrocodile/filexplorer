@@ -29,6 +29,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import net.schmizz.sshj.transport.TransportException
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -176,6 +177,14 @@ class JobWakeLockTest {
         proceed.complete(Unit)
         q.await(id, JobStatus.FAILED)
         lock.assertReleased(1)
+    }
+
+    @Test fun aJobThatLosesItsServerFailsInPlainWords() = test {
+        val q = queue { _, _ -> throw TransportException("Broken transport; encountered EOF") }
+        val id = q.submit()
+        q.await(id, JobStatus.FAILED)
+        assertEquals("The connection to the server was lost. Check your network, then start again.",
+            q.jobs.value.single { it.id == id }.error)
     }
 
     @Test fun aFailedCheckpointWriteReleases() = test {

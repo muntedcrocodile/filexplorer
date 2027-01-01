@@ -8,6 +8,11 @@ from another storage app.
 
 ## [Unreleased]
 
+### Fixed
+
+- A job that loses its server while it copies an archive says that the connection was lost and to start again, not
+  "Broken transport; encountered EOF".
+
 ## [1.1.0] - 2027-01-01
 
 Updating from an earlier version keeps your settings, connections, drafts and home folder. Linux in the

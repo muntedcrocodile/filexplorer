@@ -133,6 +133,20 @@ class RemoteErrorTextTest {
         assertTrue("lost" in Ssh.sftpError("/x", IOException("reset")).userMessage)
     }
 
+    @Test fun aJobThatLostItsServerSaysToStartAgain() {
+        val lost = "The connection to the server was lost. Check your network, then start again."
+        val silent = "The server did not answer in time. Check that it is running, then start again."
+        assertEquals(lost, Ssh.lostText(TransportException("Broken transport; encountered EOF")))
+        assertEquals(lost, Ssh.lostText(ConnectionException("Request failed")))
+        assertEquals(lost, Ssh.lostText(IOException(SocketException("Connection reset"))))
+        assertEquals(lost, Ssh.lostText(SmbTransportException(SocketException("reset"))))
+        assertEquals(silent, Ssh.lostText(TransportException(TimeoutException("Timeout expired"))))
+        assertEquals(silent, Ssh.lostText(SocketTimeoutException("Read timed out")))
+        // Other failures keep the text that the app has for them.
+        assertNull(Ssh.lostText(IOException("The archive is damaged")))
+        assertNull(Ssh.lostText(TransportException(FsException(FsError.AUTH, "You did not trust the server's identity."))))
+    }
+
     @Test fun terminalFailuresHideSshjText() {
         val lost = "The connection to the server was lost. Check your network and retry."
         assertEquals(lost, Ssh.failureText(TransportException("Broken transport"), "SSH terminal"))
