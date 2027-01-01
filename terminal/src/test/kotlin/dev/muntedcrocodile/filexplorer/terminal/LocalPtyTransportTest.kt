@@ -9,7 +9,7 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class LocalPtyTransportTest {
-    private fun transport() = LocalPtyTransport("unused", emptyList(), emptyList(), ".")
+    private fun transport() = LocalPtyTransport("unused", emptyList(), emptyMap(), ".")
 
     @Test fun readAndWriteFailuresStopTheLifecycleAndKeepTheirCause() {
         for (write in listOf(true, false)) {

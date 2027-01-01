@@ -11,19 +11,23 @@
 #include <unistd.h>
 
 // Kotlin supplies UTF-8 bytes. JNI's Modified UTF-8 would address the wrong name for emoji.
+static int copy_path(JNIEnv *env, jbyteArray bytes, char path[PATH_MAX]) {
+    jsize n = (*env)->GetArrayLength(env, bytes);
+    if (n >= PATH_MAX) return ENAMETOOLONG;
+    (*env)->GetByteArrayRegion(env, bytes, 0, n, (jbyte *)path);
+    if ((*env)->ExceptionCheck(env) || memchr(path, 0, n)) return EINVAL;
+    path[n] = '\0';
+    return 0;
+}
+
 JNIEXPORT jint JNICALL
 Java_dev_muntedcrocodile_filexplorer_fs_LocalRename_noReplace(
         JNIEnv *env, jclass cls, jbyteArray source, jbyteArray destination) {
     (void)cls;
     char from[PATH_MAX], to[PATH_MAX];
-    jsize a = (*env)->GetArrayLength(env, source);
-    jsize b = (*env)->GetArrayLength(env, destination);
-    if (a >= PATH_MAX || b >= PATH_MAX) return ENAMETOOLONG;
-    (*env)->GetByteArrayRegion(env, source, 0, a, (jbyte *)from);
-    (*env)->GetByteArrayRegion(env, destination, 0, b, (jbyte *)to);
-    if ((*env)->ExceptionCheck(env)) return EINVAL;
-    if (memchr(from, 0, a) || memchr(to, 0, b)) return EINVAL;
-    from[a] = to[b] = '\0';
+    int error = copy_path(env, source, from);
+    if (error == 0) error = copy_path(env, destination, to);
+    if (error != 0) return error;
     return syscall(SYS_renameat2, AT_FDCWD, from, AT_FDCWD, to, RENAME_NOREPLACE) == 0
         ? 0 : errno;
 }
@@ -34,11 +38,8 @@ Java_dev_muntedcrocodile_filexplorer_fs_LocalRename_unlink(
         JNIEnv *env, jclass cls, jbyteArray name, jboolean directory) {
     (void)cls;
     char path[PATH_MAX];
-    jsize n = (*env)->GetArrayLength(env, name);
-    if (n >= PATH_MAX) return ENAMETOOLONG;
-    (*env)->GetByteArrayRegion(env, name, 0, n, (jbyte *)path);
-    if ((*env)->ExceptionCheck(env) || memchr(path, 0, n)) return EINVAL;
-    path[n] = '\0';
+    int error = copy_path(env, name, path);
+    if (error != 0) return error;
     return unlinkat(AT_FDCWD, path, directory ? AT_REMOVEDIR : 0) == 0 ? 0 : errno;
 }
 

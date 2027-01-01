@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.terminal
 
+import dev.muntedcrocodile.filexplorer.fs.deleteTree
 import java.io.BufferedInputStream
 import java.io.DataInputStream
 import java.io.EOFException
@@ -70,7 +71,7 @@ internal class LinuxFiles(
     @Throws(IOException::class)
     fun prepareUnlessRemoved(): Boolean = synchronized(LOCK) {
         if (wasRemoved) {
-            if (Files.isSymbolicLink(base.toPath())) throw IOException("the Linux folder is a link")
+            refuseLink()
             discard()
             return false
         }
@@ -81,14 +82,14 @@ internal class LinuxFiles(
     /** Unpacks the system if this version is not there yet, then deletes older ones. */
     @Throws(IOException::class)
     fun prepare() = synchronized(LOCK) {
-        if (Files.isSymbolicLink(base.toPath())) throw IOException("the Linux folder is a link")
+        refuseLink()
         if (removed.exists()) {
             discard()
             step("clean")
             removed.delete()
         }
         // From an attempt that was interrupted. Deleted first, because the next one needs the space.
-        for (half in leftovers().filter { it.name.startsWith(NEW) }) TarFiles.deleteTree(half.toPath())
+        for (half in leftovers().filter { it.name.startsWith(NEW) }) delete(half)
         if (!root.isDirectory) {
             if (!base.isDirectory && !base.mkdirs()) throw IOException("cannot create the Linux folder")
             val fresh = File(base, NEW + UUID.randomUUID()).toPath()
@@ -99,7 +100,7 @@ internal class LinuxFiles(
                 step("rename")
                 Files.move(fresh, root.toPath(), StandardCopyOption.ATOMIC_MOVE)
             } catch (e: Exception) {
-                try { TarFiles.deleteTree(fresh) } catch (again: IOException) { e.addSuppressed(again) }
+                deleteTree(fresh.toFile()) // What stays is deleted before the next attempt.
                 throw e
             }
             sync(base.toPath())
@@ -108,14 +109,14 @@ internal class LinuxFiles(
             step("packages")
             rememberPrograms(old)
             step("delete")
-            TarFiles.deleteTree(old.toPath())
+            delete(old)
         }
     }
 
     /** Deletes every Linux system. Returns false, and deletes nothing, while a shell uses it. */
     @Throws(IOException::class)
     fun remove(): Boolean = synchronized(LOCK) {
-        if (Files.isSymbolicLink(base.toPath())) throw IOException("the Linux folder is a link")
+        refuseLink()
         if (users.get() > 0) return false
         if (base.isDirectory) {
             removed.writeText("")
@@ -134,7 +135,7 @@ internal class LinuxFiles(
         Files.deleteIfExists(programs.toPath())
         for (old in leftovers()) {
             step("delete")
-            TarFiles.deleteTree(old.toPath())
+            delete(old)
         }
     }
 
@@ -147,6 +148,14 @@ internal class LinuxFiles(
         val missing = programs.readLines().filter { it.isNotEmpty() } - programs(root).toSet()
         if (missing.isEmpty()) programs.delete()
         missing
+    }
+
+    private fun refuseLink() {
+        if (Files.isSymbolicLink(base.toPath())) throw IOException("the Linux folder is a link")
+    }
+
+    private fun delete(system: File) {
+        if (!deleteTree(system)) throw IOException("cannot delete $system")
     }
 
     /** Only folders with names that this class gives. */
@@ -195,7 +204,7 @@ internal class LinuxFiles(
     }
 }
 
-/** Unpacks and deletes trees without ever leaving them through a link. */
+/** Unpacks and measures trees without ever leaving them through a link. */
 internal object TarFiles {
     private const val MAX_BYTES = 400L shl 20
     private const val MAX_ENTRIES = 50_000
@@ -326,17 +335,6 @@ internal object TarFiles {
         return bytes
     }
 
-    /** Never follows links. PRoot leaves folders without permissions, so they are opened up first. */
-    @Throws(IOException::class)
-    fun deleteTree(path: Path) {
-        if (Files.isDirectory(path, NOFOLLOW_LINKS)) {
-            chmod(path, 0x1c0)
-            val children = Files.newDirectoryStream(path).use { it.toList() }
-            children.forEach(::deleteTree)
-        }
-        Files.deleteIfExists(path)
-    }
-
     private fun chmod(path: Path, mode: Int) {
         // PosixFilePermission lists the nine bits from the owner's read down.
         val bits = PosixFilePermission.entries.filterTo(HashSet()) { mode shr (8 - it.ordinal) and 1 == 1 }
@@ -355,25 +353,29 @@ internal object TarFiles {
     }
 }
 
+/** A file or folder of the phone, and the path that it has in the Linux terminal. */
+internal class Bind(val outside: String, val inside: String = outside)
+
 /**
- * Where a folder of the phone is inside the Linux terminal and the other way round. [shared]
- * folders have the same path in both. Everything else inside belongs to [root].
+ * Where a folder of the phone is inside the Linux terminal and the other way round. Everything that
+ * is not in [binds] belongs to [root]. Of two binds for one folder, the first gives its path inside.
  */
-internal class LinuxPaths(root: File, shared: List<File>, private val aliases: Map<String, String> = emptyMap()) {
+internal class LinuxPaths(root: File, private val binds: List<Bind>) {
     private val root = root.path
-    private val shared = shared.map { it.path }
+
+    /** How PRoot is told. */
+    val arguments: List<String>
+        get() = binds.flatMap { listOf("-b", if (it.inside == it.outside) it.outside else "${it.outside}:${it.inside}") }
 
     /** Null if Linux cannot see the folder. */
-    fun inside(path: String): String? = when {
-        shared.any { path.isIn(it) } -> path
-        path.isIn(root) -> path.removePrefix(root).ifEmpty { "/" }
-        else -> null
-    }
+    fun inside(path: String): String? =
+        binds.firstOrNull { path.isIn(it.outside) }?.let { it.inside + path.removePrefix(it.outside) }
+            ?: if (path.isIn(root)) path.removePrefix(root).ifEmpty { "/" } else null
 
-    fun outside(path: String): String {
-        val real = aliases.entries.firstOrNull { path.isIn(it.key) }?.let { it.value + path.removePrefix(it.key) } ?: path
-        return if (shared.any { real.isIn(it) }) real else if (real == "/") root else root + real
-    }
+    /** Like PRoot, goes by the bind that is closest to [path]. */
+    fun outside(path: String): String =
+        binds.filter { path.isIn(it.inside) }.maxByOrNull { it.inside.length }?.let { it.outside + path.removePrefix(it.inside) }
+            ?: if (path == "/") root else root + path
 
     fun outside(message: ShellProtocol.Message) = when (message) {
         is ShellProtocol.Message.Cwd -> message.copy(path = outside(message.path))

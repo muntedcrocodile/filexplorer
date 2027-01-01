@@ -13,15 +13,14 @@ import kotlin.concurrent.thread
 /**
  * The lifecycle worker owns every fd until its last user has stopped.
  *
- * With a [requestFile] the shell finds the newest directory request there instead of in the pipe on
- * its fd 3. The file belongs to this transport, which deletes it at the end.
+ * With a [requestFile] the shell shares its folder: it reports on a pipe and finds the newest
+ * directory request in the file, which belongs to this transport and is deleted at the end.
  */
 open class LocalPtyTransport(
     private val executable: String,
     private val argv: List<String>,
-    private val environment: List<String>,
+    private val environment: Map<String, String>,
     private val cwd: String,
-    private val withSideChannel: Boolean = false,
     private val requestFile: File? = null,
     private val onReport: (ShellProtocol.Message) -> Unit = {},
     private val onSyncLost: () -> Unit = {},
@@ -82,11 +81,11 @@ open class LocalPtyTransport(
             if (stopped) return -1
             Wakeup().also { wake = it }
         }
-        val fds = Pty.spawn(executable, argv.toTypedArray(), environment.toTypedArray(), cwd,
-            rows, cols, withSideChannel, cancel.number)
+        val fds = Pty.spawn(executable, argv.toTypedArray(), environment.map { (k, v) -> "$k=$v" }.toTypedArray(), cwd,
+            rows, cols, requestFile != null, cancel.number)
         val pty = ParcelFileDescriptor.adoptFd(fds[0])
-        val requests = if (withSideChannel) ParcelFileDescriptor.adoptFd(fds[2]) else null
-        val reports = if (withSideChannel) ParcelFileDescriptor.adoptFd(fds[3]) else null
+        val requests = if (requestFile != null) ParcelFileDescriptor.adoptFd(fds[2]) else null
+        val reports = if (requestFile != null) ParcelFileDescriptor.adoptFd(fds[3]) else null
         var code = -1
         var reader: Thread? = null
         var writer: Thread? = null
@@ -223,7 +222,7 @@ open class LocalPtyTransport(
     }
 
     fun requestCd(id: Long, path: String): Boolean =
-        withSideChannel && queue.request(id, ShellProtocol.encodeCd(id, path))
+        requestFile != null && queue.request(id, ShellProtocol.encodeCd(id, path))
 
     override fun write(bytes: ByteArray, offset: Int, length: Int) {
         if (length > 0 && started.get() && !queue.input(bytes, offset, length)) onInputRejected()

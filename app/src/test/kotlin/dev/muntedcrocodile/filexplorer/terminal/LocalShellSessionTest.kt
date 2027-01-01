@@ -77,7 +77,7 @@ class LocalShellSessionTest {
         fun turn() = actions.poll(20, TimeUnit.SECONDS)!!()
         override fun onMain(action: () -> Unit) { actions += action }
         override fun connect(env: ShellEnvironment, dir: String, onReport: (ShellProtocol.Message) -> Unit) =
-            object : LocalPtyTransport(env.executable.path, env.argv, env.environment, dir, withSideChannel = env.requestFile != null) {
+            object : LocalPtyTransport(env.executable.path, env.argv, env.variables, dir, env.requestFile) {
                 override fun start(cols: Int, rows: Int, onOutput: (ByteArray, Int) -> Unit, onExit: (Int) -> Unit) {
                     onReport(ShellProtocol.Message.Idle)
                     startedIn += dir
@@ -240,7 +240,7 @@ class LocalShellSessionTest {
 
     @Test fun aNewShellStartsInItsLastFolderIfItCannotStartInTheTabs() {
         val (last, opened) = List(2) { java.nio.file.Files.createTempDirectory("shell-folder").toFile() }
-        val session = InSystem(Counted().apply { paths = LinuxPaths(File("/no/system"), listOf(last)) }, File("requests"), last.path, "/")
+        val session = InSystem(Counted().apply { paths = LinuxPaths(File("/no/system"), listOf(Bind(last.path))) }, File("requests"), last.path, "/")
         fun startIn(folder: File) {
             session.restart(folder.path)
             session.turn()
@@ -463,7 +463,7 @@ class LocalShellSessionTest {
         }
 
         override fun connect(env: ShellEnvironment, dir: String, onReport: (ShellProtocol.Message) -> Unit) =
-            object : LocalPtyTransport(env.executable.path, env.argv, env.environment, dir) {
+            object : LocalPtyTransport(env.executable.path, env.argv, env.variables, dir) {
                 override fun start(cols: Int, rows: Int, onOutput: (ByteArray, Int) -> Unit, onExit: (Int) -> Unit) {
                     started += env.argv.first()
                     behaviour.getValue(env.argv.first())(onReport)?.let(onExit)
