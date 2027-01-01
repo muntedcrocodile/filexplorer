@@ -1,6 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.thumbs.remote
 
+import dev.muntedcrocodile.filexplorer.fs.Entry
+import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.jobs.JobSnapshot
+import dev.muntedcrocodile.filexplorer.jobs.JobStatus
+import dev.muntedcrocodile.filexplorer.thumbs.NoThumbnailYet
+import dev.muntedcrocodile.filexplorer.thumbs.ThumbLoad
+import dev.muntedcrocodile.filexplorer.thumbs.thumbPlan
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
@@ -90,6 +97,7 @@ internal object Jpeg {
         orientation: Int = 6,
         ifd0: Long = 8,
         ifd1: Long? = null,
+        afterIfd1: Long = 0,
         thumbOffset: Long? = null,
         thumbLength: Long? = null,
         lengthAsShort: Boolean = false,
@@ -103,12 +111,12 @@ internal object Jpeg {
         out.write(o.u16(1))
         out.write(o.entry(0x0112, 3, 1, orientation.toLong()))
         out.write(o.u32(if (withIfd1) ifd1 ?: 26 else 0))
-        // IFD1 at 26: two entries, next = 0
+        // IFD1 at 26: two entries, next = [afterIfd1]
         out.write(o.u16(2))
         out.write(o.entry(0x0201, 4, 1, thumbOffset ?: 56))
         out.write(if (lengthAsShort) o.entry(0x0202, 3, 1, thumbLength ?: thumb.size.toLong())
             else o.entry(0x0202, 4, 1, thumbLength ?: thumb.size.toLong()))
-        out.write(o.u32(0))
+        out.write(o.u32(afterIfd1))
         check(out.size() == 56)
         out.write(thumb)
         return out.toByteArray()
@@ -132,4 +140,17 @@ internal object Jpeg {
         out.write(byteArrayOf(0xFF.toByte(), 0xD9.toByte()))
         return out.toByteArray()
     }
+}
+
+/** A job bound to these connections. */
+internal fun jobOn(vararg connections: String, status: JobStatus = JobStatus.RUNNING) = JobSnapshot(
+    "j-$status-${connections.joinToString()}", "ops.transfer", "Copy", status,
+    remoteBindings = connections.map { Location.Remote(it, "/x", it, "f-$it") },
+)
+
+/** As a tile asks: null for an icon, also when no session was usable. */
+internal suspend fun <B : Any> RemoteThumbFetcher<B>.fetch(entry: Entry, px: Int): B? = try {
+    (thumbPlan(entry, px) as? ThumbLoad)?.let { fetch(it) }
+} catch (e: NoThumbnailYet) {
+    null
 }

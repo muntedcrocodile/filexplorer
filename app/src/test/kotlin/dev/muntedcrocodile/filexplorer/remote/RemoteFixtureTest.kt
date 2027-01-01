@@ -1389,7 +1389,7 @@ class RemoteFixtureTest {
 
     @Test fun webdavRequiresTrustedCertificateAndPassword() {
         try { WebDavSession.open(davConn(ca = false), FixedCredentials(secret("password"))); fail() } catch (e: FsException) {
-            assertEquals("${e.message} <- ${e.cause}", FsError.AUTH, e.error); assertTrue(e.message!!.contains("not trusted"))
+            assertEquals("${e.message} <- ${e.cause}", FsError.AUTH, e.error); assertTrue(e.message!!.contains("does not know"))
         }
         try { WebDavSession.open(davConn(), FixedCredentials("deliberately-wrong")); fail() } catch (e: FsException) {
             assertEquals(FsError.AUTH, e.error)

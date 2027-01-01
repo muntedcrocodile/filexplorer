@@ -74,9 +74,9 @@ class RemoteFileSystem(private val pool: SessionPool) : FileSystem, WebDavCollec
         val caps = look(location) { capabilities() }
         if (caps.mayOverwrite && location in guaranteed) caps.copy(mayOverwrite = false) else caps
     } catch (e: FsException) {
-        // A job would take these for the server's and go on.
-        if (e.signInGivenUp() && RemoteCancellation.current?.inJob == true) throw e
-        Capabilities(note = "Not connected: ${e.userMessage}", mayOverwrite = true)
+        // A job must not take these defaults for what the server can do.
+        if (e.waitsForUser() && RemoteCancellation.current?.inJob == true) throw e
+        Capabilities(note = "Not connected: ${e.userMessage}", unreachable = e.userMessage, mayOverwrite = true)
     }
 
     override fun openInput(location: Location, offset: Long): InputStream =

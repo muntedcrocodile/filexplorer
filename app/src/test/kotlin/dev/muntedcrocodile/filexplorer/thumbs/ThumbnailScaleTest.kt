@@ -4,7 +4,6 @@ package dev.muntedcrocodile.filexplorer.thumbs
 import android.graphics.Bitmap
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.thumbs.sources.Sampling
-import dev.muntedcrocodile.filexplorer.thumbs.sources.keyFor as localKey
 import dev.muntedcrocodile.filexplorer.ui.grid.PerfProbe
 import dev.muntedcrocodile.filexplorer.ui.grid.syntheticListing
 import kotlinx.coroutines.CoroutineDispatcher
@@ -50,16 +49,14 @@ class ThumbnailScaleTest {
     @Test fun flingCostPerTile() {
         for (n in listOf(10_000, 50_000)) {
             val entries = files(n)
-            val source = LocalKeySource()
             PerfProbe.measure("fling, loads never finish, per tile n=$n", per = entries.size, warmup = 3, runs = 5) {
-                val p = ThumbnailPipeline(MemoryThumbCache(1, { 1 }), null, CoroutineScope(SupervisorJob() + Stalled))
-                p.register(source)
+                val p = ThumbnailPipeline(MemoryThumbCache(1, { 1 }), null, CoroutineScope(SupervisorJob() + Stalled), FakeSource().loaders())
                 fling(p, entries)
                 assertEquals(0, p.loading.value)
             }
         }
         val one = files(100)[3]
-        val key = ThumbnailPipeline.keyFor(LocalKeySource(), one, px)
+        val key = loadOf(one, px).key
         PerfProbe.measure("disk cache path, per lookup", per = 200, warmup = 20) {
             repeat(200) { DiskThumbCache.relPath(key, "webp"); DiskThumbCache.relPath(key, "png") }
         }
@@ -68,22 +65,15 @@ class ThumbnailScaleTest {
             repeat(200) { for (ext in listOf("webp", "png")) "${hash(key.scope)}/${hash(DiskThumbCache.cacheName(key))}.$ext".length }
         }
         PerfProbe.measure("local thumbnail key, per tile", per = 200, warmup = 20) {
-            repeat(200) { localKey(ThumbKey.SCOPE_LOCAL, one, px) }
+            repeat(200) { thumbPlan(one, px) }
         }
-    }
-
-    private class LocalKeySource : ThumbnailSource {
-        override fun plan(entry: Entry) = SourcePlan.Try
-        override fun keyOf(entry: Entry, px: Int) = localKey(ThumbKey.SCOPE_LOCAL, entry, px)
-        override suspend fun load(entry: Entry, px: Int): Bitmap? = null
     }
 
     @Test fun liveRequestsFollowTheViewportNotTheFolder() {
         for (n in listOf(10_000, 50_000)) {
             val entries = files(n)
             val source = FakeSource()
-            val p = ThumbnailPipeline(MemoryThumbCache(1, { 1 }), null, CoroutineScope(SupervisorJob() + Stalled))
-            p.register(source)
+            val p = ThumbnailPipeline(MemoryThumbCache(1, { 1 }), null, CoroutineScope(SupervisorJob() + Stalled), source.loaders())
             var most = 0
             fling(p, entries) { most = maxOf(most, p.loading.value) }
             assertEquals(window, most)
@@ -104,9 +94,8 @@ class ThumbnailScaleTest {
             for ((label, bytes) in listOf("square" to square, "4:3 photo" to photo, "4:1 opaque" to worstOpaque, "4:1 alpha" to worstAlpha)) {
                 val codec = SizedCodec()
                 val memory = MemoryThumbCache(budget, codec::byteCount)
-                val source = FakeSource(loader = { _, _ -> codec.bitmap(bytes) })
-                val p = ThumbnailPipeline(memory, null, CoroutineScope(SupervisorJob() + Dispatchers.Unconfined))
-                p.register(source)
+                val source = FakeSource(loader = { codec.bitmap(bytes) })
+                val p = ThumbnailPipeline(memory, null, CoroutineScope(SupervisorJob() + Dispatchers.Unconfined), source.loaders())
                 var peak = 0L
                 var cachePeak = 0L
                 val entries = files(10_000)

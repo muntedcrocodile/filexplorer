@@ -6,17 +6,16 @@ import android.os.CancellationSignal
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.Location
-import dev.muntedcrocodile.filexplorer.thumbs.SourcePlan
-import dev.muntedcrocodile.filexplorer.thumbs.ThumbKey
 import java.io.FileDescriptor
 import java.io.IOException
 import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import dev.muntedcrocodile.filexplorer.thumbs.MemoryThumbCache
-import dev.muntedcrocodile.filexplorer.thumbs.SelfLimitingThumbnailSource
+import dev.muntedcrocodile.filexplorer.thumbs.ThumbLoaders
 import dev.muntedcrocodile.filexplorer.thumbs.ThumbState
 import dev.muntedcrocodile.filexplorer.thumbs.ThumbnailPipeline
+import dev.muntedcrocodile.filexplorer.thumbs.loadOf
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -28,9 +27,7 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.runBlocking
-import org.json.JSONObject
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
@@ -39,8 +36,6 @@ import org.junit.Test
 class SourcesTest {
     private val local = Location.Local("/storage/emulated/0/DCIM/a.jpg")
     private val doc = Location.Document("content://com.android.externalstorage.documents/tree/primary%3ADCIM", "primary:DCIM/a.jpg")
-    private val archive = Location.Archive(Location.Local("/sdcard/x.zip"), "a.jpg")
-    private val remote = Location.Remote("conn-1", "/a.jpg")
 
     private fun entry(loc: Location, name: String = "a.jpg", type: EntryType = EntryType.FILE, mime: String? = null) =
         Entry(loc, name, type, size = 1234, modified = 5678, mimeType = mime)
@@ -71,46 +66,6 @@ class SourcesTest {
         override fun close() { closed = true }
     }
 
-    // ---------------------------------------------------------------- local plan / key
-
-    @Test fun localPlanIsNotMineForOtherLocationKinds() {
-        val s = LocalThumbnailSource(FakeDecoders())
-        for (loc in listOf(doc, archive, remote)) assertEquals(SourcePlan.NotMine, s.plan(entry(loc)))
-    }
-
-    @Test fun localPlanSkipsNonRegularEntries() {
-        val s = LocalThumbnailSource(FakeDecoders())
-        assertEquals(SourcePlan.Skip(SkipReasons.FOLDER), s.plan(entry(local, type = EntryType.DIRECTORY)))
-        assertEquals(SourcePlan.Skip(SkipReasons.SYMLINK), s.plan(entry(local, type = EntryType.SYMLINK)))
-        for (t in listOf(EntryType.FIFO, EntryType.SOCKET, EntryType.CHAR_DEVICE, EntryType.BLOCK_DEVICE, EntryType.OTHER)) {
-            assertEquals(SourcePlan.Skip(SkipReasons.NOT_REGULAR), s.plan(entry(local, type = t)))
-        }
-    }
-
-    @Test fun localPlanByType() {
-        val s = LocalThumbnailSource(FakeDecoders())
-        for (n in listOf("a.jpg", "a.mp4", "a.pdf", "a.apk", "a.txt", "a.flac")) assertEquals(n, SourcePlan.Try, s.plan(entry(local, n)))
-        assertEquals(SourcePlan.Skip(ThumbKinds.NO_THUMBNAIL), s.plan(entry(local, "a.tar.gz")))
-        assertEquals(SourcePlan.Try, s.plan(entry(local, "IMG_1", mime = "image/heic")))
-    }
-
-    @Test fun keysUseScopeAndCanonicalLocationJson() {
-        val lk = LocalThumbnailSource(FakeDecoders()).keyOf(entry(local), 96)
-        assertEquals(ThumbKey(ThumbKey.SCOPE_LOCAL, local.toJson().toString(), 1234, 5678, null, 96), lk)
-        assertEquals(local, Location.fromJson(JSONObject(lk.identity)))
-        val dk = DocumentThumbnailSource(FakeAccess(), FakeDecoders()).keyOf(entry(doc), 256)
-        assertEquals(ThumbKey(ThumbKey.SCOPE_DOCUMENT, doc.toJson().toString(), 1234, 5678, null, 256), dk)
-        assertEquals(doc, Location.fromJson(JSONObject(dk.identity)))
-    }
-
-    @Test fun textThumbnailsOfOlderVersionsAreNotUsedAgain() {
-        val old = ThumbKey(ThumbKey.SCOPE_LOCAL, local.toJson().toString(), 1234, 5678, null, 96)
-        assertNotEquals(old, keyFor(ThumbKey.SCOPE_LOCAL, entry(local, "a.txt"), 96))
-        assertEquals(old, keyFor(ThumbKey.SCOPE_LOCAL, entry(local, "a.jpg"), 96))
-        // Without a time, a change of the file would not show in the key, so it must not look like one to save.
-        assertNull(keyFor(ThumbKey.SCOPE_LOCAL, entry(local, "a.txt").copy(modified = null), 96).version)
-    }
-
     // ---------------------------------------------------------------- local load
 
     @Test fun localLoadDispatchesByKindOverTheOpenedDescriptor() = runBlocking {
@@ -119,7 +74,7 @@ class SourcesTest {
         val files = ArrayList<FakeFile>()
         val s = LocalThumbnailSource(dec, { path -> opened += path; FakeFile(ByteArray(0)).also { files += it } }, Dispatchers.Unconfined)
         for (n in listOf("a.jpg", "a.mkv", "a.pdf", "a.apk", "a.opus")) {
-            assertNull(s.load(entry(Location.Local("/d/$n"), n), 128))
+            assertNull(s.load(loadOf(entry(Location.Local("/d/$n"), n), 128)))
         }
         assertEquals(listOf("image:128", "video:128", "pdf:128", "apk:128", "audio:128"), dec.calls)
         assertEquals(listOf("/d/a.jpg", "/d/a.mkv", "/d/a.pdf", "/d/a.apk", "/d/a.opus"), opened)
@@ -129,23 +84,16 @@ class SourcesTest {
     @Test fun localLoadSkipsWhenTheFileIsNoLongerRegularAtOpen() = runBlocking {
         val dec = FakeDecoders()
         val s = LocalThumbnailSource(dec, { null }, Dispatchers.Unconfined)
-        assertNull(s.load(entry(local), 128))
-        assertNull(s.load(entry(Location.Local("/d/a.txt"), "a.txt"), 128))
+        assertNull(s.load(loadOf(entry(local), 128)))
+        assertNull(s.load(loadOf(entry(Location.Local("/d/a.txt"), "a.txt"), 128)))
         assertEquals(emptyList<String>(), dec.calls)
-    }
-
-    @Test fun localLoadNeverOpensSkippedEntries() = runBlocking {
-        val s = LocalThumbnailSource(FakeDecoders(), { error("must not open") }, Dispatchers.Unconfined)
-        assertNull(s.load(entry(local, type = EntryType.FIFO), 64))
-        assertNull(s.load(entry(local, "a.zip"), 64))
-        assertNull(s.load(entry(doc), 64))
     }
 
     @Test fun localTextReadsABoundedHead() = runBlocking {
         val dec = FakeDecoders()
         val file = FakeFile(("line\r\n".repeat(2000)).toByteArray())
         val s = LocalThumbnailSource(dec, { file }, Dispatchers.Unconfined)
-        assertThrows(TextRendered::class.java) { runBlocking { s.load(entry(local, "log.txt"), 96) } }
+        assertThrows(TextRendered::class.java) { runBlocking { s.load(loadOf(entry(local, "log.txt"), 96)) } }
         assertEquals(listOf(TextHead.MAX_BYTES), file.heads)
         assertEquals(List(12) { "line" }, dec.textLines)
         assertTrue(file.closed)
@@ -154,8 +102,8 @@ class SourcesTest {
     @Test fun emptyTextFileHasNoPreview() = runBlocking {
         val dec = FakeDecoders()
         val s = LocalThumbnailSource(dec, { FakeFile("\n\n".toByteArray()) }, Dispatchers.Unconfined)
-        assertNull(s.load(entry(local, "empty.md"), 96))
-        assertNull(LocalThumbnailSource(dec, { FakeFile(ByteArray(0)) }, Dispatchers.Unconfined).load(entry(local, "e.txt"), 96))
+        assertNull(s.load(loadOf(entry(local, "empty.md"), 96)))
+        assertNull(LocalThumbnailSource(dec, { FakeFile(ByteArray(0)) }, Dispatchers.Unconfined).load(loadOf(entry(local, "e.txt"), 96)))
         assertEquals(emptyList<String>(), dec.calls)
     }
 
@@ -163,7 +111,7 @@ class SourcesTest {
         val dec = FakeDecoders().apply { imageFailure = IOException("corrupt") }
         val file = FakeFile(ByteArray(0))
         val s = LocalThumbnailSource(dec, { file }, Dispatchers.Unconfined)
-        assertThrows(IOException::class.java) { runBlocking { s.load(entry(local), 64) } }
+        assertThrows(IOException::class.java) { runBlocking { s.load(loadOf(entry(local), 64)) } }
         assertTrue(file.closed)
     }
 
@@ -180,23 +128,12 @@ class SourcesTest {
         override fun readHead(doc: Location.Document, max: Int, signal: CancellationSignal): ByteArray { calls += "head:$max"; return head }
     }
 
-    @Test fun documentPlan() {
-        val s = DocumentThumbnailSource(FakeAccess(), FakeDecoders())
-        for (loc in listOf(local, archive, remote)) assertEquals(SourcePlan.NotMine, s.plan(entry(loc)))
-        assertEquals(SourcePlan.Skip(SkipReasons.FOLDER), s.plan(entry(doc, type = EntryType.DIRECTORY)))
-        assertEquals(SourcePlan.Skip(SkipReasons.NOT_REGULAR), s.plan(entry(doc, type = EntryType.OTHER)))
-        assertEquals(SourcePlan.Skip(SkipReasons.APK_ON_PROVIDER), s.plan(entry(doc, "app.apk")))
-        assertEquals(SourcePlan.Skip(ThumbKinds.NO_THUMBNAIL), s.plan(entry(doc, "a.tar.gz")))
-        for (n in listOf("a.jpg", "a.webm", "a.pdf", "a.csv", "a.wav")) assertEquals(n, SourcePlan.Try, s.plan(entry(doc, n)))
-        assertEquals(SourcePlan.Try, s.plan(entry(doc, "primary:DCIM/IMG_1", mime = "image/jpeg")))
-    }
-
     @Test fun documentFallsBackToTheDescriptorWhenTheProviderHasNoThumbnail() = runBlocking {
         val dec = FakeDecoders()
         val file = FakeFile(ByteArray(0))
         val access = FakeAccess(file = file)
         val s = DocumentThumbnailSource(access, dec, Dispatchers.Unconfined)
-        assertNull(s.load(entry(doc, "a.jpg"), 200))
+        assertNull(s.load(loadOf(entry(doc, "a.jpg"), 200)))
         assertEquals(listOf("thumb:200", "open"), access.calls)
         assertEquals(listOf("image:200"), dec.calls)
         assertTrue(file.closed)
@@ -206,7 +143,7 @@ class SourcesTest {
         val dec = FakeDecoders()
         val access = FakeAccess(thumb = { throw UnsupportedOperationException("no thumbnails") })
         val s = DocumentThumbnailSource(access, dec, Dispatchers.Unconfined)
-        assertNull(s.load(entry(doc, "a.pdf"), 64))
+        assertNull(s.load(loadOf(entry(doc, "a.pdf"), 64)))
         assertEquals(listOf("thumb:64", "open"), access.calls)
         assertEquals(listOf("pdf:64"), dec.calls)
     }
@@ -215,7 +152,7 @@ class SourcesTest {
         val dec = FakeDecoders()
         val access = FakeAccess(file = null) // provider handed out a pipe
         val s = DocumentThumbnailSource(access, dec, Dispatchers.Unconfined)
-        assertNull(s.load(entry(doc, "a.mp4"), 64))
+        assertNull(s.load(loadOf(entry(doc, "a.mp4"), 64)))
         assertEquals(emptyList<String>(), dec.calls)
     }
 
@@ -223,19 +160,9 @@ class SourcesTest {
         val dec = FakeDecoders()
         val access = FakeAccess(head = "a,b\r\n1,2\r\n".toByteArray())
         val s = DocumentThumbnailSource(access, dec, Dispatchers.Unconfined)
-        assertThrows(TextRendered::class.java) { runBlocking { s.load(entry(doc, "t.csv"), 96) } }
+        assertThrows(TextRendered::class.java) { runBlocking { s.load(loadOf(entry(doc, "t.csv"), 96)) } }
         assertEquals(listOf("head:${TextHead.MAX_BYTES}"), access.calls)
         assertEquals(listOf("a,b", "1,2"), dec.textLines)
-    }
-
-    @Test fun documentApkIsNeverOpened() = runBlocking {
-        val access = FakeAccess()
-        assertNull(DocumentThumbnailSource(access, FakeDecoders(), Dispatchers.Unconfined).load(entry(doc, "x.apk"), 64))
-        assertEquals(emptyList<String>(), access.calls)
-    }
-
-    @Test fun documentSourceLimitsItself() {
-        assertTrue(DocumentThumbnailSource(FakeAccess(), FakeDecoders()) is SelfLimitingThumbnailSource)
     }
 
     @Test fun stalledDocumentLoadsDoNotDelayLocalLoads() = runBlocking {
@@ -254,16 +181,18 @@ class SourcesTest {
         }
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         try {
-            val pipeline = ThumbnailPipeline(MemoryThumbCache(1_000_000) { 1 }, null, scope, loadParallelism = 3)
-            pipeline.register(LocalThumbnailSource(FakeDecoders(), { FakeFile(ByteArray(0)) }))
-            pipeline.register(DocumentThumbnailSource(stalled, FakeDecoders()))
+            val pipeline = ThumbnailPipeline(MemoryThumbCache(1_000_000) { 1 }, null, scope, ThumbLoaders(
+                local = LocalThumbnailSource(FakeDecoders(), { FakeFile(ByteArray(0)) })::load,
+                document = DocumentThumbnailSource(stalled, FakeDecoders())::load,
+                remote = { null },
+            ))
             val docs = (1..5).map { pipeline.request(entry(Location.Document(doc.treeUri, "primary:d$it.jpg"), "d$it.jpg"), 96) }
-            withTimeout(5_000) { while (providerCalls.get() < DocumentThumbnailSource.PARALLELISM) delay(10) }
+            withTimeout(5_000) { while (providerCalls.get() < ThumbLoaders.DOCUMENT_PERMITS) delay(10) }
             val locals = (1..6).map { pipeline.request(entry(Location.Local("/d/l$it.jpg"), "l$it.jpg"), 96) }
             withTimeout(5_000) { locals.forEach { r -> r.state.first { it !is ThumbState.Loading } } }
             assertTrue(locals.all { it.state.value is ThumbState.Icon })
             assertTrue(docs.all { it.state.value is ThumbState.Loading })
-            assertEquals(DocumentThumbnailSource.PARALLELISM, providerCalls.get())
+            assertEquals(ThumbLoaders.DOCUMENT_PERMITS, providerCalls.get())
             docs.forEach { it.release() }
             locals.forEach { it.release() }
         } finally {

@@ -5,55 +5,44 @@ import android.graphics.Bitmap
 
 /** In-memory LRU of decoded thumbnails, bounded by bitmap bytes rather than entry count. */
 class MemoryThumbCache(val maxBytes: Long, private val sizeOf: (Bitmap) -> Int) {
-    private val values = HashMap<ThumbKey, Bitmap>()
-    /** Key -> byte size, in access order (eldest first). */
-    private val order = LinkedHashMap<ThumbKey, Int>(64, 0.75f, true)
+    private class Kept(val bitmap: Bitmap, val size: Int)
+
+    /** Least recently used first. Not in access order, because [peek] must not count as a use. */
+    private val kept = LinkedHashMap<ThumbKey, Kept>()
     private var used = 0L
 
     @Synchronized fun get(key: ThumbKey): Bitmap? {
-        order[key] ?: return null
-        return values[key]
+        val found = kept.remove(key) ?: return null
+        kept[key] = found
+        return found.bitmap
     }
 
     /** Like [get] without refreshing recency. */
-    @Synchronized fun peek(key: ThumbKey): Bitmap? = values[key]
+    @Synchronized fun peek(key: ThumbKey): Bitmap? = kept[key]?.bitmap
 
     @Synchronized fun put(key: ThumbKey, bitmap: Bitmap) {
         val size = sizeOf(bitmap).coerceAtLeast(1)
         remove(key)
         if (size > maxBytes) return
-        values[key] = bitmap
-        order[key] = size
+        kept[key] = Kept(bitmap, size)
         used += size
-        trim()
+        while (used > maxBytes) remove(kept.keys.first())
     }
 
     @Synchronized fun remove(key: ThumbKey) {
-        val size = order.remove(key) ?: return
-        values.remove(key)
-        used -= size
+        used -= kept.remove(key)?.size ?: 0
     }
 
     @Synchronized fun removeScope(scope: String) {
-        order.keys.filter { it.scope == scope }.forEach(::remove)
+        kept.keys.filter { it.scope == scope }.forEach(::remove)
     }
 
-    @Synchronized fun clear() { values.clear(); order.clear(); used = 0 }
+    @Synchronized fun clear() { kept.clear(); used = 0 }
 
     @Synchronized fun usedBytes(): Long = used
 
     /** Keys, least recently used first. */
-    @Synchronized fun keys(): List<ThumbKey> = order.keys.toList()
-
-    private fun trim() {
-        val it = order.entries.iterator()
-        while (used > maxBytes && it.hasNext()) {
-            val eldest = it.next()
-            it.remove()
-            values.remove(eldest.key)
-            used -= eldest.value
-        }
-    }
+    @Synchronized fun keys(): List<ThumbKey> = kept.keys.toList()
 
     companion object {
         /** Hard ceiling on the memory cache, whatever the heap. */

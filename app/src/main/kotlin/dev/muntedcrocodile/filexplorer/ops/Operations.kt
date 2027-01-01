@@ -38,6 +38,8 @@ import dev.muntedcrocodile.filexplorer.jobs.JobSnapshot
 import dev.muntedcrocodile.filexplorer.jobs.JobStatus
 import dev.muntedcrocodile.filexplorer.jobs.Transfer
 import dev.muntedcrocodile.filexplorer.remote.Connection
+import dev.muntedcrocodile.filexplorer.remote.LocalNetwork
+import dev.muntedcrocodile.filexplorer.remote.LocalNetworkPause
 import dev.muntedcrocodile.filexplorer.remote.Protocol
 import dev.muntedcrocodile.filexplorer.remote.Remote
 import dev.muntedcrocodile.filexplorer.remote.RemoteCancellation
@@ -48,6 +50,7 @@ import dev.muntedcrocodile.filexplorer.remote.WebDavCollections
 import dev.muntedcrocodile.filexplorer.remote.WebDavSession
 import dev.muntedcrocodile.filexplorer.remote.lostConnection
 import dev.muntedcrocodile.filexplorer.remote.signInGivenUp
+import dev.muntedcrocodile.filexplorer.remote.waitsForUser
 import dev.muntedcrocodile.filexplorer.remote.webDavDeletePrefix
 import dev.muntedcrocodile.filexplorer.remote.webDavIsolationName
 import java.io.File
@@ -579,7 +582,7 @@ private fun Item.reconcileDelete(isolation: JSONObject?): ItemResult {
         dav.restoreCollection(original, name)
         return ItemResult(rel, ItemOutcome.FAILED, "Deletion interrupted. Restored ${original.path} from ${hidden.path}")
     } catch (e: FsException) {
-        if (e.signInGivenUp()) throw e
+        if (e.waitsForUser()) throw e
         return ItemResult(rel, ItemOutcome.FAILED, "${e.userMessage}. Check ${original.path} and ${hidden.path}")
     }
 }
@@ -635,6 +638,12 @@ object DeleteJob : JobKind {
                                 .put("original", (expected.location as Location.Remote).path)
                                 .put("prefix", webDavDeletePrefix(expected.name)).put("hidden", hidden))
                             ctx.saveState(listOf("deleting"), listOf("isolation"))
+                            val isolation = ctx.state.optJSONObject("isolation")
+                            fun mark(on: Boolean) {
+                                ctx.state.put("deleting", key.takeIf { on }).put("isolation", isolation.takeIf { on })
+                                ctx.saveState(listOf("deleting"), listOf("isolation"))
+                            }
+                            RemoteCancellation.current?.unsent = RemoteCancellation.Unsent({ mark(false) }, { mark(true) })
                             item.checkParents()
                             // The observation just made holds no identity for a document, but the plan can.
                             if (location is Location.Document && !item.matches(item.fs.stat(location), childrenChanged = item.hasChildren))
@@ -653,7 +662,10 @@ object DeleteJob : JobKind {
                         ctx.saveState(listOf("deleting"), listOf("isolation"))
                     }
                     if (e.cause is InvalidCheckpoint) throw e
+                    LocalNetwork.pausing(e)?.let { throw it } // and [reconcileDelete] goes on after Resume
                     ItemResult(item.rel, ItemOutcome.FAILED, e.userMessage)
+                } finally {
+                    RemoteCancellation.current?.unsent = null
                 }
                 ctx.state.remove("deleting")
                 ctx.state.remove("isolation")
@@ -702,7 +714,7 @@ object ChecksumJob : JobKind {
                 it.coerceAtLeast(0)
             }
             else try { FileSystems.of(target).stat(target).takeUnless { it.isDirectory }?.size ?: 0L }
-            catch (e: FsException) { if (e.signInGivenUp()) throw e else 0L }
+            catch (e: FsException) { if (e.waitsForUser()) throw e else 0L }
         }
         var total = sizes.sum()
         fun progress(bytes: Long, current: String?) =
@@ -724,7 +736,7 @@ object ChecksumJob : JobKind {
                     ItemResult(t.display, ItemOutcome.DONE, "$algorithm ${Transfer.hex(hash)}")
                 }
             } catch (e: FsException) {
-                if (e.signInGivenUp()) throw e
+                if (e.waitsForUser()) throw e
                 ItemResult(t.display, ItemOutcome.FAILED, e.userMessage)
             } catch (e: IOException) {
                 ItemResult(t.display, ItemOutcome.FAILED, e.message)
@@ -980,7 +992,7 @@ private fun FsException.mayPass() = error == FsError.DISCONNECTED || error == Fs
 
 private fun Entry.checkSavedFolder(fs: FileSystem) {
     val actual = try { fs.stat(location) } catch (e: FsException) {
-        if (e.signInGivenUp()) throw e
+        if (e.waitsForUser()) throw e
         if (e.error == FsError.DISCONNECTED) throw FsException(FsError.INVALID, UNREACHABLE, Unreachable())
         if (e.error != FsError.NOT_FOUND) damaged()
         missingFolder()
@@ -1656,7 +1668,7 @@ private class TransferRun(
             val ambiguous = removable && item !in issues && try {
                 item.mayBeItsOwnDestination()
             } catch (e: FsException) {
-                if (e.signInGivenUp()) throw e
+                if (e.waitsForUser()) throw e
                 unconfirmed = e.userMessage
                 false
             }
@@ -1888,7 +1900,7 @@ private class TransferRun(
             actual == item.receipt().getString("hash")
         } catch (e: FsException) {
             (e.cause as? CancellationException)?.let { throw it }
-            if (e.signInGivenUp()) throw e
+            if (e.waitsForUser()) throw e
             false
         } catch (_: IOException) {
             currentCoroutineContext().ensureActive()
@@ -2140,7 +2152,7 @@ private class TransferRun(
         val dir = targetParent(item).location
         child(fs, dir, backup) == null && child(fs, dir, name) != null
     } catch (e: Exception) {
-        if (e.signInGivenUp()) throw e
+        if (e.waitsForUser()) throw e
         false
     }
 
@@ -2174,7 +2186,15 @@ private class TransferRun(
         item: Item, replace: Entry, lost: Boolean = false, beforeRestore: () -> Unit = {},
         source: (Entry?) -> String = ::sourceKept,
     ): Look {
-        val name = item.receipt().getString("name")
+        val scope = RemoteCancellation.current ?: return putBackOrPause(item, replace, lost, beforeRestore, source)
+        return scope.withoutHold { putBackOrPause(item, replace, lost, beforeRestore, source) }
+    }
+
+    private suspend fun putBackOrPause(
+        item: Item, replace: Entry, lost: Boolean, beforeRestore: () -> Unit, source: (Entry?) -> String,
+    ): Look {
+        val receipt = item.receipt()
+        val name = receipt.getString("name")
         var late = lost
         var restores = 0
         var last: FsException? = null
@@ -2206,13 +2226,20 @@ private class TransferRun(
             } catch (e: FsException) {
                 if (!e.mayPass()) throw e
                 last = e
-                if (restores == MAX_RESTORES) break
+                // Waiting doesn't help here. Only the user can.
+                if (restores == MAX_RESTORES || (e.cause as? LocalNetworkPause)?.certain == true) break
             }
         }
         val dir = if (item.parent == null) destination else directories[item.parent]
-        val backup = item.receipt().getString("backup")
-        val prompt = "$name may be missing on the server. When the server can be reached, choose Resume to try to restore the old file. " +
-            "Check the job result. The old file may be hidden as $backup${Leftovers.place(dir?.location, dir?.name)}."
+        val place = Leftovers.place(dir?.location, dir?.name)
+        val blocked = last?.cause as? LocalNetworkPause
+        val prompt = "$name may be missing on the server. " + when (blocked?.certain) {
+            null -> "When the server can be reached, choose Resume to try to restore the old file."
+            true -> "${blocked.reason} Choose Resume to allow it and try to restore the old file."
+            false -> "FileXplorer can't reach it. It may also need your permission to connect to devices on your local network. " +
+                "Choose Resume to try to restore the old file."
+        } + " Check the job result." + (if (place.isEmpty()) "" else " Look$place.") + " " +
+            Leftovers.aside(null, receipt.getString("backup"), receipt.getString("stageName"))
         throw FsException(FsError.INVALID, prompt, InvalidCheckpoint(prompt)).apply { last?.let(::addSuppressed) }
     }
 
@@ -2340,6 +2367,7 @@ private class TransferRun(
             throw FsException(FsError.CANCELLED, left?.let { withStage("Cancelled", it) } ?: "Cancelled", failure)
         }
         /** The complete stage, if publication failed and may have left it. Null if [message] names it already. */
+        fun sent() { RemoteCancellation.current?.unsent = null }
         fun leftStage(message: String?): String? {
             if (!publishing || receipt.optString("phase") !in setOf("publishing", "restoring")) return null
             val stage = receipt.getString("stageName")
@@ -2373,21 +2401,31 @@ private class TransferRun(
                     }
                 }
                 val temp = ".fx-stage-${UUID.randomUUID()}"
+                // A receipt without a phase was never saved.
+                val before = if (receipt.has("phase")) JSONObject(receipt.toString()) else null
                 receipt.remove("stage")
                 receipt.remove("hash")
                 receipt.put("stageName", temp)
                 if (replace != null) receipt.put("backup", ".fx-backup-${UUID.randomUUID()}")
                 item.phase("writing")
+                if (dir is Location.Remote) {
+                    fun save(saved: JSONObject?) {
+                        state.put("item${item.key}", saved)
+                        job.saveState(listOf("item${item.key}"))
+                    }
+                    RemoteCancellation.current?.unsent = RemoteCancellation.Unsent(
+                        takeBack = { attempted = null; save(before) }, restore = { attempted = temp; save(receipt) })
+                }
                 job.checkpoint()
                 targetParent(item)
                 item.checkParents()
                 if (!copyable(item)) invalid("Item changed. Kept ${src.name}")
                 attempted = temp
                 val staged = if (src.type == EntryType.SYMLINK) {
-                    fs.stat(fs.createSymlink(dir, temp, requireNotNull(src.linkTarget)))
+                    fs.stat(fs.createSymlink(dir, temp, requireNotNull(src.linkTarget)).also { sent() })
                 } else {
                     val dav = dir is Location.Remote && (fs as? WebDavCollections)?.isWebDav(dir) == true
-                    val path = if (dav) fs.child(dir, temp) else fs.createFile(dir, temp).also { owned = fs.stat(it) }
+                    val path = if (dav) fs.child(dir, temp) else fs.createFile(dir, temp).also { sent(); owned = fs.stat(it) }
                     val digest = MessageDigest.getInstance("SHA-256")
                     var copied = 0L
                     val worker = currentCoroutineContext()[kotlinx.coroutines.Job]
@@ -2398,6 +2436,7 @@ private class TransferRun(
                     if (!copyable(item)) invalid("Item changed. Kept ${src.name}")
                     val etag = item.openSource().use { input ->
                         fs.writeWithReceipt(path) { output ->
+                            sent()
                             // The backend's blocking writer calls us synchronously on the IO worker.
                             copied = runBlocking(worker ?: kotlin.coroutines.EmptyCoroutineContext) {
                                 Transfer.copy(input, output, watch, digest) {
@@ -2514,6 +2553,7 @@ private class TransferRun(
             item.phase("published")
             finish(item, final)
         } catch (failure: FsException) {
+            sent()
             if (failure.cause is InvalidCheckpoint) throw failure
             checkDownloadCancelled(failure)
             // The publisher rethrows the source check's own failure only after putting the
@@ -2532,7 +2572,7 @@ private class TransferRun(
                         if (now.backup != null) taken = now.final
                     } catch (e: FsException) {
                         // Refused for good, for example the sign-in. A result of [restoreBackup] is complete.
-                        if (e.error == FsError.INVALID || e.signInGivenUp()) throw e
+                        if (e.error == FsError.INVALID || e.waitsForUser()) throw e
                         failure.addSuppressed(e)
                     }
                     interrupted = null
@@ -2553,9 +2593,10 @@ private class TransferRun(
                 invalid("$reason.$check $advice$also Source kept.")
             }
             if (publishing && replace == null && receipt.optString("phase") == "publishing") {
+                LocalNetwork.pausing(failure)?.let { throw it } // and [transfer] looks at the names after Resume
                 val settled = try { settleLink(item, dir, receipt.getJSONObject("stage").entry()) }
                     catch (lookup: FsException) {
-                        if (lookup.signInGivenUp()) throw lookup
+                        if (lookup.waitsForUser()) throw lookup
                         failure.addSuppressed(lookup)
                         null
                     }
@@ -2567,6 +2608,7 @@ private class TransferRun(
             watch.clean = !publishing && rejected == null && dir !is Location.Remote
             throw failure
         } catch (failure: IOException) {
+            sent()
             checkDownloadCancelled(failure)
             val problem = if (!publishing && (dir is Location.Remote || src.location is Location.Remote))
                 IOException(errorText(failure, src.name, THE_SERVER.takeIf { dir is Location.Remote }), failure) else failure
@@ -2575,6 +2617,7 @@ private class TransferRun(
             watch.clean = !publishing && dir !is Location.Remote
             throw problem
         } finally {
+            sent()
             cleanup()
         }
     }
@@ -2729,13 +2772,13 @@ private class TransferRun(
         val notes = mutableListOf<String>()
         if (spec.optBoolean("preserveTime", true) && src.modified != null) {
             val ok = try { caps.setModified && fs.setModified(target.location, src.modified) }
-                catch (e: FsException) { if (e.signInGivenUp()) throw e else false }
+                catch (e: FsException) { if (e.waitsForUser()) throw e else false }
             if (!ok) notes.add("modification time not preserved")
         }
         if (spec.optBoolean("preserveMode", true) && src.mode != null) {
             if (caps.chmod) {
                 try { fs.setMode(target.location, src.mode) }
-                catch (e: FsException) { if (e.signInGivenUp()) throw e else notes.add("mode not preserved") }
+                catch (e: FsException) { if (e.waitsForUser()) throw e else notes.add("mode not preserved") }
             } else if (item.fs.capabilities(src.location).chmod) notes.add("mode not preserved")
         }
         return notes.joinToString("; ").ifEmpty { null }
@@ -2805,6 +2848,7 @@ private class TransferRun(
                         checkCopy()
                         val expected = item.checkRemoval()
                         item.phase("deleting")
+                        RemoteCancellation.current?.unsent = RemoteCancellation.Unsent({ item.phase("published") }, { item.phase("deleting") })
                         item.checkParents()
                         // The observation just made holds no identity for a document, but the plan can.
                         if (src.location is Location.Document && !item.matches(item.fs.stat(src.location), childrenChanged = item.hasChildren))
@@ -2817,6 +2861,8 @@ private class TransferRun(
                         if (e.error != FsError.INVALID || !newTime()) throw e
                         if (receipt.getString("phase") == "deleting") item.phase("published")
                         continue
+                    } finally {
+                        RemoteCancellation.current?.unsent = null
                     }
                     break
                 }
@@ -2843,7 +2889,9 @@ private const val MAX_READS = 3
 
 /** Notices a pause long enough for a server to close an idle stream. */
 private class PauseWatch(private val job: JobContext) : JobContext by job {
+    private val holds = RemoteCancellation.current?.holds ?: 0
     var paused = false
+        get() = field || (RemoteCancellation.current?.holds ?: 0) > holds
         private set
     /** The failed attempt left nothing at the destination, so it can start again. */
     var clean = false

@@ -8,6 +8,29 @@ from another storage app.
 
 ## [Unreleased]
 
+### Changed
+
+- An APK whose icon is nested extremely deeply gets no preview.
+
+### Fixed
+
+- A job that loses its server while it copies an archive says that the connection was lost and to start again, not
+  "Broken transport; encountered EOF".
+- The form for a connection keeps the password, key and certificate that you entered when you change the user name,
+  the share, the domain or the folder. Typing the share name after the password removed the password before. If you
+  change the server itself, they are still removed, and the form now says so.
+
+## [1.1.0] - 2027-01-01
+
+Updating from an earlier version keeps your settings, connections, drafts and home folder. Linux in the
+terminal is the same as in 1.0.0.
+
+### Security
+
+- In 1.0.1 and earlier, a file or link whose name ends with a backslash was put into a new ZIP archive with a
+  password without encryption. Such names can come from servers or from the app's home folder. Check such
+  archives. If one holds a name like that, rename the file or link first, then make the archive again.
+
 ### Added
 
 - With the phone on its side and the keyboard open, the extra keys of the terminal stand beside the
@@ -20,10 +43,26 @@ from another storage app.
 
 - With the phone on its side, a program in the terminal hears of one new size when the keyboard opens
   or closes, not of many while it slides.
+- After `exit` in an SSH terminal, opening the terminal again from another page or tab starts a new shell, as
+  **Reconnect** does. If you only left the app and came back, or the connection failed or was lost,
+  **Reconnect** still waits for you.
 - After `exit` or **End local shells**, reopening the terminal starts a new shell in the folder
   shown in the file list. **Restart** does the same. If that folder is unavailable, the shell
   tries a previous folder or its home folder. **Restart** still appears if the shell ends while
   you are looking at it or cannot start.
+- On Android 17 and later, FileXplorer asks for your permission before it connects to a server
+  on your own network. It asks when you open or test such a connection in **Connections**, tap its
+  bookmark, tap **Retry** in its tab or tap **Resume** on a job that waits for it, and never by itself.
+  Without the permission, a job on such a server pauses and says why. After you allow it and tap
+  **Resume**, the job goes on where it stopped. Only an extraction that was interrupted while it
+  copied the archive into the app may have to be started again, and then says so. Terminal commands
+  need the same permission to reach your own network, but do not ask for it.
+- If a WebDAV server's certificate is refused, the message now says why and what to do: it has
+  expired, is not valid yet, was made for another address, comes from an authority that the phone
+  does not know, or was signed by the server itself. Before, most of these only said "not trusted".
+- On Android 17 and later, Android refuses a WebDAV server whose public certificate is missing from
+  the public logs of certificates, if the connection has no certificate authority of its own. The
+  message says so.
 - The Android shell now has the Android robot as its icon, and the Linux shell has Tux, the Linux penguin.
 
 ### Fixed
@@ -489,7 +528,8 @@ development builds, never in a released version.
 - SSH terminals do not follow the file list, and Android may end them in the background. The
   local shell does not save its history.
 
-[Unreleased]: https://github.com/muntedcrocodile/filexplorer/compare/v1.0.1...main
+[Unreleased]: https://github.com/muntedcrocodile/filexplorer/compare/v1.1.0...main
+[1.1.0]: https://github.com/muntedcrocodile/filexplorer/releases/tag/v1.1.0
 [1.0.1]: https://github.com/muntedcrocodile/filexplorer/releases/tag/v1.0.1
 [1.0.0]: https://github.com/muntedcrocodile/filexplorer/releases/tag/v1.0.0
 [0.2.1]: https://github.com/muntedcrocodile/filexplorer/releases/tag/v0.2.1

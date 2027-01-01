@@ -12,7 +12,6 @@ import android.graphics.Canvas
 import android.util.TypedValue
 import org.xmlpull.v1.XmlPullParser
 import java.io.BufferedInputStream
-import java.io.Closeable
 import java.io.DataInputStream
 import java.io.IOException
 import java.io.InputStream
@@ -21,7 +20,7 @@ import kotlin.math.max
 /**
  * Size guard for APK icons. `ApplicationInfo.loadIcon` decodes the icon's bitmaps at their full
  * size, so a hostile APK could ship a 30,000-pixel PNG. Before any inflation every bitmap the
- * icon references is header-checked, and their total is held to [budget]. Uses no Android types.
+ * icon references is header-checked, and their total is held to [budget].
  */
 object IconGuard {
     /**
@@ -39,8 +38,11 @@ object IconGuard {
      */
     const val MAX_VECTORS = 4
 
-    /** Deepest XML nesting followed. */
+    /** Deepest chain of references followed from one file to another. */
     const val MAX_DEPTH = 6
+
+    /** Deepest nesting of elements in one XML file. The framework inflates and draws each level in a call of its own. */
+    const val MAX_NESTING = 50
 
     /** Most parser events read from one XML file. */
     const val MAX_XML_EVENTS = 10_000
@@ -95,7 +97,7 @@ internal interface IconResources {
     fun resolve(id: Int): IconValue?
 
     /** Opens a compiled XML file, or null when it cannot be read. */
-    fun xml(file: IconValue.File): IconXml?
+    fun xml(file: IconValue.File): XmlResourceParser?
 
     /** What the image's headers say (no pixels decoded), or null when unreadable. */
     fun bitmap(file: IconValue.File): IconBitmap?
@@ -109,23 +111,6 @@ internal sealed interface IconValue {
     data object Inline : IconValue
     data class File(val cookie: Int, val path: String) : IconValue
 }
-
-internal interface IconXml : Closeable {
-    /** The next event, or null at the end. */
-    fun next(): IconEvent?
-}
-
-/** The start of element [name], or any other event when that is null. */
-internal data class IconEvent(val name: String?, val attributes: List<IconAttribute> = emptyList())
-
-/** [reference] is the resource an attribute points at, or 0. */
-internal data class IconAttribute(
-    val reference: Int,
-    /** `android:drawable`, whose value the framework loads as a drawable. */
-    val isDrawable: Boolean = false,
-    /** The value is a compiled colour or number, not a string. */
-    val isNumber: Boolean = false,
-)
 
 /**
  * Walks an icon and everything it references before it is inflated, adding up the pixels of all
@@ -148,39 +133,45 @@ internal class IconWalk(private val resources: IconResources, private var pixels
             null -> false
             IconValue.Inline -> true
             // An alias (a resource that is only a reference) has already been followed at this depth.
-            is IconValue.File -> if (value.path.endsWith(".xml")) safeXml(value, depth) else safeBitmap(value)
+            is IconValue.File ->
+                if (value.path.endsWith(".xml")) resources.xml(value)?.use { safeXml(it, depth) } ?: false else safeBitmap(value)
         }
     }
 
-    private fun safeXml(file: IconValue.File, depth: Int): Boolean {
-        val xml = resources.xml(file) ?: return false
-        return xml.use { safeElements(it, depth) }
-    }
-
-    private fun safeElements(xml: IconXml, depth: Int): Boolean {
+    private fun safeXml(xml: XmlResourceParser, depth: Int): Boolean {
         var events = 0
+        var nesting = 0
         var atRoot = true
         while (true) {
-            val event = xml.next() ?: return true
+            val event = xml.next()
+            if (event == XmlPullParser.END_DOCUMENT) return true
             if (++events > IconGuard.MAX_XML_EVENTS) return false
-            if (event.name != null) {
-                if (event.name == "adaptive-icon" && !(atRoot && depth == 0)) return false
-                // <drawable class="adaptive-icon"> is inflated as that element. Real icons don't use it.
-                if (event.name == "drawable") return false
-                // Any name the framework doesn't know is a class to inflate, which would hide a vector.
-                if ('.' in event.name) return false
-                if (event.name == "vector" && ++vectors > IconGuard.MAX_VECTORS) return false
-                atRoot = false
-            }
-            for (a in event.attributes) {
-                if (a.reference != 0) {
-                    if (!safe(a.reference, depth + 1)) return false
-                } else if (a.isDrawable && !a.isNumber) {
-                    // A literal string here is opened as a file path, without any resource lookup.
-                    return false
-                }
-            }
+            if (event == XmlPullParser.END_TAG) nesting--
+            if (event != XmlPullParser.START_TAG) continue
+            if (++nesting > IconGuard.MAX_NESTING) return false
+            if (!safeElement(xml.name, atRoot && depth == 0)) return false
+            atRoot = false
+            for (i in 0 until xml.attributeCount) if (!safeAttribute(xml, i, depth)) return false
         }
+    }
+
+    private fun safeElement(name: String, isIconRoot: Boolean): Boolean = when {
+        name == "adaptive-icon" -> isIconRoot
+        // <drawable class="adaptive-icon"> is inflated as that element. Real icons don't use it.
+        name == "drawable" -> false
+        // Any name the framework doesn't know is a class to inflate, which would hide a vector.
+        '.' in name -> false
+        name == "vector" -> ++vectors <= IconGuard.MAX_VECTORS
+        else -> true
+    }
+
+    private fun safeAttribute(xml: XmlResourceParser, i: Int, depth: Int): Boolean {
+        val reference = xml.getAttributeResourceValue(i, 0)
+        if (reference != 0) return safe(reference, depth + 1)
+        // A literal string as android:drawable is opened as a file path, without any resource lookup.
+        // Each call returns its default only when the value is not a compiled number or colour.
+        return xml.getAttributeNameResource(i) != android.R.attr.drawable ||
+            xml.getAttributeIntValue(i, 0) == xml.getAttributeIntValue(i, 1)
     }
 
     private fun safeBitmap(file: IconValue.File): Boolean {
@@ -224,8 +215,8 @@ private class PackageIconResources(private val res: Resources) : IconResources {
         return IconValue.File(v.assetCookie, path)
     }
 
-    override fun xml(file: IconValue.File): IconXml? =
-        try { PackageIconXml(res.assets.openXmlResourceParser(file.cookie, file.path)) } catch (_: Exception) { null }
+    override fun xml(file: IconValue.File): XmlResourceParser? =
+        try { res.assets.openXmlResourceParser(file.cookie, file.path) } catch (_: Exception) { null }
 
     override fun bitmap(file: IconValue.File): IconBitmap? {
         val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -248,21 +239,4 @@ private class PackageIconResources(private val res: Resources) : IconResources {
             try { afd.close() } catch (_: Exception) { }
         }
     }
-}
-
-private class PackageIconXml(private val parser: XmlResourceParser) : IconXml {
-    override fun next(): IconEvent? = when (parser.next()) {
-        XmlPullParser.END_DOCUMENT -> null
-        XmlPullParser.START_TAG -> IconEvent(parser.name, List(parser.attributeCount) { i ->
-            IconAttribute(
-                reference = parser.getAttributeResourceValue(i, 0),
-                isDrawable = parser.getAttributeNameResource(i) == android.R.attr.drawable,
-                // Each call returns its default only when the value is not a compiled number or colour.
-                isNumber = parser.getAttributeIntValue(i, 0) == parser.getAttributeIntValue(i, 1),
-            )
-        })
-        else -> IconEvent(null)
-    }
-
-    override fun close() = parser.close()
 }

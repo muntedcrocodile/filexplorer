@@ -4,11 +4,10 @@ package dev.muntedcrocodile.filexplorer.thumbs.remote
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.ImageDecoder
-import android.graphics.Matrix
-import android.media.MediaMetadataRetriever
 import android.os.ParcelFileDescriptor
 import dev.muntedcrocodile.filexplorer.thumbs.sources.AndroidThumbDecoders
 import dev.muntedcrocodile.filexplorer.thumbs.sources.Sampling
+import dev.muntedcrocodile.filexplorer.thumbs.sources.ThumbKind
 import java.io.File
 import java.io.IOException
 import java.nio.ByteBuffer
@@ -24,17 +23,34 @@ interface RemoteDecoders<B : Any> {
     /** Decodes an in-memory image; [orientation] is an EXIF orientation (1-8) to apply. Null when it is broken. */
     fun decodeImage(bytes: ByteArray, px: Int, orientation: Int = 1): B?
 
-    /** Decodes a whole image staged in a private temp file (EXIF orientation applied by the platform). Null when it is broken. */
-    fun decodeImageFile(file: File, px: Int): B?
+    /**
+     * Decodes an image or the first page of a PDF, staged in a private temp file. Null when there is none to show,
+     * or for a broken image; throws for a broken PDF.
+     */
+    fun decodeFile(kind: ThumbKind, file: File, px: Int): B?
 
     /**
      * One representative frame, reading through [source] (ranged, capped). Null when there is none to show;
      * throws for media the platform cannot read, and possibly after a read that [source] refused.
      */
     fun videoFrame(source: BlockReader, px: Int): B?
+}
 
-    /** First page of a PDF staged in a private temp file. Null when there is none to show; throws for a broken PDF. */
-    fun pdfPage(file: File, px: Int): B?
+/** What an EXIF orientation asks for: a clockwise turn, then a mirroring left to right. */
+data class Orientation(val degrees: Int, val mirrored: Boolean) {
+    companion object {
+        /** [exif] is 1 to 8; anything else means upright. */
+        fun of(exif: Int) = when (exif) {
+            2 -> Orientation(0, true)
+            3 -> Orientation(180, false)
+            4 -> Orientation(180, true)
+            5 -> Orientation(90, true)
+            6 -> Orientation(90, false)
+            7 -> Orientation(270, true)
+            8 -> Orientation(270, false)
+            else -> Orientation(0, false)
+        }
+    }
 }
 
 /** Private, short-lived staging files under cacheDir/thumbs-tmp. Remote bytes never outlive [use]. */
@@ -81,53 +97,19 @@ class AndroidRemoteDecoders(context: Context) : RemoteDecoders<Bitmap> {
     }
 
     override fun decodeImage(bytes: ByteArray, px: Int, orientation: Int): Bitmap? = try {
-        oriented(Sampling.decode(ByteBuffer.wrap(bytes), px), orientation)
+        Orientation.of(orientation).let { Sampling.turn(Sampling.decode(ByteBuffer.wrap(bytes), px), it.degrees, it.mirrored) }
     } catch (e: ImageDecoder.DecodeException) {
         null
     }
 
-    override fun decodeImageFile(file: File, px: Int): Bitmap? = try {
-        ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { local.image(it.fileDescriptor, px) }
+    override fun decodeFile(kind: ThumbKind, file: File, px: Int): Bitmap? = try {
+        ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { local.decode(kind, it.fileDescriptor, px) }
     } catch (e: ImageDecoder.DecodeException) {
         null
     }
 
-    override fun pdfPage(file: File, px: Int): Bitmap? =
-        ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { local.pdf(it.fileDescriptor, px) }
-
-    override fun videoFrame(source: BlockReader, px: Int): Bitmap? {
-        val r = MediaMetadataRetriever()
-        try {
-            r.setDataSource(CappedMediaDataSource(source))
-            val w = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull()
-            val h = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull()
-            // A square box of the planned longer edge fits the frame whichever way it is rotated.
-            val box = AndroidThumbDecoders.videoBox(w, h, px)
-            val params = MediaMetadataRetriever.BitmapParams().apply { preferredConfig = Bitmap.Config.RGB_565 }
-            return r.getScaledFrameAtTime(-1, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, box, box, params)
-                ?.let { Sampling.fit(it, px) }
-        } finally {
-            runCatching { r.release() }
-        }
-    }
-
-    /** Applies an EXIF orientation the embedded thumbnail does not carry. Size-neutral. */
-    private fun oriented(bitmap: Bitmap, orientation: Int): Bitmap {
-        val m = Matrix()
-        when (orientation) {
-            2 -> m.setScale(-1f, 1f)
-            3 -> m.setRotate(180f)
-            4 -> m.setScale(1f, -1f)
-            5 -> { m.setRotate(90f); m.postScale(-1f, 1f) }
-            6 -> m.setRotate(90f)
-            7 -> { m.setRotate(-90f); m.postScale(-1f, 1f) }
-            8 -> m.setRotate(-90f)
-            else -> return bitmap
-        }
-        return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, m, true).also {
-            if (it !== bitmap) bitmap.recycle()
-        }
-    }
+    override fun videoFrame(source: BlockReader, px: Int): Bitmap? =
+        AndroidThumbDecoders.videoFrame(px) { it.setDataSource(CappedMediaDataSource(source)) }
 
     private object HeaderOnly : RuntimeException(null, null, false, false)
 }

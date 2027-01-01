@@ -73,22 +73,24 @@ object FdIo {
             if (e.errno == OsConstants.ELOOP) return@LocalFiles null // swapped for a symlink
             throw IOException("Cannot open: ${e.message}", e)
         }
-        val regular = try { isRegular(fd) } catch (e: IOException) { closeQuietly(fd); throw e }
-        if (!regular) { closeQuietly(fd); return@LocalFiles null }
-        FdFile(fd) { closeQuietly(fd) }
+        regularOnly(FdFile(fd) { closeQuietly(fd) })
+    }
+
+    /** [file] when it is a regular file, else null with [file] closed. */
+    fun regularOnly(file: OpenedFile): OpenedFile? {
+        if (closingOnFailure(file) { isRegular(file.fd) }) return file
+        file.close()
+        return null
     }
 
     /** True when [fd] is a regular file (fstat). */
-    fun isRegular(fd: FileDescriptor): Boolean = try {
-        OsConstants.S_ISREG(Os.fstat(fd).st_mode)
-    } catch (e: ErrnoException) {
-        throw IOException("Cannot stat descriptor: ${e.message}", e)
-    }
+    fun isRegular(fd: FileDescriptor): Boolean = OsConstants.S_ISREG(mode(fd))
 
     /** True for byte streams a provider may hand out instead of a file (pipes, socket pairs). */
-    fun isStream(fd: FileDescriptor): Boolean = try {
-        val mode = Os.fstat(fd).st_mode
-        OsConstants.S_ISFIFO(mode) || OsConstants.S_ISSOCK(mode)
+    fun isStream(fd: FileDescriptor): Boolean = mode(fd).let { OsConstants.S_ISFIFO(it) || OsConstants.S_ISSOCK(it) }
+
+    private fun mode(fd: FileDescriptor): Int = try {
+        Os.fstat(fd).st_mode
     } catch (e: ErrnoException) {
         throw IOException("Cannot stat descriptor: ${e.message}", e)
     }

@@ -83,6 +83,11 @@ on your phone. These features can also use the network.
 
 Finding a server by name uses your phone's normal DNS service.
 
+On Android 17 and later, the app needs your permission to connect to devices on your own
+network. Android calls this "nearby devices". It asks only right after you tap something that
+needs it: opening or testing a connection in **Connections**, its bookmark, **Retry** in its tab, or
+**Resume** on a job that waits for it. The app does not search your network for devices.
+
 How each connection is protected:
 
 - **SFTP and SSH** are always encrypted. The app shows you the server's key fingerprint the
@@ -97,7 +102,8 @@ How each connection is protected:
 Three things reach the network outside those connections:
 
 - **The terminal.** Commands you run have the app's network access and go wherever you
-  send them. In the Linux terminal, `apk` downloads programs from the servers of Alpine Linux,
+  send them. If you allow access to your own network, they can use that too. In the Linux
+  terminal, `apk` downloads programs from the servers of Alpine Linux,
   as do `restore-programs` and `recommended-install`, which can also download Bun from GitHub. They
   do so only when you start them. These servers
   see your network address. The app itself downloads nothing for the terminal.

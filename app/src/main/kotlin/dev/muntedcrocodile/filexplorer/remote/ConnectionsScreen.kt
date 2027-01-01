@@ -201,6 +201,17 @@ internal fun testAfterEndpointChange(state: TestState): TestState = when (state)
     else -> TestState.Idle
 }
 
+/**
+ * Whether two states of the form lead to the same server. What was typed to sign in stays then, also with
+ * another account, share or folder. It must not reach another server.
+ */
+internal fun sameServer(from: Connection, fromPort: String, to: Connection, toPort: String): Boolean {
+    // Compared as Save and Test use them: without spaces around the address, and with the usual port for none.
+    val old = formConnection(from, fromPort)
+    val new = formConnection(to, toPort)
+    return old.protocol == new.protocol && old.host == new.host && old.port == new.port
+}
+
 internal fun protocolTag(p: Protocol): String = when (p) { Protocol.SFTP -> "SFTP"; Protocol.SMB -> "SMB"; Protocol.WEBDAV -> "WebDAV" }
 
 /** [shell] is [Remote.shellAvailability]: false after the server refused a terminal. */
@@ -403,6 +414,8 @@ private fun ConnectionEditor(editor: ConnectionForm, onDone: () -> Unit) {
     var tested by remember(initial.id) { mutableStateOf<TestedForm?>(null) }
     val testing = test == TestState.Running
     var discarding by remember(initial.id) { mutableStateOf(false) }
+    /** Another server was entered after a password, key or certificate, which was removed for that. */
+    var removed by remember(initial.id) { mutableStateOf(false) }
     var stored by remember(initial.id) { mutableStateOf(Secrets()) }
     var revision by remember(initial.id) { mutableStateOf(0L) }
     var saveJob by remember(initial.id) { mutableStateOf<Job?>(null) }
@@ -450,11 +463,15 @@ private fun ConnectionEditor(editor: ConnectionForm, onDone: () -> Unit) {
         revision++
         tests.cancel()
         test = testAfterEndpointChange(test)
-        password = ""
-        privateKey = ""
-        passphrase = ""
+        val stays = sameServer(c, portText, next, port)
         c = next.copy(hostKey = null)
-        certificate.change("")
+        if (!stays) {
+            if (!typedSecrets().isEmpty || certificate.text.isNotEmpty()) removed = true
+            password = ""
+            privateKey = ""
+            passphrase = ""
+            certificate.change("")
+        }
         portText = port
     }
 
@@ -566,6 +583,11 @@ private fun ConnectionEditor(editor: ConnectionForm, onDone: () -> Unit) {
             Field("Server address", c.host, { changeEndpoint(c.copy(host = it)) }, hint = "host name or IP address")
             Field("Port", portText, { changeEndpoint(c, it.filter(Char::isDigit).take(5)) }, hint = c.protocol.defaultPort.toString(), number = true)
             Field("User name", c.username, { changeEndpoint(c.copy(username = it)) })
+            if (removed && typedSecrets().isEmpty && certificate.text.isEmpty()) {
+                Text("The server changed, so the password, key or certificate entered here was removed. Enter it again.",
+                    style = MaterialTheme.typography.bodySmall, color = Fx.muted,
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+            }
 
             when (c.protocol) {
                 Protocol.SFTP -> {

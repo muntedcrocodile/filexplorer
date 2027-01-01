@@ -11,12 +11,14 @@ import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Listing
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.remote.LocalNetwork
 import java.io.File
 import java.util.UUID
 import dev.muntedcrocodile.filexplorer.remote.Remote
 import dev.muntedcrocodile.filexplorer.remote.RemoteCancellation
 import dev.muntedcrocodile.filexplorer.remote.SignIns
 import dev.muntedcrocodile.filexplorer.remote.withRemoteCancellation
+import kotlin.coroutines.EmptyCoroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -275,8 +277,9 @@ open class WorkspaceStore internal constructor(
     @Synchronized
     fun retrySave() { if (file != null) writer.save(state.value) }
 
+    /** [tapped] is the tab whose bookmark the user has just tapped, see [refresh]. */
     @Synchronized
-    private fun mutate(block: (WorkspaceState) -> WorkspaceState) {
+    private fun mutate(tapped: String? = null, block: (WorkspaceState) -> WorkspaceState) {
         val old = state.value
         val next = block(old)
         if (next == old) return
@@ -289,7 +292,7 @@ open class WorkspaceStore internal constructor(
             _dirs.value = dirs.value - id
         }
         for (id in visible) {
-            if (dirs.value[id]?.location != next.tab(id)?.location) refresh(id)
+            if (dirs.value[id]?.location != next.tab(id)?.location) refresh(id, tapped = id == tapped)
         }
     }
 
@@ -413,9 +416,10 @@ open class WorkspaceStore internal constructor(
     /**
      * [automatic]: the user did not ask for it, so it does not repeat a sign-in question that was given up.
      * If it replaces a load that the user asked for, a question from before that may still come again.
+     * [tapped] only for a bookmark or Retry that the user has just tapped: then the app may ask for access to the local network.
      */
     @Synchronized
-    fun refresh(tabId: String, automatic: Boolean = false) {
+    fun refresh(tabId: String, automatic: Boolean = false, tapped: Boolean = false) {
         val tab = state.value.tab(tabId) ?: return
         if (tabId != state.value.active && tabId != state.value.split) return
         val location = tab.location
@@ -425,12 +429,12 @@ open class WorkspaceStore internal constructor(
         own.refusalsSeen = seen
         val previous = dirs.value[tabId]?.takeIf { it.location == location }
         _dirs.value = dirs.value + (tabId to (previous?.copy(loading = true, error = null) ?: DirState(location)))
-        val load = scope.launch(start = CoroutineStart.LAZY) {
+        val load = scope.launch(if (tapped) LocalNetwork.tapped() else EmptyCoroutineContext, CoroutineStart.LAZY) {
             val result = try {
                 val listing = withRemoteCancellation(RemoteCancellation(refusals = seen)) { ArchivePasswords.withTab(tabId) { list(tabId, location).distinct() } }
                 DirState(location, false, listing.entries, listing.totalBlocks, listing.complete, listing.note, null, System.currentTimeMillis())
             } catch (e: FsException) {
-                DirState(location, false, error = e, loadedAt = System.currentTimeMillis())
+                DirState(location, false, error = LocalNetwork.inTab(e), loadedAt = System.currentTimeMillis())
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -466,13 +470,19 @@ open class WorkspaceStore internal constructor(
 
     // --- tabs ----------------------------------------------------------------
 
-    fun openTab(location: Location, activate: Boolean = true): String {
+    fun openTab(location: Location, activate: Boolean = true, tapped: Boolean = false): String {
         val t = Tab(location = location)
-        mutate { s -> s.copy(tabs = s.tabs + t, active = if (activate) t.id else s.active) }
+        mutate(t.id.takeIf { tapped }) { s -> s.copy(tabs = s.tabs + t, active = if (activate) t.id else s.active) }
         return t.id
     }
 
-    fun activate(id: String) = mutate { s -> if (s.tabs.any { it.id == id }) s.copy(active = id, split = if (s.split == id) s.active else s.split) else s }
+    @Synchronized
+    fun activate(id: String, tapped: Boolean = false) {
+        val failed = dirs.value[id]?.error != null
+        mutate(id.takeIf { tapped }) { s -> if (s.tabs.any { it.id == id }) s.copy(active = id, split = if (s.split == id) s.active else s.split) else s }
+        // The tab was on screen already, with its message.
+        if (tapped && failed && dirs.value[id]?.error != null) refresh(id, tapped = true)
+    }
 
     @Synchronized
     fun closeTab(id: String) {

@@ -3,79 +3,47 @@ package dev.muntedcrocodile.filexplorer.thumbs.remote
 
 import android.content.Context
 import dev.muntedcrocodile.filexplorer.jobs.JobManager
-import dev.muntedcrocodile.filexplorer.jobs.JobSnapshot
 import dev.muntedcrocodile.filexplorer.remote.Remote
-import dev.muntedcrocodile.filexplorer.thumbs.ThumbnailSource
+import dev.muntedcrocodile.filexplorer.thumbs.ThumbnailPipeline
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
-/**
- * Assembles the remote thumbnail source. Call after `Remote.register`, `JobManager.start` and
- * `Thumbnails.init`; the caller registers the source and starts invalidation:
- *
- * ```
- * val remote = RemoteThumbnails.create(context)
- * Thumbnails.register(remote.source)
- * remote.startInvalidation(appScope)
- * ```
- */
-class RemoteThumbnails private constructor(
-    val source: ThumbnailSource,
-    private val invalidation: RemoteThumbInvalidation,
-    private val temp: PrivateTempFiles,
-) {
+/** The remote thumbnail parts, wired. Create after `Remote.register` and `JobManager.start`. */
+class RemoteThumbnails(app: Context) {
+    private val store = Remote.store
+    private val sessions = PoolThumbSessions.create(store)
+    private val borrower = PoolIdleSessionBorrower(sessions)
+    private val temp = PrivateTempFiles.under(app.cacheDir)
+    private val scopes = RemoteThumbScopes.under(app.cacheDir)
+
+    val source = RemoteThumbnailSource(
+        RemoteThumbFetcher(borrower, JobPressure(JobManager.jobs), AndroidRemoteDecoders(app), temp), scopes, store::matches,
+    )
+
+    /** The user pressed Refresh. */
+    fun refresh() = borrower.refresh()
+
     /**
-     * Starts the endpoint-change wipe: reconciles the disk cache against the saved connections first (deletes
+     * Starts the endpoint-change wipe of [pipeline]: reconciles the disk cache against the saved connections first (deletes
      * and re-points the process missed), then follows changes; settings changes that need new
      * sessions stop in-flight reads. Also removes staging files a killed process left behind.
      * Everything runs off the main thread.
      */
-    fun startInvalidation(scope: CoroutineScope): Job {
+    fun startInvalidation(pipeline: ThumbnailPipeline, scope: CoroutineScope): Job {
         scope.launch(Dispatchers.IO) { temp.purge() }
-        return invalidation.start(scope)
-    }
-
-    companion object {
-        /**
-         * [connectionsOf] names the remote connections a job touches; the default (unknown) lets any
-         * queued or running job pause all remote thumbnails. To pause only the connections a job
-         * uses, pass
-         * `connectionsOf = JobConnections.fromBindings { it.remoteBindings }`.
-         */
-        fun create(
-            context: Context,
-            connectionsOf: (JobSnapshot) -> Set<String>? = { null },
-        ): RemoteThumbnails {
-            val app = context.applicationContext
-            val store = Remote.store
-            val sessions = PoolThumbSessions.create(store)
-            val borrower = PoolIdleSessionBorrower(sessions)
-            val temp = PrivateTempFiles.under(app.cacheDir)
-            val fetcher = RemoteThumbFetcher(
-                policy = RemoteThumbPolicy(),
-                borrower = borrower,
-                limiter = RemoteThumbLimiter(),
-                pressure = SnapshotJobPressure(JobManager.jobs, connectionsOf),
-                decoders = AndroidRemoteDecoders(app),
-                temp = temp,
-            )
-            val scopes = RemoteThumbScopes.under(app.cacheDir)
-            val disk = RemoteThumbDiskScopes.under(app.cacheDir)
-            val invalidation = RemoteThumbInvalidation(
-                connections = store.connections,
-                scopes = scopes,
-                wipe = { id ->
-                    borrower.interrupt(id)
-                    sessions.invalidate(id)
-                    borrower.forget(id)
-                    disk.wipe(id)
-                },
-                wipeAll = disk::wipeAll,
-                reconnect = borrower::reconnect,
-            )
-            return RemoteThumbnails(RemoteThumbnailSource(fetcher, scopes = scopes, matches = store::matches, refresh = borrower::refresh), invalidation, temp)
-        }
+        return RemoteThumbInvalidation(
+            connections = store.connections,
+            scopes = scopes,
+            wipe = { id ->
+                borrower.interrupt(id)
+                sessions.invalidate(id)
+                borrower.forget(id)
+                pipeline.clearScope(id)
+            },
+            wipeAll = pipeline::clearRemote,
+            reconnect = borrower::reconnect,
+        ).start(scope)
     }
 }

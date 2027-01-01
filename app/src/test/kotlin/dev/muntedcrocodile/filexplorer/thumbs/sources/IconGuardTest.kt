@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.thumbs.sources
 
+import android.content.res.XmlResourceParser
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.xmlpull.v1.XmlPullParser
 import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
 import java.io.IOException
+import java.lang.reflect.Proxy
 
 class IconGuardTest {
     @Test fun densityTracksPxWithinLdpiToXxxhdpi() {
@@ -59,6 +62,33 @@ class IconGuardTest {
     }
 }
 
+/** The start of element [name], or any other event when that is null. [isEnd] marks the end of an element. */
+private data class IconEvent(val name: String?, val attributes: List<IconAttribute> = emptyList(), val isEnd: Boolean = false)
+
+/** [reference] is the resource an attribute points at, or 0. [isDrawable]: it is `android:drawable`. */
+private data class IconAttribute(val reference: Int, val isDrawable: Boolean = false, val isNumber: Boolean = false)
+
+/** The platform's parser over [events]; asking it for anything that the walk should not need is an error. */
+private fun parser(events: List<IconEvent>, onClose: () -> Unit): XmlResourceParser {
+    var at = -1
+    return Proxy.newProxyInstance(IconEvent::class.java.classLoader, arrayOf(XmlResourceParser::class.java)) { _, method, args ->
+        fun attribute() = events[at].attributes[args[0] as Int]
+        when (method.name) {
+            "next" -> when (val event = events.getOrNull(++at)) {
+                null -> XmlPullParser.END_DOCUMENT
+                else -> if (event.name != null) XmlPullParser.START_TAG else if (event.isEnd) XmlPullParser.END_TAG else XmlPullParser.TEXT
+            }
+            "getName" -> events[at].name
+            "getAttributeCount" -> events[at].attributes.size
+            "getAttributeResourceValue" -> attribute().reference
+            "getAttributeNameResource" -> if (attribute().isDrawable) android.R.attr.drawable else 0
+            "getAttributeIntValue" -> if (attribute().isNumber) 7 else args[1]
+            "close" -> onClose()
+            else -> error(method.name)
+        }
+    } as XmlResourceParser
+}
+
 /** The walk over an icon's resources, with the package behind [IconResources] faked. */
 class IconWalkTest {
     private class FakeIcons : IconResources {
@@ -81,13 +111,7 @@ class IconWalkTest {
         fun file(id: Int, path: String) { values[id] = IconValue.File(1, path) }
 
         override fun resolve(id: Int) = values[id]
-        override fun xml(file: IconValue.File): IconXml? = xmls[file.path]?.let { events ->
-            object : IconXml {
-                private val left = events.iterator()
-                override fun next() = if (left.hasNext()) left.next() else null
-                override fun close() { closed++ }
-            }
-        }
+        override fun xml(file: IconValue.File) = xmls[file.path]?.let { parser(it) { closed++ } }
         override fun bitmap(file: IconValue.File): IconBitmap? { measured++; return bitmaps[file.path] }
     }
 
@@ -168,6 +192,19 @@ class IconWalkTest {
         icons.xml(2, *Array(IconGuard.MAX_XML_EVENTS + 1) { IconEvent(null) })
         assertTrue(safe(1))
         assertFalse(safe(2))
+    }
+
+    @Test fun theNestingOfElementsInOneFileIsCapped() {
+        val max = IconGuard.MAX_NESTING
+        val end = IconEvent(null, isEnd = true)
+        fun nested(levels: Int) = List(levels) { IconEvent("inset") } + List(levels) { end }
+        icons.xml(1, *nested(max).toTypedArray())
+        icons.xml(2, *nested(max + 1).toTypedArray())
+        // Elements beside each other are not nested.
+        icons.xml(3, IconEvent("layer-list"), *List(max * 2) { listOf(IconEvent("item"), end) }.flatten().toTypedArray(), end)
+        assertTrue(safe(1))
+        assertFalse(safe(2))
+        assertTrue(safe(3))
     }
 
     @Test fun missingOrUnreadableResourcesAreRefused() {

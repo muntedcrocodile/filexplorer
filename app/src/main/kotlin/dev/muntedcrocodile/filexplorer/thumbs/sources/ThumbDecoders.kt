@@ -35,6 +35,10 @@ interface ThumbDecoders {
     /** Renders text-head lines as a [px] × [px] tile. */
     fun textTile(lines: List<String>, px: Int): Bitmap
 
+    /** A tile of the text that starts with [head], or null when it is binary or blank. */
+    fun textHead(head: ByteArray, px: Int): Bitmap? =
+        TextHead.lines(head).takeUnless { lines -> lines.all { it.isBlank() } }?.let { textTile(it, px) }
+
     /** Bounds an already-decoded bitmap (e.g. a provider thumbnail) per [Sampling.plan]. */
     fun fit(bitmap: Bitmap, px: Int): Bitmap
 
@@ -55,15 +59,9 @@ class AndroidThumbDecoders(context: Context) : ThumbDecoders {
 
     override fun image(fd: FileDescriptor, px: Int): Bitmap = Sampling.decode(fd, px)
 
-    override fun video(fd: FileDescriptor, px: Int): Bitmap? = withRetriever(fd) { r ->
-        val w = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull()
-        val h = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull()
-        val box = videoBox(w, h, px)
-        val params = MediaMetadataRetriever.BitmapParams().apply { preferredConfig = Bitmap.Config.RGB_565 }
-        r.getScaledFrameAtTime(-1, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, box, box, params)?.let { fit(it, px) }
-    }
+    override fun video(fd: FileDescriptor, px: Int): Bitmap? = videoFrame(px) { it.setDataSource(fd) }
 
-    override fun audioArt(fd: FileDescriptor, px: Int): Bitmap? = withRetriever(fd) { r ->
+    override fun audioArt(fd: FileDescriptor, px: Int): Bitmap? = withRetriever({ it.setDataSource(fd) }) { r ->
         // The retriever extracts the picture whole; refuse to decode an absurd one.
         r.embeddedPicture?.takeIf { it.size <= MAX_EMBEDDED_PICTURE_BYTES }?.let { Sampling.decode(ByteBuffer.wrap(it), px) }
     }
@@ -120,16 +118,6 @@ class AndroidThumbDecoders(context: Context) : ThumbDecoders {
 
     override fun fit(bitmap: Bitmap, px: Int): Bitmap = Sampling.fit(bitmap, px)
 
-    private inline fun <T> withRetriever(fd: FileDescriptor, block: (MediaMetadataRetriever) -> T): T {
-        val r = MediaMetadataRetriever()
-        try {
-            r.setDataSource(fd)
-            return block(r)
-        } finally {
-            r.release()
-        }
-    }
-
     private fun toOpaque565(argb: Bitmap): Bitmap {
         val small = argb.copy(Bitmap.Config.RGB_565, false) ?: return argb
         argb.recycle()
@@ -137,6 +125,25 @@ class AndroidThumbDecoders(context: Context) : ThumbDecoders {
     }
 
     companion object {
+        /** A representative frame of the video that [open] attaches, or null when there is none to show. */
+        inline fun videoFrame(px: Int, open: (MediaMetadataRetriever) -> Unit): Bitmap? = withRetriever(open) { r ->
+            val w = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull()
+            val h = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull()
+            val box = videoBox(w, h, px)
+            val params = MediaMetadataRetriever.BitmapParams().apply { preferredConfig = Bitmap.Config.RGB_565 }
+            r.getScaledFrameAtTime(-1, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, box, box, params)?.let { Sampling.fit(it, px) }
+        }
+
+        inline fun <T> withRetriever(open: (MediaMetadataRetriever) -> Unit, block: (MediaMetadataRetriever) -> T): T {
+            val r = MediaMetadataRetriever()
+            try {
+                open(r)
+                return block(r)
+            } finally {
+                runCatching { r.release() }
+            }
+        }
+
         /**
          * Bounding square for `getScaledFrameAtTime`. The planned longer edge, so the frame fits
          * whichever way it is rotated, but never more than sqrt([Sampling.pixelBudget]): the

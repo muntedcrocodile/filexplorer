@@ -11,6 +11,7 @@ import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.fs.storageVolume
+import dev.muntedcrocodile.filexplorer.jobs.ConfirmableCheckpoint
 import dev.muntedcrocodile.filexplorer.jobs.ConflictChoice
 import dev.muntedcrocodile.filexplorer.jobs.ConflictDecision
 import dev.muntedcrocodile.filexplorer.jobs.InvalidCheckpoint
@@ -18,6 +19,7 @@ import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
 import dev.muntedcrocodile.filexplorer.jobs.ItemResult
 import dev.muntedcrocodile.filexplorer.jobs.JobContext
 import dev.muntedcrocodile.filexplorer.jobs.JobRecord
+import dev.muntedcrocodile.filexplorer.jobs.RESUME_CONFIRMATION
 import dev.muntedcrocodile.filexplorer.remote.ConnectionStore
 import dev.muntedcrocodile.filexplorer.remote.Remote
 import kotlinx.coroutines.CancellationException
@@ -32,6 +34,7 @@ import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.FilterInputStream
+import java.io.IOException
 import java.io.InputStream
 import java.nio.file.Files
 import java.nio.file.Path
@@ -76,6 +79,7 @@ class RestartTest {
         var onLook: (Int) -> Unit = {}
         var onLookAt: (Path) -> Unit = {}
         var onRead: (Path) -> Unit = {}
+        var onOpen: (Path) -> Unit = {}
 
         override fun volume(location: Location): String? {
             val path = Path.of((location as Location.Local).path)
@@ -106,8 +110,11 @@ class RestartTest {
             val shown = scanned[entry.inode!!]?.takeIf { old -> old.first == entry.changed }?.second ?: entry.changed!!
             scanned[entry.inode!!] = entry.changed!! to shown + 40_000
         }
-        override fun openInput(location: Location, offset: Long) =
-            reading(Path.of((location as Location.Local).path), super.openInput(location, offset))
+        override fun openInput(location: Location, offset: Long): InputStream {
+            val path = Path.of((location as Location.Local).path)
+            onOpen(path)
+            return reading(path, super.openInput(location, offset))
+        }
         override fun deleteObserved(expected: Entry) {
             val path = Path.of((expected.location as Location.Local).path)
             super.deleteObserved(expected.also { if (it.type == EntryType.FILE && path.parent.fileName.toString() == "from") checkRemoval(path) })
@@ -159,8 +166,8 @@ class RestartTest {
 
     private val replace: (Entry, String) -> ConflictDecision = { _, _ -> ConflictDecision(ConflictChoice.REPLACE) }
 
-    private fun resumed(state: JSONObject, results: List<ItemResult>) =
-        FakeJobContext(recovered = true, state = JSONObject(state.toString()), onConflict = replace).also { it.results.addAll(results) }
+    private fun resumed(state: JSONObject, results: List<ItemResult>, onConflict: (Entry, String) -> ConflictDecision = replace) =
+        FakeJobContext(recovered = true, state = JSONObject(state.toString()), onConflict = onConflict).also { it.results.addAll(results) }
 
     private fun Path.onSdcard() = sdcard.resolve(internal.relativize(this))
 
@@ -182,12 +189,17 @@ class RestartTest {
         return requireNotNull(saved).also { assertTrue(it.has("accepted") && it.has("acceptedFolder")) }
     }
 
-    /** Runs until the save number [saves] and returns what a restart would find, or null if the job ended before. */
-    private fun stopAt(spec: JSONObject, saves: Int): FakeJobContext? {
+    /**
+     * Runs [base] until the save number [saves] and returns what a restart would find, or null if the job
+     * ended before.
+     */
+    private fun stopAt(
+        spec: JSONObject, saves: Int, onConflict: (Entry, String) -> ConflictDecision = replace,
+        base: FakeJobContext = FakeJobContext(onConflict = onConflict),
+    ): FakeJobContext? {
         var state = JSONObject()
         var results = emptyList<ItemResult>()
         var left = saves
-        val base = FakeJobContext(onConflict = replace)
         val job = object : JobContext by base {
             private fun saved() {
                 state = JSONObject(base.state.toString())
@@ -199,13 +211,23 @@ class RestartTest {
             override fun commit(result: ItemResult) { base.result(result); saved() }
             override fun commit(result: ItemResult, vararg paths: List<String>) { base.result(result); saved() }
         }
-        try { runBlocking { TransferJob.run(spec, job) } } catch (e: Exception) {
+        try { goOn(spec, job) } catch (e: Exception) {
             if (left > 0) throw e
-            return resumed(state, results)
+            return resumed(state, results, onConflict)
         } finally {
             dead = false
         }
         return null
+    }
+
+    /** The user chooses Resume each time the job pauses because a server can't confirm a folder. */
+    private fun goOn(spec: JSONObject, job: JobContext) {
+        while (true) {
+            try { return runBlocking { TransferJob.run(spec, job) } } catch (e: FsException) {
+                val pause = e.cause as? ConfirmableCheckpoint ?: throw e
+                job.state.put(RESUME_CONFIRMATION, JSONObject().put("given", JSONArray(pause.given + pause.requested)))
+            }
+        }
     }
 
     private fun run(case: Case, job: JobContext) {
@@ -222,8 +244,9 @@ class RestartTest {
         for (text in texts) assertTrue("$what: \"$text\" is lost", MessageDigest.getInstance("SHA-256").digest(text.toByteArray()).hex() in sums)
     }
 
+    private val unique = Regex("[0-9a-f]{8}-[0-9a-f-]{27}")
     private fun FakeJobContext.said(case: Case, from: Int) = results.drop(from).map { "${it.name} ${it.outcome} ${it.message.orEmpty()}" }
-        .map { it.replace(Regex("[0-9a-f]{8}-[0-9a-f-]{27}"), "*").replace(case.dir.toString(), "") }
+        .map { it.replace(unique, "*").replace(case.dir.toString(), "") }
 
     /** Stopped at every save. The job must then end exactly as it does when nothing changed. */
     private fun matrix(move: Boolean) {
@@ -264,6 +287,77 @@ class RestartTest {
 
     @Test fun aCopyEndsAsUsualAfterARestart() = matrix(move = false)
     @Test fun aMoveEndsAsUsualAfterARestart() = matrix(move = true)
+
+    /** The folders and files in [dir], with the contents of the files. */
+    private fun tree(dir: Path) = dir.toFile().walk().drop(1)
+        .associate { it.relativeTo(dir.toFile()).path to if (it.isDirectory) null else it.readText() }
+
+    /**
+     * A move into a folder that is there already. One of its subfolders holds a file that the user skips, one a
+     * file that can't be read, and one moves. Stopped at a save, resumed, stopped at a save again and resumed.
+     */
+    @Test fun aMergeWithASkippedAndAFailedSubfolderEndsAsUsualAfterTwoRestarts() {
+        val skip: (Entry, String) -> ConflictDecision =
+            { _, name -> ConflictDecision(if (name == "s") ConflictChoice.SKIP else ConflictChoice.REPLACE) }
+        phone.onOpen = { if (it.endsWith("from/tree/fails/f")) throw IOException("Read error") }
+        fun merge(remote: Boolean): Case {
+            val case = case(move = true, remote = remote, files = emptyList())
+            fun put(file: Path, text: String) { Files.createDirectories(file.parent); write(file, text) }
+            for (file in listOf("fails/f", "moves/m", "skipped/s")) put(case.from.resolve("tree/$file"), "text $file")
+            put(case.to.resolve("tree/skipped/s"), "older s")
+            put(case.to.resolve("tree/other"), "other")
+            case.spec.put("sources", JSONArray().put(case.from.resolve("tree").loc().toJson()))
+            return case
+        }
+        fun outcome(said: String) = said.split(' ').take(2)
+        val left = mapOf("tree" to null, "tree/fails" to null, "tree/fails/f" to "text fails/f",
+            "tree/skipped" to null, "tree/skipped/s" to "text skipped/s")
+        val there = mapOf("tree" to null, "tree/other" to "other", "tree/fails" to null, "tree/moves" to null,
+            "tree/moves/m" to "text moves/m", "tree/skipped" to null, "tree/skipped/s" to "older s")
+        for (remote in listOf(false, true)) {
+            val case = merge(remote)
+            val job = FakeJobContext(onConflict = skip)
+            run(case, job)
+            val usual = job.said(case, 0).sorted()
+            assertEquals("$usual", left, tree(case.from))
+            assertEquals("$usual", there, tree(case.to))
+
+            var first = 0
+            var pairs = 0
+            var kept = 0
+            while (stopAt(merge(remote).spec, ++first, skip) != null) {
+                var second = 0
+                do {
+                    val again = merge(remote)
+                    val once = requireNotNull(stopAt(again.spec, first, skip))
+                    val twice = stopAt(again.spec, ++second, skip, once)
+                    if (twice != null) goOn(again.spec, twice)
+                    val said = (twice ?: once).said(again, 0).sorted()
+                    val what = "remote $remote, saves $first and $second: $said"
+                    val source = tree(again.from)
+                    val target = tree(again.to)
+                    val more = source.keys - left.keys
+                    // What was skipped or failed is still there, and nothing at the destination was replaced.
+                    assertEquals(what, left, source - more)
+                    assertEquals(what, there - "tree/moves/m", target.filterKeys { it in there && it != "tree/moves/m" })
+                    val copies = listOfNotNull(source["tree/moves/m"], target["tree/moves/m"])
+                    assertTrue(what, copies.isNotEmpty() && copies.all { it == "text moves/m" })
+                    // An interrupted upload or removal can leave something behind. The job then names it.
+                    assertTrue("$what: $more", more.all { it == "tree/moves" || it == "tree/moves/m" })
+                    if ("tree/moves/m" in more) assertTrue(what, said.any { it.startsWith("tree/moves/m FAILED") })
+                    else if ("tree/moves" in more) assertTrue(what, said.any { it.startsWith("tree/moves FAILED") })
+                    for (extra in target.keys - there.keys) {
+                        val name = extra.substringAfterLast('/').replace(unique, "*")
+                        assertTrue("$what: $extra", ".fx-" in name && said.any { name in it })
+                    }
+                    if (more.isEmpty()) assertEquals(what, usual.map(::outcome), said.map(::outcome)) else kept++
+                    if (more.isEmpty() && !remote) assertEquals(what, usual, said)
+                    pairs++
+                } while (twice != null)
+            }
+            assertTrue("$first, $pairs, $kept", first > 10 && pairs > 100 && kept < pairs / 2)
+        }
+    }
 
     /** The scan comes at every look at a file, one after the other. */
     @Test fun aScanDuringTheResumedJobLosesNothing() {

@@ -2,94 +2,90 @@
 package dev.muntedcrocodile.filexplorer.thumbs.remote
 
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.remote.Connection
+import dev.muntedcrocodile.filexplorer.thumbs.DiskThumbCache.Companion.sha256
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
-import java.security.MessageDigest
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 
 /**
  * Durable record of which remote connections may have thumbnails in the disk cache, and for
  * which endpoint identities (SHA-256 of the endpoint fingerprint, never the fingerprint itself).
  * Lets [RemoteThumbInvalidation] wipe scopes whose connection was deleted or re-pointed while
- * the process was not running, or before a wipe finished. One small private file in cacheDir;
- * written durably and atomically, only when a new (connection, identity) pair appears or a wipe
- * finishes. A missing or unreadable record is not trusted ([complete]).
+ * the process was not running, or before a wipe finished. One small private file in cacheDir,
+ * written only when a new (connection, identity) pair appears or a wipe finishes. What is in
+ * memory was always written first, so a failed write is tried again.
  */
 class RemoteThumbScopes(private val file: File) {
-    private var loaded: MutableMap<String, MutableSet<String>>? = null
-    private var complete = false
+    private class Record(val scopes: Map<String, Set<String>>, val complete: Boolean)
 
-    /** Call before a fetch for [location] can populate the cache. Blocking (first time per pair). */
-    @Synchronized fun record(location: Location.Remote) {
-        val fingerprint = location.fingerprint ?: return
-        val hashes = load().getOrPut(location.connectionId) { HashSet() }
-        if (hashes.add(hash(fingerprint))) save()
-    }
+    private var loaded: Record? = null
 
     /** Connection id -> identity hashes that may have cached thumbnails. */
-    @Synchronized fun recorded(): Map<String, Set<String>> = load().mapValues { it.value.toSet() }
+    val recorded: Map<String, Set<String>> get() = load().scopes
 
     /**
      * Whether the record covers everything that may be cached. False when the file was missing or
-     * unreadable at load, until [markComplete]: then every remote scope must be wiped, since
-     * thumbnails cached before the record was lost would otherwise survive a delete or re-point.
+     * unreadable, until [wipeIfUntrusted]: thumbnails cached before the record was lost would
+     * otherwise survive a delete or re-point.
      */
-    @Synchronized fun complete(): Boolean {
-        load()
-        return complete
+    val complete: Boolean get() = load().complete
+
+    /** Call before a fetch for [location] can populate the cache. Blocking (first time per pair). */
+    @Synchronized fun record(location: Location.Remote) {
+        val identity = sha256(location.fingerprint ?: return)
+        val known = recorded[location.connectionId].orEmpty()
+        if (identity !in known) save(recorded + (location.connectionId to known + identity), complete)
     }
 
-    /** After every remote scope on disk was wiped: the record (with entries made since) is complete. */
-    @Synchronized fun markComplete() {
-        load()
-        complete = true
-        save()
-    }
+    /** Ids with thumbnails of an identity that is not the one in [current]. */
+    fun outdated(current: Map<String, Connection>): Set<String> =
+        recorded.filter { (id, identities) -> (identities - setOfNotNull(current[id]?.let { sha256(it.fingerprint) })).isNotEmpty() }.keys
 
-    /** After [connectionId]'s scope was wiped: forget the identities that were wiped (not ones recorded since). */
-    @Synchronized fun wiped(connectionId: String, hashes: Set<String>) {
-        val map = load()
-        val left = map[connectionId] ?: return
-        left.removeAll(hashes)
-        if (left.isEmpty()) map.remove(connectionId)
-        save()
-    }
-
-    private fun load(): MutableMap<String, MutableSet<String>> {
-        loaded?.let { return it }
-        val map = HashMap<String, MutableSet<String>>()
-        complete = try {
-            val o = JSONObject(file.readText())
-            val ids = o.getJSONObject(SCOPES)
-            for (id in ids.keys()) {
-                val a = ids.getJSONArray(id)
-                map[id] = (0 until a.length()).mapTo(HashSet()) { a.getString(it) }
-            }
-            o.optBoolean(COMPLETE, false)
-        } catch (e: Exception) {
-            map.clear() // missing or unreadable: the next start-up wipes every remote scope
-            false
+    /**
+     * Wipes connection [id] with [delete], then forgets the identities recorded before that, except
+     * that of [current]. When [delete] throws they stay, so the next start wipes again.
+     */
+    fun wipe(id: String, current: Connection?, delete: () -> Unit) {
+        val stale = recorded[id].orEmpty() - setOfNotNull(current?.let { sha256(it.fingerprint) })
+        delete()
+        synchronized(this) {
+            val left = (recorded[id] ?: return) - stale
+            save(if (left.isEmpty()) recorded - id else recorded + (id to left), complete)
         }
-        loaded = map
-        return map
     }
 
-    /** Writes the record durably (fsync) and atomically; an incomplete record stays marked incomplete. */
-    private fun save() {
-        val scopes = JSONObject()
-        for ((id, hashes) in loaded.orEmpty()) scopes.put(id, JSONArray(hashes.sorted()))
-        val o = JSONObject().put(COMPLETE, complete).put(SCOPES, scopes)
+    /** Wipes every remote scope with [delete] unless the record is [complete]; then it is, with the entries made since. */
+    fun wipeIfUntrusted(delete: () -> Unit) {
+        if (complete) return
+        delete()
+        synchronized(this) { save(recorded, true) }
+    }
+
+    @Synchronized private fun load(): Record = loaded ?: try {
+        val o = JSONObject(file.readText())
+        val ids = o.getJSONObject(SCOPES)
+        Record(ids.keys().asSequence().associateWith { id ->
+            ids.getJSONArray(id).let { a -> (0 until a.length()).mapTo(HashSet(), a::getString) }
+        }, o.optBoolean(COMPLETE, false))
+    } catch (e: Exception) {
+        Record(emptyMap(), false)
+    }.also { loaded = it }
+
+    /** Writes the record durably (fsync) and atomically, then uses it. */
+    private fun save(scopes: Map<String, Set<String>>, complete: Boolean) {
+        val o = JSONObject().put(COMPLETE, complete).put(SCOPES, JSONObject(scopes.mapValues { JSONArray(it.value.sorted()) }))
         file.parentFile?.mkdirs()
         val tmp = File(file.parentFile, file.name + ".tmp")
         FileOutputStream(tmp).use { out ->
             out.write(o.toString().toByteArray())
             out.fd.sync()
         }
-        if (!tmp.renameTo(file)) {
-            file.delete()
-            tmp.renameTo(file)
-        }
+        Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        loaded = Record(scopes, complete)
     }
 
     companion object {
@@ -98,8 +94,5 @@ class RemoteThumbScopes(private val file: File) {
         private const val SCOPES = "scopes"
 
         fun under(cacheDir: File) = RemoteThumbScopes(File(cacheDir, FILE))
-
-        fun hash(fingerprint: String): String =
-            MessageDigest.getInstance("SHA-256").digest(fingerprint.toByteArray()).joinToString("") { "%02x".format(it.toInt() and 0xff) }
     }
 }

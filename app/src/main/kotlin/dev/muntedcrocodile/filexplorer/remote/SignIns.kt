@@ -78,12 +78,18 @@ internal class SignIns {
  */
 internal class SignInGivenUp(private val reason: String, val cancelled: Boolean) :
     InvalidCheckpoint(if (reason == SIGN_IN_UNANSWERED) "Nobody answered the sign-in question in time. Choose Resume to be asked again."
-        else "${reason.trimEnd('.')}. Choose Resume to sign in.") {
+        else "${reason.trimEnd('.')}. Choose Resume to ${if (reason == KEY_NOT_TRUSTED) "check the key again" else "sign in"}.") {
     fun toError() = FsException(FsError.AUTH, reason, this)
 }
 
 /** Only this reason goes past code that otherwise tolerates a failed look at a server. */
 internal fun Throwable.signInGivenUp() = cause is SignInGivenUp
+
+/**
+ * Like [signInGivenUp], or the permission for the local network is missing. Only for steps that a
+ * job does again after Resume. A server that merely can't be reached is not meant, see [LocalNetworkPause].
+ */
+internal fun Throwable.waitsForUser() = signInGivenUp() || cause is LocalNetworkPause
 
 /**
  * Runs one protocol login. If another sign-in to [c] has the turn, [login] fails and its connection

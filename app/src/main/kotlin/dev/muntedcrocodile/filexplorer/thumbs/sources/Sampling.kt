@@ -74,24 +74,6 @@ object Sampling {
         }
     }
 
-    /**
-     * Power-of-two subsampling for decoders that only sample (such as BitmapFactory): the
-     * largest that keeps the shorter edge at least [px], raised further until the sampled
-     * size fits [pixelBudget]. 1 for small sources.
-     */
-    fun sampleSize(width: Int, height: Int, px: Int): Int {
-        require(px > 0) { "px must be positive" }
-        require(width > 0 && height > 0) { "Source size must be positive" }
-        val shorter = min(width, height)
-        val budget = pixelBudget(px)
-        var s = 1
-        while (s < (1 shl 30) && shorter / (s * 2) >= px) s *= 2
-        while (s < (1 shl 30) && ceilDiv(width, s) * ceilDiv(height, s) > budget) s *= 2
-        return s
-    }
-
-    private fun ceilDiv(a: Int, b: Int): Long = (a.toLong() + b - 1) / b
-
     /** Decodes an image from an in-memory buffer (remote heads, embedded art) at size. */
     fun decode(buffer: ByteBuffer, px: Int): Bitmap = decode(ImageDecoder.createSource(buffer), px)
 
@@ -118,10 +100,13 @@ object Sampling {
         decoder.isMutableRequired = false
     }
 
-    /** Rotates [bitmap] clockwise by [degrees] (a provider's EXTRA_ORIENTATION); recycles the input when it changes. */
-    fun rotate(bitmap: Bitmap, degrees: Int): Bitmap {
-        if (degrees % 360 == 0) return bitmap
-        val m = Matrix().apply { postRotate(degrees.toFloat()) }
+    /** Mirrors [bitmap] left to right after turning it clockwise by [degrees]; recycles the input when it changes. */
+    fun turn(bitmap: Bitmap, degrees: Int, mirrored: Boolean = false): Bitmap {
+        if (degrees % 360 == 0 && !mirrored) return bitmap
+        val m = Matrix().apply {
+            postRotate(degrees.toFloat())
+            if (mirrored) postScale(-1f, 1f)
+        }
         val out = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, m, true)
         if (out !== bitmap) bitmap.recycle()
         return out
