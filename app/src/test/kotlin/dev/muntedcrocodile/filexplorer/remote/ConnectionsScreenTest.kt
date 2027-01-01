@@ -252,6 +252,16 @@ class ConnectionsScreenTest {
         assertEquals(TestState.Idle, testAfterEndpointChange(TestState.Idle))
     }
 
+    /** What was typed to sign in is removed from the form only when this says no. */
+    @Test fun onlyTheServerDecidesWhetherTypedSecretsStay() {
+        for (c in listOf(saved.copy(username = "other"), saved.copy(share = "files"), saved.copy(domain = "WORK"),
+            saved.copy(basePath = "/dav"), saved.copy(hostKey = null), saved)) assertTrue(sameServer(saved, "2222", c, "2222"))
+        assertFalse(sameServer(saved, "2222", saved.copy(host = "host2"), "2222"))
+        assertFalse(sameServer(saved, "2222", saved.copy(protocol = Protocol.SMB), "2222"))
+        assertFalse(sameServer(saved, "2222", saved, "222"))
+        assertFalse(sameServer(saved, "", saved, "2222"))
+    }
+
     // ---- List labels ----
 
     @Test fun rowUsesTheEditorsNamesAndSentences() {
