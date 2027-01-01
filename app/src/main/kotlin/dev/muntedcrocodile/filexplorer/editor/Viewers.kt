@@ -19,9 +19,6 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
-import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -46,7 +43,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.muntedcrocodile.filexplorer.fs.FileSystem
-import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.remote.withRemoteCancellation
@@ -175,17 +171,13 @@ internal fun HexViewer(location: Location, size: Long?, onClose: () -> Unit) {
     DisposableEffect(cache) { onDispose { cache.close() } }
     var unread by remember(cache) { mutableStateOf(UnreadBlocks()) }
     val listState = rememberLazyListState()
-    var menu by remember { mutableStateOf(false) }
     var goTo by remember { mutableStateOf(false) }
     val knownSize = size
     val digits = HexFormat.offsetDigits(knownSize)
 
     Column(Modifier.fillMaxSize().background(Fx.bg)) {
         EditorTopBar(location.name, "Binary file · ${formatBytes(size)} · read-only", onClose) {
-            IconButton(onClick = { menu = true }) { Icon(Icons.Filled.MoreVert, contentDescription = "More", tint = Fx.fg) }
-            DropdownMenu(menu, { menu = false }, containerColor = Fx.panel) {
-                DropdownMenuItem(text = { Text("Go to offset…") }, onClick = { menu = false; goTo = true })
-            }
+            MoreMenu { Item("Go to offset…") { goTo = true } }
         }
         unread.message?.let { Banner(it, Fx.danger, "Retry") { unread = unread.retry() } }
         BoxWithConstraints(Modifier.fillMaxSize()) {
@@ -315,7 +307,6 @@ internal fun LargeTextViewer(location: Location, size: Long?, initialEncoding: T
     val pager = remember(encoding) {
         TextPager({ off -> fs.openInput(location, off) }, size, encoding)
     }
-    var menu by remember { mutableStateOf(false) }
     var goTo by remember { mutableStateOf(false) }
     var pickEncoding by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
@@ -325,10 +316,9 @@ internal fun LargeTextViewer(location: Location, size: Long?, initialEncoding: T
 
     Column(Modifier.fillMaxSize().background(Fx.bg)) {
         EditorTopBar(location.name, "${formatBytes(size)} · read-only (edit limit ${formatBytes(editLimit)} or memory safety limit reached)", onClose) {
-            IconButton(onClick = { menu = true }) { Icon(Icons.Filled.MoreVert, contentDescription = "More", tint = Fx.fg) }
-            DropdownMenu(menu, { menu = false }, containerColor = Fx.panel) {
-                DropdownMenuItem(text = { Text("Go to position…") }, onClick = { menu = false; goTo = true })
-                DropdownMenuItem(text = { Text("Show with another encoding…") }, onClick = { menu = false; pickEncoding = true })
+            MoreMenu {
+                Item("Go to position…") { goTo = true }
+                Item("Show with another encoding…") { pickEncoding = true }
             }
         }
         if (pages.loading) LinearProgressIndicator(Modifier.fillMaxWidth(), color = Fx.accent, trackColor = Fx.panel2)

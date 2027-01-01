@@ -17,6 +17,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -32,6 +35,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -196,3 +200,27 @@ internal fun formatBytes(bytes: Long?): String {
 
 internal fun formatTime(millis: Long): String =
     DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(millis))
+
+@Composable
+internal fun Tool(icon: ImageVector, label: String, tint: Color = Fx.fg, enabled: Boolean = true, onClick: () -> Unit) =
+    IconButton(onClick, enabled = enabled) { Icon(icon, contentDescription = label, tint = if (enabled) tint else Fx.border) }
+
+/** What a [Menu] offers. Each item closes the menu first. */
+internal class MenuItems(private val close: () -> Unit) {
+    @Composable
+    fun Item(label: String, enabled: Boolean = true, trailingIcon: (@Composable () -> Unit)? = null, onClick: () -> Unit) =
+        DropdownMenuItem(text = { Text(label) }, enabled = enabled, trailingIcon = trailingIcon, onClick = { close(); onClick() })
+}
+
+/** A menu that opens at its [button]. */
+@Composable
+internal fun Menu(button: @Composable (open: () -> Unit) -> Unit, items: @Composable MenuItems.() -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        button { open = true }
+        DropdownMenu(open, { open = false }, containerColor = Fx.panel) { MenuItems { open = false }.items() }
+    }
+}
+
+@Composable
+internal fun MoreMenu(items: @Composable MenuItems.() -> Unit) = Menu({ Tool(Icons.Filled.MoreVert, "More", onClick = it) }, items)

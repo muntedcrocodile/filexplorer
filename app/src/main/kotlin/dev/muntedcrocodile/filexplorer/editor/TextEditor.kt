@@ -19,16 +19,11 @@ import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
-import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -47,7 +42,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.input.ImeAction
@@ -676,10 +670,7 @@ internal fun TextEditor(initial: Opened, editLimit: Long, onClose: () -> Unit, o
     val scope = rememberCoroutineScope()
     val tabId = LocalArchiveTab.current
     val session = remember { EditSession(context, createCodeEditor(context), initial.location, editLimit, tabId, onReplaced) }
-    var menu by remember { mutableStateOf(false) }
     var goToLine by remember { mutableStateOf(false) }
-    var encodingMenu by remember { mutableStateOf(false) }
-    var newlineMenu by remember { mutableStateOf(false) }
 
     BackHandler { scope.launch { session.requestClose(onClose) } }
 
@@ -700,6 +691,10 @@ internal fun TextEditor(initial: Opened, editLimit: Long, onClose: () -> Unit, o
         if (session.findOpen) { delay(250); session.runSearch() }
     }
 
+    val encodingItems: @Composable MenuItems.(Boolean) -> Unit = { canSave ->
+        Item("Reopen with encoding…") { scope.launch { session.reopenWithEncoding() } }
+        Item("Save with encoding…", canSave) { scope.launch { session.saveWithEncoding() } }
+    }
     Column(Modifier.fillMaxSize().background(Fx.bg).imePadding()) {
         val subtitle = (if (session.dirty) "Unsaved · " else "") + session.location.display
         EditorTopBar(session.location.name, subtitle, onBack = { scope.launch { session.requestClose(onClose) } }) {
@@ -708,27 +703,17 @@ internal fun TextEditor(initial: Opened, editLimit: Long, onClose: () -> Unit, o
             Tool(Icons.AutoMirrored.Filled.Redo, "Redo", enabled = editable && session.canRedo) { view.redo() }
             Tool(Icons.Filled.Search, "Find", if (session.findOpen) Fx.focus else Fx.fg) { session.findOpen = !session.findOpen }
             Tool(Icons.Filled.Save, "Save", Fx.focus, enabled = editable && session.dirty) { scope.launch { session.save() } }
-            Box {
-                Tool(Icons.Filled.MoreVert, "More") { menu = true }
-                DropdownMenu(menu, { menu = false }, containerColor = Fx.panel) {
-                    DropdownMenuItem(text = { Text("Go to line…") }, onClick = { menu = false; goToLine = true })
-                    DropdownMenuItem(text = { Text("Find and replace") }, enabled = editable, onClick = { menu = false; session.findOpen = true; session.showReplace = true })
-                    DropdownMenuItem(
-                        text = { Text("Wrap long lines") },
-                        trailingIcon = { Checkbox(session.wrap, null, colors = CheckboxDefaults.colors(checkedColor = Fx.accent)) },
-                        onClick = {
-                            menu = false
-                            session.wrap = !session.wrap
-                            view.isWordwrap = session.wrap
-                            EditorSettings.setWordWrap(context, session.wrap)
-                        },
-                    )
-                    DropdownMenuItem(text = { Text("Reopen with encoding…") }, onClick = { menu = false; scope.launch { session.reopenWithEncoding() } })
-                    DropdownMenuItem(text = { Text("Save with encoding…") }, enabled = editable, onClick = { menu = false; scope.launch { session.saveWithEncoding() } })
-                    DropdownMenuItem(text = { Text("Reload from file") }, onClick = {
-                        menu = false
-                        scope.launch { if (session.busy == null && session.confirmDiscard("Reloading")) session.reload() }
-                    })
+            MoreMenu {
+                Item("Go to line…") { goToLine = true }
+                Item("Find and replace", editable) { session.findOpen = true; session.showReplace = true }
+                Item("Wrap long lines", trailingIcon = { Checkbox(session.wrap, null, colors = CheckboxDefaults.colors(checkedColor = Fx.accent)) }) {
+                    session.wrap = !session.wrap
+                    view.isWordwrap = session.wrap
+                    EditorSettings.setWordWrap(context, session.wrap)
+                }
+                encodingItems(editable)
+                Item("Reload from file") {
+                    scope.launch { if (session.busy == null && session.confirmDiscard("Reloading")) session.reload() }
                 }
             }
         }
@@ -753,32 +738,13 @@ internal fun TextEditor(initial: Opened, editLimit: Long, onClose: () -> Unit, o
         ) {
             val small = MaterialTheme.typography.labelMedium
             Text("Ln ${session.line}, Col ${session.column} · ${session.lineCount} lines · ${session.syntax.name}", style = small, color = Fx.muted, modifier = Modifier.weight(1f), maxLines = 1)
-            Box {
-                Text(
-                    if (session.encodingKnown) session.encoding.label else "Unknown encoding",
-                    style = small, color = if (session.encodingKnown) Fx.fg else Fx.warn,
-                    modifier = Modifier.clickable { encodingMenu = true }.padding(horizontal = 6.dp, vertical = 6.dp),
-                )
-                DropdownMenu(encodingMenu, { encodingMenu = false }, containerColor = Fx.panel) {
-                    DropdownMenuItem(text = { Text("Reopen with encoding…") }, onClick = { encodingMenu = false; scope.launch { session.reopenWithEncoding() } })
-                    DropdownMenuItem(text = { Text("Save with encoding…") }, enabled = session.readOnly == null, onClick = { encodingMenu = false; scope.launch { session.saveWithEncoding() } })
-                }
+            StatusMenu(if (session.encodingKnown) session.encoding.label else "Unknown encoding", warn = !session.encodingKnown) {
+                encodingItems(session.readOnly == null)
             }
-            Box {
-                val nl = session.newlines
-                Text(
-                    if (nl.mixed) nl.label else session.newlineForNew.label,
-                    style = small, color = if (nl.mixed) Fx.warn else Fx.fg,
-                    modifier = Modifier.clickable { newlineMenu = true }.padding(horizontal = 6.dp, vertical = 6.dp),
-                )
-                DropdownMenu(newlineMenu, { newlineMenu = false }, containerColor = Fx.panel) {
-                    NewlineStyle.entries.forEach { style ->
-                        DropdownMenuItem(
-                            text = { Text("Convert all line endings to ${style.label}") },
-                            enabled = session.readOnly == null,
-                            onClick = { newlineMenu = false; session.convertNewlines(style) },
-                        )
-                    }
+            val newlines = session.newlines
+            StatusMenu(if (newlines.mixed) newlines.label else session.newlineForNew.label, warn = newlines.mixed) {
+                NewlineStyle.entries.forEach { style ->
+                    Item("Convert all line endings to ${style.label}", session.readOnly == null) { session.convertNewlines(style) }
                 }
             }
         }
@@ -803,8 +769,12 @@ internal fun TextEditor(initial: Opened, editLimit: Long, onClose: () -> Unit, o
 }
 
 @Composable
-private fun Tool(icon: ImageVector, label: String, tint: Color = Fx.fg, enabled: Boolean = true, onClick: () -> Unit) =
-    IconButton(onClick, enabled = enabled) { Icon(icon, contentDescription = label, tint = if (enabled) tint else Fx.border) }
+private fun StatusMenu(label: String, warn: Boolean, items: @Composable MenuItems.() -> Unit) = Menu({ open ->
+    Text(
+        label, style = MaterialTheme.typography.labelMedium, color = if (warn) Fx.warn else Fx.fg,
+        modifier = Modifier.clickable(onClick = open).padding(horizontal = 6.dp, vertical = 6.dp),
+    )
+}, items)
 
 @Composable
 private fun FindBar(session: EditSession, onClose: () -> Unit, launch: (suspend () -> Unit) -> Unit) {

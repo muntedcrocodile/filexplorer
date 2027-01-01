@@ -29,6 +29,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -156,43 +157,53 @@ internal fun copyDirectory(location: Location): Location {
 @Composable
 private fun ExportDraft(draft: Draft) {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
+    val work = rememberWork(draft)
     val name = remember(draft) { "Recovered-${UUID.randomUUID()}.txt" }
     var parent by remember(draft) { mutableStateOf<Location?>(null) }
-    var running by remember { mutableStateOf(false) }
-    var result by remember { mutableStateOf<String?>(null) }
-    TextButton(enabled = !running, onClick = {
-        running = true
-        scope.launch {
-            try {
-                parent = withContext(Dispatchers.IO) { copyDirectory(draft.location) }
-            } catch (e: Exception) {
-                result = "Couldn’t choose a destination. ${e.message}"
-            } finally { running = false }
+    TextButton(enabled = !work.running, onClick = {
+        work.start({ "Couldn’t choose a destination. ${it.message}" }) {
+            parent = withContext(Dispatchers.IO) { copyDirectory(draft.location) }
         }
     }) { Text("Save draft as file…", color = Fx.focus) }
     parent?.let { directory ->
-        ChoiceDialog(directory, "Save draft as file?", "Save a new UTF-8 copy named $name in ${visibleName(directory.display)}? The draft and original stay unchanged.",
-            listOf("Cancel", "Save"), onChoice = { choice ->
-                parent = null
-                if (choice == 1) {
-                    running = true
-                    scope.launch {
-                        try {
-                            val path = withContext(Dispatchers.IO) {
-                                val store = DraftStore.of(context)
-                                store.exportSibling(draft, FileSystems.of(directory), directory, name).display
-                            }
-                            result = "Saved ${visibleName(path)}"
-                        } catch (e: Exception) {
-                            result = "Couldn’t export draft. ${e.message}"
-                        } finally { running = false }
-                    }
+        Confirm(directory, "Save draft as file?", "Save a new UTF-8 copy named $name in ${visibleName(directory.display)}? The draft and original stay unchanged.",
+            "Save", { parent = null }) {
+            work.start({ "Couldn’t export draft. ${it.message}" }) {
+                val path = withContext(Dispatchers.IO) {
+                    DraftStore.of(context).exportSibling(draft, FileSystems.of(directory), directory, name).display
                 }
-            }, onDismiss = { parent = null })
+                work.result = "Saved ${visibleName(path)}"
+            }
+        }
     }
-    result?.let { MessageDialog("Draft export", it) { result = null } }
+    work.result?.let { MessageDialog("Draft export", it) { work.result = null } }
 }
+
+/** One action at a time, and what to tell about it. */
+private class Work(private val scope: CoroutineScope) {
+    var running by mutableStateOf(false)
+        private set
+    var result by mutableStateOf<String?>(null)
+
+    fun start(failure: (Exception) -> String, action: suspend () -> Unit) {
+        running = true
+        scope.launch {
+            try { action() } catch (e: Exception) { result = failure(e) } finally { running = false }
+        }
+    }
+}
+
+@Composable
+private fun rememberWork(key: Any): Work {
+    val scope = rememberCoroutineScope()
+    return remember(key) { Work(scope) }
+}
+
+@Composable
+private fun Confirm(
+    question: Any, title: String, text: String, action: String, onClose: () -> Unit, destructive: Boolean = false, onConfirm: () -> Unit,
+) = ChoiceDialog(question, title, text, listOf("Cancel", action), destructive = if (destructive) setOf(1) else emptySet(),
+    onChoice = { onClose(); if (it == 1) onConfirm() }, onDismiss = onClose)
 
 private suspend fun openLocation(context: Context, location: Location, editLimit: Long, tabId: String?): Loading = withContext(Dispatchers.IO) {
     try {
@@ -215,48 +226,38 @@ private suspend fun openLocation(context: Context, location: Location, editLimit
 private fun PendingSaveRow(
     row: SaveJournal.Pending, journal: SaveJournal, retry: () -> Unit, recover: (Draft) -> Unit, refresh: () -> Unit,
 ) {
-    val scope = rememberCoroutineScope()
+    val work = rememberWork(row)
     var restore by remember(row) { mutableStateOf<Boolean?>(null) }
-    var running by remember(row) { mutableStateOf(false) }
-    var message by remember(row) { mutableStateOf<String?>(null) }
     Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
         Text("Interrupted save · ${visibleName(row.location.name)}", style = MaterialTheme.typography.bodyLarge, color = Fx.fg)
         Text(visibleName(row.location.display), style = MaterialTheme.typography.bodySmall, color = Fx.muted, maxLines = 2)
         Row {
-            TextButton(enabled = !running, onClick = retry) { Text("Retry", color = Fx.focus) }
-            TextButton(enabled = !running, onClick = { restore = true }) { Text("Restore backup…", color = Fx.focus) }
-            TextButton(enabled = !running, onClick = { restore = false }) { Text("Discard", color = Fx.danger) }
+            TextButton(enabled = !work.running, onClick = retry) { Text("Retry", color = Fx.focus) }
+            TextButton(enabled = !work.running, onClick = { restore = true }) { Text("Restore backup…", color = Fx.focus) }
+            TextButton(enabled = !work.running, onClick = { restore = false }) { Text("Discard", color = Fx.danger) }
         }
         row.draft?.let { draft ->
-            TextButton(enabled = !running, onClick = { recover(draft) }) { Text("Open unsaved changes", color = Fx.focus) }
+            TextButton(enabled = !work.running, onClick = { recover(draft) }) { Text("Open unsaved changes", color = Fx.focus) }
             ExportDraft(draft)
         }
     }
     restore?.let { restoring ->
-        ChoiceDialog(
+        Confirm(
             restoring,
             if (restoring) "Restore backup?" else "Discard interrupted save?",
             if (restoring) "Restore ${row.backup} to ${visibleName(row.location.display)} only if the backup verifies and the destination is vacant? The draft and any staged copy at ${row.stage} will be kept."
             else "Remove the recovery record and its unsaved draft for ${visibleName(row.location.display)}? Files on the backend, including ${row.backup} and ${row.stage}, will be left alone.",
-            listOf("Cancel", if (restoring) "Restore" else "Discard"), destructive = if (restoring) emptySet() else setOf(1),
-            onChoice = { choice ->
-                restore = null
-                if (choice == 1) {
-                    running = true
-                    scope.launch {
-                        try {
-                            withContext(Dispatchers.IO) {
-                                if (restoring) journal.restoreBackup(FileSystems.of(row.location), row) else journal.discard(row)
-                            }
-                            refresh()
-                        } catch (e: Exception) { message = e.message ?: "Could not update recovery" }
-                        finally { running = false }
-                    }
+            if (restoring) "Restore" else "Discard", { restore = null }, destructive = !restoring,
+        ) {
+            work.start({ it.message ?: "Could not update recovery" }) {
+                withContext(Dispatchers.IO) {
+                    if (restoring) journal.restoreBackup(FileSystems.of(row.location), row) else journal.discard(row)
                 }
-            }, onDismiss = { restore = null },
-        )
+                refresh()
+            }
+        }
     }
-    message?.let { MessageDialog("Save recovery", it) { message = null } }
+    work.result?.let { MessageDialog("Save recovery", it) { work.result = null } }
 }
 
 /** Lists recovery drafts (unsaved editor changes) by file name and address. */
@@ -311,25 +312,21 @@ fun DraftsScreen(onClose: () -> Unit) {
         }
     }
     confirmDelete?.let { d ->
-        ChoiceDialog(
-            d,
-            "Discard unsaved changes?",
+        Confirm(
+            d, "Discard unsaved changes?",
             "The unsaved changes to ${visibleName(d.fileName)} will be deleted. The file itself is not changed.",
-            listOf("Cancel", "Discard"), destructive = setOf(1),
-            onChoice = { choice ->
-                confirmDelete = null
-                if (choice == 1) scope.launch {
-                    // An editor may have moved or replaced drafts since the list was read.
-                    try {
-                        withContext(Dispatchers.IO) { store.retire(d.location, d.id) }
-                    } catch (e: java.io.IOException) {
-                        toast(context, "Couldn't discard the draft. ${e.message}")
-                    }
-                    revision++
+            "Discard", { confirmDelete = null }, destructive = true,
+        ) {
+            scope.launch {
+                // An editor may have moved or replaced drafts since the list was read.
+                try {
+                    withContext(Dispatchers.IO) { store.retire(d.location, d.id) }
+                } catch (e: java.io.IOException) {
+                    toast(context, "Couldn't discard the draft. ${e.message}")
                 }
-            },
-            onDismiss = { confirmDelete = null },
-        )
+                revision++
+            }
+        }
     }
 }
 

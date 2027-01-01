@@ -111,16 +111,9 @@ object Opener {
         val uri = uris.single()
         val name = names.single()
         val type = if (location is Location.Archive) mimeTypeFor(name) else mimeType ?: mimeTypeFor(name)
-        val intent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, type)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            clipData = ClipData.newRawUri(name, uri)
-            if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        start(context, Intent.createChooser(intent, openChooserTitle(name)).apply {
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        })
+        val intent = Intent(Intent.ACTION_VIEW).setDataAndType(uri, type)
+        if (context !is Activity) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        choose(context, intent, ClipData.newRawUri(name, uri), openChooserTitle(name))
     }
 
     /** Shares [locations] through the system share sheet with temporary read grants. */
@@ -139,18 +132,17 @@ object Opener {
         val intent = if (uris.size == 1) Intent(Intent.ACTION_SEND).putExtra(Intent.EXTRA_STREAM, uris[0])
         else Intent(Intent.ACTION_SEND_MULTIPLE).putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
         intent.type = type
-        intent.clipData = clip
-        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        val chooser = Intent.createChooser(intent, shareChooserTitle(names)).apply {
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        start(context, chooser)
+        choose(context, intent, clip, shareChooserTitle(names))
     }
 
-    private fun start(context: Context, intent: Intent): Outcome = try {
-        context.startActivity(intent); Outcome.Started
-    } catch (e: ActivityNotFoundException) { Outcome.NoApp }
+    /** Lets the user pick an app, which may then read what is in [clip]. */
+    private fun choose(context: Context, intent: Intent, clip: ClipData, title: String): Outcome {
+        intent.clipData = clip
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        val chooser = Intent.createChooser(intent, title).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        if (context !is Activity) chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return try { context.startActivity(chooser); Outcome.Started } catch (_: ActivityNotFoundException) { Outcome.NoApp }
+    }
 
     private fun containerVersion(container: Location) = ArchiveStaging.resolve(container).use { it.generation }
 
