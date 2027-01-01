@@ -97,6 +97,7 @@ internal object Jpeg {
         orientation: Int = 6,
         ifd0: Long = 8,
         ifd1: Long? = null,
+        afterIfd1: Long = 0,
         thumbOffset: Long? = null,
         thumbLength: Long? = null,
         lengthAsShort: Boolean = false,
@@ -110,12 +111,12 @@ internal object Jpeg {
         out.write(o.u16(1))
         out.write(o.entry(0x0112, 3, 1, orientation.toLong()))
         out.write(o.u32(if (withIfd1) ifd1 ?: 26 else 0))
-        // IFD1 at 26: two entries, next = 0
+        // IFD1 at 26: two entries, next = [afterIfd1]
         out.write(o.u16(2))
         out.write(o.entry(0x0201, 4, 1, thumbOffset ?: 56))
         out.write(if (lengthAsShort) o.entry(0x0202, 3, 1, thumbLength ?: thumb.size.toLong())
             else o.entry(0x0202, 4, 1, thumbLength ?: thumb.size.toLong()))
-        out.write(o.u32(0))
+        out.write(o.u32(afterIfd1))
         check(out.size() == 56)
         out.write(thumb)
         return out.toByteArray()

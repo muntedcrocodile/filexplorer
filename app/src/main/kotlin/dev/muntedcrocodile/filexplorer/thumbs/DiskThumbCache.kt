@@ -134,21 +134,21 @@ class DiskThumbCache(
     /** Deletes the thumbnails of one scope (one remote connection, or local/document). Throws when files are left. */
     @Synchronized fun clearScope(scope: String) {
         ensureLoaded()
-        clearDirectory(sha256(scope))
+        clearDirectories(listOf(sha256(scope)))
     }
 
     /** As [clearScope] for every scope but [kept], including ones that nobody can name any more. */
     @Synchronized fun clearAllBut(kept: Set<String>) {
         ensureLoaded()
         val names = kept.map(::sha256)
-        root.list().orEmpty().filter { it !in names }.forEach(::clearDirectory)
+        clearDirectories(root.list().orEmpty().filter { it !in names })
     }
 
-    private fun clearDirectory(name: String) {
-        index.keys.filter { it.startsWith("$name/") }.forEach { total -= index.remove(it)?.size ?: 0 }
-        val dir = File(root, name)
-        dir.deleteRecursively()
-        if (dir.exists()) throw IOException("Thumbnail cache scope could not be deleted")
+    private fun clearDirectories(names: List<String>) {
+        index.keys.filter { it.substringBefore('/') in names }.forEach { total -= index.remove(it)?.size ?: 0 }
+        val dirs = names.map { File(root, it) }
+        dirs.forEach { it.deleteRecursively() }
+        if (dirs.any { it.exists() }) throw IOException("Thumbnail cache scope could not be deleted")
     }
 
     /** Relative paths in eviction order (least recently used first); for tests and diagnostics. */

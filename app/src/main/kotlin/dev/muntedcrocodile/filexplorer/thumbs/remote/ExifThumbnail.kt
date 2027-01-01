@@ -109,7 +109,8 @@ object ExifThumbnail {
                     LONG -> fields[file.u16(entry)] = Field(type, u32(entry + 8))
                 }
             }
-            return Directory(fields, if (hasNext) u32(next) else 0)
+            // A directory that points to itself is damaged: it has no next one.
+            return Directory(fields, if (hasNext) u32(next).takeIf { it != offset } ?: 0 else 0)
         }
 
         private fun first(): Directory? {
