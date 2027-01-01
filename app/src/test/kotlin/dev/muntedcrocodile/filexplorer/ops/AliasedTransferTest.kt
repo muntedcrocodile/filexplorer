@@ -853,6 +853,62 @@ class AliasedTransferTest {
         assertEquals(1, seen)
     }
 
+    /** Stops a move after it deleted the source and before it recorded that, lets [change] act on the copy, and resumes. */
+    private fun resumedAfterRemoval(fs: FileSystem, at: (Path) -> Location, change: () -> Unit): ItemResult {
+        FileSystems.register(fs)
+        val source = write(root.resolve("a.jpg"), "new")
+        Files.delete(file)
+        val spec = spec(at(source), at(photos))
+        var cut = 1
+        while (true) {
+            val next = checkNotNull(interrupt(spec, cut++)) { "never stopped while deleting" }
+            if (next.state.optJSONObject("item0")?.optString("phase") == "deleting") {
+                Files.deleteIfExists(source)
+                change()
+                runBlocking { TransferJob.run(spec, next) }
+                return next.results.last()
+            }
+            Files.deleteIfExists(file)
+            write(source, "new")
+        }
+    }
+
+    private val otherCopy = "The source is gone, but a.jpg is not the complete copy that this job made. Check it."
+
+    @Test fun anInterruptedRemovalIsNotReportedAsMovedWhenTheCopyIsNotTheJobsOwn() {
+        val changes = mapOf<String, () -> Unit>(
+            "cut off" to { Files.write(file, ByteArray(0)) },
+            "same size" to { write(file, "bad") },
+            "another file" to { Files.delete(file); write(file, "someone else's") },
+            "a folder" to { Files.delete(file); Files.createDirectory(file) },
+            "a link" to { Files.delete(file); Files.createSymbolicLink(file, root.resolve("elsewhere")) },
+        )
+        for ((name, change) in changes) for (local in listOf(true, false)) {
+            val sftp = SftpLikeFs()
+            val result = if (local) resumedAfterRemoval(TransferTestFs(root), { it.loc() }, change)
+                else resumedAfterRemoval(sftp, { sftp.at(it) }, change)
+            assertEquals(name, otherCopy, result.message)
+            assertEquals(name, ItemOutcome.FAILED, result.outcome)
+            file.toFile().deleteRecursively()
+            write(file, "older")
+        }
+    }
+
+    @Test fun anInterruptedRemovalIsReportedAsMovedWhenTheCopyIsComplete() {
+        val changes = mapOf<String, () -> Unit>(
+            "untouched" to {},
+            "other times" to { Files.setLastModifiedTime(file, FileTime.fromMillis(1_000)) },
+            "restored from a backup" to { Files.delete(file); write(file, "new") },
+        )
+        for ((name, change) in changes) for (local in listOf(true, false)) {
+            val sftp = SftpLikeFs()
+            val result = if (local) resumedAfterRemoval(TransferTestFs(root), { it.loc() }, change)
+                else resumedAfterRemoval(sftp, { sftp.at(it) }, change)
+            assertEquals("$name ${result.message}", ItemOutcome.DONE, result.outcome)
+            assertEquals("new", Files.readString(file))
+        }
+    }
+
     /** Behaves as versions that did not look at the source while the original was away. */
     private class Unchecked : SftpLikeFs() {
         var dieAfterBackup = false

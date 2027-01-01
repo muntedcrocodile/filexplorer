@@ -14,6 +14,9 @@ from another storage app.
 
 ### Fixed
 
+- If the move of a file is interrupted just after the original was removed, the job now reads the copy again when it
+  goes on. If the copy is incomplete or is another file, Jobs says so. Before, the file was reported as moved if
+  anything had that name.
 - A job that loses its server while it copies an archive says that the connection was lost and to start again, not
   "Broken transport; encountered EOF".
 - The form for a connection keeps the password, key and certificate that you entered when you change the user name,
