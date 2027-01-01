@@ -6,6 +6,7 @@ import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.fs.parentPath
 import dev.muntedcrocodile.filexplorer.fs.visibleName
+import dev.muntedcrocodile.filexplorer.search.Guard
 import dev.muntedcrocodile.filexplorer.search.MatchMode
 import dev.muntedcrocodile.filexplorer.search.Search
 import dev.muntedcrocodile.filexplorer.search.SearchQuery
@@ -71,7 +72,7 @@ class CoreLogicTest {
         assertTrue(filesFirst.none { it.name == ".h" })
     }
 
-    private fun matcher(q: SearchQuery): (String) -> Boolean = Search.nameMatch(q).let { m -> { name -> m.matches(name, Search.Guard()) } }
+    private fun matcher(q: SearchQuery): (String) -> Boolean = Search.nameMatch(q).let { m -> { name -> m.matches(name, Guard()) } }
 
     @Test fun globAndRegexMatching() {
         val glob = matcher(SearchQuery(Location.Local("/"), "*.t?t", MatchMode.GLOB))

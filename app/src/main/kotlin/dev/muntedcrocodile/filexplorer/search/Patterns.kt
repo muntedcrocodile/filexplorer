@@ -4,12 +4,13 @@ package dev.muntedcrocodile.filexplorer.search
 import com.google.re2j.Pattern
 import com.google.re2j.PatternSyntaxException
 import dev.muntedcrocodile.filexplorer.editor.SearchPatternException
+import dev.muntedcrocodile.filexplorer.editor.SearchTimeoutException
 import java.util.BitSet
 
 /**
  * Compiles the user's name and content patterns with RE2/J, never java.util.regex: Android runs that
  * in native code, which nothing can interrupt. RE2/J takes time linear in the text and reads it
- * through the CharSequence, so [Search.Guard] can stop it. Failures are [SearchPatternException]s.
+ * through the CharSequence, so a [Guard] can stop it. Failures are [SearchPatternException]s.
  */
 internal object Patterns {
     /** Most RE2/J instructions in one pattern. Each char of text costs up to one step per instruction. */
@@ -151,7 +152,7 @@ internal object Patterns {
         else "(?:" + pieces.joinToString("\\p{Z}") + "|[^$word])"
 
     /** Runs compiling or matching, both of which recurse once per nested or optional part. */
-    fun <T> bounded(block: () -> T): T =
+    inline fun <T> bounded(block: () -> T): T =
         try { block() } catch (_: StackOverflowError) { throw SearchPatternException(TOO_LARGE) }
 
     private fun build(text: String, caseSensitive: Boolean, multiline: Boolean = false): Pattern = bounded {
@@ -306,4 +307,39 @@ internal object Patterns {
     private val folds: Map<Int, List<Int>> by lazy {
         (0..0x1FFFF).filter { fold(it) != it || Character.toUpperCase(it) != it }.groupBy(::fold)
     }
+}
+
+/**
+ * Time limit and Stop for the matching in one text. [checkActive] throws to stop it. Looked at
+ * before and, through [Checked], inside each match.
+ */
+internal class Guard(private val budgetNanos: Long = Search.REGEX_BUDGET_NANOS, val checkActive: () -> Unit = {}) {
+    private var spent = 0L
+    private var deadline = Long.MAX_VALUE
+    private var ticks = 0
+
+    /** Only the time in here counts. */
+    inline fun <T> timed(block: () -> T): T {
+        val start = System.nanoTime()
+        val remaining = budgetNanos - spent
+        deadline = if (remaining > Long.MAX_VALUE - start) Long.MAX_VALUE else start + remaining
+        try { check(); return Patterns.bounded(block) } finally { spent += System.nanoTime() - start; deadline = Long.MAX_VALUE }
+    }
+
+    private fun check() {
+        checkActive()
+        if (System.nanoTime() >= deadline) throw SearchTimeoutException()
+    }
+
+    /** For each char read. RE2/J may take [Patterns.MAX_PROGRAM] steps per read. */
+    fun tick() { if (++ticks and 63 == 0) check() }
+}
+
+/** [text] for a matcher that [guard] can interrupt. */
+internal class Checked(private val text: CharSequence, private val guard: Guard) : CharSequence by text {
+    override fun get(index: Int): Char {
+        guard.tick()
+        return text[index]
+    }
+    override fun toString() = text.toString()
 }

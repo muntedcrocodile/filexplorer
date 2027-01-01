@@ -3,7 +3,9 @@ package dev.muntedcrocodile.filexplorer.editor
 
 import com.google.re2j.Matcher
 import com.google.re2j.Pattern
+import dev.muntedcrocodile.filexplorer.search.Checked
 import dev.muntedcrocodile.filexplorer.search.ContentMatch
+import dev.muntedcrocodile.filexplorer.search.Guard
 import dev.muntedcrocodile.filexplorer.search.Patterns
 
 data class SearchQuery(
@@ -47,8 +49,10 @@ object TextSearch {
     private const val MAX_TEMPLATE = 64 * 1024
     private val limit = EditBudget().maxChars
 
-    private fun checkRoom(length: Int, adding: Int, max: Int) {
-        if (adding > max - length) throw SearchPatternException("Replacement exceeds the editor memory limit")
+    /** Adds [text] from [start] to [end], unless that is more than [max] chars in all. */
+    private fun StringBuilder.add(text: CharSequence, max: Int, start: Int = 0, end: Int = text.length) {
+        if (end - start > max - length) throw SearchPatternException("Replacement exceeds the editor memory limit")
+        append(text, start, end)
     }
 
     fun compile(q: SearchQuery): Pattern {
@@ -61,138 +65,102 @@ object TextSearch {
         return Pattern.compile(body, if (q.matchCase) 0 else Pattern.CASE_INSENSITIVE)
     }
 
-    private fun Matcher.findFrom(at: Int) = Patterns.bounded { find(at) }
+    private fun guard(timeoutMs: Long, checkActive: () -> Unit = {}) = Guard(timeoutMs * 1_000_000, checkActive)
+
+    /** Runs [use] for each match, the next of which starts after an empty one. */
+    private inline fun Matcher.eachIn(text: CharSequence, use: () -> Unit) {
+        var from = 0
+        while (from <= text.length && find(from)) {
+            use()
+            from = if (end() == start()) end() + 1 else end()
+        }
+    }
 
     fun findAll(text: CharSequence, q: SearchQuery, timeoutMs: Long = DEFAULT_TIMEOUT_MS): SearchResult {
-        val pattern = compile(q)
-        val m = pattern.matcher(Deadline(text, timeoutMs))
+        val guard = guard(timeoutMs)
+        val m = compile(q).matcher(Checked(text, guard))
         var ranges = LongArray(256)
         var count = 0
-        var truncated = false
-        var from = 0
-        while (from <= text.length && m.findFrom(from)) {
-            if (count == MAX_MATCHES) { truncated = true; break }
-            if (count == ranges.size) ranges = ranges.copyOf(ranges.size * 2)
-            ranges[count++] = (m.start().toLong() shl 32) or m.end().toLong()
-            from = if (m.end() == m.start()) m.end() + 1 else m.end()
+        guard.timed {
+            m.eachIn(text) {
+                if (count == MAX_MATCHES) return SearchResult(ranges, count, truncated = true)
+                if (count == ranges.size) ranges = ranges.copyOf(ranges.size * 2)
+                ranges[count++] = (m.start().toLong() shl 32) or m.end().toLong()
+            }
         }
-        return SearchResult(ranges, count, truncated)
+        return SearchResult(ranges, count, truncated = false)
     }
 
     /** Replacement text for the match [start, end), or null if the pattern no longer matches there. */
     fun replacementAt(text: CharSequence, q: SearchQuery, start: Int, end: Int, replacement: String,
                       checkActive: () -> Unit = {}): String? {
-        val deadline = Deadline(text, DEFAULT_TIMEOUT_MS, checkActive)
-        val m = compile(q).matcher(deadline)
-        if (!m.findFrom(start) || m.start() != start || m.end() != end) return null
-        val room = limit - (text.length - (end - start))
-        return if (q.regex) expand(m, replacement, room, deadline) else replacement.also { checkRoom(0, it.length, room) }
+        val guard = guard(DEFAULT_TIMEOUT_MS, checkActive)
+        val m = compile(q).matcher(Checked(text, guard))
+        return guard.timed {
+            if (!m.find(start) || m.start() != start || m.end() != end) return null
+            StringBuilder().apply { addReplacement(m, q, replacement, limit - (text.length - (end - start)), guard) }.toString()
+        }
     }
 
     class Replaced(val text: String, val count: Int)
 
     fun replaceAll(text: CharSequence, q: SearchQuery, replacement: String, timeoutMs: Long = DEFAULT_TIMEOUT_MS,
                    maxChars: Int = limit, checkActive: () -> Unit = {}): Replaced {
-        val deadline = Deadline(text, timeoutMs, checkActive)
-        val m = compile(q).matcher(deadline)
+        val guard = guard(timeoutMs, checkActive)
+        val m = compile(q).matcher(Checked(text, guard))
         val sb = StringBuilder(minOf(text.length, maxChars))
         var last = 0
         var count = 0
-        var from = 0
-        while (from <= text.length && m.findFrom(from)) {
-            checkRoom(sb.length, m.start() - last, maxChars)
-            sb.append(text, last, m.start())
-            val value = if (q.regex) expand(m, replacement, maxChars - sb.length, deadline) else replacement
-            checkRoom(sb.length, value.length, maxChars)
-            sb.append(value)
-            last = m.end()
-            count++
-            if (m.end() == m.start()) {
-                if (m.end() < text.length) {
-                    checkRoom(sb.length, 1, maxChars)
-                    sb.append(text[m.end()])
-                }
-                last = m.end() + 1
-                from = m.end() + 1
-            } else from = m.end()
+        guard.timed {
+            m.eachIn(text) {
+                sb.add(text, maxChars, last, m.start())
+                sb.addReplacement(m, q, replacement, maxChars, guard)
+                last = m.end()
+                count++
+            }
         }
-        if (last < text.length) {
-            checkRoom(sb.length, text.length - last, maxChars)
-            sb.append(text, last, text.length)
-        }
+        sb.add(text, maxChars, last)
         return Replaced(sb.toString(), count)
     }
 
     /**
-     * Expands a regex replacement template: `$0`–`$9…` and `${name}` insert groups,
-     * `\n` `\t` `\r` insert control characters, and `\x` inserts x literally (so `\$` and `\\`).
+     * Adds what replaces the match of [m]. For a regex, [template] can hold `$0`–`$9…` and `${name}` for
+     * groups, `\n` `\t` `\r` for control characters, and `\x` for x literally (so `\$` and `\\`).
      */
-    fun expand(m: Matcher, template: String, maxChars: Int = limit): String =
-        expand(m, template, maxChars, Deadline("", DEFAULT_TIMEOUT_MS))
-
-    private fun expand(m: Matcher, template: String, maxChars: Int, deadline: Deadline): String {
+    private fun StringBuilder.addReplacement(m: Matcher, q: SearchQuery, template: String, max: Int, guard: Guard) {
+        if (!q.regex) return add(template, max)
         if (template.length > MAX_TEMPLATE) throw SearchPatternException("Replacement template is too long")
-        deadline.check()
-        val sb = StringBuilder()
+        fun checkGroup(index: Int) {
+            if (index > m.groupCount()) throw SearchPatternException("The pattern has no group $index")
+        }
         var i = 0
         while (i < template.length) {
-            deadline.tick()
-            val c = template[i]
-            if (c != '$') checkRoom(sb.length, 1, maxChars)
-            when {
-                c == '\\' && i + 1 < template.length -> {
-                    when (val e = template[i + 1]) { 'n' -> sb.append('\n'); 't' -> sb.append('\t'); 'r' -> sb.append('\r'); else -> sb.append(e) }
-                    i += 2
+            guard.tick()
+            val c = template[i++]
+            val next = template.getOrNull(i)
+            if (c == '\\' && next != null) {
+                add(when (next) { 'n' -> "\n"; 't' -> "\t"; 'r' -> "\r"; else -> next.toString() }, max)
+                i++
+            } else if (c == '$' && next == '{') {
+                val close = template.indexOf('}', i)
+                if (close < 0) throw SearchPatternException("Unclosed \${ in replacement")
+                val name = template.substring(i + 1, close)
+                val index = name.toIntOrNull()?.also(::checkGroup)
+                val group = if (index != null) m.group(index) else try { m.group(name) } catch (_: IllegalArgumentException) {
+                    throw SearchPatternException("The pattern has no group named $name")
                 }
-                c == '$' && i + 1 < template.length && template[i + 1] == '{' -> {
-                    val close = template.indexOf('}', i + 2)
-                    if (close < 0) throw SearchPatternException("Unclosed \${ in replacement")
-                    val name = template.substring(i + 2, close)
-                    val g = name.toIntOrNull()?.let { idx ->
-                        if (idx > m.groupCount()) throw SearchPatternException("The pattern has no group $idx")
-                        m.group(idx)
-                    } ?: try { m.group(name) } catch (e: IllegalArgumentException) { throw SearchPatternException("The pattern has no group named $name") }
-                    checkRoom(sb.length, g?.length ?: 0, maxChars)
-                    sb.append(g ?: "")
-                    i = close + 1
-                }
-                c == '$' && i + 1 < template.length && template[i + 1].isDigit() -> {
-                    // Longest group number that exists, like java.util.regex.
-                    var j = i + 2
-                    var idx = template[i + 1] - '0'
-                    if (idx > m.groupCount()) throw SearchPatternException("The pattern has no group $idx")
-                    while (j < template.length && template[j].isDigit()) {
-                        deadline.tick()
-                        val next = idx * 10 + (template[j] - '0')
-                        if (next > m.groupCount()) break
-                        idx = next; j++
-                    }
-                    val group = m.group(idx) ?: ""
-                    checkRoom(sb.length, group.length, maxChars)
-                    sb.append(group)
-                    i = j
-                }
-                else -> { checkRoom(sb.length, 1, maxChars); sb.append(c); i++ }
-            }
+                add(group.orEmpty(), max)
+                i = close + 1
+            } else if (c == '$' && next?.isDigit() == true) {
+                // Longest group number that exists, like java.util.regex.
+                var index = 0
+                do {
+                    guard.tick()
+                    index = index * 10 + (template[i++] - '0')
+                    checkGroup(index)
+                } while (i < template.length && template[i].isDigit() && index * 10 + (template[i] - '0') <= m.groupCount())
+                add(m.group(index).orEmpty(), max)
+            } else add(c.toString(), max)
         }
-        return sb.toString()
-    }
-
-    /** Throws [SearchTimeoutException] from inside the matcher once the deadline passes. */
-    private class Deadline(private val inner: CharSequence, timeoutMs: Long, private val checkActive: () -> Unit = {}) : CharSequence {
-        private val deadline = System.nanoTime() + timeoutMs * 1_000_000
-        private var calls = 0
-        fun check() {
-            checkActive()
-            if (System.nanoTime() >= deadline || Thread.currentThread().isInterrupted) throw SearchTimeoutException()
-        }
-        fun tick() { if (++calls and 0xFFF == 0) check() }
-        override val length get() = inner.length
-        override fun get(index: Int): Char {
-            tick()
-            return inner[index]
-        }
-        override fun subSequence(startIndex: Int, endIndex: Int) = inner.subSequence(startIndex, endIndex)
-        override fun toString() = inner.toString()
     }
 }
