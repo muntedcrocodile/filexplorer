@@ -4,6 +4,7 @@ package dev.muntedcrocodile.filexplorer.thumbs
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.job
 import kotlinx.coroutines.joinAll
@@ -73,6 +74,23 @@ class LifoLimiterTest {
         launch { limiter.withPermit { ran = true } }
         advanceUntilIdle()
         assertEquals(true, ran)
+    }
+
+    @Test fun aWaiterCancelledRightAfterItGotThePermitPassesItOn() = runTest {
+        val limiter = LifoLimiter(1)
+        val gate = CompletableDeferred<Unit>()
+        val ran = mutableListOf<String>()
+        lateinit var chosen: Job
+        launch { limiter.withPermit { gate.await() }; chosen.cancel() } // the chosen one has not resumed yet
+        runCurrent()
+        launch { limiter.withPermit { ran += "next" } }
+        runCurrent()
+        chosen = launch { limiter.withPermit { ran += "chosen" } }
+        runCurrent()
+        gate.complete(Unit)
+        advanceUntilIdle()
+        assertEquals(listOf("next"), ran)
+        assertEquals(0, limiter.running)
     }
 
     @Test fun neverExceedsPermitsAcrossThreads() = runBlocking {
