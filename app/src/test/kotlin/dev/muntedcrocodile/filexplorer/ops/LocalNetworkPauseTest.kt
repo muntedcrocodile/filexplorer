@@ -52,7 +52,7 @@ class LocalNetworkPauseTest {
         override fun stop(session: ForegroundSession) = Unit
     }
     private val queue = JobQueue({ JobJournal(root.resolve("jobs").toFile()) },
-        listOf(DeleteJob, TransferJob).associateBy { it.kind }, foreground, { error("No Android context") }, owner) { true }
+        listOf(DeleteJob, TransferJob).associateBy { it.kind }, foreground, owner) { true }
         .also { it.start() }
     @Volatile private var allowed = false
 

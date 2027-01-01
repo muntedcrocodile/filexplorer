@@ -429,8 +429,7 @@ class LocalNetworkTest {
             }
         }
         try {
-            val queue = JobQueue({ JobJournal(folder.newFolder("jobs")) }, mapOf("test" to kind), foreground,
-                { error("No Android context") }, owner) { true }
+            val queue = JobQueue({ JobJournal(folder.newFolder("jobs")) }, mapOf("test" to kind), foreground, owner) { true }
             queue.start()
             withTimeout(10_000) {
                 val id = queue.submit("test", "Job", JSONObject())

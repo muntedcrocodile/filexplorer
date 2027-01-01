@@ -211,8 +211,7 @@ class ServerCertificateTest {
                     override fun start(session: ForegroundSession) = session.promoted()
                     override fun stop(session: ForegroundSession) = Unit
                 }
-                val queue = JobQueue({ JobJournal(folder.newFolder()) }, mapOf(ChecksumJob.kind to ChecksumJob), foreground,
-                    { error("No Android context") }, owner) { true }
+                val queue = JobQueue({ JobJournal(folder.newFolder()) }, mapOf(ChecksumJob.kind to ChecksumJob), foreground, owner) { true }
                 queue.start()
                 val job = withTimeout(20_000) {
                     val id = queue.submit(ChecksumJob.kind, "Job", JSONObject().put("algorithm", "SHA-256")

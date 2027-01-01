@@ -312,8 +312,7 @@ class LocalNetworkJobsTest {
             val owner = ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS, LinkedBlockingQueue(), ThreadPoolExecutor.DiscardPolicy())
             closers += { owner.shutdownNow(); owner.awaitTermination(5, TimeUnit.SECONDS) }
             return JobQueue({ JobJournal(folder) },
-                listOf(DeleteJob, TransferJob, ChecksumJob, CreateJob, ExtractJob).associateBy { it.kind }, foreground,
-                { error("No Android context") }, owner) { true }.also { it.start() }
+                listOf(DeleteJob, TransferJob, ChecksumJob, CreateJob, ExtractJob).associateBy { it.kind }, foreground, owner) { true }.also { it.start() }
         }
 
         /** What the next start of the app finds. The old queue never goes on. */
