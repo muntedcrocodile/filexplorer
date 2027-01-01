@@ -335,13 +335,13 @@ class ThumbnailPipelineTest {
         assertEquals(2, disk.paths().size)
     }
 
-    @Test fun remoteLoadsAndDocumentsDoNotTakeLocalPermits() = runTest {
+    @Test fun selfLimitingSourcesBypassTheLocalLimiter() = runTest {
         val gate = CompletableDeferred<Bitmap?>()
         val source = FakeSource { gate.await() }
-        val p = pipeline(source, parallelism = 1)
-        val docs = listOf("d1.jpg", "d2.jpg", "d3.jpg").map { Entry(Location.Document("content://tree", it), it, EntryType.FILE) }
-        (listOf("a.jpg", "b.jpg", "c.jpg").map { remoteFile("c", it) } + docs + localFile("l.jpg")).forEach { p.request(it, 96); runCurrent() }
-        assertEquals(listOf("a.jpg", "b.jpg", "c.jpg", "d1.jpg", "d2.jpg", "l.jpg"), source.started)
+        val p = ThumbnailPipeline(memory, disk, CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler)), loadParallelism = 1)
+        p.register(object : SelfLimitingThumbnailSource, ThumbnailSource by source {})
+        listOf("a.jpg", "b.jpg", "c.jpg").forEach { p.request(localFile(it), 96); runCurrent() }
+        assertEquals(listOf("a.jpg", "b.jpg", "c.jpg"), source.started)
         gate.complete(null)
     }
 }
