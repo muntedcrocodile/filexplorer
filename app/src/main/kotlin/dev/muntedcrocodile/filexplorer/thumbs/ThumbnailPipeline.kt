@@ -15,6 +15,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.withContext
+import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -117,8 +118,12 @@ class ThumbnailPipeline(
 
     /** Wipes every remote scope: [connections], and on disk also connections that are not known any more. As [clearScope]. */
     fun clearRemote(connections: Set<String>) {
-        connections.forEach(::clearScope)
-        disk?.clearAllBut(setOf(ThumbKey.SCOPE_LOCAL, ThumbKey.SCOPE_DOCUMENT))
+        var failure: IOException? = null
+        // One connection whose files are left must not keep the pictures of the others.
+        fun attempt(wipe: () -> Unit) = try { wipe() } catch (e: IOException) { failure = failure ?: e }
+        connections.forEach { attempt { clearScope(it) } }
+        attempt { disk?.clearAllBut(setOf(ThumbKey.SCOPE_LOCAL, ThumbKey.SCOPE_DOCUMENT)) }
+        failure?.let { throw it }
     }
 
     private fun clear(scope: String?, wipeDisk: () -> Unit) {
