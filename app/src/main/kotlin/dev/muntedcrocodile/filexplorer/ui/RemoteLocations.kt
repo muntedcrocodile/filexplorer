@@ -3,7 +3,6 @@ package dev.muntedcrocodile.filexplorer.ui
 
 import androidx.compose.foundation.layout.Column
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -11,6 +10,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.sp
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.fs.visibleName
@@ -56,30 +56,15 @@ internal fun RebindDialog(location: Location, profile: Connection, freshPlan: Bo
     }
     val next = location.rebound(profile)
     val account = listOf(profile.domain, profile.username).filter { it.isNotBlank() }.joinToString("\\")
-    val asked = remember(location, profile) { Any() }
-    val answers = remember { PromptGuard<Any>() }
-    val cancel: () -> Unit = { answers.answer(asked) { close() } }
-    AppDialog(
-        onDismissRequest = cancel,
-        title = { ReadInFront(answers, asked); Text("Use this connection?") },
-        text = {
-            DialogBody {
-                Text("Previous address\n" + visibleName(location.display))
-                Text("New address\n" + visibleName(next.display))
-                Text("Account " + visibleName(account.ifBlank { "(default)" }))
-                Text("This location will use the connection's current sign-in.")
-                if (freshPlan) Text("Open a new tab to start the operation again. This job stays paused.")
-            }
-        },
-        confirmButton = {
-            TextButton({
-                answers.answer(asked) {
-                    close()
-                    if (Remote.store.matches(checkNotNull(next.remoteOrigin()))) onConfirm(next)
-                    else AppState.show("Connection changed again. Check the new address.")
-                }
-            }) { Text(if (freshPlan) "Open new tab" else "Use connection") }
-        },
-        dismissButton = { TextButton(cancel) { Text("Cancel") } },
-    )
+    QuestionDialog(Confirmation("Use this connection?", null, if (freshPlan) "Open new tab" else "Use connection"), onCancel = close, onConfirm = {
+        close()
+        if (Remote.store.matches(checkNotNull(next.remoteOrigin()))) onConfirm(next)
+        else AppState.show("Connection changed again. Check the new address.")
+    }, asked = remember(location, profile) { Any() }, titleSize = TextUnit.Unspecified) {
+        Text("Previous address\n" + visibleName(location.display))
+        Text("New address\n" + visibleName(next.display))
+        Text("Account " + visibleName(account.ifBlank { "(default)" }))
+        Text("This location will use the connection's current sign-in.")
+        if (freshPlan) Text("Open a new tab to start the operation again. This job stays paused.")
+    }
 }

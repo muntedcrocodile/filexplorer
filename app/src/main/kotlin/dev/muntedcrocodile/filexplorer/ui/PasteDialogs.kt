@@ -95,22 +95,7 @@ internal fun WaitingDialog(close: () -> Unit) {
                 Rows {
                     item { Text(waitingHint(now), fontSize = 11.sp, lineHeight = 15.sp) }
                     if (problem != null) item { Text("In the folder on screen: $problem", color = Fx.warn, fontSize = 11.sp, lineHeight = 15.sp) }
-                    item {
-                        CheckRow("Keep modification times where supported", options.keepTimes, Modifier.fillMaxWidth()) {
-                            NotedItems.setOptions(now.id, options.copy(keepTimes = it))
-                        }
-                    }
-                    item {
-                        CheckRow("Keep permissions where possible", options.keepPermissions, Modifier.fillMaxWidth()) {
-                            NotedItems.setOptions(now.id, options.copy(keepPermissions = it))
-                        }
-                    }
-                    item {
-                        if (now.cut) CheckRow("Verify by SHA-256: a move always verifies what it copies", true, Modifier.fillMaxWidth(), enabled = false) {}
-                        else CheckRow("Verify copies by SHA-256 read-back", options.verify, Modifier.fillMaxWidth()) {
-                            NotedItems.setOptions(now.id, options.copy(verify = it))
-                        }
-                    }
+                    transferRows(options, now.cut) { NotedItems.setOptions(now.id, it(options)) }.forEach { row -> item { row() } }
                     item { Text("For these items only. Settings has the defaults.", color = Fx.muted, fontSize = 10.sp, modifier = Modifier.padding(bottom = 4.dp)) }
                     items(now.items) { e ->
                         NameAndNote(e, listOfNotNull(visibleName(e.location.display), size(e)).joinToString(" · "),

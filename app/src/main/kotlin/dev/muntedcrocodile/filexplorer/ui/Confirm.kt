@@ -2,11 +2,14 @@
 package dev.muntedcrocodile.filexplorer.ui
 
 import android.net.Uri
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.sp
 import dev.muntedcrocodile.filexplorer.fs.visibleName
 import dev.muntedcrocodile.filexplorer.jobs.JobSnapshot
@@ -14,7 +17,7 @@ import dev.muntedcrocodile.filexplorer.jobs.JobStatus
 import dev.muntedcrocodile.filexplorer.ops.ChecksumJob
 import dev.muntedcrocodile.filexplorer.workspace.ViewSettings
 
-/** What to ask before something is removed or replaced for good. [action] names the button that does it. */
+/** What to ask before something is done that cannot be undone. [action] names the button that does it. */
 internal data class Confirmation(val title: String, val text: String?, val action: String)
 
 /** [size] is what the removal frees, as shown. */
@@ -41,17 +44,28 @@ internal fun clearFinishedQuestion(jobs: List<JobSnapshot>): Confirmation? = job
     }
 }.let { if (it) Confirmation("Clear finished jobs?", "Their results are deleted; files are not affected.", "Clear") else null }
 
-/** Asks [question]. [onClose] runs for both answers, before [onConfirm]. The second half of a double tap answers nothing. */
+/**
+ * Asks [question]. An answer given before the user can have read it is ignored, also the second half of a double tap.
+ * Questions are told apart by [asked].
+ */
 @Composable
-internal fun ConfirmDialog(question: Confirmation, onClose: () -> Unit, onConfirm: () -> Unit) {
-    val asked = remember(question) { Any() }
+internal fun QuestionDialog(
+    question: Confirmation, onCancel: () -> Unit, onConfirm: () -> Unit, asked: Any = remember(question) { Any() },
+    titleSize: TextUnit = 14.sp, color: Color = Color.Unspecified,
+    body: (@Composable ColumnScope.() -> Unit)? = question.text?.let { { Text(it, fontSize = 12.sp) } },
+) {
     val answers = remember { PromptGuard<Any>() }
-    val cancel: () -> Unit = { answers.answer(asked, onClose) }
-    AppDialog(onDismissRequest = cancel, title = { ReadInFront(answers, asked); Text(question.title, fontSize = 14.sp) },
-        text = question.text?.let { { DialogBody { Text(it, fontSize = 12.sp) } } },
-        confirmButton = { TextButton({ answers.answer(asked) { onClose(); onConfirm() } }) { Text(question.action, color = Fx.dangerText) } },
+    val cancel: () -> Unit = { answers.answer(asked, onCancel) }
+    AppDialog(onDismissRequest = cancel, title = { ReadInFront(answers, asked); Text(question.title, fontSize = titleSize) },
+        text = body?.let { { DialogBody(content = it) } },
+        confirmButton = { TextButton({ answers.answer(asked, onConfirm) }) { Text(question.action, color = color) } },
         dismissButton = { TextButton(cancel) { Text("Cancel") } })
 }
+
+/** Asks before something is lost. [onClose] runs for both answers, before [onConfirm]. */
+@Composable
+internal fun ConfirmDialog(question: Confirmation, onClose: () -> Unit, onConfirm: () -> Unit) =
+    QuestionDialog(question, onClose, { onClose(); onConfirm() }, color = Fx.dangerText)
 
 /** Asks before the access the user gave to the document folder [tree] is revoked. */
 @Composable

@@ -1,13 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.ui
 
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.remember
-import androidx.compose.ui.unit.sp
 import dev.muntedcrocodile.filexplorer.fs.visibleName
 import dev.muntedcrocodile.filexplorer.workspace.Format
 import dev.muntedcrocodile.filexplorer.workspace.SizeFormat
@@ -48,17 +44,8 @@ object Consent {
 fun ConsentHost() {
     val pending by Consent.pending.collectAsState()
     val r = pending ?: return
-    val answers = remember { PromptGuard<Consent.Request>() }
-    fun answer(copy: Boolean) { answers.answer(r) { r.answer.complete(copy) } }
-    AppDialog(onDismissRequest = { answer(false) },
-        title = { ReadInFront(answers, r); Text("Copy \"${visibleName(r.name)}\" to this device?", fontSize = 14.sp) },
-        text = {
-            DialogBody {
-                Text("Another app can only open a local copy. This copies " +
-                    (r.bytes?.let { Format.size(it, SizeFormat.DECIMAL) } ?: "a file of unknown size") +
-                    " into FileXplorer's cache (clearable in Settings, under Cache).", fontSize = 12.sp)
-            }
-        },
-        confirmButton = { TextButton({ answer(true) }) { Text("Copy and open") } },
-        dismissButton = { TextButton({ answer(false) }) { Text("Cancel") } })
+    QuestionDialog(Confirmation("Copy \"${visibleName(r.name)}\" to this device?", "Another app can only open a local copy. This copies " +
+        (r.bytes?.let { Format.size(it, SizeFormat.DECIMAL) } ?: "a file of unknown size") +
+        " into FileXplorer's cache (clearable in Settings, under Cache).", "Copy and open"),
+        onCancel = { r.answer.complete(false) }, onConfirm = { r.answer.complete(true) }, asked = r)
 }

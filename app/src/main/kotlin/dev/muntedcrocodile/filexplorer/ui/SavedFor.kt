@@ -16,10 +16,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 internal fun <T : Any> rememberSavedFor(subject: String, shown: String = subject, initial: () -> T): MutableState<T> =
     rememberSaveable(shown, saver = savedFor(subject)) { mutableStateOf(initial()) }
 
-internal fun <T : Any> savedFor(subject: String): Saver<MutableState<T>, ArrayList<Any>> = Saver(
+@Suppress("UNCHECKED_CAST")
+internal fun <T : Any> savedFor(subject: String): Saver<MutableState<T>, Any> = Saver(
     save = { arrayListOf(subject, it.value) },
-    restore = { saved ->
-        @Suppress("UNCHECKED_CAST")
-        if (saved[0] == subject) mutableStateOf(saved[1] as T) else null
-    },
+    restore = { saved -> (saved as? List<*>)?.takeIf { it.size == 2 && it[0] == subject }?.let { mutableStateOf(it[1] as T) } },
 )
