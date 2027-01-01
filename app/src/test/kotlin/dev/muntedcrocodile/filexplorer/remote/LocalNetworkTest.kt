@@ -58,11 +58,9 @@ class LocalNetworkTest {
     private val profiles = listOf(conn, conn.copy(protocol = Protocol.SMB, share = "data"),
         conn.copy(protocol = Protocol.WEBDAV, port = 443))
 
-    private class FixedLogin : RemoteCredentials {
+    private class FixedLogin : NoSignIn() {
         var asked = 0
         override fun password(c: Connection, retry: Boolean) = "pw${++asked}"
-        override fun privateKey(c: Connection, retry: Boolean): String = error("Not used")
-        override fun passphrase(c: Connection, retry: Boolean): String = error("Not used")
         override fun rejected(c: Connection, password: Boolean, privateKey: Boolean, passphrase: Boolean) = Unit
         override fun trustNewHostKey(c: Connection, key: TrustedHostKey) = false
     }

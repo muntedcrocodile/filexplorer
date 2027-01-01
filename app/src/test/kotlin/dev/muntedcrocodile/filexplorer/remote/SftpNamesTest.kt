@@ -135,14 +135,7 @@ class SftpNamesTest {
             override fun delete(path: String) = error("unexpected delete")
             override fun rename(from: String, to: String) = error("unexpected rename")
         }
-        val credentials = object : RemoteCredentials {
-            override fun password(c: Connection, retry: Boolean) = error("unexpected sign-in")
-            override fun privateKey(c: Connection, retry: Boolean) = error("unexpected sign-in")
-            override fun passphrase(c: Connection, retry: Boolean) = error("unexpected sign-in")
-            override fun rejected(c: Connection, password: Boolean, privateKey: Boolean, passphrase: Boolean) = error("rejected")
-            override fun trustNewHostKey(c: Connection, key: TrustedHostKey) = error("unexpected sign-in")
-        }
-        val pool = SessionPool({ conn }, credentials, opener = { session })
+        val pool = SessionPool({ conn }, NoSignIn(), opener = { session })
         try { return block(RemoteFileSystem(pool)) } finally { pool.shutdown() }
     }
 

@@ -222,14 +222,7 @@ class PutBackTest {
     private fun Server.run(state: JSONObject? = null, onRest: (Int) -> Unit = { if (it == 2) down = false }): Run {
         val protocol = when (kind) { Kind.SMB -> Protocol.SMB; Kind.WEBDAV -> Protocol.WEBDAV; else -> Protocol.SFTP }
         val conn = Connection("server", protocol, "Server", "127.0.0.1", share = if (kind == Kind.SMB) "s" else "")
-        val credentials = object : RemoteCredentials {
-            override fun password(c: Connection, retry: Boolean) = error("unexpected sign-in")
-            override fun privateKey(c: Connection, retry: Boolean) = error("unexpected sign-in")
-            override fun passphrase(c: Connection, retry: Boolean) = error("unexpected sign-in")
-            override fun rejected(c: Connection, password: Boolean, privateKey: Boolean, passphrase: Boolean) = error("rejected")
-            override fun trustNewHostKey(c: Connection, key: TrustedHostKey) = error("unexpected sign-in")
-        }
-        val pool = SessionPool({ conn }, credentials, opener = { open(it) }).also { pools += it }
+        val pool = SessionPool({ conn }, NoSignIn(), opener = { open(it) }).also { pools += it }
         FileSystems.register(TransferTestFs(root))
         FileSystems.register(RemoteFileSystem(pool))
         val spec = JSONObject().put("sources", JSONArray().put(source.loc().toJson())).put("move", false)
