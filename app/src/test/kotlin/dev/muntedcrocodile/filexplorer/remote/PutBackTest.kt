@@ -56,6 +56,9 @@ class PutBackTest {
         /** Refuses the app's test files, so that nobody can tell what a rename does. */
         var refusesProbes = false
         var down = false
+        /** Android refuses each new connection because the permission is missing. The reason can be [certain] or not. */
+        var blocked = false
+        var certain = true
         private var generation = 0
         private var started = false
         private var ids = 0L
@@ -102,7 +105,8 @@ class PutBackTest {
             files[to] = if (kind == Kind.WEBDAV) Node(node.bytes, node.time, node.id, "\"${++ids}\"") else node
         }
 
-        fun open(): ProtocolSession {
+        fun open(conn: Connection): ProtocolSession {
+            if (blocked) throw LocalNetwork.blocked(conn, FsException(FsError.DISCONNECTED, "No answer.", LocalNetworkBlocked(null, certain)))!!
             if (down) throw FsException(FsError.DISCONNECTED, "Cannot reach the server")
             return Session(generation)
         }
@@ -207,6 +211,9 @@ class PutBackTest {
     private class Run(val job: FakeJobContext, val rests: List<Long>, val texts: List<String>, val paused: String?) {
         val message get() = job.results.single().message.orEmpty()
         fun hidden(key: String): String = job.state.getJSONObject("item0").getString(key)
+        /** The text of the pause, which must also name the folder. */
+        fun pausedWithoutPlace(): String? = paused?.replaceFirst(Regex(" Check the job result\\. Look in \\S*/d\\."), "")
+        fun hiddenFiles() = "The old file may be ${hidden("backup")}, the new one ${hidden("stageName")}. Both are hidden. $SHOW"
     }
 
     /** One start of the job. [onRest] gets the number of the wait. */
@@ -220,7 +227,7 @@ class PutBackTest {
             override fun rejected(c: Connection, password: Boolean, privateKey: Boolean, passphrase: Boolean) = error("rejected")
             override fun trustNewHostKey(c: Connection, key: TrustedHostKey) = error("unexpected sign-in")
         }
-        val pool = SessionPool({ conn }, credentials, opener = { open() }).also { pools += it }
+        val pool = SessionPool({ conn }, credentials, opener = { open(it) }).also { pools += it }
         FileSystems.register(TransferTestFs(root))
         FileSystems.register(RemoteFileSystem(pool))
         val spec = JSONObject().put("sources", JSONArray().put(source.loc().toJson())).put("move", false)
@@ -425,9 +432,8 @@ class PutBackTest {
         for (kind in Kind.entries - Kind.SFTPGO) {
             val server = server(kind, 1 to Fate.LOST)
             val first = server.run { }
-            val pause = requireNotNull(first.paused)
-            assertTrue(pause, "choose Resume to try to restore the old file" in pause)
-            assertTrue(pause, first.hidden("backup") in pause && "/d" in pause)
+            assertEquals("$kind", "file may be missing on the server. When the server can be reached, choose Resume to try to restore the old file. " +
+                first.hiddenFiles(), first.pausedWithoutPlace())
             assertTrue("$kind", first.job.results.isEmpty())
             assertEquals("$kind", listOf(2, 5, 10, 20, 30, 30, 30).map { it * 1000L }, first.rests)
             val offline = server.run(JSONObject(first.job.state.toString())) { }
@@ -438,6 +444,40 @@ class PutBackTest {
             assertEquals("$kind", old, server.name())
             server.check("$kind", last)
         }
+    }
+
+    /** The phone comes home onto its Wi-Fi in the middle of a Replace, and Android then wants the permission. */
+    @Test fun aBlockedRestorePausesAtOnceAndNamesTheFileAndThePermission() {
+        for (kind in Kind.entries - Kind.SFTPGO) for (at in 0..1) for (newer in listOf(false, true)) {
+            val what = "$kind, cut at $at, newer: $newer"
+            val server = server(kind, at to if (at == 0) Fate.DONE else Fate.LOST)
+            server.before[at] = { server.blocked = true }
+            val first = server.run { }
+            assertEquals(what, "file may be missing on the server. FileXplorer could not reach 127.0.0.1. It is not allowed to connect to " +
+                "devices on your local network. Choose Resume to allow it and try to restore the old file. " + first.hiddenFiles(), first.pausedWithoutPlace())
+            assertEquals(what, emptyList<Long>(), first.rests)
+            val again = server.run(JSONObject(first.job.state.toString())) { }
+            assertTrue("$what: ${again.paused}", "not allowed to connect to devices on your local network" in again.paused!!)
+            assertTrue(what, again.job.results.isEmpty())
+            server.blocked = false
+            server.down = false
+            if (newer) server.files[TARGET] = server.node("somebody else's", 7)
+            val last = server.run(JSONObject(again.job.state.toString()))
+            assertEquals(what, if (newer) hash("somebody else's".toByteArray()) else old, server.name())
+            if (newer) assertTrue("$what: the old file is gone", old in server.hashes().values)
+            else server.check(what, last)
+        }
+    }
+
+    /** The server may also be off, or behind a VPN. So the job waits as usual, and says both. */
+    @Test fun aRestoreThatIsPerhapsBlockedWaitsFirst() {
+        val server = server(Kind.SMB, 1 to Fate.LOST)
+        server.certain = false
+        server.before[1] = { server.blocked = true }
+        val run = server.run { }
+        assertEquals(7, run.rests.size)
+        assertTrue("${run.paused}", run.paused!!.startsWith("file may be missing on the server. FileXplorer can't reach it. It may also need your permission"))
+        assertTrue("${run.paused}", run.paused.endsWith(run.hiddenFiles()))
     }
 
     /** Another program's file with the normal name stays as it is, whenever it arrives. */

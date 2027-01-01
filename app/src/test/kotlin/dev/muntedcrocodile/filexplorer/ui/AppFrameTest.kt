@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.ui
 
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.union
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.remote.Connection
@@ -21,6 +26,43 @@ class AppFrameTest {
         assertFalse(lowTerminal(Page.EXPLORE, keyboard = true, 160.dp))
         assertFalse(lowTerminal(Page.TERMINAL, keyboard = true, 400.dp)) // A phone held upright.
         assertFalse(lowTerminal(Page.TERMINAL, keyboard = true, null))
+    }
+
+    @Test fun onlyATerminalOnItsSideIsLaidOutAheadOfTheKeyboard() {
+        val side = IntSize(846, 411)
+        assertTrue(laidOutAhead(Page.TERMINAL, covered = false, side))
+        assertFalse(laidOutAhead(Page.TERMINAL, covered = false, IntSize(411, 846)))
+        assertFalse(laidOutAhead(Page.TERMINAL, covered = true, side)) // The editor over it moves with the keyboard.
+        for (page in Page.entries - Page.TERMINAL) assertFalse(laidOutAhead(page, covered = false, side))
+    }
+
+    /** Android changes the insets, lays out with what was composed before, and only composes for them in the next frame. */
+    @Test fun theTerminalOnItsSideNeverHasTheNewHeightWithTheOldKeys() {
+        val density = Density(1f)
+        val window = IntSize(846, 411)
+        var keyboard = 0
+        val ime = object : WindowInsets {
+            override fun getLeft(density: Density, layoutDirection: LayoutDirection) = 0
+            override fun getTop(density: Density) = 0
+            override fun getRight(density: Density, layoutDirection: LayoutDirection) = 0
+            override fun getBottom(density: Density) = keyboard
+        }
+        val end = WindowInsets(36, 36, 0, 24).union(ime)
+        fun compose() = aheadLayout(Page.TERMINAL, window, end, ime, density)
+        fun AheadLayout.laidOut() = (window.height - insets.getTop(density) - insets.getBottom(density)) to low
+
+        var composed = compose()
+        val seen = mutableListOf(composed.laidOut())
+        for (next in listOf(235, 0)) {
+            keyboard = next
+            seen += composed.laidOut()
+            composed = compose()
+            seen += composed.laidOut()
+        }
+        val closed = 351 to false
+        val open = 140 to true
+        assertEquals(listOf(closed, closed, open, open, closed), seen)
+        assertEquals(36, composed.insets.getLeft(density, LayoutDirection.Rtl)) // The camera stays where it is.
     }
 
     @Test fun remoteTerminalGivesItsRealReason() {

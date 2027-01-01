@@ -290,7 +290,7 @@ object Ssh {
      * identification, 30 s for the key exchange and 30 s for each sign-in reply.
      */
     fun connect(conn: Connection, creds: RemoteCredentials, socketFactory: SocketFactory? = null): SSHClient =
-        creds.signIn(conn) { signIn(conn, it, socketFactory) }
+        LocalNetwork.connecting(conn) { creds.signIn(conn) { signIn(conn, it, socketFactory) } }
 
     private fun signIn(conn: Connection, login: RemoteCredentials, socketFactory: SocketFactory?): SSHClient {
         ensureCrypto()
@@ -324,7 +324,7 @@ object Ssh {
             } catch (failure: Exception) {
                 throw networkError(conn, failure)
             }
-            if (!trusted) throw FsException(FsError.AUTH, "You did not trust the server's identity, so the connection was not made.", e)
+            if (!trusted) throw FsException(FsError.AUTH, KEY_NOT_TRUSTED, e)
             open(conn.copy(hostKey = seen))
         }
         try {

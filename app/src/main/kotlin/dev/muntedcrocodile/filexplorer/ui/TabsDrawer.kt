@@ -109,9 +109,9 @@ internal fun TabsDrawer(opening: () -> Boolean, onDone: () -> Unit) {
     }
 
     fun explore() { AppState.page = Page.EXPLORE; onDone() }
-    fun newTab(location: Location) {
+    fun newTab(location: Location, tapped: Boolean = false) {
         AppState.closedFolders -= location
-        Workspace.openTab(location)
+        Workspace.openTab(location, tapped = tapped)
         explore()
     }
     fun rowsNow(list: TabsList) = tabsRows(list, AppState.closedSections, AppState.closedFolders, Workspace.state.value.active)
@@ -135,8 +135,8 @@ internal fun TabsDrawer(opening: () -> Boolean, onDone: () -> Unit) {
         val now = rowsNow(latest)
         val row = now.getOrNull(listRow(now, folder)) as? TabsRow.Folder
         when (val tap = tapOn(folder, listShown(row, row != null && state.shows(row.key), lastShown))) {
-            FolderTap.OpenTab -> newTab(folder.location)
-            is FolderTap.GoTo -> { Workspace.activate(tap.tabId); explore() }
+            FolderTap.OpenTab -> newTab(folder.location, tapped = folder.bookmark != null)
+            is FolderTap.GoTo -> { Workspace.activate(tap.tabId, tapped = folder.bookmark != null); explore() }
             FolderTap.ToggleList -> { lastShown = null; AppState.closedFolders = AppState.closedFolders.toggled(folder.location) }
             FolderTap.ShowList -> showList(folder, latest)
         }

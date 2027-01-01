@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.ui
 
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.text.TextAutoSize
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.muntedcrocodile.filexplorer.fs.Location
@@ -61,6 +65,34 @@ internal fun navLabelAutoSize(fontScale: Float): TextAutoSize? =
  */
 internal fun lowTerminal(page: Page, keyboard: Boolean, height: Dp?): Boolean =
     page == Page.TERMINAL && keyboard && height != null && height < 240.dp
+
+/** Whether the app's [window] is wider than high, as on a phone on its side. */
+internal fun onItsSide(window: IntSize): Boolean = window.width > window.height
+
+/**
+ * Whether the page is laid out at once for where the keyboard will stop, not along with it. A terminal on its side
+ * changes its layout with the keyboard, and the shell should hear of one new size, not of one for every frame.
+ */
+internal fun laidOutAhead(page: Page, covered: Boolean, window: IntSize): Boolean =
+    page == Page.TERMINAL && !covered && onItsSide(window)
+
+/** The layout of a page that is [laidOutAhead]: the space it leaves free at the edges, and whether it is a [lowTerminal]. */
+internal class AheadLayout(val insets: WindowInsets, val low: Boolean)
+
+/**
+ * The layout for the space that [end] takes in [window] once the keyboard, which then takes [keyboard], has stopped.
+ * The insets are copied: Android's own change in the layout step already, a frame before the bars and the keys follow, and
+ * the terminal would get the new height with the old keys for that frame. The shell would hear of that size too.
+ */
+internal fun aheadLayout(page: Page, window: IntSize, end: WindowInsets, keyboard: WindowInsets, density: Density): AheadLayout {
+    val top = end.getTop(density)
+    val bottom = end.getBottom(density)
+    val height = (window.height - top - bottom).takeIf { it > 0 }
+    return AheadLayout(
+        WindowInsets(end.getLeft(density, LayoutDirection.Ltr), top, end.getRight(density, LayoutDirection.Ltr), bottom),
+        lowTerminal(page, keyboard.getBottom(density) > 0, height?.let { with(density) { it.toDp() } }),
+    )
+}
 
 /**
  * Space to leave below a message so that it does not cover the bars: the measured heights of the
