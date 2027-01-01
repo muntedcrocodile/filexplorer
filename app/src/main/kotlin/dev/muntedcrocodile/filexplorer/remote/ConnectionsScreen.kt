@@ -206,8 +206,12 @@ internal fun testAfterEndpointChange(state: TestState): TestState = when (state)
  * Whether two states of the form lead to the same server. What was typed to sign in stays then, also with
  * another account, share or folder. It must not reach another server.
  */
-internal fun sameServer(from: Connection, fromPort: String, to: Connection, toPort: String): Boolean =
-    from.protocol == to.protocol && from.host == to.host && fromPort == toPort
+internal fun sameServer(from: Connection, fromPort: String, to: Connection, toPort: String): Boolean {
+    // Compared as Save and Test use them: without spaces around the address, and with the usual port for none.
+    val old = formConnection(from, fromPort)
+    val new = formConnection(to, toPort)
+    return old.protocol == new.protocol && old.host == new.host && old.port == new.port
+}
 
 internal fun protocolTag(p: Protocol): String = when (p) { Protocol.SFTP -> "SFTP"; Protocol.SMB -> "SMB"; Protocol.WEBDAV -> "WebDAV" }
 

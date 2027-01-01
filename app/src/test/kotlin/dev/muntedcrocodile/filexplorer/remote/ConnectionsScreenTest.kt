@@ -256,6 +256,8 @@ class ConnectionsScreenTest {
     @Test fun onlyTheServerDecidesWhetherTypedSecretsStay() {
         for (c in listOf(saved.copy(username = "other"), saved.copy(share = "files"), saved.copy(domain = "WORK"),
             saved.copy(basePath = "/dav"), saved.copy(hostKey = null), saved)) assertTrue(sameServer(saved, "2222", c, "2222"))
+        assertTrue(sameServer(saved, "2222", saved.copy(host = " host "), "2222"))
+        assertTrue(sameServer(saved, "", saved, "22"))
         assertFalse(sameServer(saved, "2222", saved.copy(host = "host2"), "2222"))
         assertFalse(sameServer(saved, "2222", saved.copy(protocol = Protocol.SMB), "2222"))
         assertFalse(sameServer(saved, "2222", saved, "222"))
