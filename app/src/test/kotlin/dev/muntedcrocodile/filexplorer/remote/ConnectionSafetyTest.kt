@@ -110,6 +110,16 @@ class ConnectionSafetyTest {
         assertTrue(s.trust(now, pin))
     }
 
+    @Test fun aSignInThatSavesItsPasswordLeavesAnOpenFormValid() {
+        val s = store()
+        s.save(profile, Secrets("old"))
+        val opened = s.get("a")!!
+        s.remember(opened, Secrets("typed"), true)
+        assertSame(opened, s.get("a"))
+        s.saveEdit(opened, opened.copy(label = "renamed"), Secrets())
+        assertEquals("typed", store().secrets("a").password)
+    }
+
     @Test fun uncheckedPromptDoesNotPersistEvenWithSavedCredentialsAndSubsequentEdits() {
         val s = store()
         s.save(profile, Secrets("old", "key"))

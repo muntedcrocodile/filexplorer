@@ -170,7 +170,9 @@ class ConnectionStore(dir: File, secretDir: File, private val cipher: SecretCiph
         if (optedIn.isEmpty) {
             RemoteCancellation.commit { memory[c.id] = CredentialSnapshot(session, ++nextRevision, memoryOnly, old.edit) }
         } else {
-            commit(conn.copy(saveSecrets = true).inheritSessions(conn), readSaved(conn).merge(optedIn), session, memoryOnly, old.edit)
+            // A sign-in is no edit, so an open form for this connection can still be saved.
+            val profile = if (conn.saveSecrets) conn else conn.copy(saveSecrets = true).inheritSessions(conn)
+            commit(profile, readSaved(conn).merge(optedIn), session, memoryOnly, old.edit)
         }
         return memory.getValue(c.id)
     }
