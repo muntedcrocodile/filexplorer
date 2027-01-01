@@ -39,6 +39,7 @@ class ExtraKeysView @JvmOverloads constructor(context: Context, attrs: Attribute
     val latch = ModifierLatch()
 
     private val density = resources.displayMetrics.density
+    private fun dp(value: Int) = (value * density).roundToInt()
 
     /** How many rows of keys show. A single one is the lower row, with TAB, CTRL, ALT and the arrows. */
     var rows = TerminalKeys.Extra.ROWS.size
@@ -73,21 +74,20 @@ class ExtraKeysView @JvmOverloads constructor(context: Context, attrs: Attribute
         }
         if (side == null) return
         setPadding(if (side == KeySide.LEFT) edge else 0, 0, if (side == KeySide.RIGHT) edge else 0, 0)
-        val line = minOf((SIDE_KEY_HIGHEST_DP * density).roundToInt(), height / childCount)
+        val line = minOf(dp(SIDE_KEY_HIGHEST_DP), height / childCount)
         for (i in 0 until childCount) getChildAt(i).let {
             if (it.layoutParams.height != line) it.layoutParams = it.layoutParams.apply { this.height = line }
         }
     }
 
     /** What the block takes beside the terminal in pixels. */
-    fun widthBeside(edge: Int): Int = edge + KeySide.RIGHT.rows[0].size * (SIDE_KEY_DP * density).roundToInt()
+    fun widthBeside(edge: Int): Int = edge + KeySide.RIGHT.rows[0].size * dp(SIDE_KEY_DP)
 
     /** The least height of the block: its keys are never lower than those of the strip. */
-    val leastHeightBeside: Int get() = KeySide.RIGHT.rows.size * ((KEY_DP * density).roundToInt() + 2 * (1 * density).roundToInt())
+    val leastHeightBeside: Int get() = KeySide.RIGHT.rows.size * (dp(KEY_DP) + 2 * dp(1))
 
     /** What [rows] rows of keys take in pixels. */
-    fun heightOf(rows: Int): Int =
-        if (rows == 0) 0 else rows * ((KEY_DP * density).roundToInt() + 2 * (1 * density).roundToInt()) + 2 * (3 * density).roundToInt()
+    fun heightOf(rows: Int): Int = if (rows == 0) 0 else rows * (dp(KEY_DP) + 2 * dp(1)) + 2 * dp(3)
 
     private val keyViews = HashMap<TerminalKeys.Extra, TextView>()
     private val onLatchChanged: () -> Unit = { refreshModifiers() }
@@ -109,8 +109,7 @@ class ExtraKeysView @JvmOverloads constructor(context: Context, attrs: Attribute
         val beside = side
         if (beside == null) {
             gravity = Gravity.TOP or Gravity.START
-            val p = (3 * density).roundToInt()
-            setPadding((4 * density).roundToInt(), p, (4 * density).roundToInt(), p)
+            setPadding(dp(4), dp(3), dp(4), dp(3))
             for (row in TerminalKeys.Extra.ROWS) {
                 val line = line()
                 for (key in row) line.addView(keyViews.getValue(key).apply { visibility = VISIBLE }, keyParams())
@@ -189,17 +188,11 @@ class ExtraKeysView @JvmOverloads constructor(context: Context, attrs: Attribute
         super.onDetachedFromWindow()
     }
 
-    private fun keyParams() = LayoutParams(0, (KEY_DP * density).roundToInt(), 1f).apply {
-        val m = (1 * density).roundToInt()
-        setMargins(m, m, m, m)
-    }
+    private fun LayoutParams.spaced() = apply { dp(1).let { setMargins(it, it, it, it) } }
+    private fun keyParams() = LayoutParams(0, dp(KEY_DP), 1f).spaced()
+    private fun sideKeyParams() = LayoutParams(dp(SIDE_KEY_DP) - 2 * dp(1), LayoutParams.MATCH_PARENT).spaced()
 
-    private fun sideKeyParams() = LayoutParams((SIDE_KEY_DP * density).roundToInt() - 2 * (1 * density).roundToInt(), LayoutParams.MATCH_PARENT).apply {
-        val m = (1 * density).roundToInt()
-        setMargins(m, m, m, m)
-    }
-
-    private fun plainKey(label: String): TextView = TextView(context).apply {
+    private fun plainKey(label: String, modifier: TerminalKeys.Extra? = null): TextView = TextView(context).apply {
         text = label
         gravity = Gravity.CENTER
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
@@ -217,24 +210,18 @@ class ExtraKeysView @JvmOverloads constructor(context: Context, attrs: Attribute
             override fun onInitializeAccessibilityNodeInfo(host: android.view.View, info: AccessibilityNodeInfo) {
                 super.onInitializeAccessibilityNodeInfo(host, info)
                 info.className = android.widget.Button::class.java.name
+                if (modifier != null) {
+                    info.isCheckable = true
+                    info.isChecked = state(modifier) != ModifierLatch.State.OFF
+                }
             }
         }
     }
 
     @SuppressLint("ClickableViewAccessibility")
-    private fun makeKey(key: TerminalKeys.Extra): TextView = plainKey(key.label).apply {
+    private fun makeKey(key: TerminalKeys.Extra): TextView = plainKey(key.label, key.takeIf { it.isModifier }).apply {
         contentDescription = key.description
         isLongClickable = key.isModifier
-        accessibilityDelegate = object : AccessibilityDelegate() {
-            override fun onInitializeAccessibilityNodeInfo(host: android.view.View, info: AccessibilityNodeInfo) {
-                super.onInitializeAccessibilityNodeInfo(host, info)
-                info.className = android.widget.Button::class.java.name
-                if (key.isModifier) {
-                    info.isCheckable = true
-                    info.isChecked = state(key) != ModifierLatch.State.OFF
-                }
-            }
-        }
         if (key.isModifier) {
             setOnClickListener { latch.tap(key); performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP) }
             setOnLongClickListener {
@@ -302,7 +289,7 @@ class ExtraKeysView @JvmOverloads constructor(context: Context, attrs: Attribute
     /** Off: outlined; armed for the next key: accent tint; locked: strong fill + focus outline. */
     private fun keyBackground(state: ModifierLatch.State) = GradientDrawable().apply {
         cornerRadius = 5 * density
-        val stroke = (1 * density).roundToInt().coerceAtLeast(1)
+        val stroke = dp(1).coerceAtLeast(1)
         when (state) {
             ModifierLatch.State.OFF -> { setColor(TerminalTheme.BG); setStroke(stroke, TerminalTheme.BORDER) }
             ModifierLatch.State.ONCE -> { setColor(blend(TerminalTheme.BG, TerminalTheme.ACCENT, 0.25f)); setStroke(stroke, TerminalTheme.ACCENT) }
