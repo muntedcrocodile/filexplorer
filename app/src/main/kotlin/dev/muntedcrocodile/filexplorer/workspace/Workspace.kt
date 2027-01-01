@@ -145,9 +145,22 @@ open class WorkspaceStore internal constructor(
     val state = _state.asStateFlow()
     private val _dirs = MutableStateFlow<Map<String, DirState>>(emptyMap())
     val dirs = _dirs.asStateFlow()
-    private val loads = mutableMapOf<String, Job>()
-    /** By tab: the last given-up sign-in when the user asked for its list. */
-    private val refusalsSeen = mutableMapOf<String, Long>()
+
+    /** What a tab has while it is open and is never saved. */
+    private class Live {
+        var load: Job? = null
+        /** The last given-up sign-in when the user asked for the list that [load] reads. */
+        var refusalsSeen = 0L
+        var ticket: Ticket? = null
+        /** The shell's folder as last reported. */
+        var cwd: String? = null
+        var pending: Pending? = null
+    }
+    /** A navigation that may still wait for the shell. */
+    private class Pending(val tab: Tab, val reveal: Location?)
+    private val live = mutableMapOf<String, Live>()
+    private fun live(id: String) = live.getOrPut(id) { Live() }
+
     private var started = false
     private var file: File? = null
     private val writer = WorkspaceWriter(scope) { writeWorkspace(checkNotNull(file), it) }
@@ -272,9 +285,7 @@ open class WorkspaceStore internal constructor(
         // Only visible tabs own listings. A hidden tab reloads when it reappears.
         val visible = setOfNotNull(next.active, next.split)
         for (id in dirs.value.keys - visible) {
-            tickets.remove(id)
-            loads.remove(id)?.cancel()
-            refusalsSeen.remove(id)
+            live(id).apply { ticket = null; load?.cancel(); load = null }
             _dirs.value = dirs.value - id
         }
         for (id in visible) {
@@ -288,28 +299,27 @@ open class WorkspaceStore internal constructor(
 
     /** Probes (including archive admission) must still belong to the same navigation. */
     class Ticket internal constructor(val tabId: String, val origin: Location)
-    private val tickets = mutableMapOf<String, Ticket>()
-    private val lastCwd = mutableMapOf<String, String?>()
-    private val pending = mutableMapOf<String, Tab>()
     private val _pendingTargets = MutableStateFlow<Map<String, Location>>(emptyMap())
     /** Per tab, the location a navigation is waiting on the shell to confirm. */
     val pendingTargets = _pendingTargets.asStateFlow()
-    private fun publishPending() { _pendingTargets.value = pending.mapValues { it.value.location } }
+    private fun setPending(id: String, next: Pending?) {
+        live(id).pending = next
+        _pendingTargets.value = if (next == null) pendingTargets.value - id else pendingTargets.value + (id to next.tab.location)
+    }
     class Reveal(val directory: Location, val target: Location)
     private val _reveals = MutableStateFlow<Map<String, Reveal>>(emptyMap())
     val reveals = _reveals.asStateFlow()
-    private val targets = mutableMapOf<String, Location>()
     internal var requestShell: (String, String) -> Boolean = { _, _ -> false }
     internal var onNavigate: (String) -> Unit = {}
     internal var onRejected: (String) -> Unit = {}
 
     @Synchronized
-    fun ticket(tabId: String): Ticket? = state.value.tab(tabId)?.takeIf { tabId !in pending }?.let {
-        Ticket(tabId, it.location).also { ticket -> tickets[tabId] = ticket }
+    fun ticket(tabId: String): Ticket? = state.value.tab(tabId)?.takeIf { live(tabId).pending == null }?.let {
+        Ticket(tabId, it.location).also { ticket -> live(tabId).ticket = ticket }
     }
 
     @Synchronized
-    fun current(ticket: Ticket) = tickets[ticket.tabId] === ticket && state.value.tab(ticket.tabId)?.location == ticket.origin
+    fun current(ticket: Ticket) = live[ticket.tabId]?.ticket === ticket && state.value.tab(ticket.tabId)?.location == ticket.origin
 
     @Synchronized
     fun navigate(tabId: String, location: Location, reveal: Location? = null) {
@@ -334,15 +344,11 @@ open class WorkspaceStore internal constructor(
     }
 
     private fun request(next: Tab, reveal: Location? = null) {
-        val id = next.id
-        tickets.remove(id)
-        pending[id] = next
-        publishPending()
-        targets.remove(id)
-        if (reveal != null) targets[id] = reveal
+        live(next.id).ticket = null
+        setPending(next.id, Pending(next, reveal))
         val location = next.location
-        if (location is Location.Local && requestShell(id, location.path)) return
-        commit(next)
+        if (location is Location.Local && requestShell(next.id, location.path)) return
+        commit(next, reveal)
     }
 
     /**
@@ -352,11 +358,7 @@ open class WorkspaceStore internal constructor(
      * diverged explorer, and the reveal of the abandoned request is not restored.
      */
     @Synchronized
-    fun cancelPending(tabId: String) {
-        if (pending.remove(tabId) == null) return
-        publishPending()
-        targets.remove(tabId)
-    }
+    fun cancelPending(tabId: String) { if (tabId in live) setPending(tabId, null) }
 
     /**
      * Replaces a tab's (unavailable) location with its rebound equivalent without adding history.
@@ -379,12 +381,12 @@ open class WorkspaceStore internal constructor(
     internal fun shellReport(id: String, waiting: Boolean, cwd: String?, connected: Boolean) {
         if (waiting) return
         val tab = state.value.tab(id) ?: return
-        val changed = lastCwd.put(id, cwd) != cwd
-        val next = pending.remove(id)
-        if (next != null) {
-            publishPending()
-            if (connected && cwd != null && next.location == Location.Local(cwd)) return commit(next)
-            targets.remove(id)
+        val own = live(id)
+        val changed = own.cwd != cwd
+        own.cwd = cwd
+        own.pending?.let { next ->
+            setPending(id, null)
+            if (connected && cwd != null && next.tab.location == Location.Local(cwd)) return commit(next.tab, next.reveal)
             onRejected(id)
         }
         // The shell may have moved elsewhere while a request was pending (for example a typed cd).
@@ -393,11 +395,10 @@ open class WorkspaceStore internal constructor(
         }
     }
 
-    private fun commit(next: Tab) {
+    private fun commit(next: Tab, reveal: Location? = null) {
         val id = next.id
-        tickets.remove(id)
-        if (pending.remove(id) != null) publishPending()
-        val reveal = targets.remove(id)
+        live(id).ticket = null
+        setPending(id, null)
         _reveals.value = if (reveal == null) reveals.value - id else reveals.value + (id to Reveal(next.location, reveal))
         onNavigate(id)
         if (state.value.tab(id)?.location == next.location) refresh(id)
@@ -418,9 +419,10 @@ open class WorkspaceStore internal constructor(
         val tab = state.value.tab(tabId) ?: return
         if (tabId != state.value.active && tabId != state.value.split) return
         val location = tab.location
-        val replaced = loads.remove(tabId)?.also { it.cancel() }
-        val seen = if (!automatic) SignIns.refusals else if (replaced != null) refusalsSeen[tabId] ?: 0 else 0
-        refusalsSeen[tabId] = seen
+        val own = live(tabId)
+        val seen = if (!automatic) SignIns.refusals else if (own.load != null) own.refusalsSeen else 0
+        own.load?.cancel()
+        own.refusalsSeen = seen
         val previous = dirs.value[tabId]?.takeIf { it.location == location }
         _dirs.value = dirs.value + (tabId to (previous?.copy(loading = true, error = null) ?: DirState(location)))
         val load = scope.launch(start = CoroutineStart.LAZY) {
@@ -436,18 +438,18 @@ open class WorkspaceStore internal constructor(
             }
             synchronized(this@WorkspaceStore) {
                 // Job identity is the generation, even for A → B → A or repeated refreshes.
-                if (loads[tabId] === coroutineContext[Job] && state.value.tab(tabId)?.location == location) {
-                    loads.remove(tabId)
+                if (own.load === coroutineContext[Job] && state.value.tab(tabId)?.location == location) {
+                    own.load = null
                     _dirs.value = dirs.value + (tabId to result)
                 }
             }
         }
-        loads[tabId] = load
+        own.load = load
         load.start()
     }
 
     @Synchronized
-    internal fun loading(id: String) = loads[id]
+    internal fun loading(id: String) = live[id]?.load
 
     @Synchronized
     fun invalidate() {
@@ -486,10 +488,8 @@ open class WorkspaceStore internal constructor(
                 s.copy(tabs = remaining, active = active, split = split)
             }
         }
-        tickets.remove(id)
-        if (pending.remove(id) != null) publishPending()
-        lastCwd.remove(id)
-        targets.remove(id)
+        setPending(id, null)
+        live.remove(id)
         _reveals.value = reveals.value - id
         closeListeners.forEach { it(id) }
     }
