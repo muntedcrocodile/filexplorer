@@ -38,8 +38,11 @@ object IconGuard {
      */
     const val MAX_VECTORS = 4
 
-    /** Deepest XML nesting followed. */
+    /** Deepest chain of references followed from one file to another. */
     const val MAX_DEPTH = 6
+
+    /** Deepest nesting of elements in one XML file. The framework inflates and draws each level in a call of its own. */
+    const val MAX_NESTING = 50
 
     /** Most parser events read from one XML file. */
     const val MAX_XML_EVENTS = 10_000
@@ -137,12 +140,15 @@ internal class IconWalk(private val resources: IconResources, private var pixels
 
     private fun safeXml(xml: XmlResourceParser, depth: Int): Boolean {
         var events = 0
+        var nesting = 0
         var atRoot = true
         while (true) {
             val event = xml.next()
             if (event == XmlPullParser.END_DOCUMENT) return true
             if (++events > IconGuard.MAX_XML_EVENTS) return false
+            if (event == XmlPullParser.END_TAG) nesting--
             if (event != XmlPullParser.START_TAG) continue
+            if (++nesting > IconGuard.MAX_NESTING) return false
             if (!safeElement(xml.name, atRoot && depth == 0)) return false
             atRoot = false
             for (i in 0 until xml.attributeCount) if (!safeAttribute(xml, i, depth)) return false

@@ -398,6 +398,26 @@ object Ssh {
         errorText(if ((e is TransportException || e is ConnectionException) && causes(e).none { it is FsException })
             FsException(Failure.LOST, name, e, host) else e, name, host)
 
+    /**
+     * What to say when [e] ended a job, or the opening of an archive, because the server could not be reached
+     * any more. Null when it ended for another reason. A failed job has no Retry, so the text says to start again.
+     */
+    internal fun lostText(e: Throwable): String? {
+        val known = causes(e).firstNotNullOfOrNull { it as? FsException }
+        val failure = when {
+            // A text for one particular situation stays.
+            known != null -> known.failure?.takeIf { it == Failure.LOST || it == Failure.TIMEOUT } ?: return null
+            timedOut(e) -> Failure.TIMEOUT
+            causes(e).any { it is TransportException || it is ConnectionException } -> Failure.LOST
+            else -> failureOf(e)?.takeIf { it.error == FsError.DISCONNECTED } ?: return null
+        }
+        return when (failure) {
+            Failure.LOST -> "The connection to the server was lost. Check your network, then start again."
+            Failure.TIMEOUT -> "The server did not answer in time. Check that it is running, then start again."
+            else -> failure.text("", THE_SERVER)
+        }
+    }
+
     private fun causes(e: Throwable) = generateSequence(e) { it.cause }.take(16)
 
     /** SSHJ reports a failed algorithm negotiation as a plain TransportException. Only its text tells. */

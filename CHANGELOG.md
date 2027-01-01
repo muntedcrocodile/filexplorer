@@ -8,6 +8,18 @@ from another storage app.
 
 ## [Unreleased]
 
+### Changed
+
+- An APK whose icon is nested extremely deeply gets no preview.
+
+### Fixed
+
+- A job that loses its server while it copies an archive says that the connection was lost and to start again, not
+  "Broken transport; encountered EOF".
+- The form for a connection keeps the password, key and certificate that you entered when you change the user name,
+  the share, the domain or the folder. Typing the share name after the password removed the password before. If you
+  change the server itself, they are still removed, and the form now says so.
+
 ## [1.1.0] - 2027-01-01
 
 Updating from an earlier version keeps your settings, connections, drafts and home folder. Linux in the

@@ -62,8 +62,8 @@ class IconGuardTest {
     }
 }
 
-/** The start of element [name], or any other event when that is null. */
-private data class IconEvent(val name: String?, val attributes: List<IconAttribute> = emptyList())
+/** The start of element [name], or any other event when that is null. [isEnd] marks the end of an element. */
+private data class IconEvent(val name: String?, val attributes: List<IconAttribute> = emptyList(), val isEnd: Boolean = false)
 
 /** [reference] is the resource an attribute points at, or 0. [isDrawable]: it is `android:drawable`. */
 private data class IconAttribute(val reference: Int, val isDrawable: Boolean = false, val isNumber: Boolean = false)
@@ -76,7 +76,7 @@ private fun parser(events: List<IconEvent>, onClose: () -> Unit): XmlResourcePar
         when (method.name) {
             "next" -> when (val event = events.getOrNull(++at)) {
                 null -> XmlPullParser.END_DOCUMENT
-                else -> if (event.name == null) XmlPullParser.TEXT else XmlPullParser.START_TAG
+                else -> if (event.name != null) XmlPullParser.START_TAG else if (event.isEnd) XmlPullParser.END_TAG else XmlPullParser.TEXT
             }
             "getName" -> events[at].name
             "getAttributeCount" -> events[at].attributes.size
@@ -192,6 +192,19 @@ class IconWalkTest {
         icons.xml(2, *Array(IconGuard.MAX_XML_EVENTS + 1) { IconEvent(null) })
         assertTrue(safe(1))
         assertFalse(safe(2))
+    }
+
+    @Test fun theNestingOfElementsInOneFileIsCapped() {
+        val max = IconGuard.MAX_NESTING
+        val end = IconEvent(null, isEnd = true)
+        fun nested(levels: Int) = List(levels) { IconEvent("inset") } + List(levels) { end }
+        icons.xml(1, *nested(max).toTypedArray())
+        icons.xml(2, *nested(max + 1).toTypedArray())
+        // Elements beside each other are not nested.
+        icons.xml(3, IconEvent("layer-list"), *List(max * 2) { listOf(IconEvent("item"), end) }.flatten().toTypedArray(), end)
+        assertTrue(safe(1))
+        assertFalse(safe(2))
+        assertTrue(safe(3))
     }
 
     @Test fun missingOrUnreadableResourcesAreRefused() {

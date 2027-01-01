@@ -8,6 +8,7 @@ import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.remote.LocalNetwork
 import dev.muntedcrocodile.filexplorer.remote.Remote
 import dev.muntedcrocodile.filexplorer.remote.RemoteCancellation
+import dev.muntedcrocodile.filexplorer.remote.Ssh
 import dev.muntedcrocodile.filexplorer.remote.withRemoteCancellation
 import dev.muntedcrocodile.filexplorer.workspace.Workspace
 import java.util.concurrent.atomic.AtomicInteger
@@ -850,7 +851,7 @@ internal class JobQueue(
         worker.start()
     }
 
-    private fun Throwable.shown() = (this as? FsException)?.userMessage ?: message ?: javaClass.simpleName
+    private fun Throwable.shown() = Ssh.lostText(this) ?: (this as? FsException)?.userMessage ?: message ?: javaClass.simpleName
 
     private inner class ContextImpl(private val task: Task) : JobContext {
         override val id = task.snapshot.id
