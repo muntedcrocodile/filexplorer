@@ -53,6 +53,12 @@ same file by hand:
 python3 shell-runtime/tools/collect_sources.py filexplorer-terminal-sources.tar
 ```
 
+The build collects most licence texts itself. Some are inside a source file or a folder that it does
+not look at. Those are in `app/src/main/assets/notices/`: `fish-*`, `atuin-*`, `apk-tools-*`, `busybox-*`,
+`musl-*` and `netbase-*`. Compare them with the new source when you update a program. They are kept outside
+`shell-runtime`, because a change of its scripts builds the programs again, and a new Linux system
+replaces the one that people have installed.
+
 ### Programs in CI
 
 The setup action in `tools/ci/setup` runs the same scripts and keeps the results in a cache. The key
