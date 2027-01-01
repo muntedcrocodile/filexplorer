@@ -89,6 +89,11 @@ def choices(rules):
     return [set(rules[GPL3]), set(rules[GPL2])]
 
 
+def accepted_licences(rules):
+    """{(package, licence)} of the licences that we accept in one package, although they don't fit."""
+    return {(name, licence) for rule in rules[ACCEPTED] for name in rule['packages'] for licence in rule.get('licences', ())}
+
+
 def check_app(index, rules):
     problems = []
     for entry in index:
@@ -98,8 +103,8 @@ def check_app(index, rules):
         if separate == 'packages' and LINUX not in entry['files']:
             problems.append(f'App: {name} has "packages", which is only for the Linux system')
         if separate == 'packages':
-            # Its licences need not go together.
-            allowed = [set().union(*choices(rules))]
+            # Its licences need not go together, and check_linux looks where the accepted ones are.
+            allowed = [set().union(*choices(rules), {licence for _, licence in accepted_licences(rules)})]
         else:
             allowed = choices(rules) if separate else [set(rules[GPL3])]
         found = [check(name, licence, licences, 'App') for licences in allowed]
@@ -132,10 +137,16 @@ def check_linux(database, rules):
             found[name] = (f'({found[name][0]}) AND {licence}' if found[name][0] else '', found[name][1])
         else:
             problems.append(f'Linux system: {name} is not there. Remove it from "{INSIDE}" in tools/ci/licences.json')
-    accepted = {(name, library) for rule in rules[ACCEPTED] for name in rule['packages'] for library in rule['with']}
+    accepted = {(name, library) for rule in rules[ACCEPTED] for name in rule['packages'] for library in rule.get('with', ())}
+    inside = accepted_licences(rules)
     fitting = {}  # {name: the choices that the package fits by itself}
     for name, (licence, _) in found.items():
-        wrong = [check(name, licence, allowed, 'Linux system') for allowed in choices(rules)]
+        extra = {part for package, part in inside if package == name}
+        for part in extra:
+            # Needed only if the package does not fit without it.
+            if not all(check(name, licence, allowed | extra - {part}, '') for allowed in choices(rules)):
+                problems.append(f'Linux system: {name} no longer needs an exception for {part}. Remove it from tools/ci/licences.json')
+        wrong = [check(name, licence, allowed | extra, 'Linux system') for allowed in choices(rules)]
         fitting[name] = {number for number, problem in enumerate(wrong) if not problem}
         problems += min(wrong, key=len)
     for name in found:
@@ -160,6 +171,8 @@ def check_linux(database, rules):
         parts = ', '.join(f'{part} ({found[part][0]})' for part in sorted(together, key=lambda part: (part != name, part))
                           if len(fitting[part]) == 1)
         problems.append(f'Linux system: {name} and what it loads do not go together: {parts}')
+    problems += [f'Linux system: {name} is not there. Remove its exception from tools/ci/licences.json'
+                 for name in sorted({name for name, _ in inside} - set(found))]
     problems += [f'Linux system: {name} no longer needs an exception for {library}. Remove it from tools/ci/licences.json'
                  for name, library in sorted(accepted - used)]
     return problems

@@ -108,7 +108,8 @@ When you add a package:
 3. Add the licence texts and notices that it asks for, and name them in the entry.
 
 If the licence does not fit, use another package or leave the part out. The exceptions in `licences.json` are
-decisions of the maintainer. The build also stops when one of them is no longer needed.
+decisions of the maintainer: for a program with a library that it loads, or for one licence inside one package.
+The build also stops when one of them is no longer needed.
 
 ## The modified Bouncy Castle
 
