@@ -8,6 +8,17 @@ from another storage app.
 
 ## [Unreleased]
 
+## [1.1.0] - 2027-01-01
+
+Updating from an earlier version keeps your settings, connections, drafts and home folder. Linux in the
+terminal is the same as in 1.0.0.
+
+### Security
+
+- In 1.0.1 and earlier, a file or link whose name ends with a backslash was put into a new ZIP archive with a
+  password without encryption. Such names can come from servers or from the app's home folder. Check such
+  archives. If one holds a name like that, rename the file or link first, then make the archive again.
+
 ### Added
 
 - With the phone on its side and the keyboard open, the extra keys of the terminal stand beside the
@@ -505,7 +516,8 @@ development builds, never in a released version.
 - SSH terminals do not follow the file list, and Android may end them in the background. The
   local shell does not save its history.
 
-[Unreleased]: https://github.com/muntedcrocodile/filexplorer/compare/v1.0.1...main
+[Unreleased]: https://github.com/muntedcrocodile/filexplorer/compare/v1.1.0...main
+[1.1.0]: https://github.com/muntedcrocodile/filexplorer/releases/tag/v1.1.0
 [1.0.1]: https://github.com/muntedcrocodile/filexplorer/releases/tag/v1.0.1
 [1.0.0]: https://github.com/muntedcrocodile/filexplorer/releases/tag/v1.0.0
 [0.2.1]: https://github.com/muntedcrocodile/filexplorer/releases/tag/v0.2.1
