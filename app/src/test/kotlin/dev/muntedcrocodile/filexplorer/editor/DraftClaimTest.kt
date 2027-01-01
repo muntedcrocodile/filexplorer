@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.editor
 
-import dev.muntedcrocodile.filexplorer.archive.JavaIoFileSystem
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FileSystem
@@ -17,32 +16,15 @@ import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.io.IOException
 
-internal fun DraftStore.text(draft: Draft): String? = open(draft)?.text
-
 class DraftClaimTest {
     @get:Rule val temp = TemporaryFolder()
 
-    private val local = object : FileSystem by JavaIoFileSystem {
-        override fun capabilities(location: Location) = JavaIoFileSystem.capabilities(location).copy(publishNoReplace = true)
-        override fun publishNoReplace(staged: Location, newName: String) = rename(staged, newName)
-    }
-
-    private fun DraftStore.keep(location: Location, text: String, now: Long = 1) =
-        save(location, null, TextEncoding.UTF8, NewlineStyle.LF, text, now)
+    private val local = LocalFs()
 
     private fun DraftClaim.write(text: String) = write(null, TextEncoding.UTF8, NewlineStyle.LF, text)
 
     /** Every draft a restarted app can list and restore. */
     private fun texts(dir: File) = DraftStore(dir).run { list().map { recover(it.location, it.id)!!.text }.sorted() }
-
-    private fun legacy(dir: File, location: Location, text: String) {
-        val key = DraftStore(dir).keyFor(location)
-        File(dir, "$key.txt").writeText(text)
-        File(dir, "$key.json").writeText(JSONObject().put("version", 1).put("location", location.toJson())
-            .put("fileName", location.name).put("address", location.display).put("charset", "UTF-8").put("bom", false)
-            .put("newline", "LF").put("savedAt", 100).put("textLength", text.length)
-            .put("textSha256", TextCodec.sha256(text.toByteArray())).toString())
-    }
 
     @Test fun declinedDraftSurvivesTheNextDraft() {
         val dir = temp.newFolder()
@@ -187,7 +169,7 @@ class DraftClaimTest {
     @Test fun legacyDraftIsSetAsideListedAndRestorable() {
         val dir = temp.newFolder()
         val location = Location.Remote("server", "/note")
-        legacy(dir, location, "ä old")
+        legacyDraft(dir, location, "ä old")
         val store = DraftStore(dir)
         val offered = store.find(location)!!
         assertEquals("ä old", store.text(offered))
@@ -199,7 +181,7 @@ class DraftClaimTest {
         DraftClaim(store, location).run { adopt(offered); discard() }
         assertEquals(listOf("B"), texts(dir))
         val other = Location.Local("/other")
-        legacy(dir, other, "legacy")
+        legacyDraft(dir, other, "legacy")
         DraftClaim(store, other).run { adopt(store.find(other)); write("edited") }
         assertEquals(listOf("B", "edited"), texts(dir))
     }
@@ -273,7 +255,7 @@ class DraftClaimTest {
         val location = Location.Local("/note")
         for (old in listOf(false, true)) {
             val dir = temp.newFolder()
-            if (old) legacy(dir, location, "A") else DraftStore(dir).keep(location, "A")
+            if (old) legacyDraft(dir, location, "A") else DraftStore(dir).keep(location, "A")
             val current = File(dir, "${DraftStore(dir).keyFor(location)}.txt")
             val before = current.readBytes()
             // Only the final publication over the current key would succeed.
