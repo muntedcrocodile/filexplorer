@@ -10,6 +10,10 @@ import dev.muntedcrocodile.filexplorer.archive.JavaIoFileSystem
 import dev.muntedcrocodile.filexplorer.archive.TarFixtures
 import dev.muntedcrocodile.filexplorer.archive.TestEnv
 import dev.muntedcrocodile.filexplorer.archive.loc
+import dev.muntedcrocodile.filexplorer.editor.Documents
+import dev.muntedcrocodile.filexplorer.editor.NewlineStyle
+import dev.muntedcrocodile.filexplorer.editor.SaveJournal
+import dev.muntedcrocodile.filexplorer.editor.TextEncoding
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FileSystem
@@ -494,7 +498,11 @@ class RemoteFixtureTest {
         assertTrue(fs.list(root).entries.isNotEmpty())
         val dir = fs.createDirectory(root, "fx-pool-${System.nanoTime()}")
         val f = fs.createFile(dir, "a.txt")
-        fs.writeWithReceipt(f) { it.write("x".toByteArray()) }
+        val bytes = ByteArray(300_000) { (it * 17).toByte() }
+        fs.openStage(fs.stat(f)) { _, _ -> }.use { out ->
+            for (at in bytes.indices step 70_001) out.write(bytes, at, minOf(70_001, bytes.size - at))
+        }
+        assertArrayEquals(bytes, fs.openInput(f).use { it.readBytes() })
         val moved = fs.move(f, root, "fx-moved-${System.nanoTime()}.txt")!!
         fs.delete(moved)
         fs.delete(dir)
@@ -839,6 +847,24 @@ class RemoteFixtureTest {
     @Test fun cutOffReplaceOnSftpGo() = cutOffReplace(goConn("sftpgo"), goCredentials(), "", putsBack = false)
     @Test fun cutOffReplaceOnSmb() = cutOffReplace(smbConn(), FixedCredentials(secret("password")), "", putsBack = true)
     @Test fun cutOffReplaceOnWebDav() = cutOffReplace(davConn(), FixedCredentials(secret("password")), "", putsBack = true)
+
+    // ---------------- editor ----------------
+
+    @Test fun savingOverSftpKeepsThePermissionsOfTheFile() =
+        archiveFolder(sftpConn(), "/data", FixedCredentials(secret("password"))) { s, dir, local ->
+            val path = "${dir.path}/notes.txt"
+            s.openOutput(path).use { it.write("old".toByteArray()) }
+            // No new file gets this mode by itself.
+            s.setMode(path, "615".toInt(8))
+            val file = dir.copy(path = path)
+            val seen = Documents.observe(Remote.fileSystem, file)!!
+            val journal = SaveJournal(local.resolve("saves").toFile())
+            val draft = journal.drafts.save(file, seen, TextEncoding.UTF8, NewlineStyle.LF, "new")
+            Documents.save(Remote.fileSystem, file, "new".toByteArray(), seen, journal, draft)
+            assertEquals("new", String(read(s.openInput(path, 0))))
+            assertEquals("615".toInt(8), s.stat(path).mode)
+            assertEquals(listOf("notes.txt"), s.list(dir.path).map { it.name })
+        }
 
     // ---------------- archives ----------------
 
