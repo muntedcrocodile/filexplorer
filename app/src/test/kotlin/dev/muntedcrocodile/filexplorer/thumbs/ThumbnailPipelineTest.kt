@@ -25,11 +25,13 @@ import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -283,6 +285,23 @@ class ThumbnailPipelineTest {
         assertTrue(memory.keys().isEmpty())
         assertEquals(0, p.usedBytes())
         assertTrue(File(tmp.root, "thumbs").walkTopDown().none { it.isFile })
+    }
+
+    @Test fun aConnectionWhoseFilesAreLeftDoesNotKeepThePicturesOfTheOthers() = runTest {
+        val p = pipeline(FakeSource { codec.bitmap(diskBytes = 100) })
+        val scopes = listOf("stuck", "conn2", "deleted long ago")
+        scopes.forEach { p.request(remoteFile(it, "a.jpg"), 96).also { advanceUntilIdle() }.release() }
+        fun folder(scope: String) = File(tmp.root, "thumbs/${DiskThumbCache.sha256(scope)}")
+        assertTrue(scopes.all { folder(it).isDirectory })
+        folder("stuck").setWritable(false)
+        try {
+            org.junit.Assume.assumeFalse("running as root", folder("stuck").canWrite())
+            assertThrows(IOException::class.java) { p.clearRemote(linkedSetOf("stuck", "conn2")) }
+            assertEquals(listOf("deleted long ago"), memory.keys().map { it.scope })
+            assertEquals(listOf(true, false, false), scopes.map { folder(it).exists() })
+        } finally {
+            folder("stuck").setWritable(true)
+        }
     }
 
     @Test fun clearScopeForgetsThatScopesFailuresAndReloadsItsVisibleTiles() = runTest {

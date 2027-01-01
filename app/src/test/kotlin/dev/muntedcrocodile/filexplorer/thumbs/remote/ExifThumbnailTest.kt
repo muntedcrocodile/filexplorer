@@ -43,7 +43,7 @@ class ExifThumbnailTest {
             Jpeg.tiff(ifd0 = 0),
             Jpeg.tiff(ifd0 = 4),
             Jpeg.tiff(ifd0 = 0xFFFF_FFF0L),
-            Jpeg.tiff(ifd1 = 8), // loops back to IFD0
+            Jpeg.tiff(ifd0 = 26, afterIfd1 = 26), // the first directory has a thumbnail and points to itself
             Jpeg.tiff(ifd1 = 0x7FFF_FFFFL),
             Jpeg.tiff(thumbOffset = 0xFFFF_FFFFL),
             Jpeg.tiff(thumbOffset = 3),
