@@ -65,6 +65,7 @@ import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.fs.visibleName
 import dev.muntedcrocodile.filexplorer.fs.visibleText
+import dev.muntedcrocodile.filexplorer.workspace.Workspace
 import dev.muntedcrocodile.filexplorer.ui.Fx
 import dev.muntedcrocodile.filexplorer.ui.PromptGuard
 import dev.muntedcrocodile.filexplorer.ui.ReadInFront
@@ -487,6 +488,8 @@ private class EditSession(
     }
 
     private suspend fun markSaved(snapshot: Long): Boolean {
+        // Folder tabs show the size and time of the saved file.
+        Workspace.refreshShowing(null)
         val current = finishSave(snapshot, { changes }, {
             dirty = false
             drafted = changes
@@ -907,7 +910,7 @@ private fun FindBar(session: EditSession, onClose: () -> Unit, launch: (suspend 
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Toggle("Aa", "Match case", session.matchCase) { session.matchCase = it }
-            Toggle("Word", "Whole words", session.wholeWord) { session.wholeWord = it }
+            Toggle("Word", "Whole words. Only A to Z, 0 to 9 and _ count as part of a word", session.wholeWord) { session.wholeWord = it }
             Toggle(".*", "Regular expression", session.regex) { session.regex = it }
             Box(Modifier.weight(1f))
             if (session.readOnly == null) {

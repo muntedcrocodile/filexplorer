@@ -79,9 +79,12 @@ import dev.muntedcrocodile.filexplorer.editor.EditorSettings
 import dev.muntedcrocodile.filexplorer.editor.Opener
 import dev.muntedcrocodile.filexplorer.fs.DocumentFileSystem
 import dev.muntedcrocodile.filexplorer.fs.visibleName
+import dev.muntedcrocodile.filexplorer.terminal.KeySide
+import dev.muntedcrocodile.filexplorer.terminal.KeySideSetting
 import dev.muntedcrocodile.filexplorer.terminal.Linux
 import dev.muntedcrocodile.filexplorer.terminal.ShellKind
 import dev.muntedcrocodile.filexplorer.terminal.TerminalRegistry
+import dev.muntedcrocodile.filexplorer.terminal.label
 import dev.muntedcrocodile.filexplorer.thumbs.CacheClear
 import dev.muntedcrocodile.filexplorer.thumbs.CacheUsage
 import dev.muntedcrocodile.filexplorer.workspace.Field
@@ -178,6 +181,7 @@ internal fun SettingsScreen(pickTree: (String) -> Unit) {
                                     when (group) {
                                         SettingsGroup.VIEW -> ViewGroup()
                                         SettingsGroup.EDITOR -> EditorGroup(scope)
+                                        SettingsGroup.TERMINAL -> TerminalGroup()
                                         SettingsGroup.COPY_AND_MOVE -> CopyAndMoveGroup()
                                         SettingsGroup.CACHE -> CacheGroup(cache)
                                         SettingsGroup.REMOTE -> LocationRow("Connections (SFTP, SMB, WebDAV)…", "Manage saved servers") {
@@ -336,8 +340,13 @@ private fun ViewGroup() {
 private fun EditorGroup(scope: CoroutineScope) {
     val context = LocalContext.current
     var limitMiB by rememberSaveable { mutableStateOf<String?>(null) }
+    var smallLimitKiB by rememberSaveable { mutableStateOf<Long?>(null) }
     LaunchedEffect(Unit) {
-        if (limitMiB == null) limitMiB = withContext(Dispatchers.IO) { (EditorSettings.editLimit(context) shr 20).toString() }
+        if (limitMiB == null) {
+            val bytes = withContext(Dispatchers.IO) { EditorSettings.editLimit(context) }
+            if (bytes < (1L shl 20)) smallLimitKiB = bytes shr 10
+            limitMiB = if (smallLimitKiB == null) (bytes shr 20).toString() else ""
+        }
     }
     val problem = editLimitProblem(limitMiB.orEmpty())
     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -351,11 +360,27 @@ private fun EditorGroup(scope: CoroutineScope) {
                     EditorSettings.setEditLimit(context, limit shl 20)
                     (EditorSettings.editLimit(context) shr 20).toString()
                 }
+                smallLimitKiB = null
             }
         }
     }
-    Text("Larger text files open in a read-only streaming viewer.", color = Fx.muted, fontSize = 10.sp)
+    Text(smallLimitKiB?.let { "Current limit is $it KiB. Enter at least 1 MiB to change it." }
+        ?: "Larger text files open read-only. Smaller files may also open read-only if memory is limited.",
+        color = Fx.muted, fontSize = 10.sp)
     LocationRow("Recovery drafts…", "Unsaved edits kept by the editor") { AppState.push(Overlay.Drafts) }
+}
+
+// ---------------------------------------------------------------- Terminal
+
+@Composable
+private fun TerminalGroup() {
+    val context = LocalContext.current
+    var side by remember { mutableStateOf(KeySideSetting.get(context)) }
+    SectionTitle("Keys beside the terminal")
+    FlowRow(Modifier.selectableGroup()) {
+        KeySide.entries.forEach { ChoiceRow(it.label, side == it) { side = it; KeySideSetting.set(context, it) } }
+    }
+    Text("With the phone on its side and the keyboard open.", color = Fx.muted, fontSize = 10.sp)
 }
 
 // ---------------------------------------------------------------- Copy and move

@@ -65,15 +65,19 @@ class SessionPool(
             catch (e: Throwable) { sockets.close(); throw e }
             finally { hook?.close() }
         }
-        Protocol.SMB -> SmbSession.open(conn, creds)
-        Protocol.WEBDAV -> WebDavSession.open(conn, creds)
+        Protocol.SMB -> LocalNetwork.connecting(conn) { SmbSession.open(conn, creds) }
+        Protocol.WEBDAV -> {
+            // WebDAV asks for the password before it connects.
+            val login = OneAttempt(creds.forAttempt())
+            LocalNetwork.connecting(conn) { WebDavSession.open(conn, login) }
+        }
     }
 
     private fun Slot.dispose() { runCatching { session.close() } }
 
     private fun acquire(location: Location.Remote): Slot {
         RemoteCancellation.current?.check()
-        val setup = RemoteCancellation()
+        val setup = RemoteCancellation(parent = RemoteCancellation.current)
         val old: Slot?
         val conn: Connection
         synchronized(this) {
@@ -148,12 +152,24 @@ class SessionPool(
 
     @Synchronized fun current(id: String): ProtocolSession? = idle[id]?.session?.takeIf { it.alive }
 
+    /** Without a session nothing has been sent, so a job can wait here for the permission and go on. */
+    private fun acquireOrWait(location: Location.Remote): Slot {
+        while (true) {
+            try {
+                return acquire(location)
+            } catch (e: FsException) {
+                val pause = e.cause as? LocalNetworkPause ?: throw e
+                if (RemoteCancellation.current?.waitedFor(pause) != true) throw e
+            }
+        }
+    }
+
     private fun openLease(location: Location.Remote, critical: Boolean): Lease {
         val scope = RemoteCancellation.current
         // After Cancel only the job's cleanup still gets here. Its sign-in is sheltered as well.
         val cleanup = if (scope?.unwinding == true) scope.shelter() else null
         val slot = try {
-            if (cleanup == null) acquire(location) else cleanup.run { acquire(location) }
+            if (cleanup == null) acquireOrWait(location) else cleanup.run { acquire(location) }
         } catch (e: Throwable) {
             cleanup?.leave()
             throw e
@@ -182,7 +198,11 @@ class SessionPool(
                 lease.close()
                 if (e is FsException && e.cause is WebDavSession.RecoveryRequired) throw e
                 lease.check()
-                if (!mayRetry || !disconnected || !reconnect()) throw e
+                // A block would stop the next connection too, and the user may just have refused.
+                if (!mayRetry || !disconnected || (e as FsException).cause is LocalNetworkPause || !reconnect()) {
+                    // WebDAV also connects in the middle of a session.
+                    throw (e as? FsException)?.let { LocalNetwork.blocked(lease.slot.connection, it) } ?: e
+                }
                 mayRetry = false
             }
         }

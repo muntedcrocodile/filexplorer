@@ -259,9 +259,12 @@ source too. Just before removal the worker checks the source against the plan an
 its SHA-256 with the copy. Storage can report times in steps of up to two
 seconds, so an edit after that comparison could go unseen if the file was also
 changed just before the job. The comparison therefore waits until 3 seconds after
-the job started. A file on this device needs that only if it was changed within the
-3 seconds before the comparison. The clock of a server can differ, so there every move waits,
-once for the whole job. The same wait comes before the contents check that lets a
+the job started. If the ctime is not the planned one, the job can have accepted it only
+just now, so it waits until 3 seconds after this check instead. A file on this device
+needs either wait only if its modification time or ctime is within the 3 seconds before
+the comparison. The clock of a server can differ, so there every move waits, once for the
+whole job. In a move to another volume, each further hard link to one file can wait up to
+3 seconds, because removing the link before it gave it another ctime. The same wait comes before the contents check that lets a
 job replace one of its own sources. One limit is accepted here: if a server or provider
 returns an old version of the source, the worker can delete a newer one that it
 never saw.
@@ -313,6 +316,8 @@ and a write. These checks do not establish a privilege boundary.
 Recovery treats a journalled, unique random staging name as job-owned when the
 backend has no stable ID. A writer who substitutes another file at that private
 name can race cleanup too.
+If the look right after the publishing MOVE or rename was cut off, recovery accepts the file at the
+final name only when the staging name is gone and a full read gives the recorded SHA-256.
 SFTP and SMB close the exclusive creation handle, then reopen the empty stage
 without creation or truncation and compare the recorded metadata with the open
 handle before writing. Those validators cannot distinguish a substitution with
@@ -467,42 +472,58 @@ link count differ, it saves the new ctime with the removal and expects that one
 from then on. If the look or the save doesn't happen, the other links are kept.
 An edit that restores the file time in the instant before that look is missed.
 
-Shared storage on Android is a FUSE file system. With its write-back cache the
-kernel shows its own ctime for a regular file, which can be earlier than the one
-that the storage below has saved. The saved one appears only after the kernel has
-dropped the file from memory, for example after a restart. `fstat` and
-`AT_STATX_FORCE_SYNC` show the early one too. The difference depends on when the
-last write reached the storage, so no fixed tolerance would be right.
+Two values of a local file can change although nobody touched it:
 
-A copy or move therefore accepts another ctime of a local file only as proof that
-the file is older than the job: it is later than the planned ctime, and more than
-three seconds before the job was created. Everything else must be equal, including
-owner, group and a link count of one. The plan is always made after the job was
-created, so a change after the plan has a later ctime. The three seconds cover
-storage that rounds times down. They only make the rule stricter. What must
-never happen:
+- The device number of a volume. Shared storage on Android is a FUSE file system,
+  which can get another number each time it is mounted, so also after a restart.
+- The ctime of a file. After a start Android scans the storage and gives files that are
+  new since the last start another ctime, up to about a minute later, and so also while a
+  resumed job runs. This includes stages and backups. The kernel can also show an earlier
+  ctime than the one saved below it, until it drops the file from memory. No call
+  shows the saved one sooner.
 
-- A file that changed after the plan is taken for unchanged, even if its size and
-  modification time are the same as before.
-- Another file at the same path is taken for the planned one.
-- A move removes a source whose contents are not proven equal to the copy, or that
-  changed after that proof. The job accepts the other ctime before it reads the
-  source again to compare it, and expects exactly that ctime from then on.
-- The expected ctime of a file moves more than once in a run, so that a change
-  between a check and the read, publication or removal goes unnoticed.
-- A doubtful case is accepted. Without a creation time, or with a ctime that is
-  earlier than planned or too recent, the source counts as changed and is kept.
+What must never happen in a copy or move, also then:
 
-The rule compares times of the device's clock. If the job sees that the clock was
-set back, it saves that and never uses the rule again. It can't see a clock that
-was set back and forward again between two looks, or while the job was not running.
-If in that time a program also edits the file, keeps its size and restores its
-modification time, the job doesn't notice the edit. A copy then holds the contents
-from when the file was read. A move still removes the source only if its contents
-equal the copy.
+- A source is removed although it and its copy were not both read again in this run and
+  found equal, or although its ctime changed after that.
+- A file is replaced or removed because its name, size and modification time match.
+- A stage or backup is taken for the job's own without its random name and its inode, or
+  a stage is published without the SHA-256 that was saved for it.
+- Two addresses of one file count as two files because one device number is old.
+- A job pauses again and again without a reason and a way out.
 
-Deletion jobs, archive jobs, the check before a paste and the editor don't use this
-rule. They still treat another ctime as a change.
+Before a resumed job compares anything, it gives every saved local entry the number that
+its volume has now, and saves that. A volume is known by its path, such as
+`/storage/emulated/0` or `/storage/<ID>`, which receipts of older versions contain too.
+Folders under `/sdcard`, `/mnt/sdcard` and `/storage/self/primary` are in the shared storage of the
+current Android user. They count as the same volume, so that one file still has one number under
+all its addresses. These three paths themselves are links and stay outside this rule.
+This alone permits nothing: the inode and everything else must still match. So the
+job goes on neither with another card nor in another folder at the same path. If the
+destination folder is missing or has another inode, the job pauses, says which folder it is,
+and asks to connect the storage or to cancel the job and start it again. Numbers of
+other places, such as the app's own folder, are not changed.
+
+A job that waited in the queue, or was cut off before it saved a plan, has only the items and
+the folder that the user chose. Before the first comparison they get the numbers of now too,
+in each run. The same folder rule applies to them.
+
+If only the ctime of a local file differs, that says nothing about its contents, so the job
+reads it. Type, inode, size, modification time, mode, link count, owner and group must be equal.
+
+- The job has not read the source yet, also if it has no plan yet: there is nothing to compare it with. The source is
+  copied as it is now. If a program edited it since the plan, kept its size and
+  restored its modification time, the copy holds the edited contents. Nothing is lost.
+- The job has read it before, or it is a stage or the published copy: the job reads it
+  again, compares it with the saved SHA-256 and from then on expects the ctime from before that
+  reading. If the ctime changes again, it reads once more, at most three times. Then it keeps
+  both files and says why. This also covers a scan between the last check and the removal.
+- The job never read a file that it is to replace. With another ctime the user's choice of
+  Replace no longer counts for it. Both files stay, and the item must be started again.
+
+A deletion job has no saved contents either, so it still refuses such files. Archive jobs
+and the editor's drafts still treat another number or ctime as a change. The editor puts a
+backup back by its SHA-256 and inode, whatever its volume's number is.
 
 Each transfer records a fresh stage name before creation or conditional PUT,
 and the backup name before replacement. Recovery checks all three names.

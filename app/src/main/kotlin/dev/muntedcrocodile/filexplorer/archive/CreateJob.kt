@@ -16,6 +16,11 @@ import dev.muntedcrocodile.filexplorer.jobs.JobContext
 import dev.muntedcrocodile.filexplorer.jobs.JobKind
 import dev.muntedcrocodile.filexplorer.jobs.JobManager
 import dev.muntedcrocodile.filexplorer.jobs.Transfer
+import dev.muntedcrocodile.filexplorer.remote.waitsForUser
+import java.io.File
+import java.io.InputStream
+import java.io.OutputStream
+import java.nio.file.attribute.FileTime
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -33,10 +38,6 @@ import org.apache.commons.compress.compressors.gzip.GzipCompressorOutputStream
 import org.apache.commons.compress.compressors.xz.XZCompressorOutputStream
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.File
-import java.io.InputStream
-import java.io.OutputStream
-import java.nio.file.attribute.FileTime
 
 /**
  * Creates a ZIP, TAR, TAR.GZ or TAR.XZ archive from files and directories (recursively, links
@@ -185,6 +186,10 @@ object CreateJob : JobKind {
                 watch.checkpoint()
                 ctx.progress(done, totalBytes, count, items.size, item.path)
                 val e = item.entry
+                var problem: String? = null
+                if (item !in leftOut && e.type != EntryType.DIRECTORY) {
+                    problem = writer.refusal(item.path)?.also { leftOut.add(item) }
+                }
                 // What the first attempt reported as left out stays out.
                 if (item !in leftOut) when (e.type) {
                     EntryType.DIRECTORY -> { writer.directory(item.path, e); stored++ }
@@ -192,7 +197,7 @@ object CreateJob : JobKind {
                         val target = e.linkTarget
                         if (target == null) {
                             leftOut.add(item)
-                            report(item.path, ItemOutcome.FAILED, "The link target could not be read")
+                            problem = "The link target could not be read"
                         } else {
                             if (retry) requireUnchanged(item)
                             writer.symlink(item.path, e, target)
@@ -205,9 +210,9 @@ object CreateJob : JobKind {
                             FileSystems.of(item.location).openInput(item.location)
                         } catch (x: FsException) {
                             // The first attempt may have stored it. Don't finish an archive that lost it.
-                            if (retry) throw x
+                            if (retry || x.waitsForUser()) throw x
                             leftOut.add(item)
-                            report(item.path, ItemOutcome.FAILED, x.userMessage); null
+                            problem = x.userMessage; null
                         }
                         val before = watch.pauses
                         input?.use { writer.file(item.path, e, it, watch) { n -> ctx.progress(done + n, totalBytes, count, items.size, item.path) } }
@@ -218,6 +223,8 @@ object CreateJob : JobKind {
                     else -> Unit // collect() has already left out and reported special files.
                 }
                 count++
+                ctx.progress(done, totalBytes, count, items.size, item.path)
+                problem?.let { report(item.path, ItemOutcome.FAILED, it) }
             }
             writer.finish()
             buffered.flush()
@@ -292,6 +299,8 @@ object CreateJob : JobKind {
 
     /** Format-specific archive writing. */
     private abstract class Writer {
+        /** Why a file or link cannot be stored under this name, or null. Asked before any of it is read or written. */
+        open fun refusal(path: String): String? = null
         abstract fun directory(path: String, e: Entry)
         abstract fun symlink(path: String, e: Entry, target: String)
         /** Writes the file; returns bytes stored. */
@@ -326,8 +335,12 @@ object CreateJob : JobKind {
     private class ZipWriter(out: OutputStream) : Writer() {
         private val zip = ZipArchiveOutputStream(out).apply { setUseZip64(Zip64Mode.AsNeeded) }
 
-        private fun entry(name: String, e: Entry, unixMode: Int) = ZipArchiveEntry(name).apply {
-            setUnixMode(unixMode)
+        /** A new entry has DOS rules for its name until it has a Unix mode, so the name is set again after that. */
+        private class NamedEntry(name: String, unixMode: Int) : ZipArchiveEntry(name) {
+            init { setUnixMode(unixMode); setName(name) }
+        }
+
+        private fun entry(name: String, e: Entry, unixMode: Int) = NamedEntry(name, unixMode).apply {
             e.modified?.let { setLastModifiedTime(FileTime.fromMillis(it)) }
         }
 
@@ -373,6 +386,10 @@ object CreateJob : JobKind {
             header.versionMadeBy = (3 shl 8) or 51 // Unix, spec 5.1 (AES)
         }
 
+        /** zip4j takes such a name for a folder. */
+        override fun refusal(path: String) =
+            if (path.endsWith('\\')) "A ZIP archive with a password cannot hold a file or link whose name ends with a backslash" else null
+
         override fun directory(path: String, e: Entry) {
             zip.putNextEntry(params("$path/", e, encrypt = false))
             unix(zip.closeEntry(), 0x4000 or dirMode(e), dir = true)
@@ -381,17 +398,25 @@ object CreateJob : JobKind {
         override fun symlink(path: String, e: Entry, target: String) {
             zip.putNextEntry(params(path, e, encrypt = true))
             zip.write(target.toByteArray(Charsets.UTF_8))
-            unix(zip.closeEntry(), 0xA000 or 0x1ff, dir = false)
+            unix(requireEncrypted(zip.closeEntry(), path), 0xA000 or 0x1ff, dir = false)
         }
 
         override suspend fun file(path: String, e: Entry, input: InputStream, ctx: JobContext, onBytes: (Long) -> Unit): Long {
             zip.putNextEntry(params(path, e, encrypt = true))
             val n = copyChecked(input, zip, e.size, ctx, onBytes, path)
-            unix(zip.closeEntry(), 0x8000 or fileMode(e), dir = false)
+            unix(requireEncrypted(zip.closeEntry(), path), 0x8000 or fileMode(e), dir = false)
             return n
         }
 
         override fun finish() = zip.close()
+    }
+
+    /** Ends the job, so that no archive is published, unless the entry just written is encrypted. */
+    internal fun requireEncrypted(header: net.lingala.zip4j.model.FileHeader?, path: String): net.lingala.zip4j.model.FileHeader {
+        if (header == null || !header.isEncrypted || header.encryptionMethod != EncryptionMethod.AES) {
+            throw FsException(FsError.IO, "$path could not be encrypted. No archive was created.")
+        }
+        return header
     }
 
     private class TarWriter(format: ArchiveFormat, out: OutputStream) : Writer() {

@@ -80,6 +80,8 @@ data class Capabilities(
     val localShell: Boolean = false,
     /** Why a capability is limited, shown to the user. */
     val note: String? = null,
+    /** Why the location could not be reached. The other values are then only cautious defaults. */
+    val unreachable: String? = null,
     /** Can publish a staged regular file without overwriting another entry. */
     val publishNoReplace: Boolean = false,
     /** Can retain a recoverable backup during replacement. Does not imply atomicity. */
@@ -128,6 +130,8 @@ interface FileSystem {
     /** Parent location, or null when [location] is a root/grant/connection/archive boundary. */
     fun parent(location: Location): Location?
     fun child(dir: Location, name: String): Location
+    /** The path that stays the same for the volume of [location] whenever Android mounts it, or null if there is none. */
+    fun volume(location: Location): String? = null
     fun capabilities(location: Location): Capabilities
 
     fun openInput(location: Location, offset: Long = 0): InputStream

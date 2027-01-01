@@ -10,11 +10,13 @@ or later, on 64-bit ARM phones and tablets. Get it with [Obtainium or as an APK]
 
 Keep backups of files that matter, and read the [known limits](#known-limits) first.
 
-File jobs, archives, the editor, the terminal and Linux were tested on one 64-bit ARM phone with
-Android 17, on a userdebug build of LineageOS, not the maker's own system. Test servers: OpenSSH, Samba
-and Apache (WebDAV); for SFTPGo and rclone only connecting and opening a file. The update from 0.2.1
-was tested with builds signed with a test key. On GrapheneOS only the terminal with fish and Linux was
-tried, with an earlier test build. Not tried: TalkBack and other phones.
+Version 1.0.0 was tested on one 64-bit ARM phone with its file jobs, archives, the editor, the
+terminal and Linux. It ran Android 17, on a userdebug build of LineageOS, not the maker's own
+system. Test servers: OpenSSH, Samba and Apache (WebDAV); for SFTPGo and rclone only connecting and
+opening a file. The update from 0.2.1 was tested with builds signed with a test key. On GrapheneOS
+only the terminal with fish and Linux was tried, with an earlier test build. Not tried: TalkBack and
+other phones. The notes of [1.0.1](docs/releases/v1.0.1.md) and [1.1.0](docs/releases/v1.1.0.md) say
+what was tested again for those versions.
 
 <!--
 Screenshots: remove this comment's markers once the files exist.
@@ -50,17 +52,17 @@ Screenshots: remove this comment's markers once the files exist.
   between the phone and servers. You can also copy files out of an archive. Paste first checks
   whether the files have changed.
 - **File operations.** Copy, move, delete, checksum, extract and compress run as jobs that
-  you can pause, resume or cancel, with a result for each item. If a name is taken, you
-  choose replace, skip or keep both. When a move has to copy a file, the copy is compared
+  you can pause, resume or cancel. **Jobs** shows up to 500 results per job, with failures and
+  skipped items first. If a name is taken, you choose replace, skip or keep both. When a move has to copy a file, the copy is compared
   by SHA-256 before the original is deleted.
 - **Archives.** Open ZIP, 7z, TAR, TAR.GZ, TAR.BZ2 and TAR.XZ like folders, including
   password-protected ZIP and 7z. Create ZIP (optionally with AES-256 encryption), TAR,
   TAR.GZ and TAR.XZ.
 - **Text editor.** Syntax highlighting, find and replace with regular expressions, go to
-  line, undo and redo. It keeps the file's encoding and line endings, saves drafts, and
-  notices when the file changes elsewhere. Very large and binary files open in read-only
-  text and hex viewers.
-- **Search.** Find files by name, type, size, age or the text inside them.
+  line, undo and redo. It keeps the encoding and line endings of text it can open, saves drafts,
+  and notices when the file changes elsewhere. Large files can open read-only. Binary files and
+  some older text encodings open in the hex viewer, where you cannot choose an encoding.
+- **Search.** Find files by name, type, size, age or the UTF-8 text inside them.
 - **File details.** Change permissions, create links, and see inode, device and block
   information where the storage provides it.
 
@@ -99,6 +101,7 @@ The package name is `dev.muntedcrocodile.filexplorer`.
 | All files access | To list and change shared storage. You grant it in Android's settings, which open only when you tap **Grant** in a shared folder, or the button for it under **Settings → Storage access**. | Shared storage may look empty or incomplete. Folders from the folder picker, servers and the app's own folder still work. |
 | Notifications | To show running jobs and terminals, and jobs that need your choice or had problems. Android asks once, the first time you open **Jobs** or a local terminal. | Jobs and terminals still run. Follow jobs in the app instead. |
 | Network | To reach the servers you add. Granted at install. Some systems, such as GrapheneOS, let you turn it off. | Servers, and terminal commands that use the network, do not work. Everything on the phone does. |
+| Local network, on Android 17 and later | To reach servers on your own network, such as a NAS at home. Android may call it "nearby devices". FileXplorer asks when you open or test a connection that needs it in **Connections**, tap its bookmark, tap **Retry** in its tab or tap **Resume** on a job that waits for it. | Servers on your own network, and terminal commands that use it, do not work. Servers on the internet still do. To change it later, open Android's settings for FileXplorer, then **Permissions** → **Nearby devices**. |
 | Foreground service, keep awake | To keep jobs and local terminals running while you use other apps, and to keep the processor awake while a job is working. Granted at install. | You cannot turn these off. |
 
 The folder picker gives access to the folder you choose and nothing else. You can revoke it
@@ -133,6 +136,8 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
   changed, or if the server can replace files when it renames one, as SFTPGo does. An archive job doesn't
   put it back either. The job's result names both files and says which is the old one. Turn on **Show
   hidden entries** in **Settings**, check them, and rename the one you want to keep.
+- On an SFTP server without hard links, another program that saves a file under the same name at the very
+  moment the old file is put back can still lose that file.
 - Some WebDAV servers give neither a file's size in the folder list nor its length when it is
   downloaded. If the connection breaks there, that can look like the end of the file. The copy is then
   too short, and a move can delete the original. If the list shows no sizes on your server, copy
@@ -176,12 +181,25 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
   the delete runs.
 - An interrupted copy cannot carry on from the middle of a file. The app starts that file
   again or reports it as failed, and keeps the original.
-- Android can correct the change time of a file in shared storage some time after it was written.
-  Deleting such a file, or creating or extracting an archive, can then be refused because the file
-  seems to have changed. Nothing is lost. Start the action again. A copy or move can
-  still refuse a file that was written less than about three seconds before you started it.
+- After a restart, Android can give storage and new files other internal values, although nobody
+  changed them. Check unfinished jobs in **Jobs** after a restart.
+  - A deletion waits for you to choose **Resume** to confirm the remaining work. If the job
+    asks for a new confirmation, select the remaining files and confirm again.
+  - Creating or extracting an archive can fail. What was already extracted stays. Start it again.
+  - A copy or move can continue after a restart. If a source is missing when the job first
+    checks its files, the job can fail. Make the source available and start a new job.
+  - A file that a copy or move was to replace can stay as it was. The result says so.
+  - If the restart cuts off the upload of a file to a server, or the replacement of a file, the job
+    does not finish that file. The result lists names to check. Some of those files may already be gone.
+  - **Do this for all conflicts in this job** still holds. The job asks again if the restart came before
+    the answer was saved, if the file it had asked about has changed since, or if the job was started in
+    1.0.1 or earlier.
+  - The editor can say that a file has changed when you open an unsaved draft.
 - If you choose **Replace** while moving a file from a server or a folder-picker folder, the
-  original is kept. The job's results say so.
+  original is kept. The job's results say so. This also happens when you cancel such a move, start it
+  again and replace the files that are already there.
+- If the app is stopped while it deletes files, for example because Android closes it, the file that it
+  was deleting at that moment can stay after **Resume**. The result names it. Delete it again.
 - Moving a folder that is on a WebDAV server or in a folder-picker folder leaves the source
   folders there. The job can still end as **Completed**, and its results say "Source folder
   kept". Files that were skipped or kept are still in those folders, so delete a folder
@@ -192,17 +210,25 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
   save a new file.
 - Some SFTP servers, such as rclone's, give FileXplorer no safe way to claim a file name. It
   does not create, copy, save or rename files there, and says that no file was changed.
-- Changing only upper and lower case in a name, such as `Photo` to `photo`, fails on shared storage
-  and SD cards. Rename it to a different name first, then to the name you want.
+- Changing only upper and lower case in a name, such as `Photo` to `photo`, takes two steps on shared
+  storage and SD cards. If the app is stopped in between, the item keeps the name `photo (renaming)`.
+  Rename it again to the name you want. The stop can also leave an empty file or folder under `photo`
+  or `photo (renaming)`, beside your item. Look which of the two is empty, delete it, then rename again.
 - Android limits how long background transfers may run. A long job can pause until you
   open the app and resume it.
 - Without root, the app cannot see other apps' private data or change a local file's owner.
-- Search lists the first 5,000 matches and counts the rest. It searches only the first 8 MiB
-  of each file's contents.
+- Search checks entries up to 64 levels below the starting folder. Start farther down to search
+  deeper folders. It lists the first 5,000 matches and counts the rest.
+- Content search reads the first 8 MiB of each file as UTF-8. It skips files that look binary,
+  including many UTF-16 files. Search cannot read encrypted files inside an archive. Extract them
+  and search the copies. If a file is small enough to open in the editor, you can use **Find** there.
 - Other apps cannot open a file in FileXplorer through "Open with" or "Share".
 
 **Servers**
 
+- Very large server folders can fail to open or show only some entries. SFTP and SMB allow up
+  to 200,000 entries or 32 MB of listing text, whichever comes first. WebDAV limits the response
+  to 10,000 entries and 4 MiB. Split large folders on the server if necessary.
 - SMB needs version 3 and an account, not guest access. WebDAV needs HTTPS, and some
   changes also need the server to supply strong ETags.
 - If a server stops answering during an upload, **Cancel** can take about 30 seconds. The result names
@@ -210,12 +236,12 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
 - Copying many small files to an SFTP server can take several seconds per file.
 - SFTP cannot rule out that another user on the server swaps part of a path between the
   app's check and its use of the file.
-- If the password of an SFTP connection is not saved, and a tab opens its folder and its
-  terminal at the same time, the app can ask for the password twice. The terminal then says
-  "Credentials changed. Sign in again." and "Could not connect". Tap **Reconnect**.
+- If a WebDAV server lets anyone open its top folder and its password is not saved, the app can
+  ask for the password twice when two of its parts open the server at the same time.
 - To make thumbnails, the app reads the images, videos and PDFs you scroll past in a
   server folder, up to 25 MiB each, on mobile data too. This cannot be turned off.
-- Searching file contents on a server downloads up to 8 MiB of each file it checks.
+- Content search checks the first 8 MiB of each file. The server can send more data if the
+  connection reads ahead.
 
 **Terminal**
 
@@ -238,6 +264,9 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
 
 **Archives**
 
+- Before you extract an archive from a server, the app may ask to copy it to the phone first. If the app is
+  stopped during that copy, the job cannot go on, and asks you to cancel it and start a new extraction.
+  Once the copy is complete, **Resume** goes on.
 - Archives are read-only once created. RAR is not supported, and new 7z archives cannot
   be created. An encrypted ZIP hides the contents of its files but not their names.
 - Symbolic links are not extracted to shared storage, folder-picker folders or servers. Links

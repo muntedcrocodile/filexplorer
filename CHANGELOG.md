@@ -10,13 +10,158 @@ from another storage app.
 
 ### Changed
 
+- An APK whose icon is nested extremely deeply gets no preview.
+
+### Fixed
+
+- A job that loses its server while it copies an archive says that the connection was lost and to start again, not
+  "Broken transport; encountered EOF".
+- The form for a connection keeps the password, key and certificate that you entered when you change the user name,
+  the share, the domain or the folder. Typing the share name after the password removed the password before. If you
+  change the server itself, they are still removed, and the form now says so.
+
+## [1.1.0] - 2027-01-01
+
+Updating from an earlier version keeps your settings, connections, drafts and home folder. Linux in the
+terminal is the same as in 1.0.0.
+
+### Security
+
+- In 1.0.1 and earlier, a file or link whose name ends with a backslash was put into a new ZIP archive with a
+  password without encryption. Such names can come from servers or from the app's home folder. Check such
+  archives. If one holds a name like that, rename the file or link first, then make the archive again.
+
+### Added
+
+- With the phone on its side and the keyboard open, the extra keys of the terminal stand beside the
+  text, in two rows of larger keys. The terminal shows more lines, with fewer characters in each.
+  **•••** changes six of the keys to `/`, `-`, HOME, END, PGUP and PGDN, and back. The keys are on the
+  right, and **Settings > Terminal** moves them to the left. If there is too little room, for example
+  in a split screen, they stay below the text.
+
+### Changed
+
+- With the phone on its side, a program in the terminal hears of one new size when the keyboard opens
+  or closes, not of many while it slides.
+- After `exit` in an SSH terminal, opening the terminal again from another page or tab starts a new shell, as
+  **Reconnect** does. If you only left the app and came back, or the connection failed or was lost,
+  **Reconnect** still waits for you.
+- After `exit` or **End local shells**, reopening the terminal starts a new shell in the folder
+  shown in the file list. **Restart** does the same. If that folder is unavailable, the shell
+  tries a previous folder or its home folder. **Restart** still appears if the shell ends while
+  you are looking at it or cannot start.
+- On Android 17 and later, FileXplorer asks for your permission before it connects to a server
+  on your own network. It asks when you open or test such a connection in **Connections**, tap its
+  bookmark, tap **Retry** in its tab or tap **Resume** on a job that waits for it, and never by itself.
+  Without the permission, a job on such a server pauses and says why. After you allow it and tap
+  **Resume**, the job goes on where it stopped. Only an extraction that was interrupted while it
+  copied the archive into the app may have to be started again, and then says so. Terminal commands
+  need the same permission to reach your own network, but do not ask for it.
+- If a WebDAV server's certificate is refused, the message now says why and what to do: it has
+  expired, is not valid yet, was made for another address, comes from an authority that the phone
+  does not know, or was signed by the server itself. Before, most of these only said "not trusted".
+- On Android 17 and later, Android refuses a WebDAV server whose public certificate is missing from
+  the public logs of certificates, if the connection has no certificate authority of its own. The
+  message says so.
+- The Android shell now has the Android robot as its icon, and the Linux shell has Tux, the Linux penguin.
+
+### Fixed
+
+- On shared storage, renaming a file or folder so that only upper and lower case change, such as
+  `Report.txt` to `report.txt`, works. Before, it was refused with "already exists". The item is called
+  `report (renaming).txt` for a moment, and keeps that name if the app is stopped just then.
+- After a connection loss, expand the paused job to see where the old file may be hidden.
+  **Resume** can try to restore it.
+- A message now says when a job has been added to Jobs, even if it is still waiting to start.
+- After an interrupted replacement, Jobs explains which copies to keep while you check them.
+- Opening a symbolic link over SFTP now suggests opening the file it points to.
+- The connection form explains when FileXplorer asks for a password or key with **Remember** off.
+- **Word** in the editor's search now says which characters count as part of a word: A to Z, 0 to 9 and _.
+- Search inside an archive now says how to search encrypted files: extract them and search the copies, or use
+  Find for a file that opens in the editor.
+- Search now explains that a server can send more than the first 8 MiB checked in each file.
+- The connection form keeps its settings when Android recreates the screen. Re-enter any unsaved
+  password, private key or passphrase.
+- Screen readers can announce “Connecting…” as the connection row changes.
+- **Edit limit** no longer accepts 0 MiB. If you entered 0 before, Settings shows the 64 KiB limit in use.
+- A failed server transfer now explains connection errors alongside any file names you need to check.
+- A stalled download from a server that you cancel no longer counts as a failed item, unless a file stays
+  behind. The result then names that file.
+- When a document provider cannot finish saving a file, the message explains the storage problem.
+- **Test connection** now gives a plain error message if the test fails unexpectedly.
+- If a server folder disappears while you create an item, the message names the folder to check.
+- A move that leaves the original in place after Replace now finishes with problems. If the
+  server disconnects while the job checks whether it can remove a folder, the job says so.
+- Content search reports files with invalid UTF-8 and no longer treats the size limit as the end
+  of a line.
+- Copy and Move say whether the link target could not be read or the destination cannot create
+  links.
+- Search names folders where it stopped at the depth limit.
+- When a Windows share rejects a file name, Paste and Extract now say which name it rejected.
+- If a job pauses for confirmation while the app restarts in the background, it now sends a
+  notification.
+- Content search names files it cannot search as UTF-8 text.
+- Search lists files that were only searched up to the size limit.
+- Search names files whose size or modification time it needs but cannot read.
+- Extract shows the full number of skipped files even when there are too many to list.
+- After an interruption, Delete and Move no longer treat a failed document lookup as proof that the
+  file was deleted.
+- A move that keeps a source folder now says why. This alone does not count as a problem.
+- An incomplete folder listing now gives the reason when available and names up to five unreadable
+  local entries.
+- A copy that leaves out a special file now finishes with problems.
+- When a folder is skipped or cannot be copied, its result says how many items in it were left out.
+- A cancelled upload now names the empty file that may have reserved its name on an SFTP server.
+- After an interrupted Replace on this device, the job no longer asks you to check a temporary file
+  that has already been renamed.
+- Extract counts a file only once when its upload fails and a partial file may still appear on the
+  server.
+- A copy or move waits for the source storage to reconnect if it goes away before the job has a
+  plan.
+- "Do this for all conflicts in this job" still holds when the job goes on after the app was closed or
+  restarted. Before, the job asked again. It still asks again about the file of that question if the file
+  has changed since. A job that was started in 1.0.1 asks once more.
+- A job with many small files showed "0 items" for a long time, although files were already done. The
+  count is now the number of finished items, also while the job waits for an answer, after a cancel and
+  after a restart.
+- While a copy or move checked a file, the job showed the size of that file as its total, such as
+  "14 B of 14 B". It now keeps the total of the whole job.
+- After saving a file in the editor, the file list shows its new size and time.
+- **Extract** for an archive inside another archive now offers the folder of the outer archive. Before, it
+  offered a folder inside the archive, where nothing can be written.
+- A server without a saved password asks once when two parts of the app sign in at the same time,
+  such as the file list and the terminal. Before, it asked twice, and the second one failed with
+  "Credentials changed. Sign in again." Cancelling the question now ends both. A job that waited
+  for it pauses, and **Resume** signs in. The question does not come back until you choose **Retry**
+  or **Resume**, or open the folder again. A WebDAV server that lets anyone open its top folder can
+  still ask twice.
+- If you cancel the sign-in question of a copy, move, deletion, new archive or extraction, or don't answer
+  it within 10 minutes, the job pauses and **Resume** asks again. Before, it failed or ended with problems.
+  If that happens in the middle of an upload, or while a folder is created on the server, that item can
+  still end as a problem after **Resume**. Its source is kept.
+- A file, folder or link with a backslash in its name keeps that name in a new ZIP archive.
+- A new ZIP archive with a password reports a file whose name ends with a backslash as not added.
+- The editor never finished colouring an HTML or XML file with a slash in an unusual place inside a tag, such
+  as `<a href=/page>`, and kept the processor busy. It now colours such files.
+
+## [1.0.1] - 2026-12-29
+
+Updating from 1.0.0 or 0.2.1 keeps your settings, connections, drafts and home folder. Linux in the terminal
+is the same as in 1.0.0.
+
+### Security
+
+- A specially made archive could crash 1.0.0 when you opened it. No file is lost by that.
+
+### Changed
+
 - Extracting an archive with thousands of files is much faster. Each file took longer than the one
   before.
 - When Compress makes an archive with so many files that the app may be unable to open it again, the
   job's result says so.
 - If the connection to a server is lost while a copy or move replaces a file there, the job now
-  reconnects and puts the old file back under its name. It tries for about two minutes, then it
-  pauses, and **Resume** tries again. Before, you had to rename a hidden file by hand.
+  reconnects and puts the old file back under its name where that is safe. It tries for about two
+  minutes, then it pauses, and **Resume** tries again. Before, you had to rename a hidden file by hand.
 - On servers that can replace files when they rename one, such as SFTPGo, the old file is no longer
   put back after a lost connection or a restart, because the new file could still arrive and replace
   it. Both files stay, and the job's result names them and says which is the old one.
@@ -30,11 +175,16 @@ from another storage app.
   TAR with about 50,000, and extract about 14,000 at once. For more, extract the archive in parts.
 - Archives whose contents are larger than 8 GiB open, and extract after you raise the limit in the
   extract dialog. The message now says so.
-- **Cancel** stops reading an archive within about a second, also while the app still makes the list of
-  its files or passes over a large file. Leaving the folder or closing the tab stops the opening of
-  an archive. Before, the reading went on unseen until its end.
-- A copy or move from shared storage could refuse files with "Source changed before copying. Source
-  kept.", although nobody had changed them, above all when it was resumed after a restart.
+- **Cancel** usually stops reading an archive within about a second, also while the app still makes the list of
+  its files or passes over a large file. Leaving the folder, or closing or changing the
+  tab, stops the opening of an archive. Before, the reading went on unseen until its end.
+- A copy or move goes on after a restart of the phone. Before, it could refuse all remaining files
+  with "Source changed before copying. Source kept.", or pause with "Recovery uncertain" after every
+  **Resume**, although nobody had changed anything. This also works for jobs that 1.0.0 started, that
+  still waited for their turn, or that use folders under `/sdcard`. If the destination folder really
+  is another one or is missing, the job now says so and what to do.
+- After a restart of the phone, **Recovery drafts** could refuse to put back the original of an
+  interrupted save.
 - In a tab with a shell, "Waiting for the shell prompt" could stay after you tapped a folder that you
   may not open. It now ends by itself, and a message says why the shell did not go there.
 - Turning the phone or changing the font size could overwrite the last line of output in the terminal,
@@ -378,6 +528,8 @@ development builds, never in a released version.
 - SSH terminals do not follow the file list, and Android may end them in the background. The
   local shell does not save its history.
 
-[Unreleased]: https://github.com/muntedcrocodile/filexplorer/compare/v1.0.0...main
+[Unreleased]: https://github.com/muntedcrocodile/filexplorer/compare/v1.1.0...main
+[1.1.0]: https://github.com/muntedcrocodile/filexplorer/releases/tag/v1.1.0
+[1.0.1]: https://github.com/muntedcrocodile/filexplorer/releases/tag/v1.0.1
 [1.0.0]: https://github.com/muntedcrocodile/filexplorer/releases/tag/v1.0.0
 [0.2.1]: https://github.com/muntedcrocodile/filexplorer/releases/tag/v0.2.1

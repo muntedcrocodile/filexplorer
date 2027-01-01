@@ -224,3 +224,10 @@ object Integration {
 
     fun parentOrNull(location: Location): Location? = runCatching { FileSystems.of(location).parent(location) }.getOrNull()
 }
+
+/** The folder of [location], or of the outermost archive that holds it: nothing can be written into an archive. */
+internal fun folderOutside(location: Location, parentOf: (Location) -> Location? = Integration::parentOrNull): Location? =
+    when (val folder = parentOf(location)) {
+        is Location.Archive -> folderOutside(folder.container, parentOf)
+        else -> folder
+    }

@@ -11,6 +11,7 @@ import androidx.compose.ui.unit.dp
 internal enum class SettingsGroup(val title: String, val about: String) {
     VIEW("View", "Sizes, time, sorting, listing, presets"),
     EDITOR("Editor", "Edit limit, recovery drafts"),
+    TERMINAL("Terminal", "Keys beside the terminal"),
     COPY_AND_MOVE("Copy and move", "Modification times, permissions, verifying copies"),
     CACHE("Cache", "Copies for other apps, thumbnails, archives, the Linux system"),
     REMOTE("Remote", "Servers: SFTP, SMB, WebDAV"),

@@ -34,6 +34,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import dev.muntedcrocodile.filexplorer.remote.Ssh
 import dev.muntedcrocodile.filexplorer.ui.AppDialog
 import dev.muntedcrocodile.filexplorer.ui.dialogScroll
 import dev.muntedcrocodile.filexplorer.fs.FsException
@@ -125,7 +126,7 @@ private fun Chip(label: String, selected: Boolean, onClick: () -> Unit) {
     )
 }
 
-private fun messageOf(e: Throwable): String = (e as? FsException)?.userMessage ?: e.message ?: e.javaClass.simpleName
+private fun messageOf(e: Throwable): String = (e as? FsException)?.userMessage ?: Ssh.lostText(e) ?: e.message ?: e.javaClass.simpleName
 
 // --- password ------------------------------------------------------------------
 

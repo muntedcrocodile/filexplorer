@@ -53,7 +53,7 @@ class SmbSession private constructor(
         fun open(conn: Connection, creds: RemoteCredentials): SmbSession {
             val sockets = RemoteSockets()
             val hook = RemoteCancellation.current?.onCancel(sockets::close)
-            try { return open(conn, creds.forAttempt(), sockets) }
+            try { return creds.signIn(conn) { open(conn, it, sockets) } }
             catch (e: Throwable) { sockets.close(); throw e }
             finally { hook?.close() }
         }
@@ -383,7 +383,7 @@ internal fun validateSmbName(name: String) {
     validateName(name)
     if (name.length > 255 || name.any { it.isISOControl() || it in "\\:\"<>|?*" } || name.last() in ". " ||
         reservedDevice.matches(name.substringBefore('.').trimEnd(' '))) {
-        throw FsException(FsError.INVALID, "Invalid Windows file name")
+        throw FsException(FsError.INVALID, "Invalid Windows file name: $name")
     }
 }
 

@@ -38,12 +38,10 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         applicationId = "dev.muntedcrocodile.filexplorer"
         minSdk = 35
-        // Android 17 blocks local network servers for apps that target 37, unless they ask for
-        // ACCESS_LOCAL_NETWORK. The change that asks for it also raises this to 37.
-        targetSdk = 36
+        targetSdk = 37
         // tools/ci and F-Droid read these two lines as text, so keep them literal.
-        versionCode = 1000000
-        versionName = "1.0.0"
+        versionCode = 1100000
+        versionName = "1.1.0"
         ndk { abiFilters += if (emulatorSmoke) "x86_64" else "arm64-v8a" }
     }
     if (releaseSigningReady) {

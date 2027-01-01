@@ -45,6 +45,9 @@ private class MemoryFs(var atomic: Boolean = false) : FileSystem {
     var expectUnused = false
     var receipt: String? = null
     var etag: String? = null
+    /** The number of the volume, and of each file on it, as local storage has them. */
+    var device: Long? = null
+    val inodes = HashMap<String, Long>()
     /** The app dies at this step, and nothing it does later reaches the backend. */
     var dieAt: Int? = null
     private var steps = 0
@@ -57,7 +60,8 @@ private class MemoryFs(var atomic: Boolean = false) : FileSystem {
     override fun stat(location: Location): Entry {
         step()
         val b = files[key(location)] ?: throw FsException(FsError.NOT_FOUND, "missing")
-        return Entry(location, location.name, EntryType.FILE, size = b.size.toLong(), modified = times[key(location)], etag = etag)
+        return Entry(location, location.name, EntryType.FILE, size = b.size.toLong(), modified = times[key(location)], etag = etag,
+            device = device, inode = inodes[key(location)])
     }
     override fun parent(location: Location) = (location as Location.Remote).copy(path = location.path.substringBeforeLast('/'))
     override fun child(dir: Location, name: String) = (dir as Location.Remote).copy(path = "${dir.path}/$name")
@@ -89,6 +93,7 @@ private class MemoryFs(var atomic: Boolean = false) : FileSystem {
         if (newName.startsWith(".fx-backup-")) beforeBackup()
         files[to.path] = files.remove(key(location))!!
         times[to.path] = times.remove(key(location))
+        inodes.remove(key(location))?.let { inodes[to.path] = it }
         if (corruptPublication && location.name.startsWith(".fx-edit-")) files[to.path] = "oops".toByteArray()
         return to
     }
@@ -616,6 +621,29 @@ class DocumentsTest {
         assertTrue(journal.pending(loc))
         assertTrue(journal.reconcile(fs, loc)!!.contains(".fx-edit-"))
         assertFalse(journal.pending(loc))
+    }
+
+    @Test fun theBackupIsRestoredAfterTheVolumeGotAnotherNumber() {
+        for (sameFile in listOf(true, false)) {
+            val fs = fsWith("old".toByteArray()).apply { crashAfterBackup = true; device = 113; inodes[loc.path] = 7 }
+            val base = (Documents.open(fs, loc, limit) as Opened.Text).baseline
+            val directory = tmp.newFolder()
+            assertThrows(InterruptedException::class.java) {
+                save(fs, "mine".toByteArray(), base, SaveJournal(directory))
+            }
+            fs.device = 108
+            val backup = fs.files.keys.single { ".fx-backup-" in it }
+            if (!sameFile) fs.inodes[backup] = 8
+            val fresh = SaveJournal(directory)
+            if (sameFile) {
+                fresh.restoreBackup(fs, fresh.pendingRow(loc))
+                assertEquals("old", String(fs.files.getValue(loc.path)))
+            } else {
+                assertThrows(java.io.IOException::class.java) { fresh.restoreBackup(fs, fresh.pendingRow(loc)) }
+                assertNull(fs.files[loc.path])
+                assertTrue(backup in fs.files)
+            }
+        }
     }
 
     @Test fun restartRestoresVerifiedBackupWithoutOverwritingANewArrival() {

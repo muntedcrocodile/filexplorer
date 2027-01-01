@@ -10,6 +10,7 @@ import java.io.Closeable
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.util.concurrent.ConcurrentHashMap
 import javax.net.SocketFactory
 
 /**
@@ -36,6 +37,8 @@ internal suspend fun <T> withRemoteCancellation(cancellation: RemoteCancellation
 internal class RemoteCancellation(
     private val fence: Any = Any(),
     private val parent: RemoteCancellation? = null,
+    private val job: Boolean = false,
+    private val refusals: Long? = null,
 ) {
     companion object {
         val local = ThreadLocal<RemoteCancellation>()
@@ -78,6 +81,63 @@ internal class RemoteCancellation(
     /** Cleanup may still run, in shelters only. */
     @Volatile var unwinding = false
         private set
+
+    /**
+     * Set by the job queue: pauses the job with a message and waits for Resume, on the calling thread.
+     * False if it can't wait. Only for the job's own scope. A [shelter] has files to put back first.
+     */
+    @Volatile var hold: ((String) -> Boolean)? = null
+    @Volatile private var holding = true
+
+    /** How often the job waited in [hold]. A stream that stayed open meanwhile may be dead. */
+    @Volatile var holds = 0
+        private set
+
+    /**
+     * A step that the job's saved state already names, although nothing of it was sent yet. While the
+     * job waits, or if it has to start over, the state is as it was before the step.
+     */
+    class Unsent(val takeBack: () -> Unit, val restore: () -> Unit)
+    @Volatile var unsent: Unsent? = null
+
+    /**
+     * Waits until the user resumes the job that [pause] stops. False if nobody waits: then it is a
+     * failure. Only for a request that was not sent.
+     */
+    fun waitedFor(pause: LocalNetworkPause): Boolean {
+        if (cancelled) return false
+        val step = unsent
+        unsent = null
+        step?.takeBack()
+        val wait = hold?.takeIf { holding } ?: return false
+        if (!wait(pause.prompt)) return false
+        holds++
+        check()
+        step?.restore()
+        unsent = step
+        return true
+    }
+
+    /** In [block] a missing permission is thrown at once, because the job has more to say about it. */
+    inline fun <T> withoutHold(block: () -> T): T {
+        val before = setHolding(false)
+        try { return block() } finally { setHolding(before) }
+    }
+
+    fun setHolding(value: Boolean): Boolean = holding.also { holding = value }
+
+    private val givenUp = ConcurrentHashMap<String, SignInGivenUp>()
+    private val outermost: RemoteCancellation get() = generateSequence(this) { it.parent }.last()
+
+    /** Whether a job runs the operation. It can pause. */
+    val inJob: Boolean get() = outermost.job
+
+    /** The operation asks nothing about a server whose sign-in was given up after this one of [SignIns.refusals]. */
+    val refusalsSeen: Long? get() = outermost.refusals
+
+    /** The whole operation asks no more about the connection with this [fingerprint], even where a failed call is tolerated. */
+    fun giveUp(fingerprint: String, reason: SignInGivenUp) { outermost.givenUp[fingerprint] = reason }
+    fun givenUp(fingerprint: String): SignInGivenUp? = outermost.givenUp[fingerprint]
 
     fun check() {
         if (cancelled) throw CancellationException("Remote operation cancelled")
@@ -156,7 +216,7 @@ internal class RemoteSockets : SocketFactory(), Closeable {
 
     @Synchronized override fun createSocket(): Socket {
         if (closed) throw CancellationException("Connection cancelled")
-        return Socket().also { sockets.add(it) }
+        return LocalNetworkSocket().also { sockets.add(it) }
     }
 
     private fun connect(address: InetSocketAddress, local: InetSocketAddress? = null): Socket {

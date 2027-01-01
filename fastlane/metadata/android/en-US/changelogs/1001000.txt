@@ -1,0 +1,10 @@
+Repairs known problems of 1.0.0.
+
+• If a server connection is lost while a file is replaced, the app tries to put the old file back
+• Copy and move go on after a restart
+• Archives with many more files, and over 8 GiB
+• Cancel stops the opening of an archive
+• Terminal: with fish, turning the phone keeps the last line of output
+• A security fix for opening archives
+
+An update keeps your data. Keep backups: there is no trash, and deleting is permanent.

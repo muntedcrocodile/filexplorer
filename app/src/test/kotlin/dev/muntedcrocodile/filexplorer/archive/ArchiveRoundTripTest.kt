@@ -8,12 +8,14 @@ import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.jobs.ConflictChoice
 import dev.muntedcrocodile.filexplorer.jobs.ConflictDecision
 import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
+import dev.muntedcrocodile.filexplorer.jobs.ItemResult
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
@@ -68,6 +70,86 @@ class ArchiveRoundTripTest {
         try { ExtractJob.run(spec, ctx) } finally { ExtractJob.onTerminal(spec) }
         ctx
     }
+
+    /** Files, a folder and a link, each selected by itself and once more inside a folder. */
+    private fun punctuatedNames(format: ArchiveFormat, password: String? = null) = runBlocking {
+        val files = listOf("back\\slash.txt", "\\first", "last\\", "C:\\x y.txt", "a:b.txt", " spaces  in it ", "it's \"quoted\".txt", "Ärger ß.txt", "😀.txt")
+        val top = Files.createDirectories(root.resolve("names"))
+        for (dir in listOf(top, Files.createDirectories(top.resolve("fol\\der")))) {
+            for (name in files) Files.writeString(dir.resolve(name), "text of $name")
+            for (name in listOf("nothing in it", "nothing\\")) Files.createFile(dir.resolve(name))
+            for (name in listOf("empty\\one", "folder\\")) Files.createDirectory(dir.resolve(name))
+            for (name in listOf("li\\nk", "link\\")) Files.createSymbolicLink(dir.resolve(name), Paths.get("back\\slash.txt"))
+        }
+        fun tree(dir: Path) = Files.walk(dir).use { all ->
+            all.filter { it != dir }.toList().associate { path ->
+                dir.relativize(path).toString() to when {
+                    Files.isSymbolicLink(path) -> "link to ${Files.readSymbolicLink(path)}"
+                    Files.isDirectory(path) -> "folder"
+                    else -> Files.readString(path)
+                }
+            }
+        }
+        val everything = tree(top)
+        assertEquals(2 * (files.size + 6) + 1, everything.size)
+        val refused = if (password == null) emptySet()
+            else everything.filter { (name, what) -> name.endsWith("\\") && what != "folder" }.keys
+        assertEquals(if (password == null) 0 else 6, refused.size)
+        val want = everything - refused
+
+        val out = Files.createDirectories(root.resolve("out"))
+        val sources = Files.list(top).use { all -> all.sorted().toList().map { it.loc() } }   // a link comes after its target
+        val spec = CreateJob.spec(sources, out.loc(), "names", format, password?.let { ArchivePasswords.remember(it.toCharArray()) })
+        val ctx = FakeJobContext()
+        try { CreateJob.run(spec, ctx) } finally { CreateJob.onTerminal(spec) }
+        if (password != null) checkEncrypted(out.resolve("names"), want.filterValues { it != "folder" }.keys)
+        val (done, failed) = ctx.results.partition { it.outcome == ItemOutcome.DONE }
+        assertEquals(refused.sorted(), failed.map { it.name }.sorted())
+        assertTrue(failed.toString(), failed.all { it.outcome == ItemOutcome.FAILED && "name ends with a backslash" in it.message.orEmpty() })
+        assertTrue(done.toString(), done.single().message.orEmpty().startsWith("${want.size} items"))
+
+        val archive = Files.move(out.resolve("names"), out.resolve("names." + format.name.lowercase().replace('_', '.'))).loc()
+        fun listed(dir: Location, prefix: String): List<String> = ArchiveFileSystem.list(dir).entries.flatMap {
+            listOf(prefix + it.name) + if (it.isDirectory) listed(it.location, "$prefix${it.name}/") else emptyList()
+        }
+        assertEquals(want.keys.sorted(), listed(archiveRootOf(archive), "").sorted())
+        val dest = root.resolve("dest")
+        val extracted = extract(archive, dest, password = password)
+        assertEquals(emptyList<ItemResult>(), extracted.results.filter { it.outcome != ItemOutcome.DONE })
+        assertEquals(want, tree(dest.resolve("x")))
+    }
+
+    /** Every file and link in it is encrypted, they are exactly [names], and folders hold no data. */
+    private fun checkEncrypted(archive: Path, names: Set<String>) {
+        @Suppress("DEPRECATION")
+        org.apache.commons.compress.archivers.zip.ZipFile(archive.toFile()).use { zip ->
+            val (folders, items) = zip.entries.toList().partition { it.name.endsWith("/") }
+            for (item in items) {
+                assertTrue("${item.name} is not encrypted", item.generalPurposeBit.usesEncryption())
+                assertEquals(item.name, 99, item.method) // AES
+            }
+            assertEquals(names, items.map { it.name }.toSet())
+            assertTrue(folders.all { it.size == 0L && it.compressedSize == 0L })
+        }
+        assertFalse("text of" in String(Files.readAllBytes(archive), Charsets.ISO_8859_1))
+    }
+
+    @Test fun onlyAnAesEntryIsAccepted() {
+        fun header(encrypted: Boolean, method: net.lingala.zip4j.model.enums.EncryptionMethod) =
+            net.lingala.zip4j.model.FileHeader().apply { isEncrypted = encrypted; encryptionMethod = method }
+        val aes = header(true, net.lingala.zip4j.model.enums.EncryptionMethod.AES)
+        assertEquals(aes, CreateJob.requireEncrypted(aes, "a.txt"))
+        for (other in listOf(null, header(false, net.lingala.zip4j.model.enums.EncryptionMethod.NONE),
+            header(true, net.lingala.zip4j.model.enums.EncryptionMethod.ZIP_STANDARD))) {
+            assertEquals(FsError.IO, assertThrows(FsException::class.java) { CreateJob.requireEncrypted(other, "a.txt") }.error)
+        }
+    }
+
+    @Test fun zipKeepsPunctuationInNames() = punctuatedNames(ArchiveFormat.ZIP)
+    @Test fun encryptedZipKeepsPunctuationInNames() = punctuatedNames(ArchiveFormat.ZIP, "secret")
+    @Test fun tarKeepsPunctuationInNames() = punctuatedNames(ArchiveFormat.TAR)
+    @Test fun tarGzKeepsPunctuationInNames() = punctuatedNames(ArchiveFormat.TAR_GZ)
+    @Test fun tarXzKeepsPunctuationInNames() = punctuatedNames(ArchiveFormat.TAR_XZ)
 
     private fun checkListing(container: Location, links: Boolean = true, timeSlack: Long = 0) {
         val rootLoc = archiveRootOf(container)

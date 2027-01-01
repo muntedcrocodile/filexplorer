@@ -1,6 +1,8 @@
 "[!#-~]*"
 %[0-9A-Fa-f]{2}
 '(\\(x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]{1,6}\}|.)|[^'\\])'
+(/storage/(?:emulated/[0-9]+|(?!(?:emulated|self)(?:/|$))[^/]+))(?:/.*)?
+(?:/sdcard|/mnt/sdcard|/storage/self/primary)/.*
 (?:(?:\(([^()\s]+)\)|(\S+)'s)\s+)?password(?:\s+for\s+([^\s:]+))?\s*:?
 ([0-9]+(?:\.[0-9]+)?) *([kmg]i?b|[bkmg])?
 (\u001B|[\u0080-\u009F])
@@ -29,3 +31,4 @@ item([0-9]+)
 [\s\p{Cc}]+
 failed: (E[A-Z0-9]+) \(
 \bSTATUS_[A-Z_]+|\bHTTP \d{3}\b
+[0-9a-f]{32}:[0-9a-f]{32}

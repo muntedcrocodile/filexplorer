@@ -532,7 +532,7 @@ sides. Never capture a visible password.
 4. Open `hello.txt`. Copy it and `transfers/payload.bin` to `test-work/remote/dav`, and `copy-me.txt`
    to the server.
 
-- **Expect:** Without the CA the connection fails with "The server's certificate is not trusted. …". With
+- **Expect:** Without the CA the connection fails with "The server's certificate comes from an authority that this phone does not know. …". With
   it, the text is readable and all copies complete with equal hashes.
 - **Evidence:** As above.
 - **Result:** pass / fail / unclear

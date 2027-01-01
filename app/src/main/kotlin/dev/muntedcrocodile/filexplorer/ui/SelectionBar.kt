@@ -78,14 +78,14 @@ import kotlinx.coroutines.delay
 internal class PaneContent {
     private var location by mutableStateOf<Location?>(null)
     private var entries by mutableStateOf(emptyList<Entry>(), referentialEqualityPolicy())
-    /** The folder that holds the archive on screen. */
-    var containerParent by mutableStateOf<Location?>(null)
+    /** The folder that holds the archive on screen, outside every archive. */
+    var extractTo by mutableStateOf<Location?>(null)
         private set
 
-    fun show(location: Location, entries: List<Entry>, containerParent: Location?) {
+    fun show(location: Location, entries: List<Entry>, extractTo: Location?) {
         this.location = location
         this.entries = entries
-        this.containerParent = containerParent
+        this.extractTo = extractTo
     }
 
     /** Nothing while the pane still shows another folder. */
@@ -285,8 +285,8 @@ private fun MoreMenu(open: Boolean, close: () -> Unit, tab: Tab, content: PaneCo
         val single = now.singleOrNull()
         when (action) {
             DetailAction.RENAME -> single?.let { AppState.dialog = DialogRequest.Rename(it, tab.id) }
-            DetailAction.SHA256 -> startFileJob("Checksum job") { Operations.checksum(now.map { it.location }, "SHA-256", tab.id) }
-            DetailAction.SHA512 -> startFileJob("Checksum job") { Operations.checksum(now.map { it.location }, "SHA-512", tab.id) }
+            DetailAction.SHA256 -> startFileJob("Checksum") { Operations.checksum(now.map { it.location }, "SHA-256", tab.id) }
+            DetailAction.SHA512 -> startFileJob("Checksum") { Operations.checksum(now.map { it.location }, "SHA-512", tab.id) }
             DetailAction.CHMOD -> AppState.dialog = DialogRequest.Chmod(now, tab.id)
             DetailAction.CHOWN -> AppState.dialog = DialogRequest.Chown(now, tab.id)
             DetailAction.SYMLINK -> single?.let { AppState.dialog = DialogRequest.Link(it, false, tab.id) }
@@ -300,7 +300,7 @@ private fun MoreMenu(open: Boolean, close: () -> Unit, tab: Tab, content: PaneCo
         val items = remember { effectiveSelection(content.at(folder), AppState.selected(tab.id)) }
         if (folder is Location.Archive && items.isNotEmpty()) item(DetailAction.EXTRACT.label) {
             act { now ->
-                AppState.dialog = DialogRequest.Extract(Location.Archive(folder.container, ""), content.containerParent ?: Workspace.home,
+                AppState.dialog = DialogRequest.Extract(Location.Archive(folder.container, ""), content.extractTo ?: Workspace.home,
                     now.map { (it.location as Location.Archive).path }, tab.id)
             }
         }

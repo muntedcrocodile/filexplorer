@@ -93,7 +93,7 @@ class JobNotificationsTest {
 
     @Test fun failedItemsAndPausesOutOfSightAreReported() {
         val away = JobWatch().next(listOf(job("a", JobStatus.RUNNING), job("b", JobStatus.RUNNING)), visible = false)
-        val issues = job("a", JobStatus.COMPLETED_WITH_ISSUES)
+        val issues = job("a", JobStatus.COMPLETED_WITH_ISSUES).copy(results = listOf(ItemResult("a", ItemOutcome.FAILED)))
         val paused = job("b", JobStatus.PAUSED, current = "Foreground service stopped. Open the app and resume.")
         fun stopped(vararg jobs: JobSnapshot) = jobNotices(jobs.toList(), away.next(jobs.toList(), visible = false).unseen).stopped
         assertEquals(JobNotice("File job completed with problems", "Some items failed · Copy \"a\" → /to"), stopped(issues))

@@ -30,4 +30,10 @@
   [The modified Bouncy Castle](../docs/development.md#the-modified-bouncy-castle).
 - **RE2/J** `com.google.re2j:re2j` 1.8 (BSD-3-Clause) — linear-time regular expressions for the
   editor's find/replace (already an app dependency).
+- **Shell icons.** The Android shell has Google's
+  [Material icon "android"](https://github.com/google/material-design-icons) (Apache-2.0). FileXplorer
+  converted it to an Android vector and coloured it white. The shape is the same. It only marks that shell
+  and is never part of FileXplorer's own icon or name. Android is a trademark of Google LLC. The Linux
+  shell has our own drawing of Tux, after [the one by Garrett LeSage](https://github.com/garrett/Tux) (CC0),
+  who followed Larry Ewing. About includes the [credits](src/main/assets/notices/shell-icons-NOTICE.txt).
 - **org.json** `org.json:json` 20250517 (public domain) — test-only (host JVM unit tests replace Android's stub).

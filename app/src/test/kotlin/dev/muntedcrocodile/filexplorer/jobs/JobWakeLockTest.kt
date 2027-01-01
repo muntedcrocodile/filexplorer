@@ -10,6 +10,7 @@ import dev.muntedcrocodile.filexplorer.archive.loc
 import dev.muntedcrocodile.filexplorer.fs.Capabilities
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
+import dev.muntedcrocodile.filexplorer.fs.Failure
 import dev.muntedcrocodile.filexplorer.fs.FileSystem
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.FsError
@@ -29,6 +30,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import net.schmizz.sshj.transport.TransportException
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -177,6 +179,22 @@ class JobWakeLockTest {
         q.await(id, JobStatus.FAILED)
         lock.assertReleased(1)
     }
+
+    private fun failsWith(text: String, failure: Throwable) = test {
+        val q = queue { _, _ -> throw failure }
+        val id = q.submit()
+        q.await(id, JobStatus.FAILED)
+        assertEquals(text, q.jobs.value.single { it.id == id }.error)
+    }
+
+    @Test fun aJobThatLosesItsServerFailsInPlainWords() = failsWith(
+        "The connection to the server was lost. Check your network, then start again.",
+        TransportException("Broken transport; encountered EOF"))
+    /** A failed job has no Retry, so it doesn't say "Retry" as the text elsewhere does. */
+    @Test fun aJobWhoseServerIsSilentSaysToStartAgain() = failsWith(
+        "The server did not answer in time. Check that it is running, then start again.",
+        FsException(Failure.TIMEOUT, "nas", null, "nas"))
+    @Test fun aJobKeepsTheTextOfAnotherFailure() = failsWith("Read failed", FsException(FsError.IO, "Read failed"))
 
     @Test fun aFailedCheckpointWriteReleases() = test {
         val journal = object : JobJournal(temp.root) {
@@ -533,6 +551,8 @@ class JobWakeLockTest {
             override fun stat(name: String) = JavaIoFileSystem.stat(Location.Local(name))
             override fun noReplace(from: String, to: String) = 38 // ENOSYS
             override fun link(from: String, to: String) = 1 // EPERM
+            override fun names(dir: String): Set<String> = error("Unexpected listing")
+            override fun ignoresCase(dir: String) = false
             override fun fail(path: String, code: Int): Nothing = throw FsException(FsError.IO, "$path: $code")
             override fun reserve(name: String, directory: Boolean): Reservation = error("Unexpected reservation")
             override fun writeExclusive(name: String, restore: RollbackMetadata?, write: (Reservation, OutputStream) -> Unit) {

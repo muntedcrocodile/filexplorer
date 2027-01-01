@@ -38,8 +38,8 @@ interface ShellSession {
     fun requestCd(path: String)
     /** Launch only after the view has measured the initial PTY size. */
     fun startIfNeeded()
-    /** Starts a new shell in the last confirmed directory. Never replays commands. */
-    fun restart()
+    /** Starts a new shell in [dir], or in the last confirmed directory if the shell cannot start in [dir]. Never replays commands. */
+    fun restart(dir: String)
     fun close()
 }
 
@@ -81,6 +81,7 @@ internal open class LocalShellSession(
 
     private var transport: LocalPtyTransport? = null
     private var initial = true
+    private var folder = startDir // of the shell that runs or was tried last
     private var restartRequested = false
     private var preparing = false
     /** The system that the running shell uses, until its last process has ended. */
@@ -118,6 +119,7 @@ internal open class LocalShellSession(
     }
 
     private fun start(dir: String, choice: LocalShell = shells.first()) {
+        folder = dir
         shell = choice
         choice.system?.let { return enter(it, dir, choice) }
         run(dir, try {
@@ -129,7 +131,9 @@ internal open class LocalShellSession(
 
     private fun run(dir: String, env: ShellEnvironment) {
         paths = env.paths
-        val t = connect(env, firstExisting(dir, startDir, firstDir) ?: File(context.filesDir, "home").path) {
+        val last = cwd.value ?: dir
+        val visible = env.paths == null || env.paths.inside(dir) != null
+        val t = connect(env, firstExisting(if (visible) dir else last, last, startDir, firstDir) ?: File(context.filesDir, "home").path) {
             reported = true
             if (it is ShellProtocol.Message.Idle) prompted = true
             directory.handle(env.paths?.outside(it) ?: it)
@@ -157,7 +161,7 @@ internal open class LocalShellSession(
         if (startNext(dir)) return
         directory.stop()
         terminal.printNotice("\n[The local shell could not start. ${shortErrorText(e)}. Use Restart to try again.]\n")
-        _exitCode.value = -1
+        _exitCode.value = NOT_STARTED
         onLifecycleChanged()
     }
 
@@ -232,14 +236,15 @@ internal open class LocalShellSession(
         else directory.requestCd(path)
     }
 
-    override fun restart() {
+    override fun restart(dir: String) {
         if (closed || preparing) return
         if (transport != null) {
+            folder = dir
             restartRequested = true
             terminal.close()
         } else {
             terminal.printNotice("\n[Restarting shell]\n")
-            start(cwd.value ?: startDir)
+            start(dir)
         }
     }
 
@@ -258,12 +263,12 @@ internal open class LocalShellSession(
         if (restartRequested) {
             restartRequested = false
             terminal.printNotice("\n[Shell restarted]\n")
-            start(cwd.value ?: startDir)
+            start(folder)
             return
         }
         if (ioFailure == null && !prompted && (code != 0 || tooSlow)) {
             Log.w(TAG, "${shell.name} ended before its first prompt: status $code, ${failure ?: "started"}, too slow: $tooSlow")
-            if (startNext(cwd.value ?: startDir)) return
+            if (startNext(folder)) return
         }
         // Both name the failed system call, never a path.
         if (ioFailure != null) Log.w(TAG, "terminal I/O failed: ${ioFailure.message}")
@@ -288,6 +293,7 @@ internal open class LocalShellSession(
 
     companion object {
         const val CLOSED = -2
+        const val NOT_STARTED = -1
         private const val CLEAR_LINE = "\r\u001b[K"
         private const val START_LIMIT_MS = 15_000L
         private const val TAG = "FXTerminal"

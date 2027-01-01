@@ -25,6 +25,7 @@ private const val CANCEL_CHECK_ENTRIES = 256
  */
 internal fun listDirectory(path: String, open: () -> DirectoryReader, entry: (String) -> Entry): Listing {
     val entries = mutableListOf<Entry>()
+    val problems = mutableListOf<String>()
     var failures = 0
     try {
         open().use { reader ->
@@ -32,7 +33,12 @@ internal fun listDirectory(path: String, open: () -> DirectoryReader, entry: (St
             while (true) {
                 if (read++ % CANCEL_CHECK_ENTRIES == 0) RemoteCancellation.current?.check()
                 val name = reader.next() ?: break
-                try { entries.add(entry(name)) } catch (_: FsException) { failures++ }
+                try {
+                    entries.add(entry(name))
+                } catch (e: FsException) {
+                    failures++
+                    if (problems.size < 5) problems.add(visibleName("$name: ${e.userMessage}"))
+                }
             }
         }
     } catch (e: DirectoryReadException) {
@@ -40,7 +46,8 @@ internal fun listDirectory(path: String, open: () -> DirectoryReader, entry: (St
         throw listingError(path, e)
     }
     return Listing(entries, complete = failures == 0,
-        note = if (failures > 0) "$failures entr${if (failures == 1) "y" else "ies"} could not be read" else null)
+        note = if (failures > 0) "$failures entr${if (failures == 1) "y" else "ies"} could not be read. " +
+            problems.joinToString(". ") else null)
 }
 
 // Linux errno values. Android's OsConstants are zero in host unit tests.
@@ -48,7 +55,7 @@ private const val EPERM = 1
 private const val ENOENT = 2
 private const val EACCES = 13
 
-private fun listingError(path: String, e: DirectoryReadException) = when (e.code) {
+internal fun listingError(path: String, e: DirectoryReadException) = when (e.code) {
     EACCES, EPERM -> FsException(FsError.ACCESS_DENIED, "Android does not allow this app to list $path", e)
     ENOENT -> FsException(FsError.NOT_FOUND, "Not found: $path", e)
     else -> FsException(FsError.IO, "Cannot read directory $path", e)

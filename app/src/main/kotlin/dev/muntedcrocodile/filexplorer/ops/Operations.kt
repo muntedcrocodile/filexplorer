@@ -2,7 +2,6 @@
 package dev.muntedcrocodile.filexplorer.ops
 
 import android.os.Build
-import android.os.Environment
 import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
@@ -18,7 +17,10 @@ import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.fs.ReservedNames
+import dev.muntedcrocodile.filexplorer.fs.THE_SERVER
+import dev.muntedcrocodile.filexplorer.fs.errorText
 import dev.muntedcrocodile.filexplorer.fs.joinPath
+import dev.muntedcrocodile.filexplorer.fs.primaryStorage
 import dev.muntedcrocodile.filexplorer.fs.sameFolderValidator
 import dev.muntedcrocodile.filexplorer.fs.sameValidator
 import dev.muntedcrocodile.filexplorer.fs.validateName
@@ -36,17 +38,23 @@ import dev.muntedcrocodile.filexplorer.jobs.JobSnapshot
 import dev.muntedcrocodile.filexplorer.jobs.JobStatus
 import dev.muntedcrocodile.filexplorer.jobs.Transfer
 import dev.muntedcrocodile.filexplorer.remote.Connection
+import dev.muntedcrocodile.filexplorer.remote.LocalNetwork
+import dev.muntedcrocodile.filexplorer.remote.LocalNetworkPause
 import dev.muntedcrocodile.filexplorer.remote.Protocol
 import dev.muntedcrocodile.filexplorer.remote.Remote
+import dev.muntedcrocodile.filexplorer.remote.RemoteCancellation
 import dev.muntedcrocodile.filexplorer.remote.RemoteNotes
 import dev.muntedcrocodile.filexplorer.remote.RemotePaths
 import dev.muntedcrocodile.filexplorer.remote.SftpChecks
 import dev.muntedcrocodile.filexplorer.remote.WebDavCollections
 import dev.muntedcrocodile.filexplorer.remote.WebDavSession
 import dev.muntedcrocodile.filexplorer.remote.lostConnection
+import dev.muntedcrocodile.filexplorer.remote.signInGivenUp
+import dev.muntedcrocodile.filexplorer.remote.waitsForUser
 import dev.muntedcrocodile.filexplorer.remote.webDavDeletePrefix
 import dev.muntedcrocodile.filexplorer.remote.webDavIsolationName
 import java.io.File
+import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.net.URLDecoder
@@ -133,6 +141,7 @@ object Operations {
         items: List<Entry>, dest: Location, newNames: Boolean = false,
         checkpoint: suspend () -> Unit = { currentCoroutineContext().ensureActive() },
         fs: FileSystem = destinationFs(dest),
+        pauseIfOffline: Boolean = false,
     ): Entry {
         val directory = fs.stat(dest)
         if (directory.type != EntryType.DIRECTORY) invalid("Choose a folder, not a link to a folder")
@@ -150,8 +159,13 @@ object Operations {
             checkpoint()
             if (ancestors.any { aliases(item, it) }) invalid("Cannot transfer a folder into itself")
             if (newNames) continue
-            val parent = FileSystems.of(item.location).parent(item.location)
-            if (parent != null && aliases(FileSystems.of(parent).stat(parent), directory)) invalid(ALIAS)
+            val parent = try {
+                FileSystems.of(item.location).parent(item.location)?.let { FileSystems.of(it).stat(it) }
+            } catch (e: FsException) {
+                if (pauseIfOffline) item.location.checkSourceStorage(e)
+                throw e
+            }
+            if (parent != null && aliases(parent, directory)) invalid(ALIAS)
             if (child(fs, dest, item.name)?.let { aliases(item, it) } == true) invalid(ALIAS)
         }
         return directory
@@ -198,7 +212,7 @@ internal fun Location.Document.externalPath(): File? {
     val relative = documentId.substringAfter(':', "/")
     if (relative.startsWith('/') || relative.split('/').any { it == ".." }) return null
     val root = when {
-        volume == "primary" -> if (Build.VERSION.SDK_INT == 0) File("/storage/emulated/0") else Environment.getExternalStorageDirectory()
+        volume == "primary" -> primaryStorage()
         volume.matches(Regex("[a-fA-F0-9-]+")) -> File("/storage", volume)
         else -> return null
     }
@@ -276,6 +290,42 @@ private fun Entry.snapshot() = JSONObject().put("location", location.toJson()).p
     .put("device", device).put("inode", inode).put("changed", changed).put("etag", etag)
     .put("target", linkTarget).put("links", links).put("uid", uid).put("gid", gid)
 
+/**
+ * Android can give a volume another device number each time it mounts it, so the saved ones can mean nothing
+ * now, or another volume. Gives every saved entry the number that its volume has now, before anything
+ * compares them: two numbers for one file would make it look like two files. A volume is known by its
+ * path. Everything else about an entry, first its inode, must still match (ADR-0013).
+ */
+private fun JSONObject.renumberVolumes(): Boolean = decode {
+    val saved = LinkedHashMap<Pair<String, Long>, MutableList<Pair<JSONObject, Location.Local>>>()
+    fun collect(value: Any?) {
+        when (value) {
+            is JSONArray -> for (i in 0 until value.length()) collect(value.opt(i))
+            is JSONObject -> {
+                if (value.has("location") && value.has("device")) {
+                    val at = Location.fromJson(value.getJSONObject("location"))
+                    val local = at as? Location.Local ?: (at as? Location.Document)?.externalPath()?.let { Location.Local(it.path) }
+                    val volume = local?.let { FileSystems.of(it).volume(it) }
+                    if (volume != null) saved.getOrPut(volume to value.getLong("device")) { ArrayList() }.add(value to local)
+                }
+                value.keys().forEach { collect(value.opt(it)) }
+            }
+        }
+    }
+    collect(opt("destination"))
+    collect(this)
+    var changed = false
+    for ((key, entries) in saved) {
+        val now = entries.firstNotNullOfOrNull { (_, at) ->
+            try { FileSystems.of(at).stat(at).device } catch (_: FsException) { null }
+        }
+        if (now == null || now == key.second) continue
+        for ((entry, _) in entries) entry.put("device", now)
+        changed = true
+    }
+    changed
+}
+
 /** The parts of a [snapshot] that say where an entry is, without the version it had there. */
 private fun JSONObject.place() = JSONObject().put("location", getJSONObject("location"))
     .put("name", getString("name")).put("type", getString("type"))
@@ -303,24 +353,14 @@ internal fun Entry.matchesBound(now: Entry, childrenChanged: Boolean = false): B
 }
 
 /**
- * The change time of [now], if it proves that the file is still as planned here although its change
- * time differs. Null if it proves nothing.
- *
- * Android's shared storage can show a change time that is a little too early, and the right one only
- * after the system has dropped the file from memory. No call gets the right one sooner. The right one
- * is still older than the job. A change after the plan has a later time than [created], when the
- * job was started. So how far the two times are apart doesn't matter (ADR-0013).
+ * Whether [now] is this file on this device with only another change time. That alone says nothing about
+ * the contents: the system gives files a new one when it scans the storage after a start (ADR-0013).
  */
-internal fun Entry.olderChange(now: Entry, created: Long): Long? {
-    val planned = changed ?: return null
-    val actual = now.changed ?: return null
-    // Another link to the file could change it too, and the job's own removals of links are tracked apart.
-    val known = location is Location.Local && type == EntryType.FILE && device != null && inode != null &&
-        links == 1L && now.links == 1L && uid == now.uid && gid == now.gid
-    // Storage can round a time down, so a time shortly before the start proves nothing.
-    val older = actual > planned && actual < created - TIME_STEP_MS
-    return actual.takeIf { known && older && copy(changed = actual).matches(now) }
-}
+internal fun Entry.onlyTimeDiffers(now: Entry): Boolean = location is Location.Local && type == EntryType.FILE &&
+    device != null && inode != null && changed != null && now.changed != null && changed != now.changed &&
+    // A finished receipt no longer holds these three.
+    (links == null || links == now.links) && (uid == null || uid == now.uid) && (gid == null || gid == now.gid) &&
+    copy(changed = now.changed).matches(now)
 
 // A visible copy changes size and timestamps while the backend writes it.
 private fun Entry.samePublication(final: Entry) = location == final.location && name == final.name &&
@@ -333,7 +373,7 @@ private fun Entry.recheck(childrenChanged: Boolean = false) {
 private fun Entry.contents(): List<Entry> {
     if (type != EntryType.DIRECTORY) invalid("Expected a folder")
     val listing = FileSystems.of(location).list(location)
-    if (!listing.complete) invalid("Incomplete listing. Kept $name")
+    if (!listing.complete) invalid(listOfNotNull("Incomplete listing. Kept $name", listing.note).joinToString(". "))
     return listing.entries
 }
 
@@ -341,7 +381,9 @@ private fun Entry.contents(): List<Entry> {
 private suspend fun plan(
     roots: List<Location>, selected: List<Entry>? = null,
     /** Whether a selected folder may have other contents by now. */
-    newContents: Boolean = false, check: suspend () -> Unit,
+    newContents: Boolean = false,
+    /** Whether a selected file may have another change time. Its contents were never read, so it is planned as it is now. */
+    newTime: Boolean = false, pauseIfOffline: Boolean = false, check: suspend () -> Unit,
 ): JSONArray {
     val result = JSONArray()
     val active = LinkedHashMap<Location, Entry>()
@@ -350,7 +392,8 @@ private suspend fun plan(
         if (depth > 512 || location in active) invalid("Folder cycle or path too deep")
         for (ancestor in active.values) ancestor.recheck()
         val entry = FileSystems.of(location).stat(location)
-        if (observed != null && !observed.matches(entry, childrenChanged = newContents && parent < 0)) invalid("Item changed. Kept ${observed.name}")
+        if (observed != null && !observed.matches(entry, childrenChanged = newContents && parent < 0) &&
+            !(newTime && observed.onlyTimeDiffers(entry))) invalid("Item changed. Kept ${observed.name}")
         val index = result.length()
         val planned = when {
             selected == null -> entry
@@ -368,13 +411,21 @@ private suspend fun plan(
         }
         active.remove(location)
     }
-    roots.forEachIndexed { i, root -> visit(root, selected?.get(i), -1, 0) }
+    roots.forEachIndexed { i, root ->
+        try {
+            visit(root, selected?.get(i), -1, 0)
+        } catch (e: FsException) {
+            // A deletion plan runs before submission. Only transfers have a job to resume here.
+            if (pauseIfOffline) root.checkSourceStorage(e)
+            throw e
+        }
+    }
     return result
 }
 
 private class Item(val index: Int, val source: Entry, val parent: Item?) {
     val key = index.toString() // index into the frozen plan, never a display name
-    /** The ctime seen after this job removed or renamed another hard link to this file, or from [olderChange]. */
+    /** The ctime seen after this job removed or renamed another hard link to this file, or before it read this file. */
     var changed: Long? = null
     val expected get() = changed?.let { source.copy(changed = it) } ?: source
     fun matches(observed: Entry, childrenChanged: Boolean = false) = expected.matches(observed, childrenChanged)
@@ -434,11 +485,6 @@ private class HardLinks(items: List<Item>, private val state: JSONObject) {
 
 private const val LINK_CHANGED = "linkChanged"
 
-/** The device's clock was set back since the job was started, so [olderChange] proves nothing any more. */
-private const val CLOCK_SET_BACK = "clockSetBack"
-
-private fun JobContext.beforeCreated() = created.let { it != null && currentTimeMillis() < it }
-
 private fun JSONObject.validateLinkChanged(key: String, items: List<Item>) {
     val source = items[key.removePrefix(LINK_CHANGED).planIndex(items.size)].source
     valid(source.location is Location.Local && source.type != EntryType.DIRECTORY && source.changed != null &&
@@ -468,14 +514,14 @@ private fun Item.checkRemoval(): Entry {
 // A deleted SAF ID need no longer pass isChildDocument. Verify every
 // surviving ancestor and require a complete listing of the direct parent.
 // A provider with stable IDs still resolves a child moved to a sibling folder,
-// so a live saved ID keeps the outcome uncertain. A deleted ID can fail the
-// provider's tree check instead of reporting NOT_FOUND, so any failure counts as gone.
+// so a live saved ID keeps the outcome uncertain. If the provider refuses
+// the lookup or stops, the job cannot confirm the deletion either.
 private fun Item.confirmedAbsent(): Boolean {
     if (source.location is Location.Document && parent != null) {
         parent.checkParents()
         parent.source.recheck(childrenChanged = true)
         if (parent.source.contents().any { it.location == source.location || it.name == source.name }) return false
-        return try { fs.stat(source.location); false } catch (_: FsException) { true }
+        return orMissing { fs.stat(source.location) } == null
     }
     checkParents()
     if (orMissing { fs.stat(source.location) } != null) return false
@@ -488,16 +534,31 @@ private fun Item.confirmedAbsent(): Boolean {
  * known to be gone only while the folder it was in, or its document tree, is still there.
  */
 private fun Item.checkStorage() {
-    val location = source.location
-    val holder = if (location is Location.Document) {
-        val id = location.treeUri.substringAfter("/tree/").substringBefore('/')
-        location.copy(documentId = URLDecoder.decode(id.replace("+", "%2B"), "UTF-8"))
-    } else fs.parent(location)
-    if (holder == null || orMissing { fs.stat(holder) }?.isDirectory != true) {
+    if (!source.location.hasStorage(fs)) {
         val prompt = "Storage unavailable. Connect it again and choose Resume. If the folder is gone for good, " +
             "choose Cancel. It is not known whether ${source.name} was deleted."
         throw FsException(FsError.INVALID, prompt, InvalidCheckpoint(prompt))
     }
+}
+
+private fun Location.hasStorage(fs: FileSystem): Boolean {
+    val holder = if (this is Location.Document) {
+        val id = treeUri.substringAfter("/tree/").substringBefore('/')
+        copy(documentId = URLDecoder.decode(id.replace("+", "%2B"), "UTF-8"))
+    } else fs.parent(this)
+    return holder != null && orMissing { fs.stat(holder) }?.isDirectory == true
+}
+
+private fun Location.checkSourceStorage(error: FsException) {
+    if (error.cause is InvalidCheckpoint) throw error
+    if (error.error == FsError.DISCONNECTED) throw FsException(FsError.INVALID, UNREACHABLE, Unreachable())
+    if (error.error != FsError.NOT_FOUND && error.error != FsError.IO) return
+    val available = try { hasStorage(FileSystems.of(this)) } catch (e: FsException) {
+        if (e.cause is InvalidCheckpoint || !e.mayPass()) throw e
+        false
+    }
+    if (!available) unusable("The storage for $name is unavailable. Connect it and choose Resume. " +
+        "If the folder is gone for good, choose Cancel.")
 }
 
 private fun Item.webDavFolder(): WebDavCollections? {
@@ -537,6 +598,7 @@ private fun Item.reconcileDelete(isolation: JSONObject?): ItemResult {
         dav.restoreCollection(original, name)
         return ItemResult(rel, ItemOutcome.FAILED, "Deletion interrupted. Restored ${original.path} from ${hidden.path}")
     } catch (e: FsException) {
+        if (e.waitsForUser()) throw e
         return ItemResult(rel, ItemOutcome.FAILED, "${e.userMessage}. Check ${original.path} and ${hidden.path}")
     }
 }
@@ -558,13 +620,14 @@ object DeleteJob : JobKind {
         }
         val blocked = HashSet<Item>()
         val links = HardLinks(items, ctx.state)
-        var done = 0
+        fun progress(item: Item? = null) = ctx.progress(0, null, outcomes.length(), items.size, item?.rel)
         for (item in items.asReversed()) {
             ctx.checkpoint()
             val key = item.key
             if (!outcomes.has(key)) {
-                ctx.progress(0, null, done, items.size, item.rel)
+                progress(item)
                 var linkChanged: List<String>? = null
+                val unsure = ctx.state.optString("deleting") == key
                 val result = try {
                     when {
                         item in missing && ctx.state.optString("deleting") != key ->
@@ -593,6 +656,12 @@ object DeleteJob : JobKind {
                                 .put("original", (expected.location as Location.Remote).path)
                                 .put("prefix", webDavDeletePrefix(expected.name)).put("hidden", hidden))
                             ctx.saveState(listOf("deleting"), listOf("isolation"))
+                            val isolation = ctx.state.optJSONObject("isolation")
+                            fun mark(on: Boolean) {
+                                ctx.state.put("deleting", key.takeIf { on }).put("isolation", isolation.takeIf { on })
+                                ctx.saveState(listOf("deleting"), listOf("isolation"))
+                            }
+                            RemoteCancellation.current?.unsent = RemoteCancellation.Unsent({ mark(false) }, { mark(true) })
                             item.checkParents()
                             // The observation just made holds no identity for a document, but the plan can.
                             if (location is Location.Document && !item.matches(item.fs.stat(location), childrenChanged = item.hasChildren))
@@ -604,19 +673,28 @@ object DeleteJob : JobKind {
                         }
                     }
                 } catch (e: FsException) {
+                    if (e.signInGivenUp() && !unsure) {
+                        // The sign-in comes before the request, so nothing was deleted.
+                        ctx.state.remove("deleting")
+                        ctx.state.remove("isolation")
+                        ctx.saveState(listOf("deleting"), listOf("isolation"))
+                    }
                     if (e.cause is InvalidCheckpoint) throw e
+                    LocalNetwork.pausing(e)?.let { throw it } // and [reconcileDelete] goes on after Resume
                     ItemResult(item.rel, ItemOutcome.FAILED, e.userMessage)
+                } finally {
+                    RemoteCancellation.current?.unsent = null
                 }
                 ctx.state.remove("deleting")
                 ctx.state.remove("isolation")
                 outcomes.put(key, result.outcome.name)
+                progress(item)
                 ctx.commit(result, *listOfNotNull(listOf("deleting"), listOf("isolation"), listOf("outcomes", key), linkChanged).toTypedArray())
             }
             if (outcomes.getString(key) == ItemOutcome.DONE.name) links.gone(item)
             else item.parent?.let { blocked.add(it) }
-            done++
         }
-        ctx.progress(0, null, done, items.size, null)
+        progress()
     }
 }
 
@@ -654,10 +732,11 @@ object ChecksumJob : JobKind {
                 it.coerceAtLeast(0)
             }
             else try { FileSystems.of(target).stat(target).takeUnless { it.isDirectory }?.size ?: 0L }
-            catch (_: FsException) { 0L }
+            catch (e: FsException) { if (e.waitsForUser()) throw e else 0L }
         }
         var total = sizes.sum()
-        var count = lengths.length()
+        fun progress(bytes: Long, current: String?) =
+            ctx.progress(bytes, if (unknown) null else maxOf(total, bytes), lengths.length(), targets.size, current)
         for ((i, t) in targets.withIndex()) {
             ctx.checkpoint()
             if (lengths.has(i.toString())) continue
@@ -669,12 +748,13 @@ object ChecksumJob : JobKind {
                     val hash = fs.openInput(t).use { input ->
                         Transfer.hash(input, algorithm, ctx) { bytes ->
                             actual = bytes
-                            ctx.progress(base + bytes, if (unknown) null else maxOf(total, base + bytes), count, targets.size, t.name)
+                            progress(base + bytes, t.name)
                         }
                     }
                     ItemResult(t.display, ItemOutcome.DONE, "$algorithm ${Transfer.hex(hash)}")
                 }
             } catch (e: FsException) {
+                if (e.waitsForUser()) throw e
                 ItemResult(t.display, ItemOutcome.FAILED, e.userMessage)
             } catch (e: IOException) {
                 ItemResult(t.display, ItemOutcome.FAILED, e.message)
@@ -682,15 +762,23 @@ object ChecksumJob : JobKind {
             total += actual - sizes[i]
             base += actual
             lengths.put(i.toString(), actual)
+            progress(base, t.name)
             ctx.commit(result, listOf("lengths", i.toString()))
-            ctx.progress(base, if (unknown) null else total, ++count, targets.size, null)
         }
-        ctx.progress(base, if (unknown) null else total, count, targets.size, null)
+        progress(base, null)
     }
 }
 
 object TransferJob : JobKind {
     override val kind = "ops.transfer"
+
+    // The DONE receipt proves the copy was published. A retained file means the move was incomplete.
+    // A retained folder holds nothing of its own. What else is still in it has its own result.
+    override fun hasIncompleteItems(state: JSONObject): Boolean = state.keys().asSequence().any {
+        val receipt = if (it.startsWith("item")) state.optJSONObject(it) else null
+        receipt?.optString("phase") == "retained" &&
+            receipt.optJSONObject("final")?.optString("type") != EntryType.DIRECTORY.name
+    }
 
     override fun onEnded(id: String) = ArchiveAccess.release(id)
 
@@ -716,7 +804,6 @@ object TransferJob : JobKind {
         }
         state.validateLegacy()
         val replay = state.has("plan")
-        val clockBack = ctx.beforeCreated() && !state.has(CLOCK_SET_BACK)
         if (!replay) {
             val done = state.optJSONArray("done") ?: JSONArray()
             val oldKeys = (0 until done.length()).mapTo(HashSet()) { done.getString(it) }
@@ -730,24 +817,27 @@ object TransferJob : JobKind {
             }
             if (done.length() > 0) state.put("done", done)
             ArchiveAccess.unlock(ctx, sources)
-            val accepted = spec.accepted(sources)
-            val plan = plan(sources, accepted, newContents = !spec.getBoolean("move"), ctx::checkpoint)
+            // The device can have restarted since the user chose these, also while the job waited in the queue.
+            val chosen = JSONObject(spec.toString()).apply { renumberVolumes() }
+            val accepted = chosen.accepted(sources)
+            val folder = chosen.acceptedFolder(dest)
+            folder?.checkSavedFolder(targetFs)
+            val plan = plan(sources, accepted, newContents = !spec.getBoolean("move"), newTime = true,
+                pauseIfOffline = true, check = ctx::checkpoint)
             ctx.checkpoint()
             val items = plan.items()
-            val directory = Operations.checkDestination(items.filter { it.parent == null }.map { it.source }, dest, spec.newNames(), ctx::checkpoint, targetFs)
-            if (spec.acceptedFolder(dest)?.matches(directory, childrenChanged = true) == false)
-                invalid("The destination folder was replaced after this job was started. Start a new job.")
+            // Again, because planning many items takes time. A lost folder or server pauses the job, as with a saved plan.
+            folder?.checkSavedFolder(targetFs)
+            val directory = Operations.checkDestination(items.filter { it.parent == null }.map { it.source },
+                dest, spec.newNames(), ctx::checkpoint, targetFs, pauseIfOffline = true)
+            if (folder?.matches(directory, childrenChanged = true) == false) folder.otherFolder()
             if (items.any { aliases(it.source, directory) }) invalid("Cannot transfer a folder into itself")
             // Outcomes and done lists from the oldest journals lack identity. Carry them as exclusions only.
             if (oldOutcomes.length() != 0) state.put("legacyOutcomes", oldOutcomes)
             state.put("plan", plan).put("destination", directory.snapshot())
             state.put("outcomes", JSONObject())
-            if (clockBack) state.put(CLOCK_SET_BACK, true)
             ctx.saveState()
-        } else if (clockBack) {
-            state.put(CLOCK_SET_BACK, true)
-            ctx.saveState(listOf(CLOCK_SET_BACK))
-        }
+        } else if (state.renumberVolumes()) ctx.saveState()
         // One-shot: folders are "given" only by the user's Resume after a confirmable pause.
         val flagged = state.has(RESUME_CONFIRMATION)
         val confirmation = state.remove(RESUME_CONFIRMATION)
@@ -920,11 +1010,21 @@ private fun FsException.mayPass() = error == FsError.DISCONNECTED || error == Fs
 
 private fun Entry.checkSavedFolder(fs: FileSystem) {
     val actual = try { fs.stat(location) } catch (e: FsException) {
+        if (e.waitsForUser()) throw e
         if (e.error == FsError.DISCONNECTED) throw FsException(FsError.INVALID, UNREACHABLE, Unreachable())
-        damaged()
+        if (e.error != FsError.NOT_FOUND) damaged()
+        missingFolder()
     }
-    valid(matches(actual, childrenChanged = true))
+    if (!matches(actual, childrenChanged = true)) otherFolder()
 }
+
+private fun Entry.missingFolder(): Nothing = unusable("The folder $name can't be found. If it is on a card or drive, " +
+    "connect it and choose Resume. Otherwise cancel this job and start it again.")
+
+private fun Entry.otherFolder(): Nothing =
+    unusable("The folder $name is not the one this job used before. Nothing more was changed. Cancel this job and start it again.")
+
+private fun unusable(prompt: String): Nothing = throw FsException(FsError.INVALID, prompt, InvalidCheckpoint(prompt))
 
 // Adding a child changes a folder's own size, timestamps and ETag, so after the
 // first commit only an identity independent of its contents can confirm it.
@@ -1108,7 +1208,6 @@ private fun JSONObject.validateTransfer(
                 valid(opt(key) == true)
             }
             key.startsWith(LINK_CHANGED) -> validateLinkChanged(key, items)
-            key == CLOCK_SET_BACK -> valid(opt(key) == true)
             else -> valid(key in setOf("plan", "destination", "outcomes", "done", "renamed", "legacyOutcomes"))
         }
     }
@@ -1276,7 +1375,6 @@ private class TransferRun(
 ) {
     /** Not before the sources were last observed for the plan. */
     private val started = job.nanoTime()
-    private val clockOffset = job.currentTimeMillis() - job.elapsedMillis()
     private val move = spec.getBoolean("move")
     private val verify = move || spec.optBoolean("verify")
     private val state = job.state
@@ -1314,10 +1412,31 @@ private class TransferRun(
     private var itemOnly = false
     private fun Item.bytes() = if (source.type == EntryType.FILE) source.size ?: 0L else 0L
     private val total = plan.sumOf { it.bytes() }
-    private var bytes = 0L
-    private var count = 0
-    private fun progress(item: Item? = null, copied: Long = 0) =
-        job.progress(bytes + copied, if (itemOnly) null else total, count, plan.size, item?.rel)
+    // Finished items by key. After a restart these are the ones with an outcome, and the folders that were made.
+    private val finished = plan.filter { item ->
+        outcomes.has(item.key) || item.rel in legacy || (item.source.type == EntryType.DIRECTORY &&
+            state.optJSONObject("item${item.key}")?.optString("phase") in setOf("published", "deleting", "deleted", "retained"))
+    }.mapTo(HashSet()) { it.key }
+    /** Whether the copy is in place. A move can fail after that, when it removes the source. */
+    private fun Item.hasCopy() = when (outcomes.optString(key)) {
+        Outcome.DONE.name -> true
+        Outcome.FAILED.name -> state.optJSONObject("item$key")?.optString("phase") in setOf("published", "deleting")
+        else -> false
+    }
+    private var bytes = plan.sumOf { if (it.hasCopy()) it.bytes() else 0L }
+    // What is copied of the item in progress. It is not in [bytes] before the item is finished.
+    private var itemBytes = 0L
+    private val count get() = finished.size
+    private fun progress(item: Item? = null, label: String? = item?.rel) =
+        job.progress(bytes + itemBytes, if (itemOnly) null else total, count, plan.size, label)
+
+    // Every item is counted here once, before its result is saved.
+    private fun count(item: Item) {
+        if (!finished.add(item.key)) return
+        itemBytes = 0
+        if (item.hasCopy()) bytes += item.bytes()
+        progress(item)
+    }
 
     /** Names an earlier attempt may have left, so the user can reconcile them. */
     private fun Item.goneMessage(without: String? = null): String {
@@ -1470,8 +1589,13 @@ private class TransferRun(
             val stage = saved?.optString("stageName").orEmpty()
             if (!waiting || stage.isEmpty() || stage !in it) it
             else "${it.trimEnd('.')}. ${Leftovers.unpublished(saved!!.getString("name"))}"
+        }.let {
+            val left = if (outcome == Outcome.DONE) 0 else leftOutWithIt()
+            if (left == 0) it else listOfNotNull(it?.trimEnd('.')?.ifEmpty { null },
+                if (left == 1) "1 item in it was left out too." else "$left items in it were left out too.").joinToString(". ")
         }
         outcomes.put(key, outcome.name)
+        count(this)
         val told = if (notes.isEmpty()) note
             else (listOfNotNull(note?.trimEnd('.')?.ifEmpty { null }) + notes).joinToString(". ")
         notes.clear()
@@ -1479,11 +1603,26 @@ private class TransferRun(
             *listOfNotNull(listOf("outcomes", key), listOf("item$key"), linkChanged).toTypedArray())
     }
 
+    /**
+     * How many items this folder keeps from being copied. They get no results of their own, because each
+     * result is a write to the journal. An uncertain native move may have moved them.
+     */
+    private fun Item.leftOutWithIt(): Int {
+        if (source.type != EntryType.DIRECTORY || this in directories || this in missing ||
+            parent in skipped || state.optJSONObject("item$key")?.optString("phase") == "moving") return 0
+        val inside = hashSetOf(this)
+        // The plan lists a folder's contents right after it.
+        for (i in index + 1 until plan.size) if (plan[i].parent in inside) inside.add(plan[i]) else break
+        // A copy from before an app update has its result already.
+        return inside.count { it !== this && it.rel !in legacy }
+    }
+
     private fun Item.receipt(): JSONObject = state.optJSONObject("item$key")
         ?: JSONObject().also { state.put("item$key", it) }
 
     private fun Item.phase(value: String, linkChanged: List<String>? = null) {
         receipt().put("phase", value)
+        if (value == "published" && source.type == EntryType.DIRECTORY) count(this)
         job.saveState(*listOfNotNull(listOf("item$key"), linkChanged).toTypedArray())
     }
 
@@ -1505,6 +1644,7 @@ private class TransferRun(
     suspend fun run() {
         for (item in plan) {
             job.checkpoint()
+            itemBytes = 0
             progress(item)
             try {
                 // Every missing item, including each descendant of a missing folder, gets a result.
@@ -1532,8 +1672,7 @@ private class TransferRun(
                 if (state.optJSONObject("item${item.key}")?.optString("phase") == "deleted") itemOnly = true
                 skipped.add(item)
             }
-            count++
-            if (outcomes.optString(item.key) == Outcome.DONE.name) bytes += item.bytes()
+            count(item)
         }
         progress()
         // Children first, including metadata. Never chmod a folder merged with an existing one.
@@ -1542,34 +1681,52 @@ private class TransferRun(
             val published = move && item.source.type == EntryType.DIRECTORY && item.rel !in legacy &&
                 state.optJSONObject("item${item.key}")?.optString("phase") == "published"
             var unconfirmed: String? = null
-            val removable = published && item !in holdsKept &&
-                item.fs.capabilities(item.source.location).emptyOnlyDelete
+            val capabilities = if (published && item !in holdsKept) item.fs.capabilities(item.source.location) else null
+            val removable = capabilities?.emptyOnlyDelete == true
             val ambiguous = removable && item !in issues && try {
                 item.mayBeItsOwnDestination()
             } catch (e: FsException) {
+                if (e.waitsForUser()) throw e
                 unconfirmed = e.userMessage
                 false
             }
             val retain = published && (ambiguous || !removable)
+            // A disconnected server reports no capabilities and gives the reason in its note. Without that,
+            // the folder might have been removed, unless something in it stays.
+            val lost = capabilities?.takeIf {
+                !removable && !it.write && item !in issues && item.source.location is Location.Remote
+            }?.note
+            val why = when {
+                item in holdsKept -> "It contains an item that was kept."
+                item in issues -> "Not every item in it was moved."
+                ambiguous -> "It and the destination folder are both empty and may be the same folder."
+                else -> "This storage cannot guarantee that only an empty folder will be deleted."
+            }
             if (item in directories && item.rel !in legacy && !outcomes.has(item.key)) {
                 try {
                     targetParent(item)
                     val dir = directories.getValue(item)
                     dir.checkDestinationFolder()
                     val note = when {
-                        ambiguous -> "It and the destination folder are both empty and may be the same folder."
+                        ambiguous -> null
                         item.receipt().has("replace") -> "Merged into existing folder. Its metadata was kept."
                         item in issues -> "Folder metadata left unchanged because some children were not copied"
                         else -> metadata(item, dir)
                     }
-                    if (retain) item.retainFolder(note) else item.record(Outcome.DONE, note)
+                    if (lost != null) item.record(Outcome.FAILED, keptFolder(lost, note))
+                    else if (retain) item.retainFolder(why, note) else item.record(Outcome.DONE, note)
                 } catch (e: FsException) {
                     if (e.cause is InvalidCheckpoint) throw e
                     item.record(Outcome.FAILED, e.userMessage)
                 }
             }
             if (outcomes.optString(item.key) == Outcome.DONE.name) {
-                if (retain && item.receipt().optString("phase") != "retained") item.retainFolder(null)
+                if (retain && item.receipt().optString("phase") != "retained") {
+                    if (lost != null) {
+                        issues.add(item)
+                        item.record(Outcome.FAILED, keptFolder(lost, null))
+                    } else item.retainFolder(why, null)
+                }
                 // Only a receipt from an earlier version is still "published" here.
                 if (item.keepsReplacedSource() && item.receipt().optString("phase") == "published") {
                     item.receipt().put("phase", "retained")
@@ -1605,9 +1762,12 @@ private class TransferRun(
         return source.contents().isEmpty() && final.contents().isEmpty()
     }
 
-    private fun Item.retainFolder(note: String?) {
+    private fun keptFolder(why: String, note: String?) =
+        listOfNotNull("Source folder kept. ${why.trimEnd('.')}.", note).joinToString(" ")
+
+    private fun Item.retainFolder(why: String, note: String?) {
         receipt().put("phase", "retained")
-        record(Outcome.DONE, listOfNotNull("Source folder kept", note).joinToString(". "))
+        record(Outcome.DONE, keptFolder(why, note))
     }
 
     /**
@@ -1701,8 +1861,9 @@ private class TransferRun(
     private suspend fun waitForNewTime(seen: Entry, observed: Long = started) {
         var left = TIME_STEP_MS - (job.nanoTime() - observed) / 1_000_000
         val location = seen.location
-        if (seen.modified != null && (location is Location.Local || location is Location.Document && location.isExternalStorage()))
-            left = minOf(left, seen.modified + TIME_STEP_MS - job.currentTimeMillis())
+        val latest = listOfNotNull(seen.modified, seen.changed).maxOrNull()
+        if (latest != null && (location is Location.Local || location is Location.Document && location.isExternalStorage()))
+            left = minOf(left, latest + TIME_STEP_MS - job.currentTimeMillis())
         if (left <= 0) return
         job.checkpoint()
         job.waitFor(left)
@@ -1752,11 +1913,12 @@ private class TransferRun(
         // Edited since the plan was made, it was seen only now.
         waitForNewTime(replace, if (replace.modified == other.source.modified) started else job.nanoTime())
         return try {
-            val actual = sha256 { fs.openInput(replace.location) }
+            val actual = sha256(item) { fs.openInput(replace.location) }
             replace.recheck()
             actual == item.receipt().getString("hash")
         } catch (e: FsException) {
             (e.cause as? CancellationException)?.let { throw it }
+            if (e.waitsForUser()) throw e
             false
         } catch (_: IOException) {
             currentCoroutineContext().ensureActive()
@@ -1799,30 +1961,43 @@ private class TransferRun(
     }
 
     /**
-     * Whether the source is still as planned. Expects its [olderChange] from then on, at most once
-     * in a run. Call this only before the contents are read, or read again and compared.
+     * Whether the source can be copied. The job hasn't read it yet, so if only its change time differs,
+     * it is copied as it is now, and this time is expected from then on.
      */
-    private fun unchanged(item: Item): Boolean {
+    private fun copyable(item: Item): Boolean {
         val now = item.fs.stat(item.source.location)
-        if (item.matches(now)) return true
-        val created = job.created
-        if (item.changed != null || created == null || clockSetBack()) return false
-        item.changed = item.source.olderChange(now, created) ?: return false
-        return true
+        if (item.expected.onlyTimeDiffers(now)) item.changed = now.changed
+        return item.matches(now)
     }
 
-    /**
-     * Saves what it finds, because the clock can be right again later. It can't see that the clock
-     * was set back and forward again since the last look, or while no run of the job was active.
-     */
-    private fun clockSetBack(): Boolean {
-        if (state.has(CLOCK_SET_BACK)) return true
-        // Small corrections by the network's time stay well within the TIME_STEP_MS of [olderChange].
-        val back = clockOffset - (job.currentTimeMillis() - job.elapsedMillis()) > CLOCK_STEP_MS
-        if (!back && !job.beforeCreated()) return false
-        state.put(CLOCK_SET_BACK, true)
-        job.saveState(listOf(CLOCK_SET_BACK))
-        return true
+    /** Whether the source still has the contents that the job copied. Reads it again if only its change time differs. */
+    private suspend fun sameAsCopied(item: Item): Boolean {
+        repeat(MAX_READS) {
+            val now = item.fs.stat(item.source.location)
+            if (item.matches(now)) return true
+            if (!item.expected.onlyTimeDiffers(now)) return false
+            if (sourceHash(item) != item.receipt().getString("hash")) return false
+            item.changed = now.changed
+        }
+        return item.matches(item.fs.stat(item.source.location))
+    }
+
+    private suspend fun sourceHash(item: Item) = sha256(item) { item.openSource() }
+
+    /** Why the last read of a source on a server failed. It tells a cancelled download from a failed destination. */
+    private var failedRead: Exception? = null
+
+    private fun Item.openSource(): InputStream {
+        failedRead = null
+        val from = source.location
+        val files = this@openSource.fs
+        if (from !is Location.Remote) return files.openInput(from)
+        fun <T> noting(read: () -> T): T = try { read() } catch (e: Exception) { failedRead = e; throw e }
+        val input = noting { files.openInput(from) }
+        return object : FilterInputStream(input) {
+            override fun read() = noting { input.read() }
+            override fun read(b: ByteArray, off: Int, len: Int) = noting { input.read(b, off, len) }
+        }
     }
 
     private suspend fun transfer(item: Item) {
@@ -1833,7 +2008,7 @@ private class TransferRun(
         val dir = targetParent(item).location
         if (!receipt.has("name")) {
             item.checkParents()
-            if (!unchanged(item))
+            if (!copyable(item))
                 return item.record(Outcome.CHANGED, "Source changed before copying. Source kept.")
             var name = src.name
             val newName = item.parent == null && spec.newNames()
@@ -1890,7 +2065,7 @@ private class TransferRun(
                     (dir is Location.Remote && !created.matches(final))))
                 invalid("Destination changed during publication. Check $name and ${before.name}. Source kept.")
             // The untouched original is not the new file, even if the server shows no other name.
-            if (stage == null && backup == null && final != null && replace?.matches(final) != true) {
+            if (stage == null && backup == null && final != null && replace?.let { it.matches(final) || it.onlyTimeDiffers(final) } != true) {
                 if (created == null && (fs.capabilities(dir).publishByCopy ||
                         (dir is Location.Local && !before.sameLocalIdentity(final)) ||
                         (before.inode != null && before.inode != final.inode)))
@@ -1898,9 +2073,12 @@ private class TransferRun(
                 return finish(item, final, recovering = true)
             }
             // Retry only when the complete pre-publication state is still present.
-            val unchanged = if (replace == null) final == null else final != null && replace.matches(final)
-            if (backup != null || !unchanged || stage == null || !before.matches(stage)) {
-                val names = listOfNotNull(name, receipt.getString("stageName"), receipt.opt("backup") as? String)
+            // [publish] reads the stage again, and refuses if the file to replace has another change time.
+            val unchanged = if (replace == null) final == null
+                else final != null && (replace.matches(final) || replace.onlyTimeDiffers(final))
+            if (backup != null || !unchanged || stage == null || !(before.matches(stage) || before.onlyTimeDiffers(stage))) {
+                val names = if (dir is Location.Local) listOfNotNull(name, stage?.name, backup?.name)
+                    else listOfNotNull(name, receipt.getString("stageName"), receipt.opt("backup") as? String)
                 // A server can show a moved file late, so a missing backup doesn't mean that nothing is aside.
                 val aside = if (replace == null) "" else if (backup != null) " ${aside(name, backup.name, stage?.name, final)}"
                     else if (dir is Location.Remote) " ${aside(name, receipt.getString("backup"), receipt.getString("stageName"), final)}" else ""
@@ -1919,7 +2097,8 @@ private class TransferRun(
         job.checkpoint()
         targetParent(item)
         item.checkParents()
-        if (!unchanged(item))
+        val staged = receipt.optJSONObject("stage")?.entry()?.let { orMissing { fs.stat(it.location) } } != null
+        if (!(if (staged && receipt.has("hash")) sameAsCopied(item) else copyable(item)))
             return item.record(Outcome.CHANGED, item.failure("Source changed before copying. Source kept."))
         // Local storage checks this again before each change.
         if (dir is Location.Local) ReservedNames.check(joinPath(dir.path, name))
@@ -1932,7 +2111,7 @@ private class TransferRun(
             item.phase("moving")
             job.checkpoint()
             targetParent(item)
-            item.recheck()
+            if (!copyable(item)) invalid("Item changed. Kept ${src.name}")
             if (fs.move(src.location, dir, name) != null) {
                 receipt.put("phase", "deleted")
                 return item.record(Outcome.DONE, "Moved", links.removed(item))
@@ -1958,7 +2137,7 @@ private class TransferRun(
                 registerFolder(item, dir, folder)
             }
             EntryType.FILE, EntryType.SYMLINK -> publish(item, dir, name, replace)
-            else -> item.record(Outcome.SKIPPED, "Special file not copied")
+            else -> item.record(Outcome.FAILED, "Special file not copied")
         }
     }
 
@@ -1990,7 +2169,8 @@ private class TransferRun(
     private fun movedBack(item: Item, name: String, backup: String): Boolean = try {
         val dir = targetParent(item).location
         child(fs, dir, backup) == null && child(fs, dir, name) != null
-    } catch (_: Exception) {
+    } catch (e: Exception) {
+        if (e.waitsForUser()) throw e
         false
     }
 
@@ -2000,7 +2180,7 @@ private class TransferRun(
 
     /** As [Leftovers.aside]. A lost connection can leave the empty file that claimed the name on some servers. */
     private fun aside(name: String, old: String, new: String?, final: Entry?) = Leftovers.aside(name, old, new) +
-        if (final?.type == EntryType.FILE && final.size == 0L) " If $name is empty, delete it first." else ""
+        if (final?.type == EntryType.FILE && final.size == 0L) " Keep $name and the hidden copies until you know which ones you need." else ""
 
     /** What a replacement has at its three names. */
     private data class Look(val backup: Entry?, val final: Entry?, val stage: Entry?)
@@ -2024,14 +2204,21 @@ private class TransferRun(
         item: Item, replace: Entry, lost: Boolean = false, beforeRestore: () -> Unit = {},
         source: (Entry?) -> String = ::sourceKept,
     ): Look {
-        val name = item.receipt().getString("name")
+        val scope = RemoteCancellation.current ?: return putBackOrPause(item, replace, lost, beforeRestore, source)
+        return scope.withoutHold { putBackOrPause(item, replace, lost, beforeRestore, source) }
+    }
+
+    private suspend fun putBackOrPause(
+        item: Item, replace: Entry, lost: Boolean, beforeRestore: () -> Unit, source: (Entry?) -> String,
+    ): Look {
+        val receipt = item.receipt()
+        val name = receipt.getString("name")
         var late = lost
         var restores = 0
         var last: FsException? = null
         for (wait in PUT_BACK_WAITS) {
             if (wait > 0) {
-                job.progress(bytes, if (itemOnly) null else total, count, plan.size,
-                    "Connection lost. Trying to put the old $name back.")
+                progress(item, "Connection lost. Trying to put the old $name back.")
                 job.rest(wait * 1000L)
             }
             job.checkpoint()
@@ -2057,10 +2244,20 @@ private class TransferRun(
             } catch (e: FsException) {
                 if (!e.mayPass()) throw e
                 last = e
-                if (restores == MAX_RESTORES) break
+                // Waiting doesn't help here. Only the user can.
+                if (restores == MAX_RESTORES || (e.cause as? LocalNetworkPause)?.certain == true) break
             }
         }
-        val prompt = "$name may be missing on the server. When the server can be reached, choose Resume to put the old file back."
+        val dir = if (item.parent == null) destination else directories[item.parent]
+        val place = Leftovers.place(dir?.location, dir?.name)
+        val blocked = last?.cause as? LocalNetworkPause
+        val prompt = "$name may be missing on the server. " + when (blocked?.certain) {
+            null -> "When the server can be reached, choose Resume to try to restore the old file."
+            true -> "${blocked.reason} Choose Resume to allow it and try to restore the old file."
+            false -> "FileXplorer can't reach it. It may also need your permission to connect to devices on your local network. " +
+                "Choose Resume to try to restore the old file."
+        } + " Check the job result." + (if (place.isEmpty()) "" else " Look$place.") + " " +
+            Leftovers.aside(null, receipt.getString("backup"), receipt.getString("stageName"))
         throw FsException(FsError.INVALID, prompt, InvalidCheckpoint(prompt)).apply { last?.let(::addSuppressed) }
     }
 
@@ -2128,17 +2325,25 @@ private class TransferRun(
     }
 
     /** Reading again is safe, so a read that died while the job was paused is repeated once. */
-    private suspend fun sha256(open: () -> InputStream): String {
+    private suspend fun sha256(item: Item, open: () -> InputStream): String {
         val watch = PauseWatch(job)
+        // Only a copied item is checked, so its bytes stay in the total. After a restart the first check brings them
+        // back. The file that is read can be longer than the one it is replaced by.
+        val checking = { read: Long ->
+            if (item.key !in finished) itemBytes = maxOf(itemBytes, minOf(read, item.source.size ?: read))
+            progress(item, "Checking ${item.rel}")
+        }
         try {
-            return Transfer.hex(open().use { Transfer.hash(it, "SHA-256", watch) })
+            return Transfer.hex(open().use { Transfer.hash(it, "SHA-256", watch, checking) })
         } catch (failure: FsException) {
             if (!watch.interrupted(failure)) throw failure
         } catch (failure: IOException) {
             if (!watch.interrupted(failure)) throw failure
+        } finally {
+            progress(item)
         }
         job.checkpoint()
-        return Transfer.hex(open().use { Transfer.hash(it, "SHA-256", job) })
+        return Transfer.hex(open().use { Transfer.hash(it, "SHA-256", job, checking) }).also { progress(item) }
     }
 
     private suspend fun publish(item: Item, dir: Location, name: String, replace: Entry?, watch: PauseWatch) {
@@ -2148,8 +2353,10 @@ private class TransferRun(
         if (!caps.publishNoReplace) invalid("This destination cannot publish safely")
         if (replace != null && (!caps.recoverableReplace || replace.type == EntryType.DIRECTORY))
             invalid("Cannot replace safely here. Choose Keep both.")
-        if (src.type == EntryType.SYMLINK && (!caps.symlink || src.linkTarget == null))
-            invalid("Cannot preserve this symbolic link")
+        if (src.type == EntryType.SYMLINK) {
+            if (src.linkTarget == null) invalid("The link target could not be read")
+            if (!caps.symlink) invalid("The destination cannot create symbolic links")
+        }
         var owned: Entry? = null
         // The name this attempt asked the backend to create. Creation may succeed even when
         // its result or the following stat is lost, so the name is kept apart from [owned].
@@ -2168,7 +2375,17 @@ private class TransferRun(
             if (verifying && stage.location is Location.Document) return stage.name
             return removeStage(item, stage)
         }
+        // Cancel closes a stalled read. That is no failure of the item, unless a file stays behind.
+        fun checkDownloadCancelled(failure: Exception) {
+            val read = failedRead ?: return
+            if (publishing || RemoteCancellation.current?.unwinding != true ||
+                generateSequence<Throwable>(failure) { it.cause }.none { it === read }) return
+            val left = cleanup()
+            if (left == null && notes.isEmpty()) throw CancellationException("Cancelled")
+            throw FsException(FsError.CANCELLED, left?.let { withStage("Cancelled", it) } ?: "Cancelled", failure)
+        }
         /** The complete stage, if publication failed and may have left it. Null if [message] names it already. */
+        fun sent() { RemoteCancellation.current?.unsent = null }
         fun leftStage(message: String?): String? {
             if (!publishing || receipt.optString("phase") !in setOf("publishing", "restoring")) return null
             val stage = receipt.getString("stageName")
@@ -2179,9 +2396,8 @@ private class TransferRun(
         interrupted = null
         try {
             val saved = receipt.optJSONObject("stage")?.entry()
-            val stage = if (saved != null && orMissing { fs.stat(saved.location) } != null) {
-                saved.recheck()
-                saved
+            var stage = if (saved != null && orMissing { fs.stat(saved.location) } != null) {
+                saved.current()
             } else {
                 // A worker can die after a conditional PUT or create but before receiving
                 // its identity. Never adopt, delete, or lose the name of that possible stage.
@@ -2203,34 +2419,48 @@ private class TransferRun(
                     }
                 }
                 val temp = ".fx-stage-${UUID.randomUUID()}"
+                // A receipt without a phase was never saved.
+                val before = if (receipt.has("phase")) JSONObject(receipt.toString()) else null
                 receipt.remove("stage")
                 receipt.remove("hash")
                 receipt.put("stageName", temp)
                 if (replace != null) receipt.put("backup", ".fx-backup-${UUID.randomUUID()}")
                 item.phase("writing")
+                if (dir is Location.Remote) {
+                    fun save(saved: JSONObject?) {
+                        state.put("item${item.key}", saved)
+                        job.saveState(listOf("item${item.key}"))
+                    }
+                    RemoteCancellation.current?.unsent = RemoteCancellation.Unsent(
+                        takeBack = { attempted = null; save(before) }, restore = { attempted = temp; save(receipt) })
+                }
                 job.checkpoint()
                 targetParent(item)
                 item.checkParents()
-                item.recheck()
+                if (!copyable(item)) invalid("Item changed. Kept ${src.name}")
                 attempted = temp
                 val staged = if (src.type == EntryType.SYMLINK) {
-                    fs.stat(fs.createSymlink(dir, temp, requireNotNull(src.linkTarget)))
+                    fs.stat(fs.createSymlink(dir, temp, requireNotNull(src.linkTarget)).also { sent() })
                 } else {
                     val dav = dir is Location.Remote && (fs as? WebDavCollections)?.isWebDav(dir) == true
-                    val path = if (dav) fs.child(dir, temp) else fs.createFile(dir, temp).also { owned = fs.stat(it) }
+                    val path = if (dav) fs.child(dir, temp) else fs.createFile(dir, temp).also { sent(); owned = fs.stat(it) }
                     val digest = MessageDigest.getInstance("SHA-256")
                     var copied = 0L
                     val worker = currentCoroutineContext()[kotlinx.coroutines.Job]
                     job.checkpoint()
                     targetParent(item)
-                    owned?.recheck()
+                    owned = owned?.current()
                     item.checkParents()
-                    item.recheck()
-                    val etag = item.fs.openInput(src.location).use { input ->
+                    if (!copyable(item)) invalid("Item changed. Kept ${src.name}")
+                    val etag = item.openSource().use { input ->
                         fs.writeWithReceipt(path) { output ->
+                            sent()
                             // The backend's blocking writer calls us synchronously on the IO worker.
                             copied = runBlocking(worker ?: kotlin.coroutines.EmptyCoroutineContext) {
-                                Transfer.copy(input, output, watch, digest) { progress(item, it) }
+                                Transfer.copy(input, output, watch, digest) {
+                                    itemBytes = it
+                                    progress(item)
+                                }
                             }
                         }
                     }
@@ -2255,7 +2485,8 @@ private class TransferRun(
             val readBack = src.type == EntryType.FILE && (verify || saved != null || replace != null || dir !is Location.Local)
             if (readBack) {
                 verifying = true
-                verifyBytes(item, stage)
+                stage = verifyBytes(item, stage)
+                owned = stage
                 verifying = false
             }
             if (src.type == EntryType.SYMLINK && stage.linkTarget != src.linkTarget) invalid("Link target changed")
@@ -2265,13 +2496,17 @@ private class TransferRun(
             val unfinished = if (replace == null) emptyList() else unfinishedSources(item, stage, replace)
             job.checkpoint()
             item.checkParents()
-            if (!item.matches(item.fs.stat(src.location))) {
+            if (!(if (src.type == EntryType.FILE) sameAsCopied(item) else item.matches(item.fs.stat(src.location)))) {
                 val note = "Source changed while copying. Source kept."
                 return item.record(Outcome.CHANGED, cleanup()?.let { withStage(note, it) } ?: note)
             }
             job.checkpoint()
             targetParent(item)
-            stage.recheck()
+            stage = confirm(item, stage)
+            owned = stage
+            // The job never read this file, so nothing can show that it is still the one the user agreed to replace.
+            if (replace != null && orMissing { fs.stat(replace.location) }?.let(replace::onlyTimeDiffers) == true)
+                invalid("$name may have changed since you chose Replace, so it was not replaced. Start this item again. Source kept.")
             checkAlias(src.location, dir, name)
             // Persist all names before the backend can expose a partial file. A crash or
             // cancellation during a publication callback requires reconciliation.
@@ -2295,7 +2530,7 @@ private class TransferRun(
                         verifyOriginal = { _, _ ->
                             try {
                                 val current = orMissing { item.fs.stat(src.location) }
-                                if (current == null || !item.matches(current)) invalid(ALIAS)
+                                if (current == null || !(item.matches(current) || item.expected.onlyTimeDiffers(current))) invalid(ALIAS)
                                 // An answer isn't enough: a renamed document keeps its ID.
                                 unfinished.forEach { other ->
                                     val now = if (other.distinct) other.seen
@@ -2336,7 +2571,9 @@ private class TransferRun(
             item.phase("published")
             finish(item, final)
         } catch (failure: FsException) {
+            sent()
             if (failure.cause is InvalidCheckpoint) throw failure
+            checkDownloadCancelled(failure)
             // The publisher rethrows the source check's own failure only after putting the
             // original back. An unconfirmed rollback arrives wrapped. The stage is still ours.
             if (failure === rejected) publishing = false
@@ -2353,7 +2590,7 @@ private class TransferRun(
                         if (now.backup != null) taken = now.final
                     } catch (e: FsException) {
                         // Refused for good, for example the sign-in. A result of [restoreBackup] is complete.
-                        if (e.error == FsError.INVALID) throw e
+                        if (e.error == FsError.INVALID || e.waitsForUser()) throw e
                         failure.addSuppressed(e)
                     }
                     interrupted = null
@@ -2374,8 +2611,13 @@ private class TransferRun(
                 invalid("$reason.$check $advice$also Source kept.")
             }
             if (publishing && replace == null && receipt.optString("phase") == "publishing") {
+                LocalNetwork.pausing(failure)?.let { throw it } // and [transfer] looks at the names after Resume
                 val settled = try { settleLink(item, dir, receipt.getJSONObject("stage").entry()) }
-                    catch (lookup: FsException) { failure.addSuppressed(lookup); null }
+                    catch (lookup: FsException) {
+                        if (lookup.waitsForUser()) throw lookup
+                        failure.addSuppressed(lookup)
+                        null
+                    }
                     catch (lookup: IOException) { failure.addSuppressed(lookup); null }
                 if (settled != null) return finish(item, settled, recovering = true)
             }
@@ -2384,11 +2626,16 @@ private class TransferRun(
             watch.clean = !publishing && rejected == null && dir !is Location.Remote
             throw failure
         } catch (failure: IOException) {
-            (cleanup() ?: leftStage(failure.message))?.let { throw IOException(withStage(failure.message, it), failure) }
+            sent()
+            checkDownloadCancelled(failure)
+            val problem = if (!publishing && (dir is Location.Remote || src.location is Location.Remote))
+                IOException(errorText(failure, src.name, THE_SERVER.takeIf { dir is Location.Remote }), failure) else failure
+            (cleanup() ?: leftStage(problem.message))?.let { throw IOException(withStage(problem.message, it), problem) }
             // A write to a server can still take effect after it was found missing (ADR-0013).
             watch.clean = !publishing && dir !is Location.Remote
-            throw failure
+            throw problem
         } finally {
+            sent()
             cleanup()
         }
     }
@@ -2426,33 +2673,58 @@ private class TransferRun(
         stage.name
     }
 
-    private suspend fun verifyBytes(item: Item, entry: Entry) {
-        job.checkpoint()
-        targetParent(item)
-        entry.recheck()
-        val actual = sha256 { fs.openInput(entry.location) }
-        if (actual != item.receipt().getString("hash")) invalid("SHA-256 read-back did not match. Source kept.")
-        entry.recheck()
+    /** As saved, or with the change time it has now if nothing else differs. The caller must know or read the contents. */
+    private fun Entry.current(): Entry {
+        val now = FileSystems.of(location).stat(location)
+        if (matches(now)) return this
+        if (!onlyTimeDiffers(now)) invalid("Item changed. Kept $name")
+        return copy(changed = now.changed)
     }
 
-    private suspend fun finish(item: Item, final: Entry, recovering: Boolean = false) {
+    /** Reads the stage or copy [entry], again if its change time differs afterwards. Returns it as it was while it was read. */
+    private suspend fun verifyBytes(item: Item, entry: Entry): Entry {
+        var seen = entry
+        repeat(MAX_READS) {
+            job.checkpoint()
+            targetParent(item)
+            seen = seen.current()
+            val actual = sha256(item) { fs.openInput(entry.location) }
+            if (actual != item.receipt().getString("hash")) invalid("SHA-256 read-back did not match. Source kept.")
+            val now = fs.stat(entry.location)
+            if (seen.matches(now)) return seen
+            if (!seen.onlyTimeDiffers(now)) invalid("Item changed. Kept ${entry.name}")
+        }
+        invalid("${entry.name} keeps changing. Source kept.")
+    }
+
+    /** The stage or copy [entry] if it is unchanged. Reads it if only its change time differs. */
+    private suspend fun confirm(item: Item, entry: Entry): Entry {
+        val now = fs.stat(entry.location)
+        if (entry.onlyTimeDiffers(now)) return verifyBytes(item, entry)
+        if (!entry.matches(now)) invalid("Item changed. Kept ${entry.name}")
+        return entry
+    }
+
+    private suspend fun finish(item: Item, published: Entry, recovering: Boolean = false) {
+        var final = published
         val receipt = item.receipt()
         val src = item.source
         if (final.type != src.type || final.name != receipt.getString("name") || aliases(src, final))
             invalid("Could not confirm the published destination. Source kept.")
         job.checkpoint()
         targetParent(item)
-        final.recheck()
+        if (src.type != EntryType.FILE) final.recheck()
         val notes = mutableListOf<String>()
         if (src.type == EntryType.FILE) {
             if (src.size != null && final.size != null && src.size != final.size)
                 invalid("Published byte count does not match. Source kept.")
+            if (recovering) final = withOwnMetadata(item, final)
             if (verify || recovering) {
-                verifyBytes(item, final)
+                final = verifyBytes(item, final)
                 notes.add("SHA-256 verified")
             }
             targetParent(item)
-            final.recheck()
+            final = confirm(item, final)
             metadata(item, final)?.let(notes::add)
         } else {
             if (src.linkTarget != final.linkTarget) invalid("Link target changed")
@@ -2496,21 +2768,59 @@ private class TransferRun(
         }
     }
 
+    /**
+     * A job that stopped after [metadata], but before it saved the result, finds its copy on a server with the
+     * time and mode of the source. The caller must read the contents, which alone prove the copy.
+     */
+    private fun withOwnMetadata(item: Item, final: Entry): Entry {
+        if (final.location !is Location.Remote) return final
+        val now = fs.stat(final.location)
+        fun Long?.seconds() = this?.div(1000) // SFTP has no more
+        val ownTime = now.modified == final.modified ||
+            spec.optBoolean("preserveTime", true) && now.modified.seconds() == item.source.modified.seconds()
+        val ownMode = now.mode == final.mode ||
+            spec.optBoolean("preserveMode", true) && now.mode?.and(0xfff) == item.source.mode?.and(0xfff)
+        val own = final.copy(modified = now.modified, mode = now.mode, smbWriteTime = now.smbWriteTime, smbChangeTime = now.smbChangeTime)
+        return if (ownTime && ownMode && own.matches(now)) own else final
+    }
+
     private fun metadata(item: Item, target: Entry): String? {
         val src = item.source
         val caps = fs.capabilities(target.location)
         val notes = mutableListOf<String>()
         if (spec.optBoolean("preserveTime", true) && src.modified != null) {
             val ok = try { caps.setModified && fs.setModified(target.location, src.modified) }
-                catch (_: FsException) { false }
+                catch (e: FsException) { if (e.waitsForUser()) throw e else false }
             if (!ok) notes.add("modification time not preserved")
         }
         if (spec.optBoolean("preserveMode", true) && src.mode != null) {
             if (caps.chmod) {
-                try { fs.setMode(target.location, src.mode) } catch (_: FsException) { notes.add("mode not preserved") }
+                try { fs.setMode(target.location, src.mode) }
+                catch (e: FsException) { if (e.waitsForUser()) throw e else notes.add("mode not preserved") }
             } else if (item.fs.capabilities(src.location).chmod) notes.add("mode not preserved")
         }
         return notes.joinToString("; ").ifEmpty { null }
+    }
+
+    /**
+     * Compares the contents of the source with what the job copied, just before it is removed. The time
+     * noted before shows every edit after that, so from then on no other time is accepted unread.
+     */
+    private suspend fun readSource(item: Item) {
+        var tries = 0
+        do {
+            item.checkParents()
+            val now = item.fs.stat(item.source.location)
+            if (item.expected.onlyTimeDiffers(now)) item.changed = now.changed
+            // Some backends expose only coarse timestamps or no validators at all. The contents
+            // show an edit before this check, and the time shows one after it. If the time is not the
+            // planned one, the job may have accepted it only just now, however long it has been running.
+            waitForNewTime(now, if (item.changed != null) job.nanoTime() else started)
+            item.checkParents()
+            val then = item.fs.stat(item.source.location)
+        } while (item.expected.onlyTimeDiffers(then) && ++tries < MAX_READS)
+        item.recheck()
+        if (sourceHash(item) != item.receipt().getString("hash")) invalid("Source changed. Original kept.")
     }
 
     private suspend fun removeSource(item: Item, unconfirmed: String? = null) {
@@ -2535,32 +2845,45 @@ private class TransferRun(
             } else {
                 unconfirmed?.let { invalid(it) }
                 val src = item.source
-                val final = receipt.getJSONObject("final").entry()
+                val isFile = src.type == EntryType.FILE
+                var copy = receipt.getJSONObject("final").entry()
                 targetParent(item)
-                final.checkDestinationFolder()
-                if (src.type == EntryType.FILE) {
-                    verifyBytes(item, final)
-                    // Some backends expose only coarse timestamps or no validators at all. The contents
-                    // show an edit before this check, and the time shows one after it.
-                    waitForNewTime(src)
-                    item.checkParents()
-                    if (!unchanged(item)) invalid("Item changed. Kept ${src.name}")
-                    val current = sha256 { item.fs.openInput(src.location) }
-                    if (current != receipt.getString("hash")) invalid("Source changed. Original kept.")
+                if (isFile) copy = verifyBytes(item, copy) else copy.checkDestinationFolder()
+                suspend fun checkCopy() {
+                    targetParent(item)
+                    if (isFile) copy = confirm(item, copy) else copy.checkDestinationFolder()
                 }
-                job.checkpoint()
-                final.checkDestinationFolder()
-                sync(final, targetParent(item).location)
-                job.checkpoint()
-                targetParent(item)
-                final.checkDestinationFolder()
-                val expected = item.checkRemoval()
-                item.phase("deleting")
-                item.checkParents()
-                // The observation just made holds no identity for a document, but the plan can.
-                if (item.source.location is Location.Document && !item.matches(item.fs.stat(item.source.location), childrenChanged = item.hasChildren))
-                    invalid("Source changed. Original kept.")
-                item.fs.deleteObserved(expected)
+                var reads = 0
+                while (true) {
+                    reads++
+                    fun newTime() = isFile && reads < MAX_READS && item.expected.onlyTimeDiffers(item.fs.stat(src.location))
+                    try {
+                        if (isFile) readSource(item)
+                        job.checkpoint()
+                        checkCopy()
+                        sync(copy, targetParent(item).location)
+                        job.checkpoint()
+                        checkCopy()
+                        val expected = item.checkRemoval()
+                        item.phase("deleting")
+                        RemoteCancellation.current?.unsent = RemoteCancellation.Unsent({ item.phase("published") }, { item.phase("deleting") })
+                        item.checkParents()
+                        // The observation just made holds no identity for a document, but the plan can.
+                        if (src.location is Location.Document && !item.matches(item.fs.stat(src.location), childrenChanged = item.hasChildren))
+                            invalid("Source changed. Original kept.")
+                        item.fs.deleteObserved(expected)
+                    } catch (e: FsException) {
+                        // The sign-in comes before the request, so nothing was deleted.
+                        if (e.signInGivenUp() && receipt.getString("phase") == "deleting") item.phase("published")
+                        // INVALID says that it differed before anything was deleted. It is still there, so read it again.
+                        if (e.error != FsError.INVALID || !newTime()) throw e
+                        if (receipt.getString("phase") == "deleting") item.phase("published")
+                        continue
+                    } finally {
+                        RemoteCancellation.current?.unsent = null
+                    }
+                    break
+                }
                 linkChanged = links.removed(item)
             }
             links.gone(item)
@@ -2578,11 +2901,15 @@ private class TransferRun(
 
 /** Longer than any step in which storage reports times. FAT has the longest, two seconds. */
 private const val TIME_STEP_MS = 3_000L
-private const val CLOCK_STEP_MS = 1_000L
+
+/** How often a file is read whose change time differs again after each reading. */
+private const val MAX_READS = 3
 
 /** Notices a pause long enough for a server to close an idle stream. */
 private class PauseWatch(private val job: JobContext) : JobContext by job {
+    private val holds = RemoteCancellation.current?.holds ?: 0
     var paused = false
+        get() = field || (RemoteCancellation.current?.holds ?: 0) > holds
         private set
     /** The failed attempt left nothing at the destination, so it can start again. */
     var clean = false

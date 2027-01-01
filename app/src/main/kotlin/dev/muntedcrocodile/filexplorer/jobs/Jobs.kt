@@ -2,15 +2,17 @@
 package dev.muntedcrocodile.filexplorer.jobs
 
 import android.content.Context
-import android.os.Build
-import android.os.SystemClock
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.remote.LocalNetwork
 import dev.muntedcrocodile.filexplorer.remote.Remote
 import dev.muntedcrocodile.filexplorer.remote.RemoteCancellation
+import dev.muntedcrocodile.filexplorer.remote.Ssh
 import dev.muntedcrocodile.filexplorer.remote.withRemoteCancellation
 import dev.muntedcrocodile.filexplorer.workspace.Workspace
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.coroutines.EmptyCoroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -27,6 +29,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -87,7 +90,13 @@ data class JobSnapshot(
     val created: Long = System.currentTimeMillis(),
     val finished: Long? = null,
     val question: ConflictQuestion? = null,
+    /** The user's answer for all further conflicts of this job. Without one, the job asks. */
+    val conflictChoice: ConflictChoice? = null,
+    // The question that [conflictChoice] answered.
+    val conflictSeen: ConflictSeen? = null,
     val recovered: Boolean = false,
+    /** Recovery just paused a previously active job. Only used to initialise notifications. */
+    val pausedOnLoad: Boolean = false,
     /** Derived once from the immutable spec. Not part of the journal format. */
     val remoteBindings: List<Location.Remote> = emptyList(),
     /** How many [results] failed or were skipped, so that a screen need not count them. Not part of the journal format. */
@@ -143,6 +152,8 @@ interface JobContext {
     val appContext: Context
     /** Suspends while paused; throws CancellationException when cancelled. */
     suspend fun checkpoint()
+    // [itemsDone] counts finished items, never the current one. Count an item here before its result or state is
+    // saved: every save and every question carries the latest progress, so the journal and the screen agree with it.
     fun progress(bytesDone: Long, bytesTotal: Long?, itemsDone: Int, itemsTotal: Int?, current: String?)
     fun result(item: ItemResult)
     /** Append [result] and commit the current [state] together. In-memory contexts already own state. */
@@ -168,11 +179,6 @@ interface JobContext {
     /** The clocks that [waitFor] is used with. */
     fun nanoTime(): Long = System.nanoTime()
     fun currentTimeMillis(): Long = System.currentTimeMillis()
-    /** A clock that nobody can set and that also runs while the device sleeps. */
-    fun elapsedMillis(): Long = // Host tests have no SystemClock.
-        if (Build.VERSION.SDK_INT == 0) System.nanoTime() / 1_000_000 else SystemClock.elapsedRealtime()
-    /** When the user started the job, by [currentTimeMillis]. Always before its plan. Null if not known. */
-    val created: Long? get() = null
     /** True when this run resumes a job interrupted by process death. */
     val recovered: Boolean
 }
@@ -204,6 +210,10 @@ interface JobKind {
     /** False for a job that only reads. */
     val changesFiles: Boolean get() = true
     suspend fun run(spec: JSONObject, ctx: JobContext)
+    /** A completed copy can still leave a move unfinished. Read only the saved state. */
+    fun hasIncompleteItems(state: JSONObject): Boolean = false
+    /** What a job says after a restart, or when Android stops it, if it can't go on any more, or null. Read only what is saved on the device. */
+    fun deadEnd(id: String, spec: JSONObject, state: JSONObject): String? = null
     /** Release job-scoped resources after the final worker exits, including cancellation before launch. */
     fun onTerminal(spec: JSONObject) = Unit
     /** As [onTerminal], for resources held under the job's own [id]. */
@@ -245,6 +255,14 @@ object JobManager {
         queue.submit(kind, title, spec, id)
     fun pause(id: String) = queue.pause(id)
     fun resume(id: String) = queue.resume(id)
+
+    /** The user tapped Resume. Asks for access to the local network first if [job] waits for it. */
+    fun resumeTapped(job: JobSnapshot) {
+        val servers = job.remoteBindings.mapNotNull { Remote.store.get(it.connectionId) }
+        if (servers.isEmpty() || !LocalNetwork.missing()) return resume(job.id)
+        taps.launch { if (LocalNetwork.mayResume(job.current, servers)) resume(job.id) }
+    }
+    private val taps = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     fun cancel(id: String) = queue.cancel(id)
     fun clearFinished() = queue.clearFinished()
     fun remove(id: String) = queue.remove(id)
@@ -303,6 +321,9 @@ internal class JobQueue(
 ) {
     private val journal by lazy(journalFactory)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    /** Jobs that wait in [ContextImpl.hold]. Each keeps one of the app's threads. Further ones start over from their checkpoint. */
+    private val held = AtomicInteger()
+    internal var maxHolds = 16
     // The UI can register intent while the owner is blocked in an unrelated fsync.
     // Only registration and final admission share a lock, never journal IO.
     private val cancelling = ConcurrentHashMap<String, MutableStateFlow<CancelStatus>>()
@@ -362,7 +383,14 @@ internal class JobQueue(
 
     private fun publish() {
         snapshots.value = tasks.values.filterNot { it.removed }.map {
-            if (it.bindings.isEmpty()) it.snapshot else it.snapshot.copy(remoteBindings = it.bindings)
+            val snapshot = if (it.bindings.isEmpty()) it.snapshot else it.snapshot.copy(remoteBindings = it.bindings)
+            // Extract can name an interrupted upload in addition to the member it failed to write.
+            // Keep every warning, but use the member count that produced the extraction summary.
+            if (snapshot.kind == "archive.extract" &&
+                (snapshot.status == JobStatus.COMPLETED_WITH_ISSUES || snapshot.status == JobStatus.COMPLETED))
+                snapshot.copy(failedItems = it.record.state.optInt("failed", snapshot.failedItems),
+                    skippedItems = it.record.state.optInt("skipped", snapshot.skippedItems))
+            else snapshot
         }.sortedByDescending { it.created }
         // Answer a cancellation only once the final status is visible.
         for (task in tasks.values) {
@@ -395,7 +423,8 @@ internal class JobQueue(
             val confirmation = if (task.bindings.all(matches)) restart else withRemoteNote(restart)
             val paused = confirmation != null || s.status == JobStatus.PAUSED
             record.snapshot = s.copy(status = if (paused) JobStatus.PAUSED else JobStatus.QUEUED,
-                recovered = false, current = confirmation ?: s.current)
+                recovered = false, pausedOnLoad = paused && s.status != JobStatus.PAUSED,
+                current = confirmation ?: (if (paused) kinds[s.kind]?.deadEnd(s.id, record.spec, record.state) else null) ?: s.current)
         }
         schedule()
         publish()
@@ -757,20 +786,23 @@ internal class JobQueue(
             task.interrupted = task.worker != null
             if (task.interrupted) task.resumeFromCheckpoint = true
             task.worker?.cancel()
-            commit(task, s.copy(status = JobStatus.PAUSED, current = reason, recovered = false))
+            val deadEnd = kinds[s.kind]?.deadEnd(s.id, task.record.spec, task.record.state)
+            commit(task, s.copy(status = JobStatus.PAUSED, current = deadEnd ?: reason, recovered = false))
         }
     }
 
     private fun launch(task: Task, kind: JobKind) {
         val ctx = ContextImpl(task)
-        val remote = RemoteCancellation()
+        val remote = RemoteCancellation(job = true)
         task.remote = remote
+        remote.hold = ctx::hold
         task.leftoversReported = false
         task.leftNames = null
         val worker = scope.async(SignOfLife.reportingTo { signOfLife(task) }, CoroutineStart.LAZY) {
             ctx.checkpoint()
             withRemoteCancellation(remote) {
                 val outcome = runCatching { kind.run(JSONObject(task.record.spec.toString()), ctx) }
+                if (outcome.isFailure) ctx.keepProgress()
                 // Cancelled by the user, or because the job could not be saved.
                 val stopped = cancelling.containsKey(ctx.id) || !currentCoroutineContext().isActive
                 val failure = outcome.exceptionOrNull()
@@ -813,7 +845,8 @@ internal class JobQueue(
                     val error = cause.shown()
                     finish(task, JobStatus.FAILED, task.leftNames?.let { "${error.trimEnd('.')}. $it" } ?: error)
                 } else {
-                    val issues = task.snapshot.results.any { it.outcome == ItemOutcome.FAILED }
+                    val issues = task.snapshot.results.any { it.outcome == ItemOutcome.FAILED } ||
+                        kind.hasIncompleteItems(task.record.state)
                     finish(task, if (issues) JobStatus.COMPLETED_WITH_ISSUES else JobStatus.COMPLETED, null)
                 }
             }
@@ -821,15 +854,16 @@ internal class JobQueue(
         worker.start()
     }
 
-    private fun Throwable.shown() = (this as? FsException)?.userMessage ?: message ?: javaClass.simpleName
+    private fun Throwable.shown() = Ssh.lostText(this) ?: (this as? FsException)?.userMessage ?: message ?: javaClass.simpleName
 
     private inner class ContextImpl(private val task: Task) : JobContext {
         override val id = task.snapshot.id
         override val recovered = task.resumeFromCheckpoint
-        override val created = task.snapshot.created
         override val appContext get() = app()
         override val state = JSONObject(task.record.state.toString())
-        private var defaultDecision: ConflictDecision? = null
+        /** At first what an earlier run of this job saved. */
+        private var defaultDecision = task.snapshot.conflictChoice?.let { ConflictDecision(it, applyToAll = true) }
+        private var seenBefore = task.snapshot.conflictSeen
         private var lastPersist = 0L
         private var lastPublish = 0L
 
@@ -897,6 +931,7 @@ internal class JobQueue(
             if (!task.runnable.value) {
                 onOwner {
                     if (!task.runnable.value) {
+                        if (pendingProgress != null) save(withProgress(task.snapshot))
                         task.slot = false
                         task.admission = null
                         schedule()
@@ -910,6 +945,33 @@ internal class JobQueue(
                 // The owner may be busy. Start unwinding now, so that it cannot later abort the cleanup.
                 task.remote?.unwind()
                 throw CancellationException("Cancellation requested")
+            }
+        }
+
+        /**
+         * Pauses the job with [prompt] and keeps the calling thread until Resume, so that the worker
+         * goes on exactly where it was. False if too many jobs wait like this already.
+         */
+        fun hold(prompt: String): Boolean {
+            if (held.incrementAndGet() > maxHolds) {
+                held.decrementAndGet()
+                return false
+            }
+            try {
+                flushProgress()
+                onActive {
+                    task.runnable.value = false
+                    task.slot = false
+                    task.admission = null
+                    save(task.snapshot.copy(status = JobStatus.PAUSED, current = prompt))
+                    schedule()
+                    publish()
+                }
+                // As a child of the worker, so that Cancel ends the wait.
+                runBlocking(task.worker ?: EmptyCoroutineContext) { checkpoint() }
+                return true
+            } finally {
+                held.decrementAndGet()
             }
         }
 
@@ -957,16 +1019,30 @@ internal class JobQueue(
             }
         }
 
+        // For a run that ends early. Saves nothing, the end of the job does.
+        fun keepProgress() = try {
+            onOwner { task.record.snapshot = withProgress(task.snapshot) }
+        } catch (_: CancellationException) {
+            // Interrupted, or already finished without this worker.
+        }
+
         override fun result(item: ItemResult) = appendResult(item, null)
 
         override fun commit(result: ItemResult) = appendResult(result, emptyArray())
 
         override fun commit(result: ItemResult, vararg paths: List<String>) = appendResult(result, paths)
 
+        /** [snapshot] with the progress reported last. A cancelled job keeps its own text. */
+        private fun withProgress(snapshot: JobSnapshot): JobSnapshot {
+            val next = pendingProgress?.invoke(snapshot) ?: return snapshot
+            pendingProgress = null
+            return if (snapshot.cancelling) next.copy(current = snapshot.current) else next
+        }
+
         private fun appendResult(item: ItemResult, paths: Array<out List<String>>?) = onOwner {
             if (paths == null) task.record.stage(item = item)
             else task.record.stage(state, paths, item)
-            save(task.snapshot)
+            save(withProgress(task.snapshot))
             val now = System.currentTimeMillis()
             if (now - lastPublish >= 200) {
                 lastPublish = now
@@ -978,14 +1054,18 @@ internal class JobQueue(
 
         override suspend fun resolveConflict(existing: Entry, incomingName: String, incoming: Entry?): ConflictDecision {
             checkpoint()
-            defaultDecision?.let { return it }
+            val seen by lazy { ConflictSeen.of(existing, incomingName, incoming) }
+            // The answer from before a restart was for the version that the question showed.
+            val changed = seenBefore?.let { it.item == seen.item && it.version != seen.version } == true
+            if (seenBefore?.let { it == seen } == true) seenBefore = null
+            if (!changed) defaultDecision?.let { return it }
             val answer = CompletableDeferred<ConflictDecision>()
             onActive {
                 task.runnable.value = false
                 task.slot = false
                 task.admission = null
                 val paused = task.snapshot.status == JobStatus.PAUSED
-                save(task.snapshot.copy(status = if (paused) JobStatus.PAUSED else JobStatus.WAITING,
+                save(withProgress(task.snapshot).copy(status = if (paused) JobStatus.PAUSED else JobStatus.WAITING,
                     question = ConflictQuestion(existing, incomingName, incoming, answer)))
                 schedule()
                 publish()
@@ -994,12 +1074,16 @@ internal class JobQueue(
             if (decision.choice == ConflictChoice.CANCEL) throw CancellationException("Cancelled at conflict")
             onActive {
                 val paused = task.snapshot.status == JobStatus.PAUSED
-                save(task.snapshot.copy(status = if (paused) JobStatus.PAUSED else JobStatus.QUEUED, question = null))
+                // One write closes the question and keeps an answer for the rest of this job.
+                save(task.snapshot.copy(status = if (paused) JobStatus.PAUSED else JobStatus.QUEUED, question = null,
+                    conflictChoice = if (decision.applyToAll) decision.choice else task.snapshot.conflictChoice,
+                    conflictSeen = if (decision.applyToAll) seen else task.snapshot.conflictSeen))
                 schedule()
                 publish()
             }
             checkpoint()
             if (decision.applyToAll) defaultDecision = decision
+            seenBefore = null
             return decision
         }
 
@@ -1007,7 +1091,7 @@ internal class JobQueue(
 
         override fun saveState(vararg paths: List<String>) = onOwner {
             task.record.stage(state, paths)
-            save(task.snapshot)
+            save(withProgress(task.snapshot))
         }
     }
 }
@@ -1282,6 +1366,8 @@ internal class JobRecord(
             .put("bytesDone", bytesDone).put("bytesTotal", bytesTotal)
             .put("itemsDone", itemsDone).put("itemsTotal", itemsTotal)
             .put("current", current).put("error", error)
+            // 1.0.1 and earlier ignore it and ask again.
+            .put("conflictChoice", conflictChoice?.name).put("conflictSeen", conflictSeen?.toString())
     }
 
     fun encode(): JSONObject = with(snapshot) {
@@ -1510,6 +1596,7 @@ internal class JobRecord(
             fun string(key: String) = if (rec.isNull(key)) null else rec.get(key) as String
             val status = JobStatus.valueOf(rec.get("status") as String)
             val cancelling = if (rec.has("cancelling")) rec.get("cancelling") as Boolean else false
+            val seen = ConflictSeen.parse(rec.opt("conflictSeen"))
             return base.copy(
                 status = status,
                 finished = number(rec, "finished"),
@@ -1518,6 +1605,10 @@ internal class JobRecord(
                 current = string("current"), error = string("error"),
                 recovered = if (rec.has("recovered")) rec.get("recovered") as Boolean else false,
                 cancelling = cancelling, failing = cancelling && status == JobStatus.FAILED,
+                // A value this version can't use counts as none, so the job asks.
+                conflictChoice = ConflictChoice.entries.find { it != ConflictChoice.CANCEL && it.name == rec.opt("conflictChoice") }
+                    ?.takeIf { seen != null || !rec.has("conflictSeen") },
+                conflictSeen = seen,
             )
         }
 

@@ -289,9 +289,11 @@ object Ssh {
      * Each connection fails if the server stops answering: 15 s to connect, 90 s of silence before its
      * identification, 30 s for the key exchange and 30 s for each sign-in reply.
      */
-    fun connect(conn: Connection, creds: RemoteCredentials, socketFactory: SocketFactory? = null): SSHClient {
+    fun connect(conn: Connection, creds: RemoteCredentials, socketFactory: SocketFactory? = null): SSHClient =
+        LocalNetwork.connecting(conn) { creds.signIn(conn) { signIn(conn, it, socketFactory) } }
+
+    private fun signIn(conn: Connection, login: RemoteCredentials, socketFactory: SocketFactory?): SSHClient {
         ensureCrypto()
-        val login = creds.forAttempt()
         @Suppress("NAME_SHADOWING") // The second connection pins the accepted key.
         fun open(conn: Connection, verifier: Verifier = Verifier(conn)): SSHClient {
             val client = SSHClient(config())
@@ -322,7 +324,7 @@ object Ssh {
             } catch (failure: Exception) {
                 throw networkError(conn, failure)
             }
-            if (!trusted) throw FsException(FsError.AUTH, "You did not trust the server's identity, so the connection was not made.", e)
+            if (!trusted) throw FsException(FsError.AUTH, KEY_NOT_TRUSTED, e)
             open(conn.copy(hostKey = seen))
         }
         try {
@@ -395,6 +397,26 @@ object Ssh {
     internal fun failureText(e: Throwable, name: String, host: String? = null): String =
         errorText(if ((e is TransportException || e is ConnectionException) && causes(e).none { it is FsException })
             FsException(Failure.LOST, name, e, host) else e, name, host)
+
+    /**
+     * What to say when [e] ended a job, or the opening of an archive, because the server could not be reached
+     * any more. Null when it ended for another reason. A failed job has no Retry, so the text says to start again.
+     */
+    internal fun lostText(e: Throwable): String? {
+        val known = causes(e).firstNotNullOfOrNull { it as? FsException }
+        val failure = when {
+            // A text for one particular situation stays.
+            known != null -> known.failure?.takeIf { it == Failure.LOST || it == Failure.TIMEOUT } ?: return null
+            timedOut(e) -> Failure.TIMEOUT
+            causes(e).any { it is TransportException || it is ConnectionException } -> Failure.LOST
+            else -> failureOf(e)?.takeIf { it.error == FsError.DISCONNECTED } ?: return null
+        }
+        return when (failure) {
+            Failure.LOST -> "The connection to the server was lost. Check your network, then start again."
+            Failure.TIMEOUT -> "The server did not answer in time. Check that it is running, then start again."
+            else -> failure.text("", THE_SERVER)
+        }
+    }
 
     private fun causes(e: Throwable) = generateSequence(e) { it.cause }.take(16)
 

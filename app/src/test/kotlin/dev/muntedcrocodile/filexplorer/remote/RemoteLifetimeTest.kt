@@ -2,6 +2,7 @@
 package dev.muntedcrocodile.filexplorer.remote
 
 import com.sun.net.httpserver.HttpServer
+import dev.muntedcrocodile.filexplorer.fs.Failure
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
 import kotlinx.coroutines.*
@@ -227,6 +228,29 @@ class RemoteLifetimeTest {
         } finally { pool.shutdown() }
     }
 
+    @Test fun anEditThatChangesTheSignInOpensANewSession() {
+        store.save(conn, Secrets("first"))
+        val pool = SessionPool(store::get, creds, scheduleReaper = false, opener = { session() })
+        Remote.init(store, creds, pool)
+        fun current() = pool.use(root) { it }
+        try {
+            val first = current()
+            store.save(conn.copy(label = "renamed"))
+            assertSame(first, current())
+            store.save(conn, Secrets("first"))
+            assertSame(first, current())
+            val held = pool.use(root) {
+                store.save(conn, Secrets("second"))
+                it
+            }
+            assertSame(first, held)
+            val second = current()
+            assertNotSame(first, second)
+            assertFalse(first.alive)
+            assertSame(second, current())
+        } finally { pool.shutdown() }
+    }
+
     @Test fun storeStaysUsableWhileAChangeDisposesASessionOnADeadServer() {
         val ssh = conn.copy(protocol = Protocol.SFTP, username = "me")
         val edits = listOf<Pair<String, (Connection) -> Unit>>(
@@ -362,6 +386,23 @@ class RemoteLifetimeTest {
         assertFalse(stale.alive)
         assertNull(pool.current(conn.id))
         pool.shutdown()
+    }
+
+    @Test fun missingParentOnCreateNamesTheFolder() {
+        val pool = SessionPool({ conn }, creds, scheduleReaper = false, opener = {
+            object : ProtocolSession by session() {
+                override fun createFile(path: String) = throw FsException(Failure.GONE, path)
+                override fun mkdir(path: String) = throw FsException(Failure.GONE, path)
+            }
+        })
+        try {
+            val fs = RemoteFileSystem(pool)
+            val parent = root.copy(path = "/gone")
+            for (create in listOf(fs::createFile, fs::createDirectory)) {
+                val error = assertThrows(FsException::class.java) { create(parent, "new") }
+                assertEquals(Failure.GONE.text("/gone"), error.userMessage)
+            }
+        } finally { pool.shutdown() }
     }
 
     @Test fun staleOrUnboundLocationsFailBeforeAcquisition() {

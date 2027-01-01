@@ -10,6 +10,7 @@ import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.jobs.ConflictChoice
 import dev.muntedcrocodile.filexplorer.jobs.ConflictDecision
+import dev.muntedcrocodile.filexplorer.jobs.InvalidCheckpoint
 import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
 import dev.muntedcrocodile.filexplorer.jobs.ItemResult
 import dev.muntedcrocodile.filexplorer.jobs.JobContext
@@ -17,6 +18,8 @@ import dev.muntedcrocodile.filexplorer.jobs.JobKind
 import dev.muntedcrocodile.filexplorer.jobs.JobManager
 import dev.muntedcrocodile.filexplorer.jobs.SignOfLife
 import dev.muntedcrocodile.filexplorer.jobs.Transfer
+import dev.muntedcrocodile.filexplorer.remote.LocalNetwork
+import dev.muntedcrocodile.filexplorer.remote.waitsForUser
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -109,6 +112,8 @@ object ExtractJob : JobKind {
     private class Interrupted(cause: Exception) : Exception(cause)
 
     override suspend fun run(spec: JSONObject, ctx: JobContext) {
+        // Before anything asks a server, such as the one of the destination: the way there may be blocked, and Resume could not help.
+        if (!ctx.state.has("containerVersion")) lostCopy(ctx.id, spec, ctx.state)?.let { approveAgain(it, null) }
         val passwordRef = spec.optString("passwordRef").takeIf { it.isNotEmpty() }
         remoteArchiveJob(ctx) { ArchivePasswords.withJob(ctx.id) { Run(spec, ChangedSaves(ctx, MAPS), passwordRef).execute() } }
     }
@@ -118,6 +123,38 @@ object ExtractJob : JobKind {
     }
 
     override fun onEnded(id: String) = ArchiveAccess.release(id)
+
+    override fun deadEnd(id: String, spec: JSONObject, state: JSONObject): String? = lostCopy(id, spec, state)?.let(::approveAgainText)
+
+    /** Each approved copy, by container. Older records hold a single copyConsent, and copyUsed for the copy it approved. */
+    private fun consents(spec: JSONObject): List<String> =
+        spec.optJSONArray("copyConsents")?.let { a -> (0 until a.length()).map { a.getString(it) } }
+            ?: listOfNotNull(spec.optString("copyConsent").takeIf { it.isNotEmpty() })
+
+    private fun copyUsed(copy: Location, spec: JSONObject, state: JSONObject): Boolean =
+        state.optJSONObject("copiesUsed")?.has(copy.toJson().toString()) == true ||
+            // Older single-consent records only: copyUsed marks their one copy.
+            (!spec.has("copyConsents") && state.has("copyUsed") && spec.optString("copyConsent").let { legacy ->
+                legacy.isNotEmpty() && runCatching { Location.fromJson(JSONArray(legacy).getJSONObject(0)) }.getOrNull() == copy
+            })
+
+    /**
+     * An archive whose copy was started, and so has used its approval, but is not there. If the archive
+     * changed while the user was asked, there is an approval for each version, and only one was copied.
+     */
+    private fun lostCopy(id: String, spec: JSONObject, state: JSONObject): Location? = consents(spec)
+        .mapNotNull { consent -> runCatching { Location.fromJson(JSONArray(consent).getJSONObject(0)) to consent }.getOrNull() }
+        .groupBy({ it.first }, { it.second }).entries
+        .firstOrNull { (copy, approvals) -> copyUsed(copy, spec, state) && approvals.none { ArchiveStaging.copied(it, id) } }?.key
+
+    private fun approveAgainText(copy: Location) = "Approve the copy of ${copy.name} again: cancel this job and start a new extraction."
+
+    /** Pauses without copying. Resume checks again; a new extraction asks for the copy. */
+    private fun approveAgain(copy: Location, cause: Throwable?): Nothing {
+        val pause = dev.muntedcrocodile.filexplorer.jobs.ConfirmableCheckpoint(approveAgainText(copy), emptyList())
+        cause?.let(pause::initCause)
+        throw FsException(FsError.INVALID, approveAgainText(copy), pause)
+    }
 
     /** Parts of the state that have an entry for every file or folder. */
     private val MAPS = setOf("receipts", "directories", "dirMeta", "hardTargets", "planned")
@@ -155,10 +192,7 @@ object ExtractJob : JobKind {
         val receipts = state.optJSONObject("receipts") ?: JSONObject().also { state.put("receipts", it) }
         val dirMeta = state.optJSONObject("dirMeta") ?: JSONObject().also { state.put("dirMeta", it) }
         val hardTargets = state.optJSONObject("hardTargets") ?: JSONObject().also { state.put("hardTargets", it) }
-        // Each approved copy, by container. Records from before nested consents hold a
-        // single copyConsent, and copyUsed for the copy it approved.
-        val consents: List<String> = spec.optJSONArray("copyConsents")?.let { a -> (0 until a.length()).map { a.getString(it) } }
-            ?: listOfNotNull(spec.optString("copyConsent").takeIf { it.isNotEmpty() })
+        val consents = consents(spec)
         val copiesUsed = state.optJSONObject("copiesUsed") ?: JSONObject().also { state.put("copiesUsed", it) }
         private val linkTargets = HashSet<String>()
         lateinit var root: String
@@ -169,7 +203,7 @@ object ExtractJob : JobKind {
         var failed = state.optInt("failed", 0)
         var next = state.optInt("next", 0)
         var declaredTotal: Long? = null
-        var countTotal: Int? = null
+        var countTotal: Int? = state.optJSONArray("planned")?.length()
         /** Android can refuse a hard link in a folder that otherwise supports them, such as the app's own. */
         private var linksRefused = false
 
@@ -199,7 +233,7 @@ object ExtractJob : JobKind {
                 ctx.checkpoint()
                 ctx.progress(bytesDone = this.bytes, bytesTotal = null, itemsDone = entries, itemsTotal = null,
                     current = "Waiting for another extraction to finish")
-                ctx.waitFor(500)
+                ctx.rest(500) // without a slot, because the job that has the memory may be waiting for one
             }
             reserved = bytes
         }
@@ -217,7 +251,7 @@ object ExtractJob : JobKind {
                 bytes = pending.optLong("bytes", bytes)
                 next = pending.getInt("ordinal") + 1
                 extracted++
-                entries++
+                finished(null)
                 save()
             }
             resolveArchive().use { source ->
@@ -243,6 +277,11 @@ object ExtractJob : JobKind {
                 if (plan != null && state.has("rootPath") &&
                     (0 until plan.length()).all { receipts.has(plan.getInt(it).toString()) }) {
                     root = prepareRoot()
+                    // Everything was extracted before a restart. The archive's own sizes are not read again.
+                    if (failed == 0 && skipped == 0) {
+                        declaredTotal = bytes
+                        progress(null)
+                    }
                     finish()
                 } else withCredentials()
             }
@@ -363,7 +402,7 @@ object ExtractJob : JobKind {
                         uncount()
                         throw interrupted
                     } catch (failure: FsException) {
-                        if (publication.pending == null && ArchiveErrors.passwordNeeded(failure) != null) uncount()
+                        if (publication.pending == null && (ArchiveErrors.passwordNeeded(failure) != null || failure.waitsForUser())) uncount()
                         throw failure
                     }
                     // Directories have separate identity pins. Skips and unselected members
@@ -394,43 +433,40 @@ object ExtractJob : JobKind {
         }
 
         private suspend fun resolveArchive(): ArchiveStaging.Resolved {
+            val gone = "Archive changed or the original copy is missing. Start a new extraction."
+            if (state.has("containerVersion") && lostCopy(ctx.id, spec, state) != null) throw FsException(FsError.INVALID, gone)
             repeat(8) {
                 try {
                     return ArchiveStaging.resolve(container)
                 } catch (e: FsException) {
                     if (state.has("containerVersion") &&
                         (ArchiveErrors.stagingNeeded(e) != null || e.error == FsError.NOT_FOUND)) {
-                        throw FsException(FsError.INVALID, "Archive changed or the original copy is missing. Start a new extraction.")
+                        throw FsException(FsError.INVALID, gone)
                     }
                     val needed = ArchiveErrors.stagingNeeded(e) ?: throw e
                     // Each copy needs its own approval, used once; nothing is copied without one.
                     val request = consents.firstNotNullOfOrNull { needed.approved(it) }
-                    if (request == null || copyUsed(needed.container)) approveAgain(needed)
+                    if (request == null || copyUsed(needed.container)) approveAgain(needed.container, StagingNeeded(needed))
                     copiesUsed.put(needed.container.toJson().toString(), true)
                     state.put("copyUsed", true) // so an older build never copies again under this consent
                     ctx.saveState()
                     ctx.progress(0, request.sizeBytes, 0, null, "Copying ${request.name} to app storage")
-                    ArchiveStaging.stage(request) { copied, total ->
-                        ctx.progress(copied, total, 0, null, "Copying ${request.name} to app storage")
+                    // The job that copies it now may be paused, and needs a slot to go on.
+                    try {
+                        ArchiveStaging.stage(request, waitTurn = { ctx.rest(500) }) { copied, total ->
+                            ctx.progress(copied, total, 0, null, "Copying ${request.name} to app storage")
+                        }
+                    } catch (e: FsException) {
+                        // Its own text would promise that Resume goes on, but this approval is used.
+                        if (e.cause is InvalidCheckpoint || LocalNetwork.pausing(e) != null) approveAgain(needed.container, e)
+                        throw e
                     }
                 }
             }
             throw FsException(FsError.IO, "Could not prepare ${container.name}")
         }
 
-        private fun copyUsed(copy: Location): Boolean = copiesUsed.has(copy.toJson().toString()) ||
-            // Older single-consent records only: copyUsed marks their one copy.
-            (!spec.has("copyConsents") && state.has("copyUsed") && spec.optString("copyConsent").let { legacy ->
-                legacy.isNotEmpty() && runCatching { Location.fromJson(JSONArray(legacy).getJSONObject(0)) }.getOrNull() == copy
-            })
-
-        /** Pauses without copying. Resume checks again; a new extraction asks for the copy. */
-        private fun approveAgain(needed: ArchiveStaging.Request): Nothing {
-            val prompt = "Approve the copy of ${needed.name} again: cancel this job and start a new extraction."
-            val pause = dev.muntedcrocodile.filexplorer.jobs.ConfirmableCheckpoint(prompt, emptyList())
-            pause.initCause(StagingNeeded(needed))
-            throw FsException(FsError.INVALID, prompt, pause)
-        }
+        private fun copyUsed(copy: Location): Boolean = copyUsed(copy, spec, state)
 
         private fun selected(path: String): String? {
             val sel = selection ?: return path
@@ -469,13 +505,20 @@ object ExtractJob : JobKind {
         }
 
         private fun prepareRoot(): String {
-            if (state.has("rootPath")) return state.getString("rootPath").also { dest.directory(it) }
+            if (state.has("rootPath")) {
+                val path = state.getString("rootPath")
+                // Without a receipt the job stopped right after it made this folder on a server.
+                if (dest.knows(path) || dest.existing("", path) != null) return path.also { dest.ensure(it, create = false) }
+            }
             val name = spec.optString("newDirectory")
             val path = if (name.isEmpty() || dest.existing("", name) == null) name
                 else DestinationOps.freeName(fs, destination, name)
-            if (path.isNotEmpty()) dest.ensure(path, exclusive = true)
-            state.put("rootPath", path)
-            ctx.saveState()
+            fun save() {
+                state.put("rootPath", path)
+                ctx.saveState()
+            }
+            if (path.isNotEmpty()) dest.ensure(path, exclusive = true) { if (destination is Location.Remote) save() }
+            save()
             return path
         }
 
@@ -511,27 +554,37 @@ object ExtractJob : JobKind {
         private fun save() {
             state.put("bytes", bytes).put("entries", entries).put("extracted", extracted).put("skipped", skipped)
                 .put("failed", failed).put("next", next)
-            ctx.saveState()
+            val result = told
+            told = null
+            if (result == null) ctx.saveState() else ctx.commit(result)
         }
+
+        // The result of the current entry. [save] writes it together with the state, so a restart never tells it twice.
+        private var told: ItemResult? = null
 
         private fun report(path: String, outcome: ItemOutcome, reason: String) {
             val chosen = outcome == ItemOutcome.SKIPPED
             val count = if (chosen) ++skipped else ++failed
             val limit = if (chosen) MAX_SKIPPED else MAX_FAILED
-            if (count <= limit) ctx.result(ItemResult(path, outcome, reason))
-            else if (count == limit + 1) ctx.result(ItemResult(MORE, outcome,
-                if (chosen) MORE_SKIPPED else "Further failed items are counted in the summary only"))
+            if (count <= limit) told = ItemResult(path, outcome, reason)
+            else if (count == limit + 1) told = ItemResult(MORE, outcome,
+                if (chosen) MORE_SKIPPED else "Further failed items are counted in the summary only")
         }
 
         private fun progress(current: String?) = ctx.progress(bytes, declaredTotal, entries, countTotal, current)
+
+        // Every entry ends here once, before its result is saved. Until then it is not counted, also while a question is open.
+        private fun finished(current: String?) {
+            entries++
+            progress(current)
+        }
 
         private suspend fun handle(m: RawMember, open: () -> InputStream) {
             val path = when (val p = ArchivePaths.normalize(m.rawName)) {
                 is MemberPath.Unsafe -> {
                     if (unsafeSelected(m.rawName)) {
-                        entries++
+                        finished(null)
                         report(m.rawName, ItemOutcome.FAILED, "Not extracted: ${p.reason}")
-                        progress(null)
                     }
                     return
                 }
@@ -539,8 +592,7 @@ object ExtractJob : JobKind {
                 is MemberPath.Safe -> p.path
             }
             val rel = selected(path) ?: return
-            entries++
-            if (entries > maxEntries) throw FsException(FsError.INVALID, "Stopped: the archive has more than $maxEntries items (the limit)")
+            if (entries >= maxEntries) throw FsException(FsError.INVALID, "Stopped: the archive has more than $maxEntries items (the limit)")
             progress(rel)
             try {
                 when {
@@ -557,19 +609,23 @@ object ExtractJob : JobKind {
                     m.type == EntryType.SYMLINK -> symlink(rel, m)
                     else -> throw Skip("Special files (devices, FIFOs, sockets) are never created")
                 }
+                finished(rel)
             } catch (e: Skip) {
                 if (publication.pending != null) conflict("Link changed during publication: " + rel)
+                finished(rel)
                 report(rel, e.outcome, e.reason)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: FsException) {
-                if (publication.pending != null || e.error == FsError.EXISTS) throw e
+                if (publication.pending != null || e.error == FsError.EXISTS || e.waitsForUser()) throw e
                 if (e.error == FsError.AUTH || e.error == FsError.INVALID || e.error == FsError.CANCELLED) throw e
                 if (brokenByPause(e)) throw Interrupted(e)
+                finished(rel)
                 report(rel, ItemOutcome.FAILED, e.userMessage)
             } catch (e: java.io.IOException) {
                 if (publication.pending != null) throw e
                 if (brokenByPause(e)) throw Interrupted(e)
+                finished(rel)
                 report(rel, ItemOutcome.FAILED, e.message ?: e.javaClass.simpleName)
             }
         }

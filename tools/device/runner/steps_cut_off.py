@@ -27,7 +27,7 @@ HOW = {LOST: "a lost connection that comes back while the job waits", PAUSED: "a
        DARK: "a lost connection that comes back while the screen is off"}
 ONLY_SFTP = (DARK,)                # one server is enough for what the phone does by itself
 DARK_FIRST, DARK_LATER = 20, 60    # seconds with the screen off before and after the server is back
-OFFER = "choose Resume to put the old file back"
+OFFER = "choose Resume to try to restore the old file"
 
 
 def phase_of(there, old, new):

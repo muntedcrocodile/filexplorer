@@ -12,6 +12,7 @@ import dev.muntedcrocodile.filexplorer.fs.DirectoryReadException
 import dev.muntedcrocodile.filexplorer.fs.DirectoryReader
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
+import dev.muntedcrocodile.filexplorer.ops.SftpLikeFs
 import dev.muntedcrocodile.filexplorer.ops.TransferJob
 import dev.muntedcrocodile.filexplorer.ops.TransferTestFs
 import dev.muntedcrocodile.filexplorer.fs.EntryType
@@ -25,6 +26,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
@@ -34,12 +36,14 @@ import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.io.IOException
+import java.nio.file.Files
 import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
@@ -339,6 +343,137 @@ class JobQueueTest {
     private suspend fun JobQueue.end(id: String) =
         jobs.first { list -> list.any { it.id == id && it.status.finished } }.single { it.id == id }
 
+    @Test fun aMoveThatKeepsTheOriginalAfterReplaceEndsWithProblems() = runBlocking {
+        withTimeout(30_000) {
+            val root = temp.newFolder().toPath()
+            val source = Files.createDirectory(root.resolve("folder"))
+            val dest = Files.createDirectory(root.resolve("to"))
+            val target = Files.createDirectory(dest.resolve("folder"))
+            Files.writeString(source.resolve("file"), "new")
+            Files.writeString(target.resolve("file"), "old")
+            FileSystems.register(TransferTestFs(root))
+            val server = SftpLikeFs().also(FileSystems::register)
+            val spec = JSONObject().put("sources", JSONArray().put(server.at(source).toJson()))
+                .put("dest", dest.loc().toJson()).put("move", true)
+            val q = JobQueue({ JobJournal(temp.root) }, mapOf(TransferJob.kind to TransferJob),
+                foreground, { error("No Android context") }, owner, matches = { true })
+            q.start()
+            val id = q.submit(TransferJob.kind, "Move", spec)
+            starts.receive().promoted()
+            val question = q.await(id, JobStatus.WAITING).question!!
+            question.answer.complete(ConflictDecision(ConflictChoice.REPLACE, applyToAll = true))
+            starts.receive().promoted()
+            val end = q.end(id)
+            assertEquals("new", Files.readString(target.resolve("file")))
+            assertEquals("new", Files.readString(source.resolve("file")))
+            assertTrue(end.results.any { it.name == "folder/file" && "Source kept" in it.message.orEmpty() })
+            assertEquals(JobStatus.COMPLETED_WITH_ISSUES, end.status)
+            assertEquals(0, end.failedItems)
+            assertEquals("Some originals were kept · Move", jobNotices(listOf(end), setOf(id)).stopped!!.text)
+        }
+    }
+
+    /** A server that cannot promise to delete only an empty folder, such as WebDAV. */
+    private class KeepsFolders : SftpLikeFs() {
+        override fun capabilities(location: Location) = super.capabilities(location).copy(emptyOnlyDelete = false)
+    }
+
+    @Test fun aSourceFolderThatTheStorageCannotRemoveIsNotAProblem() = runBlocking {
+        withTimeout(30_000) {
+            val root = temp.newFolder().toPath()
+            val source = Files.createDirectory(root.resolve("folder"))
+            val inner = Files.createDirectory(source.resolve("inner"))
+            Files.writeString(inner.resolve("file"), "new")
+            val dest = Files.createDirectory(root.resolve("to"))
+            val time = java.nio.file.attribute.FileTime.fromMillis(1_500_000_000_000)
+            Files.setLastModifiedTime(source, time)
+            FileSystems.register(TransferTestFs(root))
+            val server = KeepsFolders().also(FileSystems::register)
+            val spec = JSONObject().put("sources", JSONArray().put(server.at(source).toJson()))
+                .put("dest", dest.loc().toJson()).put("move", true).put("preserveTime", true)
+            val q = JobQueue({ JobJournal(temp.root) }, mapOf(TransferJob.kind to TransferJob),
+                foreground, { error("No Android context") }, owner, matches = { true })
+            q.start()
+            val id = q.submit(TransferJob.kind, "Move", spec)
+            starts.receive().promoted()
+            val end = q.end(id)
+            assertEquals("${end.results}", JobStatus.COMPLETED, end.status)
+            assertTrue("${end.results}", end.results.all { it.outcome == ItemOutcome.DONE })
+            fun message(name: String) = end.results.single { it.name == name }.message.orEmpty()
+            assertTrue(message("folder/inner"), message("folder/inner").startsWith(
+                "Source folder kept. This storage cannot guarantee that only an empty folder will be deleted."))
+            assertTrue(message("folder"), message("folder").startsWith("Source folder kept. It contains an item that was kept."))
+            assertEquals("new", Files.readString(dest.resolve("folder/inner/file")))
+            assertFalse(Files.exists(inner.resolve("file")))
+            assertTrue(Files.isDirectory(inner))
+            assertEquals(time, Files.getLastModifiedTime(dest.resolve("folder")))
+            assertNull(jobNotices(listOf(end), JobWatch().next(listOf(end.copy(status = JobStatus.RUNNING)), false)
+                .next(listOf(end), false).unseen).stopped)
+        }
+    }
+
+    @Test fun aSkippedFileIsNotAProblemButAFailedOneIs() = runBlocking {
+        withTimeout(60_000) {
+            for (keeps in listOf(true, false)) for (fails in listOf(false, true)) {
+                val root = temp.newFolder().toPath()
+                val source = Files.createDirectory(root.resolve("folder"))
+                val dest = Files.createDirectory(root.resolve("to"))
+                val target = Files.createDirectory(dest.resolve("folder"))
+                Files.writeString(source.resolve("file"), "new")
+                Files.writeString(source.resolve("other"), "other")
+                Files.writeString(target.resolve("file"), "old")
+                FileSystems.register(TransferTestFs(root))
+                val server = object : SftpLikeFs() {
+                    override fun capabilities(location: Location) = super.capabilities(location).copy(emptyOnlyDelete = !keeps)
+                    override fun openInput(location: Location, offset: Long) =
+                        if (fails && location.name == "other") throw FsException(FsError.IO, "Unreadable")
+                        else super.openInput(location, offset)
+                }.also(FileSystems::register)
+                val spec = JSONObject().put("sources", JSONArray().put(server.at(source).toJson()))
+                    .put("dest", dest.loc().toJson()).put("move", true)
+                val q = JobQueue({ JobJournal(temp.newFolder()) }, mapOf(TransferJob.kind to TransferJob),
+                    foreground, { error("No Android context") }, owner, matches = { true })
+                q.start()
+                val id = q.submit(TransferJob.kind, "Move", spec)
+                starts.receive().promoted()
+                for ((name, choice) in listOf("folder" to ConflictChoice.REPLACE, "file" to ConflictChoice.SKIP)) {
+                    // The answered question can still show for a moment.
+                    q.jobs.first { list -> list.any { it.id == id && it.question?.existing?.name == name } }
+                        .single { it.id == id }.question!!.answer.complete(ConflictDecision(choice))
+                    starts.receive().promoted()
+                }
+                val end = q.end(id)
+                assertEquals("${end.results}", if (fails) JobStatus.COMPLETED_WITH_ISSUES else JobStatus.COMPLETED, end.status)
+                assertEquals("${end.results}", if (fails) 1 else 0, end.failedItems)
+                assertEquals(1, end.skippedItems)
+                assertEquals("new", Files.readString(source.resolve("file")))
+                assertEquals("old", Files.readString(target.resolve("file")))
+                val folder = end.results.single { it.name == "folder" }
+                assertEquals(ItemOutcome.DONE, folder.outcome)
+                if (keeps) assertTrue(folder.message, folder.message!!.startsWith("Source folder kept. Not every item in it was moved."))
+            }
+        }
+    }
+
+    @Test fun extractionCountsMembersEvenWhenAnUploadHasAnotherResult() = runBlocking {
+        withTimeout(30_000) {
+            val q = queue(name = ExtractJob.kind) { ctx ->
+                ctx.commit(ItemResult(".fxpart-1", ItemOutcome.FAILED, "Check stage .fxpart-1"))
+                ctx.state.put("failed", 1).put("skipped", 0)
+                ctx.commit(ItemResult("file", ItemOutcome.FAILED, "Upload broken"))
+            }
+            val id = q.submit(ExtractJob.kind, "Extract", JSONObject())
+            starts.receive().promoted()
+            val end = q.end(id)
+            assertEquals(JobStatus.COMPLETED_WITH_ISSUES, end.status)
+            assertEquals(1, end.failedItems)
+            assertEquals(listOf(".fxpart-1", "file"), end.results.map { it.name })
+            val reloaded = queue(name = ExtractJob.kind) { error("Already finished") }
+            reloaded.loaded.first { it }
+            assertEquals(1, reloaded.jobs.value.single().failedItems)
+        }
+    }
+
     @Test fun copyOfAFolderThatCannotBeReadDoesNotComplete() = runBlocking {
         withTimeout(30000) {
             val root = temp.newFolder()
@@ -353,6 +488,21 @@ class JobQueueTest {
             val end = q.end(id)
             assertEquals(JobStatus.FAILED, end.status)
             assertEquals("Cannot read directory ${photos.path}", end.error)
+        }
+    }
+
+    @Test fun extractionCountsItemsPastTheLimitForIndividualNames() = runBlocking {
+        withTimeout(30_000) {
+            val q = queue(name = ExtractJob.kind) { ctx ->
+                ctx.state.put("failed", 402).put("skipped", 99)
+                ctx.commit(ItemResult("…", ItemOutcome.FAILED, "Further failed items are counted in the summary only"))
+                ctx.commit(ItemResult("…", ItemOutcome.SKIPPED, "Further skipped items are counted in the summary only"))
+            }
+            val id = q.submit(ExtractJob.kind, "Extract", JSONObject())
+            starts.receive().promoted()
+            val end = q.end(id)
+            assertEquals(402, end.failedItems)
+            assertEquals(99, end.skippedItems)
         }
     }
 
@@ -660,6 +810,25 @@ class JobQueueTest {
         }
     }
 
+    @Test fun newlyPausedJobsAreReportedWhenRecoveryRunsInTheBackground() = runBlocking {
+        withTimeout(30_000) {
+            val journal = JobJournal(temp.root)
+            fun saved(status: JobStatus): String {
+                val id = UUID.randomUUID().toString()
+                journal.write(JobRecord(JobSnapshot(id, "ops.delete", "Delete", status)))
+                return id
+            }
+            val running = saved(JobStatus.RUNNING)
+            saved(JobStatus.PAUSED)
+            val queue = queue(name = "ops.delete") { error("Must confirm deletion") }
+            val seen = CompletableDeferred<Set<String>>()
+            val watcher = watchStops(queue.loaded, queue.jobs, flowOf(false)) { _, unseen, _ -> seen.complete(unseen) }
+            try {
+                assertEquals(setOf(running), seen.await())
+            } finally { watcher.cancel() }
+        }
+    }
+
     @Test fun loadingPublishesRecordsBeforeReadyAndRequiresConfirmationForRunningDeletes() = runBlocking {
         withTimeout(30000) {
             val id = UUID.randomUUID().toString()
@@ -956,28 +1125,6 @@ class JobQueueTest {
             val q = queue { check(it.recovered) }
             starts.receive().promoted()
             assertTrue(q.await(id, JobStatus.COMPLETED).recovered)
-        }
-    }
-
-    /** ADR-0013: what the worker reads for its plan must be newer than this time, also after a restart. */
-    @Test fun aJobKeepsTheTimeWhenItWasStarted() = runBlocking {
-        withTimeout(30000) {
-            val before = System.currentTimeMillis()
-            val seen = CompletableDeferred<Pair<Long?, Long>>()
-            val q = queue { seen.complete(it.created to System.currentTimeMillis()) }
-            val id = q.submit()
-            starts.receive().promoted()
-            q.await(id, JobStatus.COMPLETED)
-            val (created, ran) = seen.await()
-            assertTrue(created!! in before..ran)
-            assertEquals(created, disk(id).snapshot.created)
-
-            val old = UUID.randomUUID().toString()
-            JobJournal(temp.root).write(JobRecord(JobSnapshot(old, "test", "Job", JobStatus.RUNNING, created = 1234)))
-            val again = queue { check(it.created == 1234L) }
-            starts.receive().promoted()
-            again.await(old, JobStatus.COMPLETED)
-            Unit
         }
     }
 

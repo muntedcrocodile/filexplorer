@@ -161,6 +161,7 @@ class ConnectionSafetyTest {
         val first = factory.forAttempt()
         prompt(first, "wrong", true)
         first.rejected(profile, password = true)
+        first.ended(profile, null)
         assertEquals("independent", s.secrets("a").password)
         val second = factory.forAttempt()
         prompt(second, "memory", false)
@@ -186,6 +187,35 @@ class ConnectionSafetyTest {
         }
         assertThrows(FsException::class.java) { login.authenticated(profile) }
         assertEquals("newer", store().secrets("a").password)
+    }
+
+    @Test fun aSignInThatBeganBeforeAChangeOfTheConnectionIsRefused() = runBlocking {
+        val changes = listOf<(ConnectionStore) -> Unit>(
+            { it.save(it.get("a")!!.copy(saveSecrets = false)) },
+            { it.forget("a", password = true) },
+            { it.save(it.get("a")!!.copy(label = "edited", saveSecrets = false)) },
+            { it.delete("a"); it.save(profile.copy(saveSecrets = false)) },
+        )
+        // The same password is stored before the change, after it, or both.
+        for (change in changes) for ((before, after) in listOf(true to false, false to true, true to true)) {
+            val s = store()
+            s.delete("a")
+            s.save(profile.copy(saveSecrets = false))
+            val login = InteractiveCredentials(s).forAttempt()
+            withTimeout(5000) {
+                val reply = async(Dispatchers.IO) { login.password(s.get("a")!!, false) }
+                RemotePrompts.answer(RemotePrompts.pending.first { it.isNotEmpty() }.single().id, PromptAnswer.Text("same", true))
+                reply.await()
+            }
+            login.ended(profile, null)
+            if (before) s.remember("a", Secrets("same"))
+            change(s)
+            if (after) s.remember("a", Secrets("same"))
+            assertThrows(FsException::class.java) { login.authenticated(s.get("a")!!) }
+            assertFalse(s.get("a")!!.saveSecrets)
+            assertFalse(s.hasSavedSecrets("a"))
+            assertTrue(store().secrets("a").isEmpty)
+        }
     }
 
     @Test fun cancellationDuringAuthenticationCannotForgetSavedFields() {
@@ -301,6 +331,27 @@ class ConnectionSafetyTest {
         val cert = managers.trustManagers.filterIsInstance<javax.net.ssl.X509TrustManager>().first().acceptedIssuers[index]
         return "-----BEGIN CERTIFICATE-----\n" + Base64.getEncoder().encodeToString(cert.encoded) +
             "\n-----END CERTIFICATE-----"
+    }
+
+    @Test fun onlyACheckedCertificateGoesIntoTheForm() {
+        val ca = normalizeCa(certificate())
+        val form = ConnectionForm(profile.copy(protocol = Protocol.WEBDAV, caCertificatePem = ca), isNew = false)
+        val field = CertificateField(form.settings)
+        for (text in listOf("typed-text", "-----BEGIN PRIVATE KEY-----\ntyped-text", ca + "typed-text")) {
+            field.change(text)
+            assertEquals(text, field.text)
+            assertFalse(field.checked)
+            assertEquals(ca, form.settings.value.caCertificatePem)
+            assertFalse("typed-text" in form.settings.value.toString())
+        }
+        // Another editor for the same form starts with the last certificate that was checked.
+        assertEquals(ca, CertificateField(form.settings).text)
+        field.change(certificate(1))
+        assertTrue(field.checked)
+        assertEquals(normalizeCa(certificate(1)), form.settings.value.caCertificatePem)
+        field.change("")
+        assertTrue(field.checked)
+        assertEquals("", form.settings.value.caCertificatePem)
     }
 
     @Test fun trustChangesDropCredentialsWithoutRebindingLocations() {

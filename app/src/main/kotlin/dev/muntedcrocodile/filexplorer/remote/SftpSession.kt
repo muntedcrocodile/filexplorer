@@ -443,6 +443,8 @@ internal fun sftpCapabilities(posixRename: Boolean, hardlink: Boolean, fsync: Bo
 
 internal fun requireRegular(actual: FileAttributes, before: FileAttributes? = null) {
     if (!actual.has(FileAttributes.Flag.MODE) || actual.type != FileMode.Type.REGULAR) {
+        if (actual.has(FileAttributes.Flag.MODE) && actual.type == FileMode.Type.SYMLINK)
+            throw FsException(FsError.UNSUPPORTED, "This is a symbolic link. Open the file it points to if it still exists.")
         val directory = actual.has(FileAttributes.Flag.MODE) && actual.type == FileMode.Type.DIRECTORY
         throw FsException(if (directory) FsError.IS_DIRECTORY else FsError.UNSUPPORTED, "SFTP requires a regular file")
     }

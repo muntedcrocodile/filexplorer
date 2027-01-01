@@ -105,7 +105,7 @@ internal fun startFileJob(label: String, submit: suspend () -> String) {
     actionScope.launch {
         try {
             submit()
-            AppState.show("$label started (see Jobs)")
+            AppState.show("$label added to Jobs")
         } catch (e: IOException) {
             AppState.show(e.message ?: "Could not save the job")
         } catch (e: FsException) {
@@ -470,7 +470,7 @@ private fun DetailsDialog(req: DialogRequest.Details, close: () -> Unit) {
     val folder = remember(req) { Workspace.state.value.tab(req.tabId)?.location }
     val dirs by Workspace.dirs.collectAsState()
     val readOnly = folder?.let { rememberReadOnly(it, dirs[req.tabId]) }
-    val entryParent = if (Integration.looksLikeArchive(e)) rememberParent(e.location) else null
+    val entryParent = if (Integration.looksLikeArchive(e)) rememberParent(e.location, ::folderOutside) else null
     fun run(action: DetailAction) {
         when (action) {
             DetailAction.OPEN -> { close(); Integration.open(context, req.tabId, e) }
@@ -485,8 +485,8 @@ private fun DetailsDialog(req: DialogRequest.Details, close: () -> Unit) {
             DetailAction.RENAME -> AppState.dialog = DialogRequest.Rename(e, req.tabId)
             DetailAction.COPY, DetailAction.CUT -> folder?.let { close(); noteItems(action == DetailAction.CUT, listOf(e), it, req.tabId) }
             DetailAction.DELETE -> AppState.dialog = DialogRequest.Delete(listOf(e), req.tabId)
-            DetailAction.SHA256 -> { close(); startFileJob("Checksum job") { Operations.checksum(listOf(e.location), "SHA-256", req.tabId) } }
-            DetailAction.SHA512 -> { close(); startFileJob("Checksum job") { Operations.checksum(listOf(e.location), "SHA-512", req.tabId) } }
+            DetailAction.SHA256 -> { close(); startFileJob("Checksum") { Operations.checksum(listOf(e.location), "SHA-256", req.tabId) } }
+            DetailAction.SHA512 -> { close(); startFileJob("Checksum") { Operations.checksum(listOf(e.location), "SHA-512", req.tabId) } }
             DetailAction.CHMOD -> AppState.dialog = DialogRequest.Chmod(listOf(e), req.tabId)
             DetailAction.CHOWN -> AppState.dialog = DialogRequest.Chown(listOf(e), req.tabId)
             DetailAction.SYMLINK -> AppState.dialog = DialogRequest.Link(e, false, req.tabId)
@@ -649,9 +649,11 @@ private fun DeleteDialog(req: DialogRequest.Delete, close: () -> Unit) {
 private data class ParentLookup(val location: Location?)
 
 @Composable
-private fun rememberParent(location: Location): ParentLookup? = key(location) {
+private fun rememberParent(
+    location: Location, parentOf: (Location) -> Location? = Integration::parentOrNull,
+): ParentLookup? = key(location) {
     produceState<ParentLookup?>(null, location) {
-        value = fileIo { ParentLookup(Integration.parentOrNull(location)) }
+        value = fileIo { ParentLookup(parentOf(location)) }
     }.value
 }
 

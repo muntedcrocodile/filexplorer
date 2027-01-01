@@ -108,6 +108,34 @@ class PagingAndSyntaxTest {
         assertEquals(1, Syntax.C.tokenize("x".repeat(Syntax.MAX_LINE + 1), 1).endState)
     }
 
+    @Test(timeout = 10_000) fun aSlashInsideATagDoesNotStopTheLexer() {
+        assertTrue(kinds(Syntax.XML, "<a href=/page>t</a>").contains("page" to Tok.ATTR))
+        assertEquals(0, Syntax.XML.tokenize("<a href=/page>", 0).endState)
+        // The tag goes on in the next line.
+        assertEquals(0, Syntax.XML.tokenize(">", Syntax.XML.tokenize("<br /", 0).endState).endState)
+    }
+
+    /** Every text of three characters that mean something to a lexer, from every state that such texts lead to. */
+    @Test(timeout = 120_000) fun everySyntaxReachesTheEndOfEveryLine() {
+        val chars = "<>/!-&;[]()?\"'`=:#$@{\\*._ a1\t"
+        val texts = chars.flatMap { a -> chars.flatMap { b -> chars.map { c -> "$a$b$c" } } } + listOf("<!--", "<![CDATA[", "\"\"\"", "\'\'\'", "```")
+        val names = listOf(
+            "a.txt", "a.c", "a.cpp", "a.java", "a.kt", "a.py", "a.js", "a.ts", "a.json", "a.sh", "a.xml", "a.html", "a.yaml", "a.toml",
+            "a.ini", "a.css", "a.md", "a.go", "a.rs", "a.sql", "Makefile", "Dockerfile",
+        )
+        for (syntax in names.map { Syntax.detect(it) }.distinct()) {
+            val states = mutableListOf(0)
+            var next = 0
+            while (next < states.size) {
+                val state = states[next++]
+                for (text in texts) {
+                    val end = syntax.tokenize(text, state).endState
+                    if (end !in states) states.add(end)
+                }
+            }
+        }
+    }
+
     @Test fun detection() {
         assertEquals(Syntax.KOTLIN, Syntax.detect("Main.kt"))
         assertEquals(Syntax.DOCKERFILE, Syntax.detect("Dockerfile"))

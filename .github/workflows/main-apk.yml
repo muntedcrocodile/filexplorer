@@ -196,12 +196,16 @@ jobs:
           disk-size: 3072M
           disable-animations: true
           script: |
-            adb shell settings put global hide_error_dialogs 1
-            ./gradlew --no-daemon --dependency-verification strict -Porg.gradle.dependency.verification.console=verbose -PfilexplorerSmoke=true :app:connectedSmokeAndroidTest
+            adb logcat -G 16M
+            ./gradlew --no-daemon --dependency-verification strict -Porg.gradle.dependency.verification.console=verbose -PfilexplorerSmoke=true :app:connectedSmokeAndroidTest; result=$?; adb logcat -d -b main,system,events,crash > app/build/outputs/smoke-device.log || rm -f app/build/outputs/smoke-device.log; exit $result
       - name: Prepare emulator retry
         # Retry only when no test result exists, so real test failures are never retried.
         if: steps.emulator.outcome == 'failure' && hashFiles('app/build/outputs/androidTest-results/connected/**/*.xml') == ''
         run: |
+          # A hang or crash of the app is no reason to retry, and the retry would replace this log.
+          log=app/build/outputs/smoke-device.log
+          if test -s "$log"; then python3 tools/ci/require_no_app_failure.py "$log"; fi
+          rm -f "$log"
           echo '::warning::The emulator attempt failed before any test ran; retrying once.'
           adb -s emulator-5554 emu kill || true
           rm -rf -- "$HOME/.android/avd/test.avd" "$HOME/.android/avd/test.ini"
@@ -217,8 +221,8 @@ jobs:
           disk-size: 3072M
           disable-animations: true
           script: |
-            adb shell settings put global hide_error_dialogs 1
-            ./gradlew --no-daemon --dependency-verification strict -Porg.gradle.dependency.verification.console=verbose -PfilexplorerSmoke=true :app:connectedSmokeAndroidTest
+            adb logcat -G 16M
+            ./gradlew --no-daemon --dependency-verification strict -Porg.gradle.dependency.verification.console=verbose -PfilexplorerSmoke=true :app:connectedSmokeAndroidTest; result=$?; adb logcat -d -b main,system,events,crash > app/build/outputs/smoke-device.log || rm -f app/build/outputs/smoke-device.log; exit $result
       - name: Require a passing emulator attempt
         env:
           FIRST: ${{ steps.emulator.outcome }}
@@ -232,6 +236,11 @@ jobs:
         run: |
           python3 tools/ci/require_tests.py app/build/outputs/androidTest-results/connected MinifiedCryptoTest
           python3 tools/ci/require_tests.py app/build/outputs/androidTest-results/connected MinifiedSmokeTest
+      - name: Require that the app neither hung nor crashed
+        # Dialogs about other apps are answered in the test, so the device's log is checked for this one.
+        # Also after a failed test: a hang is then named as the cause.
+        if: success() || (failure() && hashFiles('app/build/outputs/smoke-device.log') != '')
+        run: python3 tools/ci/require_no_app_failure.py app/build/outputs/smoke-device.log
       - name: Print failed test details
         # Artifact storage may be unavailable; keep failure messages in the log.
         if: failure()

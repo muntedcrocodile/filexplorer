@@ -13,13 +13,21 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imeAnimationTarget
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material3.DrawerValue
@@ -47,6 +55,7 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.disabled
@@ -69,6 +78,7 @@ import dev.muntedcrocodile.filexplorer.workspace.Tab
 import dev.muntedcrocodile.filexplorer.workspace.Workspace
 import kotlinx.coroutines.launch
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun AppRoot(shortcuts: PageShortcuts, onExit: () -> Unit) {
     val ws by Workspace.state.collectAsState()
@@ -79,12 +89,18 @@ internal fun AppRoot(shortcuts: PageShortcuts, onExit: () -> Unit) {
     var height by remember { mutableIntStateOf(0) }
     val keyboard = WindowInsets.ime
     val density = LocalDensity.current
+    val overlay = AppState.overlays.lastOrNull()
+    val window = LocalWindowInfo.current.containerSize
+    val ahead = if (!laidOutAhead(AppState.page, overlay != null, window)) null else {
+        val end = WindowInsets.systemBars.union(WindowInsets.displayCutout).union(WindowInsets.imeAnimationTarget)
+        aheadLayout(AppState.page, window, end, WindowInsets.imeAnimationTarget, density)
+    }
     // Derived, because the keyboard's height changes in every frame while it opens.
-    val low by remember(keyboard, density) {
+    val lowNow by remember(keyboard, density) {
         derivedStateOf { lowTerminal(AppState.page, keyboard.getBottom(density) > 0, height.takeIf { it > 0 }?.let { with(density) { it.toDp() } }) }
     }
+    val low = ahead?.low ?: lowNow
     val scope = rememberCoroutineScope()
-    val overlay = AppState.overlays.lastOrNull()
     val active = ws.activeTab
 
     val pickTree = documentPicker()
@@ -110,7 +126,8 @@ internal fun AppRoot(shortcuts: PageShortcuts, onExit: () -> Unit) {
         }
     }
 
-    Box(Modifier.fillMaxSize().background(Fx.bg).safeDrawingPadding()) {
+    val safe = if (ahead != null) Modifier.windowInsetsPadding(ahead.insets).consumeWindowInsets(WindowInsets.safeDrawing) else Modifier.safeDrawingPadding()
+    Box(Modifier.fillMaxSize().background(Fx.bg).then(safe)) {
         Column(Modifier.fillMaxSize().onSizeChanged { height = it.height }) {
             // Warnings push the content down. Banner is translucent, so it gets a solid base.
             Column(Modifier.fillMaxWidth().background(Fx.bg)) {
@@ -150,7 +167,7 @@ internal fun AppRoot(shortcuts: PageShortcuts, onExit: () -> Unit) {
                         when (overlay) {
                             is Overlay.Editor -> FeatureScreens.Editor(overlay.location, overlay.tabId) { AppState.pop() }
                             is Overlay.Search -> SearchScreen(overlay) { AppState.pop() }
-                            is Overlay.Connections -> FeatureScreens.Connections(overlay.edit) { AppState.pop() }
+                            is Overlay.Connections -> FeatureScreens.Connections(overlay) { AppState.pop() }
                             is Overlay.Drafts -> FeatureScreens.Drafts { AppState.pop() }
                             is Overlay.About -> AboutScreen { AppState.pop() }
                         }

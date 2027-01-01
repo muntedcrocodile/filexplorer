@@ -3,6 +3,7 @@ package dev.muntedcrocodile.filexplorer.remote
 
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
+import dev.muntedcrocodile.filexplorer.ui.Overlay
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -31,6 +32,22 @@ class ConnectionsScreenTest {
     private val pin = TrustedHostKey("ssh-ed25519", "SHA256:abc")
     private val saved = Connection("a", Protocol.SFTP, "Home", "host", port = 2222, username = "me", hostKey = pin)
     private val blank = Connection("b", Protocol.SFTP, "", "")
+
+    @Test fun theSameScreenKeepsTheOriginalConnectionAndUnfinishedFields() {
+        val screen = Overlay.Connections()
+        val form = ConnectionForm(saved, isNew = false)
+        screen.editing.value = form
+        form.settings.value = saved.copy(label = "Changed", startPath = "/notes")
+        form.port.value = ""
+        val reopened = screen.editing.value!!
+        assertSame(saved, reopened.initial)
+        assertEquals("Changed", reopened.settings.value.label)
+        assertEquals("/notes", reopened.settings.value.startPath)
+        assertEquals("", reopened.port.value)
+        assertNull(Overlay.Connections().editing.value)
+        screen.editing.value = ConnectionForm(blank, isNew = true)
+        assertEquals("", screen.editing.value!!.port.value)
+    }
 
     // ---- One attempt at a time ----
 
@@ -88,8 +105,12 @@ class ConnectionsScreenTest {
             attempt.start({
                 withContext(Dispatchers.IO) {
                     withRemoteCancellation {
-                        login.password(c, false)
-                        login.authenticated(c)
+                        try {
+                            login.password(c, false)
+                            login.authenticated(c)
+                        } finally {
+                            login.ended(c, null)
+                        }
                     }
                 }
             }) { results += it }
@@ -114,7 +135,7 @@ class ConnectionsScreenTest {
         for (question in ask) {
             val error = runBlocking {
                 withTimeout(5000) {
-                    val reply = async(Dispatchers.IO) { runCatching { question(InteractiveCredentials(store)) }.exceptionOrNull() }
+                    val reply = async(Dispatchers.IO) { runCatching { InteractiveCredentials(store).signIn(c, question) }.exceptionOrNull() }
                     RemotePrompts.answer(RemotePrompts.pending.first { it.isNotEmpty() }.single().id, PromptAnswer.Cancel)
                     reply.await()
                 }
@@ -208,9 +229,16 @@ class ConnectionsScreenTest {
         for (state in listOf(TestState.Running, TestState.Note("x"))) assertEquals(state, testShown(state, null, form))
     }
 
+    @Test fun unexpectedTestFailuresNeverShowExceptionText() {
+        for (failure in listOf(IllegalArgumentException("raw"), IllegalStateException("raw"))) {
+            assertEquals(TestState.Problem("Could not test the connection. Try again."),
+                testFinished(Result.failure(failure), sameSettings = true))
+        }
+    }
+
     @Test fun missingFieldIsReportedAtTheTest() {
         assertEquals(TestState.Problem("Enter the server address"),
-            testFinished(Result.failure(IllegalArgumentException("Enter the server address")), sameSettings = true))
+            testFinished(Result.failure(FsException(FsError.INVALID, "Enter the server address")), sameSettings = true))
         assertEquals(TestState.Problem("Could not test the connection. Try again."),
             testFinished(Result.failure(IOException("EIO")), sameSettings = true))
     }
@@ -222,6 +250,18 @@ class ConnectionsScreenTest {
         assertEquals(TestState.Idle, testAfterEndpointChange(TestState.Done(Remote.TestReport(true, emptyList(), null, null))))
         assertEquals(TestState.Idle, testAfterEndpointChange(TestState.Problem("x")))
         assertEquals(TestState.Idle, testAfterEndpointChange(TestState.Idle))
+    }
+
+    /** What was typed to sign in is removed from the form only when this says no. */
+    @Test fun onlyTheServerDecidesWhetherTypedSecretsStay() {
+        for (c in listOf(saved.copy(username = "other"), saved.copy(share = "files"), saved.copy(domain = "WORK"),
+            saved.copy(basePath = "/dav"), saved.copy(hostKey = null), saved)) assertTrue(sameServer(saved, "2222", c, "2222"))
+        assertTrue(sameServer(saved, "2222", saved.copy(host = " host "), "2222"))
+        assertTrue(sameServer(saved, "", saved, "22"))
+        assertFalse(sameServer(saved, "2222", saved.copy(host = "host2"), "2222"))
+        assertFalse(sameServer(saved, "2222", saved.copy(protocol = Protocol.SMB), "2222"))
+        assertFalse(sameServer(saved, "2222", saved, "222"))
+        assertFalse(sameServer(saved, "", saved, "2222"))
     }
 
     // ---- List labels ----
