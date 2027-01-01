@@ -316,6 +316,8 @@ and a write. These checks do not establish a privilege boundary.
 Recovery treats a journalled, unique random staging name as job-owned when the
 backend has no stable ID. A writer who substitutes another file at that private
 name can race cleanup too.
+If the look right after the publishing MOVE or rename was cut off, recovery accepts the file at the
+final name only when the staging name is gone and a full read gives the recorded SHA-256.
 SFTP and SMB close the exclusive creation handle, then reopen the empty stage
 without creation or truncation and compare the recorded metadata with the open
 handle before writing. Those validators cannot distinguish a substitution with

@@ -228,6 +228,29 @@ class RemoteLifetimeTest {
         } finally { pool.shutdown() }
     }
 
+    @Test fun anEditThatChangesTheSignInOpensANewSession() {
+        store.save(conn, Secrets("first"))
+        val pool = SessionPool(store::get, creds, scheduleReaper = false, opener = { session() })
+        Remote.init(store, creds, pool)
+        fun current() = pool.use(root) { it }
+        try {
+            val first = current()
+            store.save(conn.copy(label = "renamed"))
+            assertSame(first, current())
+            store.save(conn, Secrets("first"))
+            assertSame(first, current())
+            val held = pool.use(root) {
+                store.save(conn, Secrets("second"))
+                it
+            }
+            assertSame(first, held)
+            val second = current()
+            assertNotSame(first, second)
+            assertFalse(first.alive)
+            assertSame(second, current())
+        } finally { pool.shutdown() }
+    }
+
     @Test fun storeStaysUsableWhileAChangeDisposesASessionOnADeadServer() {
         val ssh = conn.copy(protocol = Protocol.SFTP, username = "me")
         val edits = listOf<Pair<String, (Connection) -> Unit>>(

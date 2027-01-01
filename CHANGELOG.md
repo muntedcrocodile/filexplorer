@@ -27,6 +27,19 @@ from another storage app.
   shown in the file list. **Restart** does the same. If that folder is unavailable, the shell
   tries a previous folder or its home folder. **Restart** still appears if the shell ends while
   you are looking at it or cannot start.
+- On Android 17 and later, FileXplorer asks for your permission before it connects to a server
+  on your own network. It asks when you open or test such a connection in **Connections**, tap its
+  bookmark, tap **Retry** in its tab or tap **Resume** on a job that waits for it, and never by itself.
+  Without the permission, a job on such a server pauses and says why. After you allow it and tap
+  **Resume**, the job goes on where it stopped. Only an extraction that was interrupted while it
+  copied the archive into the app may have to be started again, and then says so. Terminal commands
+  need the same permission to reach your own network, but do not ask for it.
+- If a WebDAV server's certificate is refused, the message now says why and what to do: it has
+  expired, is not valid yet, was made for another address, comes from an authority that the phone
+  does not know, or was signed by the server itself. Before, most of these only said "not trusted".
+- On Android 17 and later, Android refuses a WebDAV server whose public certificate is missing from
+  the public logs of certificates, if the connection has no certificate authority of its own. The
+  message says so.
 - The Android shell now has the Android robot as its icon, and the Linux shell has Tux, the Linux penguin.
 
 ### Fixed

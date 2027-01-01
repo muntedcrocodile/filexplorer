@@ -36,7 +36,6 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -355,6 +354,16 @@ object ArchiveStaging {
         return generation.takeIf { it.file.isFile && it.file.length() == it.length && identity.revision == it.version }
     }
 
+    /** Whether the copy that [consent] approved is complete, for [job]. Doesn't contact the server. */
+    @Synchronized internal fun copied(consent: String, job: String): Boolean {
+        val parts = JSONArray(consent)
+        val container = Location.fromJson(parts.getJSONObject(0))
+        val version = parts.optString(1)
+        return listOf(null, JOB + job).any { owner ->
+            staged[Key(container, owner)]?.let { it.version == version && it.file.isFile && it.file.length() == it.length } == true
+        }
+    }
+
     /** New navigation or extraction requests never reuse a weak source's earlier consent. */
     fun needed(location: Location): Request? {
         val container = if (location is Location.Archive) location.container else location
@@ -456,17 +465,20 @@ object ArchiveStaging {
         if (generation in retired) retire(generation) else dropUnused(listOf(generation))
     }
 
-    suspend fun stage(request: Request, onProgress: (Long, Long?) -> Unit = { _, _ -> }): File {
+    /** With [waitTurn], a caller waits in there while another one copies this archive. */
+    suspend fun stage(request: Request, waitTurn: (suspend () -> Unit)? = null, onProgress: (Long, Long?) -> Unit = { _, _ -> }): File {
         val container = request.container
         val job = jobOf(ArchivePasswords.owner)
-        return locks[container.hashCode() and (locks.size - 1)].withLock {
+        val lock = locks[container.hashCode() and (locks.size - 1)]
+        if (waitTurn == null) lock.lock() else while (!lock.tryLock()) waitTurn()
+        return lock.unlockedAfter {
             val start = synchronized(this) { epoch }
             val identity = identityOf(container)
             if (request.consumed || request.version != identity.revision || request.sizeBytes != identity.size ||
                 identity.strong != (request.ticket == null)) changed()
             val key = Key(container, if (identity.strong) null else request.owner ?: request.ticket)
             synchronized(this) { current(key, identity)?.also { claim(key, it, job) } }?.let {
-                if (identity.strong) return@withLock it.file
+                if (identity.strong) return@unlockedAfter it.file
                 if (it.ticket == request.ticket) changed()
             }
             if ((identity.size ?: 0) > budgetBytes) quota()
@@ -518,6 +530,8 @@ object ArchiveStaging {
             }
         }
     }
+
+    private inline fun <T> Mutex.unlockedAfter(block: () -> T): T = try { block() } finally { unlock() }
 
     /** Unknown-size TAR inputs share the download budget, including concurrent reservations. */
     internal suspend fun spool(input: InputStream, checkpoint: suspend () -> Unit): File {
