@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.remote
 
+import okhttp3.Headers.Companion.headersOf
 import org.xml.sax.Attributes
 import org.xml.sax.InputSource
 import org.xml.sax.SAXException
@@ -14,9 +15,9 @@ import java.io.PushbackInputStream
 import java.io.PushbackReader
 import java.io.Reader
 import java.net.URI
-import java.text.SimpleDateFormat
+import java.time.Instant
+import java.util.Date
 import java.util.Locale
-import java.util.TimeZone
 import javax.xml.parsers.SAXParserFactory
 
 /** One `<D:response>` of a PROPFIND multistatus with a successful propstat. */
@@ -61,12 +62,7 @@ object WebDavXml {
     private fun decode(body: InputStream): Reader {
         val stream = PushbackInputStream(BoundedXml(body), 4)
         val prefix = ByteArray(4)
-        var size = 0
-        while (size < prefix.size) {
-            val b = stream.read()
-            if (b < 0) break
-            prefix[size++] = b.toByte()
-        }
+        val size = stream.readNBytes(prefix, 0, prefix.size)
         val a = prefix[0].toInt() and 255
         val b = prefix[1].toInt() and 255
         // Without a BOM the opening XML declaration identifies UTF-16 byte order.
@@ -279,9 +275,9 @@ object WebDavXml {
     fun parseMutationStatus(body: InputStream, requestUrl: String): List<DavStatus> =
         parse(body, requestUrl, true).statuses.also { require(it.isNotEmpty()) }
 
-    private fun statusCode(statusLine: String): Int =
-        Regex("""HTTP/\d+(?:\.\d+)?\s+(\d{3})(?:\s+.*)?""").matchEntire(statusLine.trim())
-            ?.groupValues?.get(1)?.toIntOrNull() ?: 0
+    private val STATUS_LINE = Regex("""HTTP/\d+(?:\.\d+)?\s+(\d{3})(?:\s+.*)?""")
+
+    private fun statusCode(statusLine: String): Int = STATUS_LINE.matchEntire(statusLine)?.groupValues?.get(1)?.toInt() ?: 0
 
     /** Resolves an absolute URL or path, percent-encoded or not. */
     private fun resolveHref(href: String, base: URI): URI {
@@ -326,13 +322,7 @@ object WebDavXml {
 
     fun trimSlash(p: String): String = if (p.length > 1) p.trimEnd('/').ifEmpty { "/" } else "/"
 
-    private val dateFormats = listOf("EEE, dd MMM yyyy HH:mm:ss zzz", "EEEE, dd-MMM-yy HH:mm:ss zzz", "EEE MMM d HH:mm:ss yyyy", "yyyy-MM-dd'T'HH:mm:ss'Z'")
-
-    fun parseHttpDate(s: String): Long? {
-        for (f in dateFormats) {
-            val fmt = SimpleDateFormat(f, Locale.US).apply { timeZone = TimeZone.getTimeZone("GMT"); isLenient = false }
-            runCatching { return fmt.parse(s)!!.time }
-        }
-        return null
-    }
+    /** The forms of HTTP, and the one of RFC 3339 that some servers send instead. */
+    fun parseHttpDate(s: String): Long? =
+        runCatching { headersOf("Date", s).getDate("Date") ?: Date.from(Instant.parse(s)) }.getOrNull()?.time
 }

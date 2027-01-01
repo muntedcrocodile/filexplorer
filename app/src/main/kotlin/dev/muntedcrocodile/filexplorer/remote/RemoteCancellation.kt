@@ -209,6 +209,15 @@ internal class RemoteCancellation(
     }
 }
 
+/** Gives [open] the sockets of one session. They close when the caller is cancelled and when it fails. */
+internal inline fun <T> withRemoteSockets(open: (RemoteSockets) -> T): T {
+    val sockets = RemoteSockets()
+    val hook = RemoteCancellation.current?.onCancel(sockets::close)
+    try { return open(sockets) }
+    catch (e: Throwable) { sockets.close(); throw e }
+    finally { hook?.close() }
+}
+
 /** One fresh factory per session. Register before connect, including all authentication retries. */
 internal class RemoteSockets : SocketFactory(), Closeable {
     private val sockets = mutableListOf<Socket>()

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.remote
 
-import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.security.cert.CertificateFactory
 import java.util.Base64
@@ -9,15 +8,9 @@ import java.util.Base64
 private const val MAX_IMPORT = 256 * 1024
 
 internal fun readCredential(input: InputStream): String {
-    val bytes = ByteArrayOutputStream()
-    val buffer = ByteArray(8192)
-    while (true) {
-        val count = input.read(buffer, 0, minOf(buffer.size, MAX_IMPORT + 1 - bytes.size()))
-        if (count < 0) break
-        require(bytes.size() + count <= MAX_IMPORT) { "The selected file exceeds 256 KiB" }
-        bytes.write(buffer, 0, count)
-    }
-    return bytes.toByteArray().decodeToString(throwOnInvalidSequence = true)
+    val bytes = input.readNBytes(MAX_IMPORT + 1)
+    require(bytes.size <= MAX_IMPORT) { "The selected file exceeds 256 KiB" }
+    return bytes.decodeToString(throwOnInvalidSequence = true)
 }
 
 private const val BEGIN = "-----BEGIN CERTIFICATE-----"

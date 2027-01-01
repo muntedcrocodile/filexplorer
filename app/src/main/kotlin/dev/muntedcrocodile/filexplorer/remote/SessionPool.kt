@@ -58,13 +58,7 @@ class SessionPool(
 
     /** Opens a fresh session outside the pool. Caller owns it. */
     fun openSession(conn: Connection, creds: RemoteCredentials = credentials): ProtocolSession = when (conn.protocol) {
-        Protocol.SFTP -> {
-            val sockets = RemoteSockets()
-            val hook = RemoteCancellation.current?.onCancel(sockets::close)
-            try { SftpSession(conn, Ssh.connect(conn, creds, sockets)) }
-            catch (e: Throwable) { sockets.close(); throw e }
-            finally { hook?.close() }
-        }
+        Protocol.SFTP -> withRemoteSockets { SftpSession(conn, Ssh.connect(conn, creds, it)) }
         Protocol.SMB -> LocalNetwork.connecting(conn) { SmbSession.open(conn, creds) }
         Protocol.WEBDAV -> {
             // WebDAV asks for the password before it connects.

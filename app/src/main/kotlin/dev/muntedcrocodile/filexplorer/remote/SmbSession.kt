@@ -49,12 +49,8 @@ class SmbSession private constructor(
     companion object {
         private const val CHUNK = 1 shl 20
 
-        fun open(conn: Connection, creds: RemoteCredentials): SmbSession {
-            val sockets = RemoteSockets()
-            val hook = RemoteCancellation.current?.onCancel(sockets::close)
-            try { return creds.signIn(conn) { open(conn, it, sockets) } }
-            catch (e: Throwable) { sockets.close(); throw e }
-            finally { hook?.close() }
+        fun open(conn: Connection, creds: RemoteCredentials): SmbSession = withRemoteSockets { sockets ->
+            creds.signIn(conn) { open(conn, it, sockets) }
         }
 
         private fun open(conn: Connection, creds: RemoteCredentials, sockets: RemoteSockets): SmbSession {
