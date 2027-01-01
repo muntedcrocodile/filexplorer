@@ -161,6 +161,8 @@ class PublicationTest {
             entries[key(to)] = if (to.startsWith('/')) prior.copy(location = at(key(to)), name = key(to)) else prior
             bytes[key(to)] = bytes.remove(key(from))!!
         }
+        override fun names(dir: String) = entries.keys.toSet()
+        override fun ignoresCase(dir: String) = false
         override fun unlink(name: String, directory: Boolean) {
             calls.add(if (directory) "rmdir:${key(name)}" else "unlink:${key(name)}")
             if (failCleanup) throw FsException(FsError.IO, "cleanup failed")

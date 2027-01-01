@@ -50,6 +50,7 @@ class ConcurrentSignInTest {
     private val arrived = AtomicInteger()
 
     @After fun nothingIsLeft() {
+        LocalNetwork.missing = { false }
         RemotePrompts.pending.value.forEach { RemotePrompts.answer(it.id, PromptAnswer.Cancel) }
         await("turns left") { store.signIns.count == 0 && RemotePrompts.pending.value.isEmpty() }
     }
@@ -162,6 +163,58 @@ class ConcurrentSignInTest {
             noMoreQuestions(1)
         }
         assertTrue(sent.isEmpty())
+    }
+
+    private fun blocked() = LocalNetwork.blocked(current, FsException(FsError.DISCONNECTED, "No answer", LocalNetworkBlocked(null)))!!
+
+    /** Android refused the connection. Nobody refused the sign-in. */
+    @Test fun aBlockedConnectionDoesNotEndTheOthers() {
+        LocalNetwork.missing = { true }
+        val (first, second) = together()
+        afterPassword = { afterPassword = {}; throw blocked() }
+        type("right")
+        val failure = first.failure() as FsException
+        assertTrue("${failure.cause}", failure.cause is LocalNetworkPause)
+        assertFalse(isSignInCancelled(failure))
+        type("right") // the second one was not ended and has its own turn now
+        second.succeeds()
+        noMoreQuestions(2)
+        assertEquals(listOf("right", "right"), sent)
+    }
+
+    @Test fun twoBlockedSignInsBothNameThePermission() {
+        LocalNetwork.missing = { true }
+        val (first, second) = together()
+        afterPassword = { throw blocked() }
+        type("right")
+        type("right")
+        for (one in listOf(first, second)) {
+            val failure = one.failure() as FsException
+            assertTrue("${failure.cause}", failure.cause is LocalNetworkPause)
+            assertEquals(FsError.DISCONNECTED, failure.error)
+        }
+    }
+
+    /** It waits for Resume without the turn, so a folder can sign in meanwhile. */
+    @Test fun aBlockedJobNeverWaitsInsideItsSignIn() {
+        LocalNetwork.missing = { true }
+        val job = RemoteCancellation().apply { hold = { true } }
+        val failure = assertThrows(FsException::class.java) {
+            job.run {
+                LocalNetwork.connecting(current) {
+                    login(current, object : RemoteCredentials by creds {
+                        override fun forAttempt() = object : RemoteCredentials by creds.forAttempt() {
+                            override fun password(c: Connection, retry: Boolean): String {
+                                if (LocalNetwork.waited(c, blocked())) throw AssertionError("Waited with the turn")
+                                throw blocked()
+                            }
+                        }
+                    })
+                }
+            }
+        }
+        assertTrue(failure.cause is LocalNetworkPause)
+        assertEquals(0, job.holds)
     }
 
     /** A failed look at a server is often tolerated, and the operation then tries the next thing there. */
@@ -302,7 +355,9 @@ class ConcurrentSignInTest {
         // The one that asked is refused. The others learn why, and a job pauses on that cause.
         val results = answers.map { it.get(10, TimeUnit.SECONDS) }
         assertEquals(listOf<Any?>(false), results.filter { it !is FsException })
-        for (failure in results.filterIsInstance<FsException>()) assertTrue(failure.cause is SignInGivenUp)
+        for (failure in results.filterIsInstance<FsException>()) assertEquals(
+            "You did not trust the server's identity, so the connection was not made. Choose Resume to check the key again.",
+            (failure.cause as SignInGivenUp).prompt)
         noMoreQuestions(1)
         assertEquals(0, RemotePrompts.trustGateCount)
         // A later try asks again.

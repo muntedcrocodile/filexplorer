@@ -103,7 +103,6 @@ class ConnectionStore(dir: File, secretDir: File, private val cipher: SecretCiph
         // Give each edit a fresh snapshot for outstanding trust prompts, even if the
         // caller supplies a previously saved Connection instance again.
         val conn = input.copy(caCertificatePem = input.normalizedCa)
-        if (old != null && !Remote.needsReconnect(old, conn)) conn.inheritSessions(old)
         val id = conn.id
         val same = old != null && old.sharesCredentialsWith(conn)
         val entered = typed ?: Secrets()
@@ -114,6 +113,8 @@ class ConnectionStore(dir: File, secretDir: File, private val cipher: SecretCiph
         }
         val previous = memory[id]?.takeIf { same }
         val session = (previous?.secrets ?: saved).merge(entered)
+        val sameCredentials = previous == null || previous.secrets == session
+        if (old != null && sameCredentials && !Remote.needsReconnect(old, conn)) conn.inheritSessions(old)
         val memoryOnly = if (conn.saveSecrets) previous?.memoryOnly?.without(entered) ?: Secrets() else session
         commit(conn, saved, session, memoryOnly)
         return conn
