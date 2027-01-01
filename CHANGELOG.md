@@ -8,6 +8,10 @@ from another storage app.
 
 ## [Unreleased]
 
+### Changed
+
+- An APK whose icon is nested extremely deeply gets no preview.
+
 ## [1.1.0] - 2027-01-01
 
 Updating from an earlier version keeps your settings, connections, drafts and home folder. Linux in the

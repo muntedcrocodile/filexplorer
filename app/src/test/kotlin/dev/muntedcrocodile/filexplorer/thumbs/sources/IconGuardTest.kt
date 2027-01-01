@@ -170,6 +170,19 @@ class IconWalkTest {
         assertFalse(safe(2))
     }
 
+    @Test fun theNestingOfElementsInOneFileIsCapped() {
+        val max = IconGuard.MAX_NESTING
+        val end = IconEvent(null, isEnd = true)
+        fun nested(levels: Int) = List(levels) { IconEvent("inset") } + List(levels) { end }
+        icons.xml(1, *nested(max).toTypedArray())
+        icons.xml(2, *nested(max + 1).toTypedArray())
+        // Elements beside each other are not nested.
+        icons.xml(3, IconEvent("layer-list"), *List(max * 2) { listOf(IconEvent("item"), end) }.flatten().toTypedArray(), end)
+        assertTrue(safe(1))
+        assertFalse(safe(2))
+        assertTrue(safe(3))
+    }
+
     @Test fun missingOrUnreadableResourcesAreRefused() {
         assertFalse(safe(1)) // does not resolve
         icons.file(2, "res/compressed.png")
