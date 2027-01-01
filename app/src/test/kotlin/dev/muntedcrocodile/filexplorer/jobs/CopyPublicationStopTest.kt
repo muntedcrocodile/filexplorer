@@ -192,7 +192,7 @@ class CopyPublicationStopTest {
         // A worker's completion handler can post just after the test has shut its owner down.
         val owner = ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS, LinkedBlockingQueue(), ThreadPoolExecutor.DiscardPolicy())
         owners.add(owner)
-        return JobQueue({ JobJournal(journal) }, mapOf(kind.kind to kind), foreground, { error("No Android context") }, owner,
+        return JobQueue({ JobJournal(journal) }, mapOf(kind.kind to kind), foreground, owner,
             { delay(patience) }, abortMillis = 0) { true }.also { it.start() }
     }
 
@@ -712,7 +712,7 @@ class CopyPublicationStopTest {
             }
         }, mapOf(case.kind.kind to object : JobKind by case.kind {
             override suspend fun run(spec: JSONObject, ctx: JobContext) = throw FsException(FsError.IO, "Provider failed")
-        }), foreground, { error("No Android context") }, owner).also { it.start() }.await(job.id) { it.status.finished }
+        }), foreground, owner).also { it.start() }.await(job.id) { it.status.finished }
     }
 
     /**

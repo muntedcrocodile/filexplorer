@@ -9,7 +9,6 @@ import dev.muntedcrocodile.filexplorer.fs.Failure
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
-import dev.muntedcrocodile.filexplorer.fs.tooLargeText
 import dev.muntedcrocodile.filexplorer.fs.validateName
 import dev.muntedcrocodile.filexplorer.fs.visibleName
 import dev.muntedcrocodile.filexplorer.jobs.ConflictQuestion
@@ -100,7 +99,6 @@ class VisibleNamesTest {
             val text = failure.text(raw, host)
             assertEquals(failure.name, failure.text(shown, host), text)
         }
-        assertEquals("\"$shown\" is too large to open here (limit 1 MiB).", tooLargeText(raw, "1 MiB"))
         assertEquals("\"$shown\" no longer exists. These are the last known values.", staleDetails(raw, FsException(FsError.NOT_FOUND, "gone")))
         val invalid = assertThrows(FsException::class.java) { validateName("$raw/") }.userMessage
         assertEquals(invalid, visibleName(invalid))

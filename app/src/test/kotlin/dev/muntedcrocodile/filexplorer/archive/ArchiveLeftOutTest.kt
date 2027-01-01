@@ -95,8 +95,7 @@ class ArchiveLeftOutTest {
         try {
             withTimeout(60000) {
                 val journal = Files.createTempDirectory(root, "jobs").toFile()
-                val queue = JobQueue({ JobJournal(journal) }, mapOf(kind.kind to worker), foreground,
-                    { error("No Android context") }, owner) { true }
+                val queue = JobQueue({ JobJournal(journal) }, mapOf(kind.kind to worker), foreground, owner) { true }
                 saved?.let {
                     val snapshot = JobSnapshot(UUID.randomUUID().toString(), kind.kind, "Job", JobStatus.RUNNING, results = it.results)
                     JobJournal(journal).write(JobRecord(snapshot, spec, it.state))

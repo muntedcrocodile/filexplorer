@@ -132,7 +132,7 @@ open class LocalPtyTransport(
                     writeLoop { next ->
                         val data = next.data
                         if (next.requestId == null) {
-                            pollWriteFully(pty.fileDescriptor, data, 0, data.size, cancel).also { waker.inputSent() }
+                            pollWriteFully(pty.fileDescriptor, data, cancel).also { waker.inputSent() }
                         } else {
                             // First, because the shell may read it at once if it was already being woken.
                             waker.requested(next.requestId)

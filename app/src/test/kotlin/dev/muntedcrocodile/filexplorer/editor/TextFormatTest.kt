@@ -62,7 +62,7 @@ class TextFormatTest {
         val latin1 = "caf".toByteArray() + bytes(0xE9) + " ok".toByteArray()
         val r = TextCodec.decode(latin1, TextEncoding.UTF8)
         assertTrue(r is DecodeResult.Invalid)
-        assertEquals(3L, (r as DecodeResult.Invalid).byteOffset)
+        assertEquals("Not valid UTF-8 at byte 3", (r as DecodeResult.Invalid).message)
         // Overlong NUL, encoded surrogate, and beyond U+10FFFF are all rejected.
         assertEquals(0, TextCodec.firstInvalidUtf8(bytes(0xC0, 0x80)))
         assertEquals(1, TextCodec.firstInvalidUtf8(bytes(0x41, 0xED, 0xA0, 0x80)))
@@ -134,6 +134,6 @@ class TextFormatTest {
         val random = java.util.Random(7).let { rnd -> ByteArray(4096).also { rnd.nextBytes(it) } }
         assertFalse(TextCodec.isProbablyText(random))
         assertFalse(TextCodec.isProbablyText("text\u0000with nul".toByteArray()))
-        assertFalse(Opener.isProbablyText(bytes(1, 2, 3, 4, 5, 6, 7, 0x41)))
+        assertFalse(TextCodec.isProbablyText(bytes(1, 2, 3, 4, 5, 6, 7, 0x41)))
     }
 }

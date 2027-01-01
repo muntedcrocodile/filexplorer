@@ -116,7 +116,6 @@ class RemotePathTest {
     }
 
     @Test fun shellQuoting() {
-        assertEquals("'it'\\''s'", RemotePaths.shellQuote("it's"))
         val c = Connection("c", Protocol.SFTP, "L", "h", username = "u")
         assertNull(SshShellTransport.command(c, null))
         val dir = "d=\$(printf \"%b.\" \"\$1\") && cd -- \"\${d%.}\" && shift && "
@@ -136,10 +135,11 @@ class RemotePathTest {
     @Test fun webdavUrls() {
         val c = Connection("w", Protocol.WEBDAV, "W", "dav.example", 443, basePath = "/remote.php/dav/files/me")
         assertEquals("https://dav.example/remote.php/dav/files/me", WebDavSession.baseUrl(c).toString())
-        val base = WebDavSession.baseUrl(c).toUri()
-        assertEquals("/remote.php/dav/files/me/a b/c#d", WebDavXml.hrefToPath("/remote.php/dav/files/me/a%20b/c%23d/", base))
-        assertEquals("/remote.php/dav/files/me/x", WebDavXml.hrefToPath("https://dav.example/remote.php/dav/files/me/x", base))
-        assertEquals("/remote.php/dav/files/me/raw space", WebDavXml.hrefToPath("/remote.php/dav/files/me/raw space", base))
+        fun path(href: String) = WebDavXml.listing("""<multistatus xmlns="DAV:"><response><href>$href</href><propstat><prop><resourcetype/></prop>
+            <status>HTTP/1.1 200 OK</status></propstat></response></multistatus>""".byteInputStream(), WebDavSession.baseUrl(c).toString()).resources.single().serverPath
+        assertEquals("/remote.php/dav/files/me/a b/c#d", path("/remote.php/dav/files/me/a%20b/c%23d/"))
+        assertEquals("/remote.php/dav/files/me/x", path("https://dav.example/remote.php/dav/files/me/x"))
+        assertEquals("/remote.php/dav/files/me/raw space", path("/remote.php/dav/files/me/raw space"))
     }
 }
 
@@ -166,7 +166,7 @@ class WebDavXmlTest {
 </d:multistatus>"""
 
     @Test fun parsesMultistatus() {
-        val list = WebDavXml.parseMultistatus(sample.byteInputStream(), "https://host/dav/folder")
+        val list = WebDavXml.listing(sample.byteInputStream(), "https://host/dav/folder").resources
         assertEquals(3, list.size)
         val dir = list[0]
         assertEquals("/dav/folder", dir.serverPath)
@@ -186,7 +186,7 @@ class WebDavXmlTest {
 
     @Test fun rejectsDoctypes() {
         val evil = """<?xml version="1.0"?><!DOCTYPE d [<!ENTITY x SYSTEM "file:///etc/passwd">]><d:multistatus xmlns:d="DAV:"><d:response><d:href>&x;</d:href></d:response></d:multistatus>"""
-        val result = runCatching { WebDavXml.parseMultistatus(evil.byteInputStream(), "https://h/") }
+        val result = runCatching { WebDavXml.listing(evil.byteInputStream(), "https://h/").resources }
         assertTrue(result.isFailure || result.getOrNull()!!.none { it.serverPath.contains("root") })
     }
 

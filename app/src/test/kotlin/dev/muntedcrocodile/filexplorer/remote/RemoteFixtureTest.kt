@@ -152,7 +152,7 @@ class RemoteFixtureTest {
             assertEquals(EntryType.DIRECTORY, s.stat(base).type)
             val f = RemotePaths.join(base, "data.bin")
             val bytes = ByteArray(3 * 1024 * 1024 + 17) { (it * 31 + 7).toByte() }
-            s.openOutput(f, append = false).use { it.write(bytes, 0, 1000); it.write(bytes, 1000, bytes.size - 1000) }
+            s.writeWithReceipt(f) { it.write(bytes, 0, 1000); it.write(bytes, 1000, bytes.size - 1000) }
             assertEquals(bytes.size.toLong(), s.stat(f).size)
             assertArrayEquals(bytes, read(s.openInput(f, 0)))
             val off = 2_500_001L
@@ -177,10 +177,6 @@ class RemoteFixtureTest {
             expect(FsError.EXISTS) { s.mkdir(sub) }
             s.rename(moved, RemotePaths.join(sub, "moved.bin"))
             assertEquals(listOf("moved.bin"), s.list(sub).map { it.name })
-
-            // Replace contents.
-            s.replaceContents(empty) { it.write("replaced\n".toByteArray()) }
-            assertEquals("replaced\n", String(read(s.openInput(empty, 0))))
 
             // Non-recursive delete.
             expect(FsError.NOT_EMPTY) { s.delete(sub) }
@@ -227,8 +223,7 @@ class RemoteFixtureTest {
             s.mkdir(base)
             try {
                 val f = "$base/f.txt"
-                s.openOutput(f, false).use { it.write("abc".toByteArray()) }
-                s.openOutput(f, append = true).use { it.write("def".toByteArray()) }
+                s.openOutput(f).use { it.write("abcdef".toByteArray()) }
                 assertEquals("abcdef", String(read(s.openInput(f, 0))))
                 s.setMode(f, "640".toInt(8))
                 assertEquals("640".toInt(8), s.stat(f).mode)
@@ -246,12 +241,8 @@ class RemoteFixtureTest {
                 assertEquals(2L, s.list(base).count { it.name == "f.txt" || it.name == "h" }.toLong())
                 assertEquals("abcdef", String(read(s.openInput("$base/h", 0))))
                 assertTrue(s.posixRenameSupported)
-                assertTrue("atomic replace", s.replaceContents(f) { it.write("new".toByteArray()) })
-                assertEquals("640".toInt(8), s.stat(f).mode) // mode preserved across replacement
-                assertEquals("new", String(read(s.openInput(f, 0))))
-                assertTrue(s.list(base).none { it.name.endsWith(".tmp") })
                 expect(FsError.IS_DIRECTORY) { s.openInput(base, 0) }
-                s.capabilities().let { assertTrue(it.chmod && it.symlink && it.hardlink && it.atomicReplace) }
+                s.capabilities().let { assertTrue(it.chmod && it.symlink && it.hardlink) }
             } finally {
                 listOf("$base/l", "$base/h", "$base/f.txt").forEach { runCatching { s.delete(it) } }
                 runCatching { s.delete(base) }
@@ -269,15 +260,11 @@ class RemoteFixtureTest {
             s.mkdir(base)
             try {
                 val bytes = ByteArray(1024 * 1024 + 5) { (it * 13).toByte() }
-                s.openOutput("$base/new", append = false).use { it.write(bytes) }
+                s.openOutput("$base/new").use { it.write(bytes) }
                 assertArrayEquals(bytes, read(s.openInput("$base/new", 0)))
-                s.openOutput("$base/new", append = true).use { it.write(1) }
-                assertEquals(bytes.size + 1L, s.stat("$base/new").size)
                 s.createFile("$base/stage")
                 s.openStage(s.stat("$base/stage")).use { it.write(bytes) }
                 assertArrayEquals(bytes, read(s.openInput("$base/stage", 0)))
-                s.replaceContents("$base/stage") { }
-                assertEquals(0L, s.stat("$base/stage").size)
             } finally {
                 listOf("$base/new", "$base/stage").forEach { runCatching { s.delete(it) } }
                 runCatching { s.delete(base) }
@@ -507,7 +494,7 @@ class RemoteFixtureTest {
         assertTrue(fs.list(root).entries.isNotEmpty())
         val dir = fs.createDirectory(root, "fx-pool-${System.nanoTime()}")
         val f = fs.createFile(dir, "a.txt")
-        fs.openOutput(f).use { it.write("x".toByteArray()) }
+        fs.writeWithReceipt(f) { it.write("x".toByteArray()) }
         val moved = fs.move(f, root, "fx-moved-${System.nanoTime()}.txt")!!
         fs.delete(moved)
         fs.delete(dir)
@@ -537,7 +524,7 @@ class RemoteFixtureTest {
             s.symlink("$base/link", "real")
             try {
                 for ((name, text) in files) {
-                    s.openOutput("$photos/$name", append = false).use { it.write(text.toByteArray()) }
+                    s.openOutput("$photos/$name").use { it.write(text.toByteArray()) }
                     s.setModified("$photos/$name", 1_600_000_000_000L)
                 }
                 fun contents(dir: String) = files.keys.associateWith { String(read(s.openInput("$dir/$it", 0))) }
@@ -561,7 +548,7 @@ class RemoteFixtureTest {
                 }
 
                 // A different folder still merges and replaces. Only the replaced file keeps its source.
-                s.openOutput("$base/other/photos/a.jpg", append = false).use { it.write("older".toByteArray()) }
+                s.openOutput("$base/other/photos/a.jpg").use { it.write("older".toByteArray()) }
                 val ordinary = transfer(photos, "$base/other", move = true).results
                 assertTrue("$ordinary", ordinary.none { it.outcome == ItemOutcome.FAILED })
                 assertEquals(files, contents("$base/other/photos"))
@@ -586,8 +573,10 @@ class RemoteFixtureTest {
 
     private fun session(conn: Connection) = SftpSession(conn, Ssh.connect(conn, goCredentials()))
 
+    private fun entry(path: String) = Entry(Location.Remote("server", path), RemotePaths.name(path), EntryType.FILE)
+
     private fun ProtocolSession.write(path: String, text: String) =
-        openOutput(path, append = false).use { it.write(text.toByteArray()) }
+        openOutput(path).use { it.write(text.toByteArray()) }
 
     private fun ProtocolSession.text(path: String) = String(read(openInput(path, 0)))
 
@@ -642,13 +631,13 @@ class RemoteFixtureTest {
             try {
                 s.write("$base/stage", "new")
                 s.write("$base/taken", "theirs")
-                expect(FsError.EXISTS) { s.publishNoReplace("$base/stage", "$base/taken", null) }
+                expect(FsError.EXISTS) { s.publishNoReplace("$base/stage", "$base/taken", entry("$base/stage")) }
                 expect(FsError.EXISTS) { s.rename("$base/stage", "$base/taken") }
                 Files.createSymbolicLink(File(state, "data/$service/$folder/dangling").toPath(), Path.of("nowhere"))
-                expect(FsError.EXISTS) { s.publishNoReplace("$base/stage", "$base/dangling", null) }
+                expect(FsError.EXISTS) { s.publishNoReplace("$base/stage", "$base/dangling", entry("$base/stage")) }
                 assertEquals("theirs", s.text("$base/taken"))
                 assertEquals("new", s.text("$base/stage"))
-                s.publishNoReplace("$base/stage", "$base/free", null)
+                s.publishNoReplace("$base/stage", "$base/free", entry("$base/stage"))
                 assertEquals("Only a working link guarantees the name", conn.port == 22222, s.nameGuaranteed)
                 assertEquals("new", s.text("$base/free"))
                 s.rename("$base/free", "$base/renamed")
@@ -670,10 +659,10 @@ class RemoteFixtureTest {
             File(folder, "late").writeText("theirs")
             expect(FsError.NOT_FOUND) { s.stat("$base/late") }
             expect(FsError.UNSUPPORTED) { s.createFile("$base/late") }
-            val late = Entry(Location.Remote("rclone", "$base/late"), "late", EntryType.FILE)
+            val late = entry("$base/late")
             expect(FsError.UNSUPPORTED) { s.checkPublish("$base/late", late, "$base/mine") }
             expect(FsError.UNSUPPORTED) { s.rename("$base/mine", "$base/late") }
-            expect(FsError.UNSUPPORTED) { s.publishNoReplace("$base/mine", "$base/late", null) }
+            expect(FsError.UNSUPPORTED) { s.publishNoReplace("$base/mine", "$base/late", entry("$base/mine")) }
             assertEquals("theirs", File(folder, "late").readText())
             assertEquals("mine", s.text("$base/mine"))
             assertTrue(s.list(base).none { it.name.startsWith(".fx-") })
@@ -812,7 +801,7 @@ class RemoteFixtureTest {
             val s = plain.openSession(conn, creds)
             s.mkdir(path(""))
             try {
-                s.openOutput(path("/a.bin"), append = false).use { it.write(old) }
+                s.writeWithReceipt(path("/a.bin")) { it.write(old) }
                 val phone = Files.write(local.resolve("a.bin"), new)
                 val fake = FakeJobContext()
                 var losses = 0
@@ -1340,9 +1329,8 @@ class RemoteFixtureTest {
             assertNull(hello.mode)
             assertEquals(EntryType.DIRECTORY, s.stat("/").type)
             val f = "/fx-smb-${System.nanoTime()}.txt"
-            s.openOutput(f, false).use { it.write("abc".toByteArray()) }
+            s.openOutput(f).use { it.write("abcdef".toByteArray()) }
             try {
-                s.openOutput(f, append = true).use { it.write("def".toByteArray()) }
                 assertEquals("abcdef", String(read(s.openInput(f, 0))))
                 assertEquals("def", String(read(s.openInput(f, 3))))
                 assertTrue(s.setModified(f, 1_600_000_000_000L))
@@ -1373,17 +1361,13 @@ class RemoteFixtureTest {
             exercise(s, "/", unixy = false)
             assertNotNull(s.stat("/hello.txt").etag)
             val f = "/fx-dav-${System.nanoTime()}.txt"
-            s.openOutput(f, false).use { it.write("hello dav".toByteArray()) }
+            s.writeWithReceipt(f) { it.write("hello dav".toByteArray()) }
             // Cleanup needs its own current validator and must not hide a test failure.
             AutoCloseable {
                 s.delete(f)
             }.use {
                 assertEquals("dav", String(read(s.openInput(f, 6))))
-                val copy = "$f.copy"
-                assertTrue(s.copy(f, copy))
-                expect(FsError.EXISTS) { s.copy(f, copy) }
-                s.delete(copy)
-                expect(FsError.UNSUPPORTED) { s.openOutput(f, append = true) }
+                expect(FsError.UNSUPPORTED) { s.openOutput(f) }
 
                 // Apache serves W/ validators for a second after a write. Publication and
                 // deletion straight after writing must wait for the strong form, not fail.

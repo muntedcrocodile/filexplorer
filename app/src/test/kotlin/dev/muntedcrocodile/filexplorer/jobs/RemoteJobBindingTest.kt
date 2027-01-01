@@ -40,7 +40,7 @@ class RemoteJobBindingTest {
         try {
             val id = java.util.UUID.randomUUID().toString()
             journal.write(JobRecord(JobSnapshot(id, "test", "Job", JobStatus.RUNNING), spec))
-            val queue = JobQueue({ journal }, emptyMap(), foreground, { error("No Android context") }, owner) {
+            val queue = JobQueue({ journal }, emptyMap(), foreground, owner) {
                 it.fingerprint == "replacement"
             }
             queue.start()
@@ -69,7 +69,7 @@ class RemoteJobBindingTest {
         try {
             val id = java.util.UUID.randomUUID().toString()
             journal.write(JobRecord(JobSnapshot(id, "ops.delete", "Delete", JobStatus.RUNNING), spec))
-            val queue = JobQueue({ journal }, emptyMap(), foreground, { error("No Android context") }, owner) { false }
+            val queue = JobQueue({ journal }, emptyMap(), foreground, owner) { false }
             queue.start()
             withTimeout(5000) { queue.loaded.first { it } }
             val note = queue.jobs.value.single().current!!
@@ -100,7 +100,7 @@ class RemoteJobBindingTest {
             override suspend fun run(spec: JSONObject, ctx: JobContext) { ran.set(true) }
         }
         try {
-            val queue = JobQueue({ journal }, mapOf("test" to kind), foreground, { error("No Android context") }, owner) { false }
+            val queue = JobQueue({ journal }, mapOf("test" to kind), foreground, owner) { false }
             queue.start()
             withTimeout(5000) { queue.loaded.first { it } }
             val id = queue.submit("test", "Job", spec)
@@ -135,8 +135,7 @@ class RemoteJobBindingTest {
             }
         }
         try {
-            val queue = JobQueue({ JobJournal(temp.root) }, mapOf("test" to kind), foreground,
-                { error("No Android context") }, owner) { true }
+            val queue = JobQueue({ JobJournal(temp.root) }, mapOf("test" to kind), foreground, owner) { true }
             queue.start()
             val id = queue.submit("test", "Job", spec)
             assertTrue(entered.await(5, TimeUnit.SECONDS))

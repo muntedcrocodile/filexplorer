@@ -28,7 +28,7 @@ import java.io.InputStream
 import java.io.OutputStream
 
 /** In-memory remote-like backend with coarse or missing timestamps. */
-private class MemoryFs(var atomic: Boolean = false) : FileSystem {
+private class MemoryFs : FileSystem {
     val files = HashMap<String, ByteArray>()
     val times = HashMap<String, Long?>()
     var writes = 0
@@ -66,7 +66,7 @@ private class MemoryFs(var atomic: Boolean = false) : FileSystem {
     override fun parent(location: Location) = (location as Location.Remote).copy(path = location.path.substringBeforeLast('/'))
     override fun child(dir: Location, name: String) = (dir as Location.Remote).copy(path = "${dir.path}/$name")
     override fun capabilities(location: Location) =
-        Capabilities(write = true, atomicReplace = atomic, publishNoReplace = true, recoverableReplace = replace)
+        Capabilities(write = true, publishNoReplace = true, recoverableReplace = replace)
     override fun openInput(location: Location, offset: Long): InputStream {
         val b = files[key(location)] ?: throw FsException(FsError.NOT_FOUND, "missing")
         return ByteArrayInputStream(b, offset.toInt().coerceAtMost(b.size), (b.size - offset).toInt().coerceAtLeast(0))
@@ -129,7 +129,7 @@ class DocumentsTest {
 
     private fun fsWith(bytes: ByteArray, modified: Long? = 1000L) = MemoryFs().apply { files[loc.path] = bytes; times[loc.path] = modified }
 
-    private fun save(fs: MemoryFs, bytes: ByteArray, base: Baseline?, journal: SaveJournal): SaveOutcome {
+    private fun save(fs: MemoryFs, bytes: ByteArray, base: Baseline?, journal: SaveJournal): Baseline {
         val draft = journal.drafts.save(loc, base, TextEncoding.UTF8, NewlineStyle.LF, String(bytes))
         return Documents.save(fs, loc, bytes, base, journal, draft)
     }
@@ -319,7 +319,7 @@ class DocumentsTest {
         }
         assertThrows(FsException::class.java) { journal.reconcile(offline, loc) }
         val row = journal.pendingRow(loc)
-        assertEquals("mine", journal.drafts.recover(row.draft!!.key)!!.text)
+        assertEquals("mine", journal.drafts.recover(loc, row.draft!!.id)!!.text)
         journal.drafts.exportSibling(row.draft, fs, fs.parent(loc), "export.txt")
         assertEquals("mine", String(fs.files.getValue("/etc/export.txt")))
         val newer = journal.drafts.save(loc, base, TextEncoding.UTF8, NewlineStyle.LF, "newer", replaces = row.draft)
@@ -428,7 +428,7 @@ class DocumentsTest {
         val fresh = SaveJournal(dir)
         assertThrows(java.io.IOException::class.java) { fresh.reconcile(fs, loc) }
         assertEquals(row, fresh.pendingRow(loc))
-        assertEquals("mine", fresh.drafts.recover(row.draft.key)!!.text)
+        assertEquals("mine", fresh.drafts.recover(loc, row.draft.id)!!.text)
     }
 
     @Test fun conflictProbeSkipsOversizedFilesAndBoundsUnknownStreams() {
@@ -441,9 +441,7 @@ class DocumentsTest {
                 override fun read(): Int { reads++; return 1 }
             }
         }
-        assertEquals(4096L, assertThrows(Documents.BeyondCheckLimit::class.java) {
-            Documents.observe(source, loc, 3, 1024)
-        }.size)
+        assertThrows(Documents.BeyondCheckLimit::class.java) { Documents.observe(source, loc, 3, 1024) }
         assertEquals(0, reads)
         // Even a huge expected size never lifts the bound past the hard cap.
         known = Documents.checkCap + 1
@@ -490,7 +488,7 @@ class DocumentsTest {
         // The user chose Overwrite: the observed version is the approved one.
         val out = save(fs, "mine".toByteArray(), observed, SaveJournal(tmp.newFolder()))
         assertEquals("mine", String(fs.files.getValue(loc.path)))
-        assertEquals(4L, out.baseline.size)
+        assertEquals(4L, out.size)
     }
 
     @Test fun fileSavedBeyondTheCharacterLimitStillSavesInPlace() {
@@ -503,11 +501,11 @@ class DocumentsTest {
             assertTrue(Documents.sameVersion(opened.baseline, approved))
             val first = grown.toByteArray()
             assertTrue(first.size > charLimit)
-            var baseline = save(fs, first, approved, journal).baseline
+            var baseline = save(fs, first, approved, journal)
             for (text in listOf(grown + "more", grown + "é".repeat(600))) {
                 approved = Documents.observe(fs, loc, baseline.size, charLimit)!!
                 assertTrue(Documents.sameVersion(baseline, approved))
-                baseline = save(fs, text.toByteArray(), approved, journal).baseline
+                baseline = save(fs, text.toByteArray(), approved, journal)
                 assertArrayEquals(text.toByteArray(), fs.files.getValue(loc.path))
             }
         }
@@ -563,7 +561,7 @@ class DocumentsTest {
         val dir = tmp.newFolder()
         val journal = SaveJournal(dir)
         assertThrows(InterruptedException::class.java) { save(fs, "mine".toByteArray(), base, journal) }
-        journal.drafts.delete(loc)
+        journal.drafts.retire(loc, journal.drafts.list().single().id)
         val fresh = SaveJournal(dir)
         assertTrue(fresh.drafts.list().isEmpty())
         fresh.restoreBackup(fs, fresh.pendingRow(fresh.pendingLocations().single()))
@@ -580,8 +578,7 @@ class DocumentsTest {
         val out = save(fs, bytes, opened.baseline, SaveJournal(tmp.newFolder()))
         assertTrue(fs.approved === opened.baseline.entry)
         assertArrayEquals(original, fs.files[loc.path])
-        assertFalse(out.atomic)
-        assertEquals(TextCodec.sha256(original), out.baseline.sha256)
+        assertEquals(TextCodec.sha256(original), out.sha256)
     }
 
     @Test fun weakMetadataCannotHideEditsDuringStaging() {
@@ -782,7 +779,7 @@ class DocumentsTest {
         assertEquals("mine", String(fs.files.getValue(target.path)))
         assertThrows(FsException::class.java) { store.exportSibling(draft, fs, parent, loc.name) }
         assertEquals("old", String(fs.files.getValue(loc.path)))
-        assertEquals(base, store.recover(draft.key)!!.baseline)
+        assertEquals(base, store.recover(loc, draft.id)!!.baseline)
     }
 
     @Test fun classifiesBinaryLargeAndUndecodableFiles() {
@@ -801,27 +798,30 @@ class DocumentsTest {
         assertEquals("naïve café\n", (chosen as Opened.Text).text)
     }
 
+    /** Null when the file is gone. */
+    private fun unchanged(fs: MemoryFs, baseline: Baseline) =
+        Documents.observe(fs, loc, baseline.size)?.let { Documents.sameVersion(baseline, it) }
+
     @Test fun externalChangeDetectedEvenWithSameSizeAndTime() {
         val fs = fsWith("value=1\n".toByteArray(), modified = 5000L)
         val opened = Documents.open(fs, loc, limit) as Opened.Text
-        assertEquals(ExternalState.Unchanged, Documents.checkExternal(fs, loc, opened.baseline))
+        assertEquals(true, unchanged(fs, opened.baseline))
         // Same size, same reported time (coarse remote timestamps), different bytes.
         fs.files[loc.path] = "value=2\n".toByteArray()
-        assertTrue(Documents.checkExternal(fs, loc, opened.baseline) is ExternalState.Changed)
-        // A differing size is a change without re-reading.
+        assertEquals(false, unchanged(fs, opened.baseline))
         fs.files[loc.path] = "value=22\n".toByteArray()
-        assertTrue(Documents.checkExternal(fs, loc, opened.baseline) is ExternalState.Changed)
+        assertEquals(false, unchanged(fs, opened.baseline))
         fs.files.remove(loc.path)
-        assertEquals(ExternalState.Missing, Documents.checkExternal(fs, loc, opened.baseline))
+        assertNull(unchanged(fs, opened.baseline))
     }
 
     @Test fun missingTimestampsFallBackToHashing() {
         val fs = fsWith("a\n".toByteArray(), modified = null)
         val opened = Documents.open(fs, loc, limit) as Opened.Text
         assertNull(opened.baseline.modified)
-        assertEquals(ExternalState.Unchanged, Documents.checkExternal(fs, loc, opened.baseline))
+        assertEquals(true, unchanged(fs, opened.baseline))
         fs.files[loc.path] = "b\n".toByteArray()
-        assertTrue(Documents.checkExternal(fs, loc, opened.baseline) is ExternalState.Changed)
+        assertEquals(false, unchanged(fs, opened.baseline))
     }
 
     @Test fun draftsRoundTripAndListByName() {
@@ -850,7 +850,7 @@ class DocumentsTest {
         assertEquals(2, store.list().size)
         assertEquals("newer", store.text(store.find(loc)!!))
 
-        store.delete(loc)
+        store.retire(loc, store.find(loc)!!.id)
         assertNull(store.find(loc))
         assertEquals(1, store.list().size)
     }

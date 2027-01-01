@@ -35,11 +35,11 @@ internal suspend fun <T> withRemoteCancellation(cancellation: RemoteCancellation
  * job's ordinary calls, but not a [shelter], and lets cleanup open new ones until [abort].
  */
 internal class RemoteCancellation(
-    private val fence: Any = Any(),
     private val parent: RemoteCancellation? = null,
     private val job: Boolean = false,
     private val refusals: Long? = null,
 ) {
+    private val fence = Any()
     companion object {
         val local = ThreadLocal<RemoteCancellation>()
         val current: RemoteCancellation? get() = local.get()

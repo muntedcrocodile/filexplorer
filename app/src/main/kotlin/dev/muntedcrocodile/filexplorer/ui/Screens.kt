@@ -53,7 +53,7 @@ fun SectionTitle(text: String) {
 // ---------------------------------------------------------------- Jobs
 
 @Composable
-fun JobsScreen(modifier: Modifier = Modifier) {
+fun JobsScreen() {
     val loaded by JobManager.loaded.collectAsState()
     val jobs = JobManager.jobs.collectAsState().value
     var expanded by rememberSaveable { mutableStateOf<String?>(null) }
@@ -61,7 +61,7 @@ fun JobsScreen(modifier: Modifier = Modifier) {
     val opened = jobs.firstOrNull { it.id == expanded }
     val order = remember(opened?.id) { ResultOrder() }
     val shown = remember(order, opened?.results?.size) { opened?.let { order.update(it.results) }.orEmpty() }
-    Column(modifier.fillMaxSize().background(Fx.bg)) {
+    Column(Modifier.fillMaxSize().background(Fx.bg)) {
         Row(Modifier.fillMaxWidth().background(Fx.panel).padding(horizontal = 8.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("Jobs", color = Fx.fg, fontSize = 14.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f).semantics { heading() })
             BarButton("Clear finished", enabled = jobs.any { it.status.finished }) {

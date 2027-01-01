@@ -137,7 +137,7 @@ internal fun sshStatus(address: String, connected: Boolean, exit: Int?): String?
 
 /** Terminal pane for an SFTP tab: a real remote PTY shell over SSH. */
 @Composable
-fun SshTerminalPane(tabId: String, location: Location.Remote, modifier: Modifier = Modifier, low: Boolean = false) {
+fun SshTerminalPane(tabId: String, location: Location.Remote, low: Boolean, modifier: Modifier) {
     val session = remember(tabId, location.connectionId, location.fingerprint) { SshSessions.getOrStart(tabId, location) }
     val error by session.error.collectAsState()
     val exit by session.exitCode.collectAsState()
@@ -157,7 +157,3 @@ fun SshTerminalPane(tabId: String, location: Location.Remote, modifier: Modifier
         TerminalArea(Modifier.weight(1f).fillMaxWidth(), low) { it.bind(session.terminal) }
     }
 }
-
-/** Whether a terminal can serve this remote location (null reason when it can). */
-fun remoteTerminalUnavailable(location: Location.Remote): String? =
-    if (Remote.shellAvailability(location.connectionId) == false) Remote.shellUnavailableReason(location.connectionId) else null

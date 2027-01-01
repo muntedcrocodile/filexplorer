@@ -96,7 +96,6 @@ class ErrorTextTest {
     @Test fun archiveAndSizeTexts() {
         assertEquals("\"a.zip\" is damaged or incomplete. Copy or download it again.", Failure.ARCHIVE_DAMAGED.text("a.zip"))
         assertTrue(Failure.ARCHIVE_UNSUPPORTED.text("a.rar").contains("TAR.BZ2"))
-        assertEquals("\"x\" is too large to open here (limit 8 MiB).", tooLargeText("x", "8 MiB"))
         val password = FsException(FsError.AUTH, "That password is wrong. Try again.", IOException("CRC"))
         assertEquals("That password is wrong. Try again.", errorText(password, "a.zip"))
     }
@@ -123,7 +122,6 @@ class ErrorTextTest {
     @Test fun rawMessagesStayOut() {
         val e = IllegalStateException("java.util.zip.ZipException at /storage/secret")
         assertFalse("secret" in errorText(e, "x"))
-        assertFalse("secret" in asFsException(e, "x").userMessage)
     }
 
     @Test fun textFromAnotherProcessIsRecognised() {
@@ -158,23 +156,13 @@ class ErrorTextTest {
         for (e in listOf(own, IOException(own), ExecutionException(RuntimeException(own)), ExplainedException(safety, full))) {
             assertEquals(safety, errorText(e, "a.txt"))
             assertEquals(safety, shortErrorText(e))
-            assertEquals(safety, asFsException(e, "a.txt").userMessage)
         }
-        assertSame(own, asFsException(own, "a.txt"))
-        assertEquals(FsError.EXISTS, asFsException(IOException(FsException(FsError.EXISTS, "taken")), "x").error)
     }
 
     @Test fun sharedWordingHasAShortForm() {
         assertEquals("Not enough free space", shortErrorText(IOException("write failed: ENOSPC (No space left on device)")))
         assertEquals("No longer exists", shortErrorText(FsException(Failure.GONE, "x")))
         assertEquals("Connection lost", shortErrorText(IOException(SocketException("reset"))))
-    }
-
-    @Test fun convertingKeepsTheCause() {
-        val raw = IOException("write failed: EACCES (Permission denied)")
-        val e = asFsException(raw, "x")
-        assertEquals(FsError.ACCESS_DENIED, e.error)
-        assertSame(raw, e.cause)
     }
 
     @Test fun controlCharactersInNamesAreShown() {

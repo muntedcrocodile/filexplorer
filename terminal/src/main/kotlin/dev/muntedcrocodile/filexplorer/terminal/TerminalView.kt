@@ -55,14 +55,6 @@ import kotlin.math.roundToInt
  */
 class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeSet? = null) : View(context, attrs) {
 
-    /** How the soft keyboard is asked to behave. */
-    enum class ImeMode {
-        /** Visible-password text: no autocorrect, suggestions or learning (default). */
-        TERMINAL,
-        /** Plain text without suggestions; allows composing IMEs (CJK, handwriting). */
-        TEXT,
-    }
-
     var session: TerminalSession? = null
         private set
 
@@ -71,16 +63,6 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
 
     /** Shows the user that programs changed the clipboard this many times. Without it they can't change it. */
     var onProgramCopy: ((changes: Int) -> Unit)? = null
-
-    var imeMode: ImeMode = ImeMode.TERMINAL
-        set(value) {
-            if (field == value) return
-            field = value
-            val current = inputConnection
-            // The pending word belongs to no key, so it leaves the latch for the next one.
-            current?.let { sendAfterComposition(it.composition, null, { _, _ -> null }, ::sendInput) {} }
-            if (inputConnection === current) resetInput()
-        }
 
     private val inputMethodManager get() = context.getSystemService(InputMethodManager::class.java)
     private val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -783,11 +765,9 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
     override fun onCheckIsTextEditor(): Boolean = true
 
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection {
-        outAttrs.inputType = when (imeMode) {
-            ImeMode.TERMINAL -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD or
-                InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-            ImeMode.TEXT -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-        }
+        // As a visible password: no autocorrect, suggestions or learning.
+        outAttrs.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD or
+            InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
         outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN or EditorInfo.IME_FLAG_NO_EXTRACT_UI or
             EditorInfo.IME_FLAG_NO_ENTER_ACTION or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING or
             EditorInfo.IME_ACTION_NONE

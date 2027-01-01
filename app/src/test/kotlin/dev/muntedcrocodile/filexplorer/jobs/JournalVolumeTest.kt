@@ -66,7 +66,7 @@ class JournalVolumeTest {
         override fun parent(location: Location) =
             if (path(location) == root) null else Location.Local(path(location).substringBeforeLast('/'))
         override fun child(dir: Location, name: String) = Location.Local(joinPath(path(dir), name))
-        override fun capabilities(location: Location) = Capabilities(write = true, rename = true, chmod = true,
+        override fun capabilities(location: Location) = Capabilities(write = true, chmod = true,
             setModified = true, emptyOnlyDelete = true, publishNoReplace = true)
         override fun openInput(location: Location, offset: Long): InputStream =
             contents.getValue(path(location)).inputStream().also { it.skip(offset) }

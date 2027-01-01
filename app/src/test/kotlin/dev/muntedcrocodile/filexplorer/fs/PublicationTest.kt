@@ -608,7 +608,6 @@ class PublicationTest {
     @Test fun sftpPublishesWithoutThePosixExtensionButKeepsMovedSources() {
         val caps = sftpCapabilities(posixRename = false, hardlink = false)
         assertTrue(caps.publishNoReplace && caps.recoverableReplace && caps.mayOverwrite)
-        assertFalse(caps.atomicReplace)
         exercise(caps)
     }
 

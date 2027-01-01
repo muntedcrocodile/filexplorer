@@ -174,8 +174,7 @@ class RestartTest {
                 Location.fromJson(spec.getJSONObject("dest")).let { FileSystems.of(it).stat(it) }) { id, send -> send(); id }
             val dest = Location.fromJson(spec.getJSONObject("dest"))
             runBlocking {
-                if (spec.getBoolean("move")) Operations.move(accepted, dest, Operations.TransferOptions())
-                else Operations.copy(accepted, dest, Operations.TransferOptions())
+                Operations.transfer(accepted, dest, Operations.TransferOptions(), move = spec.getBoolean("move"))
             }
         } finally {
             Operations.submit = submit

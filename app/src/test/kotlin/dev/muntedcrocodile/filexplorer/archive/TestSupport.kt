@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.archive
 
-import android.content.Context
 import dev.muntedcrocodile.filexplorer.fs.Capabilities
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
@@ -74,7 +73,7 @@ object JavaIoFileSystem : FileSystem {
     override fun parent(location: Location) = parentPath((location as Location.Local).path)?.let { Location.Local(it) }
     override fun child(dir: Location, name: String) = Location.Local(joinPath((dir as Location.Local).path, name))
     override fun capabilities(location: Location) =
-        Capabilities(write = true, rename = true, publishNoReplace = true, recoverableReplace = true, chmod = true, symlink = true, hardlink = true, setModified = true)
+        Capabilities(write = true, publishNoReplace = true, recoverableReplace = true, chmod = true, symlink = true, hardlink = true, setModified = true)
 
     override fun openInput(location: Location, offset: Long): InputStream = io(location) {
         Files.newInputStream(p(location)).also { it.skip(offset) }
@@ -116,7 +115,6 @@ object JavaIoFileSystem : FileSystem {
     override fun createHardLink(dir: Location, name: String, existing: Location): Location {
         val c = child(dir, name); io(c) { Files.createLink(p(c), p(existing)) }; return c
     }
-    override fun localPath(location: Location) = (location as Location.Local).path
 }
 
 /** A filesystem standing in for a document provider: not local, so archives in it need staging. */
@@ -125,7 +123,6 @@ object FakeProviderFileSystem : FileSystem by JavaIoFileSystem {
     private fun local(l: Location) = Location.Local((l as Location.Remote).path)
     override fun stat(location: Location) = JavaIoFileSystem.stat(local(location)).copy(location = location)
     override fun openInput(location: Location, offset: Long) = JavaIoFileSystem.openInput(local(location), offset)
-    override fun localPath(location: Location): String? = null
 }
 
 class FakeJobContext(
@@ -136,7 +133,6 @@ class FakeJobContext(
 ) : JobContext {
     val results = ArrayList<ItemResult>()
     val conflicts = ArrayList<String>()
-    override val appContext: Context get() = throw UnsupportedOperationException()
     /** What the job wanted to wait. Its files stay as they are, so the test need not. */
     val waits = ArrayList<Long>()
     override suspend fun waitFor(millis: Long) { waits.add(millis) }

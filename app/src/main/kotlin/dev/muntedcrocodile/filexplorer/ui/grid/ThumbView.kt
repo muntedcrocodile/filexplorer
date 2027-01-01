@@ -86,8 +86,8 @@ fun ThumbView(state: ThumbState, entry: Entry, modifier: Modifier = Modifier) {
 
 /** Folder tile content: the folder glyph (no thumbnail, no background). */
 @Composable
-fun FolderGlyph(entry: Entry, modifier: Modifier = Modifier) {
-    TypeIcon(entry, maxSize = 56.dp, fraction = 0.55f, showLabel = false, modifier = modifier.fillMaxSize())
+fun FolderGlyph(entry: Entry) {
+    TypeIcon(entry, maxSize = 56.dp, fraction = 0.55f, showLabel = false, modifier = Modifier.fillMaxSize())
 }
 
 /**

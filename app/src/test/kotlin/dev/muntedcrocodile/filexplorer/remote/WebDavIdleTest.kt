@@ -112,10 +112,6 @@ class WebDavIdleTest {
         s.writeWithReceipt("/file") { Thread.sleep(3_000); it.write(1) }
     }
 
-    @Test fun anOpenedUploadBeginsBeforeItsContentsAreReady() = slowUpload { s ->
-        s.openOutput("/file", append = false).use { Thread.sleep(3_000); it.write(1) }
-    }
-
     @Test fun timeThatPassedWhileThePhoneSleptCounts() = ClosingServer(idleMillis = 30_000).use { server ->
         session(server) { s ->
             var now = 1_000_000L

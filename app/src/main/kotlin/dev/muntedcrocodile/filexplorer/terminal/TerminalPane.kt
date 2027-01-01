@@ -70,13 +70,10 @@ import androidx.lifecycle.repeatOnLifecycle
 import dev.muntedcrocodile.filexplorer.NotificationPermission
 import dev.muntedcrocodile.filexplorer.fs.visibleName
 import dev.muntedcrocodile.filexplorer.ui.AppState
-import dev.muntedcrocodile.filexplorer.ui.Fx
 import dev.muntedcrocodile.filexplorer.ui.onItsSide
 import kotlin.math.roundToInt
-import kotlinx.coroutines.flow.filterNotNull
 
 private val Bg = Color(TerminalTheme.BG)
-private val Border = Color(TerminalTheme.BORDER)
 private val Warn = Color(TerminalTheme.WARN)
 private val Danger = Color(TerminalTheme.DANGER)
 
@@ -86,13 +83,12 @@ private val Danger = Color(TerminalTheme.DANGER)
  * and survives this composable and its Activity.
  *
  * [startDir] is where a new shell starts, the first one or one after an end. To follow explorer navigation
- * call `TerminalRegistry.get(tabId)?.requestCd(dir)`; [onCwdChanged] reports every
- * directory the shell confirms (including the current one when the pane is shown).
+ * call `TerminalRegistry.get(tabId)?.requestCd(dir)`.
  * [low]: there is little height, so the line with the folder is left out. The sign of the shell is then in
  * the corner, and a key opens the menu that the bottom bar opens otherwise.
  */
 @Composable
-fun TerminalPane(tabId: String, startDir: String, onCwdChanged: (String) -> Unit, modifier: Modifier = Modifier, low: Boolean = false, onShown: (ShellSession) -> Unit = {}) {
+fun TerminalPane(tabId: String, startDir: String, low: Boolean, modifier: Modifier, onShown: (ShellSession) -> Unit) {
     val context = LocalContext.current
     var session by remember(tabId, TerminalRegistry.kind(tabId)) { mutableStateOf(TerminalRegistry.getOrStart(context, tabId, startDir)) }
     val kind = TerminalRegistry.kind(tabId)
@@ -100,7 +96,6 @@ fun TerminalPane(tabId: String, startDir: String, onCwdChanged: (String) -> Unit
     val pending by session.pendingCd.collectAsState()
     val lastExit by session.exitCode.collectAsState()
     val cdError by session.lastCdError.collectAsState()
-    val latestOnCwd by rememberUpdatedState(onCwdChanged)
     val latestStartDir by rememberUpdatedState(startDir)
     val activity = LocalActivity.current
     // False until a shell that ended before has been started again, so that its end does not flash up.
@@ -115,7 +110,6 @@ fun TerminalPane(tabId: String, startDir: String, onCwdChanged: (String) -> Unit
         }
     }
     SideEffect { onShown(session) }
-    LaunchedEffect(session) { session.cwd.filterNotNull().collect { latestOnCwd(it) } }
     RequestNotificationPermissionOnce()
 
     Column(modifier.background(Bg).imePadding()) {

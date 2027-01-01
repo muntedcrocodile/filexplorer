@@ -24,7 +24,6 @@ import kotlinx.coroutines.launch
 class FileXplorerApp : Application() {
     override fun onCreate() {
         super.onCreate()
-        instance = this
         FileSystems.register(LocalFileSystem)
         FileSystems.register(DocumentFileSystem(contentResolver))
         Features.registerAll(this)
@@ -34,11 +33,6 @@ class FileXplorerApp : Application() {
         registerActivityLifecycleCallbacks(JobNotificationPermission())
         dev.muntedcrocodile.filexplorer.jobs.JobNotifications.start(this)
         dev.muntedcrocodile.filexplorer.terminal.ShellWarmUp.start(this)
-    }
-
-    companion object {
-        lateinit var instance: FileXplorerApp
-            private set
     }
 }
 

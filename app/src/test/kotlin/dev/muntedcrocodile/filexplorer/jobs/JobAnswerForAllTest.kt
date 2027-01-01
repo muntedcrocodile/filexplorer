@@ -56,7 +56,7 @@ class JobAnswerForAllTest {
             override fun start(session: ForegroundSession) = session.promoted()
             override fun stop(session: ForegroundSession) = Unit
         }
-        return JobQueue({ journal }, mapOf(kind.kind to kind), foreground, { error("No Android context") }, owner).also {
+        return JobQueue({ journal }, mapOf(kind.kind to kind), foreground, owner).also {
             it.start()
             started += it to ended
         }

@@ -140,7 +140,7 @@ class PasteTest {
             override fun start(session: ForegroundSession) { if (promote && number == queues) session.promoted() }
             override fun stop(session: ForegroundSession) = Unit
         }
-        return JobQueue({ journal }, mapOf(kind.kind to kind), foreground, { error("No Android context") }, owner) { true }.also {
+        return JobQueue({ journal }, mapOf(kind.kind to kind), foreground, owner) { true }.also {
             it.start()
             Operations.submit = it::submit
         }

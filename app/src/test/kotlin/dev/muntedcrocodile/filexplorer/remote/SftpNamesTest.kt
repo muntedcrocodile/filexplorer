@@ -120,7 +120,7 @@ class SftpNamesTest {
             override fun capabilities() = sftpCapabilities(true, true)
             override fun createFile(path: String) = server.names.createFile(path)
             override fun checkPublish(path: String, expected: Entry, staged: String) = server.names.requirePublishable(path, staged)
-            override fun publishNoReplace(from: String, to: String, etag: String?) = server.names.publish(from, to)
+            override fun publishNoReplace(from: String, to: String, expected: Entry) = server.names.publish(from, to)
             override fun stat(path: String): RemoteStat {
                 val node = server.files[path] ?: throw FsException(FsError.NOT_FOUND, path)
                 return RemoteStat(path, RemotePaths.name(path), EntryType.FILE, size = node.text.length.toLong(), modified = node.time)
@@ -130,7 +130,7 @@ class SftpNamesTest {
             override fun close() {}
             override fun list(path: String) = error("unexpected listing")
             override fun openInput(path: String, offset: Long) = error("unexpected read")
-            override fun openOutput(path: String, append: Boolean) = error("unexpected write")
+            override fun openOutput(path: String) = error("unexpected write")
             override fun mkdir(path: String) = error("unexpected mkdir")
             override fun delete(path: String) = error("unexpected delete")
             override fun rename(from: String, to: String) = error("unexpected rename")

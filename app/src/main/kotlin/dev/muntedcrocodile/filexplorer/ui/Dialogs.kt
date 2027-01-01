@@ -185,11 +185,9 @@ internal fun continueOpening(req: DialogRequest, id: String) { latestOpening = D
  * death that dialog can be for another item, so values from any other opening are dropped.
  */
 @Suppress("UNCHECKED_CAST")
-internal fun <T : Any> inputSaver(
-    opening: String, write: (T) -> Any = { it }, read: (Any) -> T = { it as T },
-): Saver<MutableState<T>, Any> = Saver(
-    save = { arrayListOf(opening, write(it.value)) },
-    restore = { saved -> (saved as? List<*>)?.takeIf { it.size == 2 && it[0] == opening }?.get(1)?.let { mutableStateOf(read(it)) } },
+internal fun <T : Any> inputSaver(opening: String): Saver<MutableState<T>, Any> = Saver(
+    save = { arrayListOf(opening, it.value) },
+    restore = { saved -> (saved as? List<*>)?.takeIf { it.size == 2 && it[0] == opening }?.get(1)?.let { mutableStateOf(it as T) } },
 )
 
 /** The only way a dialog here keeps input through activity recreation. Never use rememberSaveable directly. */

@@ -32,12 +32,11 @@ import java.io.IOException
 /**
  * Hands files to other apps. Document-provider files use temporary read grants.
  * Local, remote and archive entries are copied into
- * `cacheDir/staged`, asking before copies larger than the configured threshold.
+ * `cacheDir/staged`, asking before copies larger than 20 MB.
  */
 object Opener {
     internal const val STAGING_NOTICE = "Staged links expire one hour after the chooser opens."
-    private const val KEY_STAGE_THRESHOLD = "stage_consent_bytes"
-    const val DEFAULT_STAGE_THRESHOLD: Long = 20L * 1000 * 1000
+    private const val STAGE_THRESHOLD = 20L * 1000 * 1000
 
     sealed interface Outcome {
         data object Started : Outcome
@@ -49,18 +48,10 @@ object Opener {
     /** Asked before copying [bytes] (null when unknown) of [name] to the device. Return true to continue. */
     fun interface StageConsent { suspend fun allow(name: String, bytes: Long?): Boolean }
 
-    fun isProbablyText(firstBytes: ByteArray): Boolean = TextCodec.isProbablyText(firstBytes)
-
     fun mimeTypeFor(name: String): String {
         val ext = name.substringAfterLast('.', "").lowercase()
         return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
     }
-
-    fun stageThreshold(context: Context): Long =
-        context.getSharedPreferences(EditorSettings.PREFS, Context.MODE_PRIVATE).getLong(KEY_STAGE_THRESHOLD, DEFAULT_STAGE_THRESHOLD)
-
-    fun setStageThreshold(context: Context, bytes: Long) =
-        context.getSharedPreferences(EditorSettings.PREFS, Context.MODE_PRIVATE).edit().putLong(KEY_STAGE_THRESHOLD, bytes.coerceAtLeast(0)).apply()
 
     fun stagingDir(context: Context) = File(context.cacheDir, "staged")
 
@@ -232,7 +223,7 @@ object Opener {
     ): Pair<Uri, String>? {
         if (location is Location.Document) return location.documentUri() to location.name
         var name = location.name
-        val copy = stage(location, stageThreshold(context), consent, batch) { name = it } ?: return null
+        val copy = stage(location, STAGE_THRESHOLD, consent, batch) { name = it } ?: return null
         return withContext(Dispatchers.IO) { FileProvider.getUriForFile(context, "${context.packageName}.files", copy) } to name
     }
 

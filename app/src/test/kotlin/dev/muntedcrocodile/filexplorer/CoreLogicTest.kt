@@ -71,13 +71,15 @@ class CoreLogicTest {
         assertTrue(filesFirst.none { it.name == ".h" })
     }
 
+    private fun matcher(q: SearchQuery): (String) -> Boolean = Search.nameMatch(q).let { m -> { name -> m.matches(name, Search.Guard()) } }
+
     @Test fun globAndRegexMatching() {
-        val glob = Search.nameMatcher(SearchQuery(Location.Local("/"), "*.t?t", MatchMode.GLOB))
+        val glob = matcher(SearchQuery(Location.Local("/"), "*.t?t", MatchMode.GLOB))
         assertTrue(glob("notes.txt")); assertTrue(glob("A.TXT"))
         assertTrue(!glob("notes.txt.bak"))
-        val cls = Search.nameMatcher(SearchQuery(Location.Local("/"), "file[0-9].log", MatchMode.GLOB, caseSensitive = true))
+        val cls = matcher(SearchQuery(Location.Local("/"), "file[0-9].log", MatchMode.GLOB, caseSensitive = true))
         assertTrue(cls("file3.log")); assertTrue(!cls("fileA.log"))
-        val re = Search.nameMatcher(SearchQuery(Location.Local("/"), "^img_\\d+", MatchMode.REGEX))
+        val re = matcher(SearchQuery(Location.Local("/"), "^img_\\d+", MatchMode.REGEX))
         assertTrue(re("IMG_2024.jpg"))
     }
 

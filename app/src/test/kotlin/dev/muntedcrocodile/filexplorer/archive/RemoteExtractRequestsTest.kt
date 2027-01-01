@@ -133,7 +133,7 @@ class RemoteExtractRequestsTest {
                 finished()
             }
         }
-        override fun openOutput(path: String, append: Boolean): OutputStream = error("Not opened in place")
+        override fun openOutput(path: String): OutputStream = error("Not opened in place")
         override fun openStage(expected: RemoteStat): OutputStream {
             look(expected.path)
             observe(expected.path).requireStage(expected)
@@ -194,7 +194,6 @@ class RemoteExtractRequestsTest {
         fun add(name: String, parent: String, folder: Boolean) = "doc${++ids}".also { docs[it] = Doc(name, parent, folder) }
 
         override fun handles(location: Location) = location is Location.Document && location.treeUri == dir.treeUri
-        override fun localPath(location: Location): String? = null
         override fun stat(location: Location): Entry { sent("QUERY", id(location)); return entry(id(location)) }
         override fun list(dir: Location): Listing {
             sent("CHILDREN", id(dir))

@@ -25,15 +25,12 @@ import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okio.BufferedSink
-import okio.Pipe
-import okio.buffer
 import java.io.ByteArrayInputStream
 import java.io.FilterInputStream
 import java.io.FilterOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
-import java.net.URI
 import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.cert.CertPathValidatorException
@@ -41,14 +38,10 @@ import java.security.cert.CertificateException
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
 import java.util.UUID
-import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeoutException
-import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLContext
-import javax.net.ssl.SSLHandshakeException
 import javax.net.ssl.SSLPeerUnverifiedException
 import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
@@ -63,7 +56,6 @@ class WebDavSession internal constructor(
     // The dispatcher stops tracking synchronous calls as soon as headers arrive.
     // Keep tracking through response-body reads, including streaming downloads.
     private val calls = ConcurrentHashMap.newKeySet<Call>()
-    private val pipes = ConcurrentHashMap.newKeySet<Pipe>()
     private val waits = ConcurrentHashMap.newKeySet<CountDownLatch>()
     private val listener = object : EventListener() {
         override fun callStart(call: Call) {
@@ -538,17 +530,14 @@ class WebDavSession internal constructor(
         }
     }
 
-    /** PUT can truncate on arrival, even if later cancelled. Only create a new stage here. */
-    override fun writeWithReceipt(path: String, write: (OutputStream) -> Unit): String? =
-        put(path, createOnly = true, write)
-
     private fun uploadFailure(path: String, e: Throwable): FsException {
         val error = networkError(path, e)
         if (error.error != FsError.DISCONNECTED) return error
         return FsException(FsError.IO, "Upload not confirmed. Check $path on the server before retrying.", error)
     }
 
-    private fun put(path: String, createOnly: Boolean, write: (OutputStream) -> Unit): String? {
+    /** PUT can truncate on arrival, even if later cancelled. Only create a new stage here. */
+    override fun writeWithReceipt(path: String, write: (OutputStream) -> Unit): String? {
         if (closed) throw FsException(FsError.DISCONNECTED, "The connection was closed")
         lateinit var call: okhttp3.Call
         var writerFailure: Throwable? = null
@@ -572,9 +561,7 @@ class WebDavSession internal constructor(
                 }
             }
         }
-        val request = Request.Builder().url(url(path)).put(body)
-        if (createOnly) request.header("If-None-Match", "*")
-        call = http.newCall(request.build())
+        call = http.newCall(Request.Builder().url(url(path)).header("If-None-Match", "*").put(body).build())
         dropIdleConnections()
         try {
             return call.execute().use {
@@ -586,81 +573,10 @@ class WebDavSession internal constructor(
         }
     }
 
-    override fun replaceContents(path: String, write: (OutputStream) -> Unit): Boolean {
-        put(path, createOnly = false, write)
-        return false
-    }
-
-    override fun openOutput(path: String, append: Boolean): OutputStream {
-        if (append) throw FsException(FsError.UNSUPPORTED, "WebDAV uploads cannot be resumed; the file is sent again from the start")
-        val pipe = Pipe(256 * 1024)
-        pipe.sink.timeout().timeout(90, TimeUnit.SECONDS)
-        pipes.add(pipe)
-        if (closed) {
-            pipes.remove(pipe)
-            throw FsException(FsError.DISCONNECTED, "The connection was closed")
-        }
-        val body = object : RequestBody() {
-            override fun contentType() = OCTETS
-            override fun isOneShot() = true
-            override fun writeTo(sink: BufferedSink) {
-                sink.flush() // as in put
-                sink.writeAll(pipe.source)
-            }
-        }
-        val req = Request.Builder().url(url(path)).put(body).build()
-        val result = CompletableFuture<Unit>()
-        // A streamed PUT may be the first authenticated call. Keep the borrower's
-        // cancellation fence around any resulting credential commit on this worker.
-        val cancellation = RemoteCancellation.current
-        val worker = Thread({
-            try {
-                val response = cancellation?.run { execute(req, path) } ?: execute(req, path)
-                response.use {
-                    checkMutation(it, path)
-                    result.complete(Unit)
-                }
-            } catch (e: Throwable) {
-                result.completeExceptionally(uploadFailure(path, e))
-            } finally {
-                pipes.remove(pipe)
-                pipe.cancel() // unblock a writer if the server stopped reading early
-            }
-        }, "webdav-put")
-        worker.isDaemon = true
-        worker.start()
-        val sink = pipe.sink.buffer()
-        return object : OutputStream() {
-            var closed = false
-            private fun failure(e: Throwable): Throwable {
-                if (result.isDone) return runCatching { result.get(); e }.getOrElse { (it as? ExecutionException)?.cause ?: it }
-                return uploadFailure(path, e)
-            }
-            override fun write(b: Int) { write(byteArrayOf(b.toByte()), 0, 1) }
-            override fun write(b: ByteArray, off: Int, len: Int) {
-                try { sink.write(b, off, len) } catch (e: IOException) { throw failure(e) }
-            }
-            override fun flush() { try { sink.emit() } catch (e: IOException) { throw failure(e) } }
-            override fun close() {
-                if (closed) return
-                closed = true
-                try { sink.close() } catch (e: IOException) { if (!result.isDone) throw failure(e) }
-                try {
-                    result.get(90, TimeUnit.SECONDS)
-                } catch (e: ExecutionException) {
-                    throw e.cause ?: e
-                } catch (e: TimeoutException) {
-                    abort()
-                    throw FsException(FsError.IO, "Upload timed out. Check the server before retrying.", e)
-                }
-            }
-        }
-    }
-
     private fun checkMutation(response: Response, path: String) {
         val request = response.request
         val op = request.method
-        val createOnly = op == "PUT" && request.header("If-None-Match") == "*"
+        val createOnly = op == "PUT"
         val exclusive = request.header("Overwrite") == "F"
         val target = request.header("Destination")?.let { request.url.resolve(it) } ?: request.url
         if (response.code == 412) {
@@ -680,7 +596,6 @@ class WebDavSession internal constructor(
             "MKCOL" -> code == 201
             "PUT" -> code == 200 || code == 201 || code == 204
             "MOVE" -> code == 201 || code == 204
-            "COPY" -> code == 201
             "DELETE" -> code == 200 || code == 204
             else -> false
         }
@@ -725,13 +640,11 @@ class WebDavSession internal constructor(
     private fun Request.Builder.condition(source: HttpUrl, etag: String) =
         header("If-Match", etag).header("If", "<$source> ([$etag])")
 
-    override fun delete(path: String) = delete(path, null)
-
-    override fun delete(path: String, isolationName: String?) {
+    override fun delete(path: String) {
         if (RemotePaths.normalize(path) == "/") throw FsException(FsError.INVALID, "The server folder itself cannot be deleted")
         val first = observe(path)
         val st = first.stat
-        if (st.type == EntryType.DIRECTORY) deleteCollection(st, isolationName ?: webDavIsolationName(st.name))
+        if (st.type == EntryType.DIRECTORY) deleteCollection(st, webDavIsolationName(st.name))
         else deleteFile(first) { it === st }
     }
 
@@ -748,17 +661,6 @@ class WebDavSession internal constructor(
         if (isolationName == null) throw FsException(FsError.INVALID, "Missing journalled isolation name")
         deleteCollection(RemoteStat(path, RemotePaths.name(path), type, etag = expected.etag, modified = expected.modified),
             isolationName)
-    }
-
-    /** An observation recorded as separate fields. */
-    internal fun deleteObserved(
-        path: String, type: EntryType, etag: String?, isolationName: String? = null, modified: Long? = null,
-    ) = deleteObserved(path, Entry(Location.Remote(conn.id, path), RemotePaths.name(path), type,
-        modified = modified, etag = etag), isolationName)
-
-    override fun deleteBackup(path: String, etag: String?) {
-        if (RemotePaths.normalize(path) == "/") throw FsException(FsError.INVALID, "The server folder itself cannot be deleted")
-        deleteFile(observe(path)) { it.etag == etag }
     }
 
     override fun deleteBackup(path: String, expected: Entry) {
@@ -824,7 +726,7 @@ class WebDavSession internal constructor(
             throw FsException(FsError.INVALID, "Folder changed before deletion: $path")
         val hidden = RemotePaths.join(parent, isolationName)
         try {
-            transfer("MOVE", original, hidden)
+            move(original, hidden)
         } catch (failure: FsException) {
             // Never claim a colliding destination or blindly undo an unconfirmed MOVE.
             val error = if (failure.error == FsError.NOT_FOUND) FsError.IO else failure.error
@@ -859,54 +761,37 @@ class WebDavSession internal constructor(
 
     override fun restoreBackup(from: String, to: String, type: EntryType) {
         // The preceding MOVE confirmed ownership. PROPFIND may be the operation that failed.
-        transfer("MOVE", RemoteStat(from, RemotePaths.name(from), type), to)
+        move(RemoteStat(from, RemotePaths.name(from), type), to)
     }
 
-    private fun transfer(method: String, st: RemoteStat, to: String) {
+    private fun move(st: RemoteStat, to: String) {
         val dir = st.type == EntryType.DIRECTORY
-        val req = Request.Builder().url(url(st.path, dir)).method(method, null)
+        val req = Request.Builder().url(url(st.path, dir)).method("MOVE", null)
             .header("Destination", url(to, dir).toString()).header("Overwrite", "F")
-            .header("Depth", if (method == "COPY" && !dir) "0" else "infinity")
+            .header("Depth", "infinity")
         strongEtag(st.etag)?.let { req.condition(url(st.path, dir), it) }
         call(req.build(), to) { checkMutation(it, to) }
     }
 
-    override fun checkPublish(type: EntryType, etag: String?) {
-        if (type != EntryType.FILE || strongEtag(etag) == null) throw FsException(FsError.UNSUPPORTED, PUBLISH_UNSUPPORTED)
-    }
-
     override fun checkPublish(path: String, expected: Entry) {
-        if (strongEtag(expected.etag) != null || expected.type != EntryType.FILE || weakEtag(expected.etag) == null) {
-            return checkPublish(expected.type, expected.etag)
-        }
-        bindPublication(path) { matches(expected, it) }
-    }
-
-    override fun publishNoReplace(from: String, to: String, etag: String?) {
-        transfer("MOVE", bindPublication(from) { it.etag == etag }, to)
+        if (expected.type == EntryType.FILE && strongEtag(expected.etag) != null) return
+        if (expected.type != EntryType.FILE || weakEtag(expected.etag) == null) throw FsException(FsError.UNSUPPORTED, PUBLISH_UNSUPPORTED)
+        bindPublication(path, expected)
     }
 
     override fun publishNoReplace(from: String, to: String, expected: Entry) {
-        transfer("MOVE", bindPublication(from) { matches(expected, it) }, to)
+        move(bindPublication(from, expected), to)
     }
 
-    private fun bindPublication(path: String, expected: (RemoteStat) -> Boolean): RemoteStat {
+    private fun bindPublication(path: String, expected: Entry): RemoteStat {
         val first = observe(path)
         if (first.stat.type != EntryType.FILE || opaque(first.stat.etag) == null) throw FsException(FsError.UNSUPPORTED, PUBLISH_UNSUPPORTED)
-        return bindStrong(path, first, expected, PUBLISH_UNSUPPORTED, "File changed before publication")
+        return bindStrong(path, first, { matches(expected, it) }, PUBLISH_UNSUPPORTED, "File changed before publication")
     }
 
     override fun rename(from: String, to: String) {
         if (RemotePaths.normalize(from) == "/") throw FsException(FsError.INVALID, "The server folder itself cannot be renamed")
-        transfer("MOVE", stat(from), to)
-    }
-
-    /** Server-side copy of a single file (never a folder tree). */
-    override fun copy(from: String, to: String): Boolean {
-        val source = stat(from)
-        if (source.type == EntryType.DIRECTORY) return false
-        transfer("COPY", source, to)
-        return true
+        move(stat(from), to)
     }
 
     override fun capabilities() = webDavCapabilities()
@@ -914,7 +799,6 @@ class WebDavSession internal constructor(
     override fun abort() {
         closed = true
         waits.forEach { it.countDown() }
-        pipes.forEach { it.cancel() }
         calls.forEach { it.cancel() }
     }
 
@@ -922,9 +806,6 @@ class WebDavSession internal constructor(
         abort()
         runCatching { http.connectionPool.evictAll() }
     }
-
-    /** For tests: hrefs resolve against this. */
-    internal fun baseUri(): URI = base.toUri()
 }
 
 private const val PUBLISH_UNSUPPORTED = "WebDAV publication requires an unchanged file with a strong ETag"
@@ -960,9 +841,7 @@ internal fun webDavDeletePrefix(original: String): String {
 internal fun webDavIsolationName(original: String) = webDavDeletePrefix(original) + UUID.randomUUID()
 
 internal fun webDavCapabilities() = Capabilities(
-    write = true, rename = true, chmod = false, chown = false, symlink = false, hardlink = false,
-    setModified = false, atomicReplace = false, nativeMove = true, localShell = false,
-    publishNoReplace = true, recoverableReplace = true, unflushedWrites = true,
+    write = true, nativeMove = true, publishNoReplace = true, recoverableReplace = true, unflushedWrites = true,
     note = "WebDAV needs strong ETags for safe file publication and deletion. Empty folders are moved before deletion.",
 )
 

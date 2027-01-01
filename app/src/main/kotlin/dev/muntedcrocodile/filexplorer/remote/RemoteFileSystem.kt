@@ -108,11 +108,6 @@ class RemoteFileSystem(private val pool: SessionPool) : FileSystem, WebDavCollec
         }
     }
 
-    override fun openOutput(location: Location): OutputStream {
-        val r = remote(location)
-        return pool.output(r) { it.openOutput(path(r), append = false) }
-    }
-
     internal fun openStage(expected: Entry, beforeMutation: (ProtocolSession, Location.Remote) -> Unit): OutputStream {
         val r = remote(expected.location)
         val identity = stageIdentity(path(r), expected)
@@ -209,11 +204,6 @@ class RemoteFileSystem(private val pool: SessionPool) : FileSystem, WebDavCollec
         }
     }
 
-    override fun openAppend(location: Location): OutputStream {
-        val r = remote(location)
-        return pool.output(r) { it.openOutput(path(r), append = true) }
-    }
-
     override fun createDirectory(dir: Location, name: String) = create(dir, name, ProtocolSession::mkdir)
 
     override fun createFile(dir: Location, name: String) = create(dir, name, ProtocolSession::createFile)
@@ -234,11 +224,9 @@ class RemoteFileSystem(private val pool: SessionPool) : FileSystem, WebDavCollec
         pool.use(r, retry = false) { it.checkNewFile(path(r)) }
     }
 
-    override fun delete(location: Location) = delete(location, null)
-
-    override fun delete(location: Location, isolationName: String?) {
+    override fun delete(location: Location) {
         val r = remote(location)
-        pool.use(r, retry = false) { it.delete(path(r), isolationName) }
+        pool.use(r, retry = false) { it.delete(path(r)) }
     }
 
     override fun delete(location: Location, isolationName: String, expected: Entry) {
@@ -298,14 +286,6 @@ class RemoteFileSystem(private val pool: SessionPool) : FileSystem, WebDavCollec
         return target
     }
 
-    /** Copies a file on the server without downloading it; null when the server cannot (caller copies). */
-    fun serverCopy(location: Location, newParent: Location, newName: String): Location? {
-        val r = remote(location)
-        if (newParent !is Location.Remote || newParent.connectionId != r.connectionId || newParent.fingerprint != r.fingerprint) return null
-        val target = child(newParent, newName) as Location.Remote
-        return if (pool.use(r, retry = false) { it.copy(path(r), target.path) }) target else null
-    }
-
     override fun setModified(location: Location, millis: Long): Boolean {
         val r = remote(location)
         return pool.use(r, retry = false) { it.setModified(path(r), millis) }
@@ -333,10 +313,5 @@ class RemoteFileSystem(private val pool: SessionPool) : FileSystem, WebDavCollec
         if (src.connectionId != link.connectionId || src.fingerprint != link.fingerprint) throw FsException(FsError.UNSUPPORTED, "Hard links must stay on the same server")
         pool.use(link, retry = false) { it.hardlink(path(src), link.path) }
         return link
-    }
-
-    override fun replaceContents(location: Location, write: (OutputStream) -> Unit): Boolean {
-        val r = remote(location)
-        return pool.use(r, retry = false) { it.replaceContents(path(r), write) }
     }
 }

@@ -59,7 +59,7 @@ class LocalShellSessionTest {
     private class InSystem(
         val counted: Counted, private val requests: File?, start: String = "/", first: String = start, changed: () -> Unit = {},
     ) : LocalShellSession(
-        ContextWrapper(null), "tab", start,
+        ContextWrapper(null), start,
         listOf(object : LocalShell("fish in Linux") {
             override val system get() = counted
             override fun prepare(context: Context) = ShellEnvironment(File("fish"), listOf("fish"), emptyMap(), requests, counted.paths)
@@ -117,7 +117,7 @@ class LocalShellSessionTest {
         val create = TerminalRegistry.create
         val made = mutableListOf<InSystem>()
         TerminalRegistry.temp = temp
-        TerminalRegistry.create = { _, _, start, _, first, changed ->
+        TerminalRegistry.create = { _, start, _, first, changed ->
             InSystem(Counted(), File("requests"), start, first, changed).also { made += it }
         }
         try {
@@ -444,7 +444,7 @@ class LocalShellSessionTest {
 
     /** Shells of which each does what [behaviour] says when it is started. */
     private class Session(vararg behaviour: Pair<String, (report: (ShellProtocol.Message) -> Unit) -> Int?>) : LocalShellSession(
-        ContextWrapper(null), "tab", "/",
+        ContextWrapper(null), "/",
         behaviour.map { (name, _) ->
             object : LocalShell(name) {
                 override fun prepare(context: Context) =

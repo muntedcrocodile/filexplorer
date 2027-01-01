@@ -118,15 +118,16 @@ class RecoveryTest {
         }
         assertEquals(1, dir.listFiles()!!.size)
         file.writeBytes(ByteArray(100_000))
-        val recovered = store.recover(draft.key)!!
+        fun current() = store.recover(loc, store.list().single { it.key == store.keyFor(loc) }.id)
+        val recovered = current()!!
         assertEquals("old", recovered.text)
         assertEquals(NewlineStyle.CR, recovered.draftNewline)
         assertTrue(recovered.recovered)
         file.delete()
-        assertEquals("old", store.recover(draft.key)!!.text)
+        assertEquals("old", current()!!.text)
         store.save(loc, null, TextEncoding.UTF8, NewlineStyle.LF, "new")
         assertNull(store.text(draft))
-        assertEquals("new", store.recover(draft.key)!!.text)
+        assertEquals("new", current()!!.text)
     }
 
     @Test fun legacySidecarIsReadableAndMigratedOnlyOnSuccessfulPublish() {
@@ -141,10 +142,11 @@ class RecoveryTest {
             .put("fileName", loc.name).put("address", loc.display).put("charset", "UTF-8")
             .put("newline", "LF").put("savedAt", 100).put("textLength", 5)
             .put("textSha256", TextCodec.sha256(bytes)).toString())
-        assertEquals("first", store.recover(key)!!.text)
+        fun current() = store.recover(loc, store.list().single { it.key == store.keyFor(loc) }.id)
+        assertEquals("first", current()!!.text)
         store.save(loc, null, TextEncoding.UTF8, NewlineStyle.LF, "second")
         assertFalse(sidecar.exists())
-        assertEquals("second", store.recover(key)!!.text)
+        assertEquals("second", current()!!.text)
     }
 
     @Test fun legacyDraftOverLineBudgetExportsWithoutReplacingAnything() {
@@ -160,8 +162,8 @@ class RecoveryTest {
             .put("fileName", loc.name).put("address", loc.display).put("charset", "UTF-16LE")
             .put("newline", "CRLF").put("savedAt", 100).put("textLength", text.length)
             .put("textSha256", TextCodec.sha256(bytes)).toString())
-        assertNull(store.recover(key))
         val draft = store.list().single()
+        assertNull(store.recover(loc, draft.id))
         val target = File(original.parentFile, "recovered.txt")
         val fs = object : FileSystem by JavaIoFileSystem {
             override fun capabilities(location: Location) = JavaIoFileSystem.capabilities(location).copy(publishNoReplace = true)

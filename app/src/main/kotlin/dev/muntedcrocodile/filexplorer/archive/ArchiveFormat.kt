@@ -51,11 +51,9 @@ enum class ArchiveFormat(val label: String, val extension: String, val canCreate
          * Detects the format from the first bytes of [file], falling back to the name for
          * formats without a reliable signature. Throws UNSUPPORTED for anything else.
          */
-        fun detect(file: File, name: String): ArchiveFormat = detect(file, name, ArchiveBudget())
-
-        internal fun detect(file: File, name: String, budget: ArchiveBudget): ArchiveFormat {
+        internal fun detect(file: File, name: String, budget: ArchiveBudget = ArchiveBudget()): ArchiveFormat {
             val head = ByteArray(512)
-            val n = file.inputStream().use { readFully(it, head) }
+            val n = file.inputStream().use { it.readNBytes(head, 0, head.size) }
             fun at(offset: Int, vararg bytes: Int) = n >= offset + bytes.size && bytes.indices.all { head[offset + it].toInt() and 0xff == bytes[it] }
             when {
                 at(0, 0x50, 0x4b, 0x03, 0x04) || at(0, 0x50, 0x4b, 0x05, 0x06) || at(0, 0x50, 0x4b, 0x07, 0x08) -> return ZIP
@@ -75,7 +73,7 @@ enum class ArchiveFormat(val label: String, val extension: String, val canCreate
             val head = ByteArray(512)
             val n = try {
                 file.inputStream().use { raw ->
-                    budget.decode { decompressor(format, raw, budget).use { readFully(it, head) } }
+                    budget.decode { decompressor(format, raw, budget).use { it.readNBytes(head, 0, head.size) } }
                 }
             } catch (e: FsException) {
                 throw e
@@ -126,16 +124,6 @@ enum class ArchiveFormat(val label: String, val extension: String, val canCreate
             var sum = 0L
             for (i in 0 until 512) sum += if (i in 148 until 156) 32 else (h[i].toInt() and 0xff)
             return sum == expected && h[0] != 0.toByte()
-        }
-
-        private fun readFully(input: InputStream, buf: ByteArray): Int {
-            var off = 0
-            while (off < buf.size) {
-                val r = input.read(buf, off, buf.size - off)
-                if (r < 0) break
-                off += r
-            }
-            return off
         }
     }
 }

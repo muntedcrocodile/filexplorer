@@ -123,7 +123,7 @@ class SftpFlushTest {
             server.log.clear()
             SftpSession(conn, server.client()).use { session ->
                 assertFalse(session.capabilities().unflushedWrites)
-                for (name in listOf("first", "second")) session.openOutput("/dest/$name", append = false).use { it.write(1) }
+                for (name in listOf("first", "second")) session.openOutput("/dest/$name").use { it.write(1) }
                 assertTrue(session.capabilities().unflushedWrites)
             }
             assertEquals(listOf("fsync /dest/first"), server.log.filter { it.startsWith("fsync") })
@@ -160,13 +160,10 @@ class SftpFlushTest {
                 val events = server.events().filter { it.endsWith(" $path") }
                 assertEquals(listOf("open $path") + List(4) { "write $path" } + listOf("fsync $path", "close $path"), events)
             }
-            check("/dest/new") { session.openOutput("/dest/new", append = false).use { it.write(bytes) } }
+            check("/dest/new") { session.openOutput("/dest/new").use { it.write(bytes) } }
             assertArrayEquals(bytes, server.files["/dest/new"]!!.data)
-            check("/dest/new") { session.openOutput("/dest/new", append = true).use { it.write(bytes) } }
             session.createFile("/dest/stage")
             check("/dest/stage") { session.openStage(session.stat("/dest/stage")).use { it.write(bytes) } }
-            check("/dest/.fx-*.tmp") { session.replaceContents("/dest/new") { it.write(bytes) } }
-            assertEquals("rename /dest/.fx-*.tmp /dest/new", server.events().last())
         }
     }
 
@@ -174,15 +171,11 @@ class SftpFlushTest {
         val server = FakeSftpServer()
         server.fsyncStatus = StatusCode.FAILURE
         SftpSession(conn, server.client()).use { session ->
-            val output = session.openOutput("/dest/new", append = false)
+            val output = session.openOutput("/dest/new")
             output.write(1)
             val error = assertThrows(FsException::class.java) { output.close() }
             assertEquals(FsError.IO, error.error)
             assertEquals("close /dest/new", server.log.last())
-            // A failed flush leaves the original in place.
-            server.files["/dest/kept"] = FakeSftpServer.Node("old".toByteArray())
-            assertThrows(FsException::class.java) { session.replaceContents("/dest/kept") { it.write(1) } }
-            assertEquals("old", text(server.files["/dest/kept"]))
         }
     }
 

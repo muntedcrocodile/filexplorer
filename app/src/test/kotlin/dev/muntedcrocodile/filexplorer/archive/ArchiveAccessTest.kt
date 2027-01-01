@@ -172,7 +172,6 @@ class ArchiveAccessTest {
                 .copy(location = document, inode = null, device = null, mode = null)
             override fun openInput(location: Location, offset: Long) =
                 JavaIoFileSystem.openInput(file.loc(), offset).also { downloads.incrementAndGet() }
-            override fun localPath(location: Location): String? = null
         })
         return document
     }
@@ -221,7 +220,7 @@ class ArchiveAccessTest {
             object : JobForeground {
                 override fun start(session: ForegroundSession) { starts.trySend(session) }
                 override fun stop(session: ForegroundSession) = Unit
-            }, { error("No Android context") }, owner) { true }
+            }, owner) { true }
 
         init {
             queues.add(this)

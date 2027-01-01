@@ -57,7 +57,7 @@ internal sealed interface Loading {
  * Android back and the close button both go through the unsaved-changes prompt.
  */
 @Composable
-fun EditorScreen(location: Location, tabId: String? = null, onClose: () -> Unit) =
+fun EditorScreen(location: Location, tabId: String?, onClose: () -> Unit) =
     androidx.compose.runtime.CompositionLocalProvider(LocalArchiveTab provides tabId) { EditorHost(location, null, onClose) }
 
 @Composable
@@ -261,9 +261,9 @@ private fun PendingSaveRow(
 
 /** Lists recovery drafts (unsaved editor changes) by file name and address. */
 @Composable
-fun DraftsScreen(@Suppress("UNUSED_PARAMETER") onOpen: (Location) -> Unit, onClose: () -> Unit) {
+fun DraftsScreen(onClose: () -> Unit) {
     val context = LocalContext.current
-    // Stay inside the drafts overlay. Its historical onOpen callback can only route a location.
+    // Stay inside the drafts overlay.
     var pendingSave by remember { mutableStateOf<Location?>(null) }
     pendingSave?.let { EditorHost(it, null, onClose); return }
     var selected by remember { mutableStateOf<Draft?>(null) }

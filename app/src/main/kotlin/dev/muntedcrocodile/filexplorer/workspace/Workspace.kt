@@ -519,12 +519,6 @@ open class WorkspaceStore internal constructor(
         setSplit(other)
     }
 
-    fun moveTab(id: String, delta: Int) = mutate { s ->
-        val i = s.tabs.indexOfFirst { it.id == id }
-        val j = (i + delta).coerceIn(0, s.tabs.size - 1)
-        if (i < 0 || i == j) s else s.copy(tabs = s.tabs.toMutableList().also { l -> val t = l.removeAt(i); l.add(j, t) })
-    }
-
     // --- bookmarks & settings -------------------------------------------------
 
     fun addBookmark(name: String, location: Location) = mutate { s -> s.copy(bookmarks = s.bookmarks.filter { it.location != location } + Bookmark(name, location)) }
@@ -538,7 +532,6 @@ open class WorkspaceStore internal constructor(
     /** [change] gets the values of this moment, not those last drawn, so quick changes do not undo each other. */
     fun changeTransfer(change: (TransferDefaults) -> TransferDefaults) = mutate { it.copy(transfer = change(it.transfer)) }
     fun setDefaults(settings: ViewSettings) = mutate { it.copy(defaults = settings) }
-    fun setOverrides(tabId: String, overrides: ViewOverrides) = updateTab(tabId) { it.copy(overrides = overrides) }
     fun resetOverrides(tabId: String) = updateTab(tabId) { it.copy(overrides = ViewOverrides()) }
 
     /** Changes one tab's effective settings (stored as overrides relative to the defaults), keeping its view mode. */

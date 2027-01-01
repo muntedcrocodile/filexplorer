@@ -64,7 +64,7 @@ internal class PathAddressedFs(val id: String = java.util.UUID.randomUUID().toSt
     private fun Entry.addressed() = copy(location = remote(location), device = null, inode = null,
         etag = "\"$modified-$size\"")
     override fun handles(location: Location) = location is Location.Remote && location.connectionId == id
-    override fun capabilities(location: Location) = Capabilities(write = true, rename = true, publishNoReplace = true)
+    override fun capabilities(location: Location) = Capabilities(write = true, publishNoReplace = true)
     override fun stat(location: Location) = JavaIoFileSystem.stat(local(location)).addressed()
     override fun list(dir: Location) = JavaIoFileSystem.list(local(dir)).let { listing ->
         listing.copy(entries = listing.entries.map { it.addressed() })
@@ -83,7 +83,6 @@ internal class PathAddressedFs(val id: String = java.util.UUID.randomUUID().toSt
         publishNoReplace(staged, newName).also { onCreated(stat(it)) }
     override fun writeWithReceipt(location: Location, write: (java.io.OutputStream) -> Unit) =
         super<FileSystem>.writeWithReceipt(location, write)
-    override fun localPath(location: Location): String? = null
 }
 
 /**
@@ -99,7 +98,7 @@ internal open class SftpLikeFs(
     private fun remote(location: Location) = Location.Remote(id, (location as Location.Local).path)
     private fun Entry.addressed() = copy(location = remote(location), device = null, inode = null,
         modified = modified?.let { it / 1000 * 1000 })
-    private val caps = Capabilities(write = true, rename = true, chmod = true, setModified = times,
+    private val caps = Capabilities(write = true, chmod = true, setModified = times,
         emptyOnlyDelete = true, publishNoReplace = true, recoverableReplace = true)
     private val publisher = SiblingPublisher(caps, { stat(it) }, move = { e, name -> rename(e.location, name) },
         remove = { delete(it.location) }, open = { openInput(it) })
@@ -137,5 +136,4 @@ internal open class SftpLikeFs(
     override fun setMode(location: Location, mode: Int) = JavaIoFileSystem.setMode(local(location), mode)
     override fun writeWithReceipt(location: Location, write: (java.io.OutputStream) -> Unit) =
         super<FileSystem>.writeWithReceipt(location, write)
-    override fun localPath(location: Location): String? = null
 }

@@ -134,7 +134,7 @@ class JobWakeLockTest {
             override val kind = "test"
             override suspend fun run(spec: JSONObject, ctx: JobContext) = runJob(spec, ctx)
         }
-        return JobQueue({ journal }, mapOf("test" to kind), foreground, { error("No Android context") }, owner,
+        return JobQueue({ journal }, mapOf("test" to kind), foreground, owner,
             unwindLimit, abortMillis = 100, wakeLock = lock, stallMillis = stallMillis) { true }.also { it.start() }
     }
 

@@ -90,8 +90,7 @@ class ArchiveJobCopiesTest {
             val owner = Executors.newSingleThreadExecutor()
             try {
                 val journal = Files.createDirectory(root.resolve("jobs")).toFile()
-                val queue = JobQueue({ JobJournal(journal) }, mapOf(kind.kind to kind), foreground,
-                    { error("No Android context") }, owner) { true }
+                val queue = JobQueue({ JobJournal(journal) }, mapOf(kind.kind to kind), foreground, owner) { true }
                 queue.start()
                 ArchiveStaging.resumableJobs = {
                     queue.jobs.value.filterNot { it.status.finished }.mapTo(HashSet()) { it.id }

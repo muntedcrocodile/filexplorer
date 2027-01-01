@@ -74,11 +74,6 @@ object Remote {
 
     internal fun recordShell(connectionId: String, available: Boolean) { shell[connectionId] = available }
 
-    fun rootOf(connectionId: String): Location.Remote {
-        val conn = store.get(connectionId) ?: throw FsException(FsError.NOT_FOUND, "This saved connection no longer exists")
-        return Location.Remote(conn.id, "/", conn.address, conn.fingerprint)
-    }
-
     /**
      * Where to open a connection: its configured start folder, else the SFTP home folder, else the
      * root. Blocks (it may connect and ask for a password); call off the main thread.
@@ -212,6 +207,3 @@ object Remote {
         }
     }
 }
-
-/** Root location of a saved connection. */
-fun remoteRootOf(connectionId: String): Location.Remote = Remote.rootOf(connectionId)

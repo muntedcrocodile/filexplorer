@@ -98,8 +98,7 @@ class ExtractSlowTargetTest {
         try {
             withTimeout(60_000) {
                 val journal = Files.createTempDirectory(root, "jobs").toFile()
-                val queue = JobQueue({ JobJournal(journal) }, mapOf(ExtractJob.kind to ExtractJob), foreground,
-                    { error("No Android context") }, owner, { delay(patience) }, abortMillis = 0) { true }
+                val queue = JobQueue({ JobJournal(journal) }, mapOf(ExtractJob.kind to ExtractJob), foreground, owner, { delay(patience) }, abortMillis = 0) { true }
                 queue.start()
                 test(queue, queue.submit(ExtractJob.kind, "Job", spec))
             }

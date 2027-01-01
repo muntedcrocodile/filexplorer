@@ -122,8 +122,7 @@ class ArchiveCancelTest {
                         ExtractJob.run(spec, ctx)
                     }
                 }
-                val queue = JobQueue({ JobJournal(root.resolve("jobs").toFile()) }, mapOf(ExtractJob.kind to kind), foreground,
-                    { error("No Android context") }, owner) { true }
+                val queue = JobQueue({ JobJournal(root.resolve("jobs").toFile()) }, mapOf(ExtractJob.kind to kind), foreground, owner) { true }
                 queue.start()
                 val id = queue.submit(ExtractJob.kind, "Job", ExtractJob.spec(archive.loc(), members, out.loc(), null, null, maxBytes = 1L shl 50))
                 suspend fun wait(test: (JobSnapshot) -> Boolean) = queue.jobs.first { all -> all.any { it.id == id && test(it) } }.single { it.id == id }

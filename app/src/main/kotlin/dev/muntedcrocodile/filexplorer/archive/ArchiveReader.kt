@@ -52,7 +52,6 @@ internal class MemberList(val members: List<RawMember>, val truncated: Boolean)
  */
 internal abstract class ArchiveReader(
     protected val file: File,
-    val format: ArchiveFormat,
     protected val container: Location,
     protected val password: CharArray?,
 ) : Closeable {
@@ -97,9 +96,9 @@ internal abstract class ArchiveReader(
             else -> EntryType.OTHER
         }
 
-        fun readSmall(input: InputStream, max: Int): String? {
-            val bytes = input.readNBytes(max + 1)
-            return if (bytes.size > max) null else String(bytes, Charsets.UTF_8)
+        fun readLinkTarget(input: InputStream): String? {
+            val bytes = input.readNBytes(MAX_LINK_TARGET + 1)
+            return if (bytes.size > MAX_LINK_TARGET) null else String(bytes, Charsets.UTF_8)
         }
 
         fun damaged(container: Location, e: Throwable) =
@@ -131,7 +130,7 @@ private inline fun <C : Closeable, T> C.closedOnFailure(block: (C) -> T): T =
 // --- ZIP --------------------------------------------------------------------
 
 private class ZipReader(file: File, container: Location, password: CharArray?, private val budget: ArchiveBudget) :
-    ArchiveReader(file, ArchiveFormat.ZIP, container, password) {
+    ArchiveReader(file, container, password) {
     private val before = budget.metadata
     private val zip: ZipFile = try {
         budget.beforeOpen()
@@ -176,7 +175,7 @@ private class ZipReader(file: File, container: Location, password: CharArray?, p
             else -> EntryType.FILE
         }
         val target = if (type == EntryType.SYMLINK && e.size in 0..MAX_LINK_TARGET.toLong()) {
-            if (encrypted(e) && password == null) null else open(e).use { readSmall(it, MAX_LINK_TARGET) }
+            if (encrypted(e) && password == null) null else open(e).use { readLinkTarget(it) }
         } else null
         val modified = runCatching { e.lastModifiedTime?.toMillis() }.getOrNull() ?: e.time.takeIf { it > 0 }
         // Mirror ZipArchiveEntry.setName so each decoded component is paired with
@@ -285,7 +284,7 @@ private class ZipReader(file: File, container: Location, password: CharArray?, p
 // --- 7z ---------------------------------------------------------------------
 
 private class SevenZReader(file: File, container: Location, password: CharArray?, private val budget: ArchiveBudget) :
-    ArchiveReader(file, ArchiveFormat.SEVEN_Z, container, password) {
+    ArchiveReader(file, container, password) {
     private val before = budget.metadata
     private val folders: List<SevenZPreflight.Folder>
     private val sz: SevenZFile = try {
@@ -359,7 +358,7 @@ private class SevenZReader(file: File, container: Location, password: CharArray?
         val enc = folderByEntry[i]?.encrypted == true
         val target = if (readLink && type == EntryType.SYMLINK && e.size in 0..MAX_LINK_TARGET.toLong() && (!enc || password != null)) {
             try {
-                openAt(i).use { readSmall(it, MAX_LINK_TARGET) }
+                openAt(i).use { readLinkTarget(it) }
             } catch (x: IOException) { throw mapRead(x, enc) }
         } else null
         return RawMember(
@@ -382,7 +381,7 @@ private class SevenZReader(file: File, container: Location, password: CharArray?
                 val member = convert(i, e, readLink = false)
                 val linked = if (member.type == EntryType.SYMLINK && e.size in 0..MAX_LINK_TARGET.toLong() &&
                     (!member.encrypted || password != null)) {
-                    member.copy(linkTarget = readSmall(counted, MAX_LINK_TARGET))
+                    member.copy(linkTarget = readLinkTarget(counted))
                 } else member
                 visitor(linked) { counted }
             }
@@ -454,8 +453,8 @@ private fun tarMember(i: Int, e: TarArchiveEntry): RawMember {
 private fun skippableTarEntry(e: TarArchiveEntry) = e.isGlobalPaxHeader || e.isPaxHeader || e.isGNULongNameEntry || e.isGNULongLinkEntry
 
 /** All TAR variants use the same bounded streaming header parser. */
-private class TarStreamReader(file: File, format: ArchiveFormat, container: Location, password: CharArray?, private val budget: ArchiveBudget) :
-    ArchiveReader(file, format, container, password) {
+private class TarStreamReader(file: File, private val format: ArchiveFormat, container: Location, password: CharArray?, private val budget: ArchiveBudget) :
+    ArchiveReader(file, container, password) {
     private val opened = ArrayList<Closeable>()
 
     private fun stream(): TarArchiveInputStream {

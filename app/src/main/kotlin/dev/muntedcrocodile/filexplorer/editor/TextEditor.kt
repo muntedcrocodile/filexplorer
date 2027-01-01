@@ -264,7 +264,7 @@ private class EditSession(
                 syntax = Syntax.PLAIN
                 v.setEditorLanguage(SyntaxLanguage(syntax))
                 undecodable = o.bytes; baseline = o.baseline; encodingKnown = false
-                setWholeText(v, TextCodec.decodeForDisplay(o.bytes, TextEncoding.UTF8))
+                setWholeText(v, TextCodec.decodeForDisplay(o.bytes))
                 readOnly = "${o.problem}. Choose the file's encoding to edit it."
                 notice = null
                 changes = 0; drafted = 0; dirty = false
@@ -462,7 +462,7 @@ private class EditSession(
                     nonAtomicAccepted = true
                 }
                 busy = "Saving…"
-                val out = try {
+                val saved = try {
                     withContext(Dispatchers.IO) { Documents.save(fs, location, bytes, approved, journal, recovery) }
                 } catch (e: FsException) {
                     if (e.error != FsError.EXISTS && e.error != FsError.NOT_FOUND && e.error != FsError.UNSUPPORTED) throw e
@@ -471,7 +471,7 @@ private class EditSession(
                     conflict = true
                     continue
                 }
-                baseline = out.baseline
+                baseline = saved
                 newlines = withContext(Dispatchers.Default) { TextCodec.newlines(text) }
                 val current = markSaved(snapshot)
                 toast(context, if (current) "Saved ${visibleName(location.name)}" else "Newer changes are still unsaved")

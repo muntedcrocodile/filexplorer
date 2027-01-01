@@ -369,7 +369,7 @@ object NotedItems {
             now.options.run { Operations.TransferOptions(verify, keepTimes, keepPermissions) }
         }
         val accepted = Accepted(check.accepted, note.id, check.archives, folder) { id, submit -> submitting(check, id, submit) }
-        return if (note.cut) Operations.move(accepted, dest, options) else Operations.copy(accepted, dest, options)
+        return Operations.transfer(accepted, dest, options, move = note.cut)
     }
 
     /** The job can start, and even end, before the queue's answer arrives here. */

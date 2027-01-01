@@ -55,7 +55,7 @@ object LocalFileSystem : FileSystem {
             location = location, name = name, type = type,
             size = st.st_size, modified = st.st_mtime * 1000 + (st.st_mtim?.tv_nsec ?: 0L) / 1_000_000,
             mode = st.st_mode and 0xfff, links = st.st_nlink, uid = st.st_uid, gid = st.st_gid,
-            owner = userName(st.st_uid), group = groupName(st.st_gid),
+            owner = androidIdName(st.st_uid), group = androidIdName(st.st_gid),
             linkTarget = target, targetType = targetType, blocks = st.st_blocks,
             inode = st.st_ino, device = st.st_dev,
             accessed = st.st_atime * 1000 + (st.st_atim?.tv_nsec ?: 0L) / 1_000_000,
@@ -110,9 +110,9 @@ object LocalFileSystem : FileSystem {
         shared: Boolean, writable: Boolean, supported: Boolean = false, byCopy: Boolean = false,
     ): Capabilities {
         return Capabilities(
-            write = writable, rename = writable, chmod = !shared, chown = false,
+            write = writable, chmod = !shared, chown = false,
             symlink = !shared && writable, hardlink = !shared && writable, setModified = writable,
-            atomicReplace = writable, nativeMove = writable, localShell = true, emptyOnlyDelete = true,
+            nativeMove = writable, emptyOnlyDelete = true,
             publishNoReplace = writable && supported, recoverableReplace = writable && supported,
             publishByCopy = byCopy,
             note = when {
@@ -137,12 +137,6 @@ object LocalFileSystem : FileSystem {
 
     override fun openOutput(location: Location): OutputStream = try {
         FileOutputStream(path(location))
-    } catch (e: java.io.FileNotFoundException) {
-        throw openError(path(location), e, creating = true)
-    }
-
-    override fun openAppend(location: Location): OutputStream = try {
-        FileOutputStream(path(location), true)
     } catch (e: java.io.FileNotFoundException) {
         throw openError(path(location), e, creating = true)
     }
@@ -329,28 +323,6 @@ object LocalFileSystem : FileSystem {
         return Location.Local(p)
     }
 
-    override fun replaceContents(location: Location, write: (OutputStream) -> Unit): Boolean {
-        val p = path(location)
-        val parent = parentPath(p) ?: "/"
-        val tmp = joinPath(parent, ".${location.name}.fxsave-${System.nanoTime()}")
-        val oldMode = runCatching { Os.stat(p).st_mode and 0xfff }.getOrNull()
-        try {
-            FileOutputStream(tmp).use { out ->
-                write(out)
-                out.flush()
-                out.fd.sync()
-            }
-            if (oldMode != null && !isSharedStorage(p)) runCatching { Os.chmod(tmp, oldMode) }
-            errno(p) { Os.rename(tmp, p) }
-            return true
-        } catch (e: Throwable) {
-            runCatching { Os.remove(tmp) }
-            throw asFsException(e, location.name)
-        }
-    }
-
-    override fun localPath(location: Location) = path(location)
-
     // --- helpers -------------------------------------------------------------
 
     private fun lstatOrThrow(p: String): StructStat = try { Os.lstat(p) } catch (e: ErrnoException) { throw map(p, e) }
@@ -380,12 +352,7 @@ object LocalFileSystem : FileSystem {
         else -> EntryType.OTHER
     }
 
-    /** Owner name from Android's fixed id table (the same rules bionic's getpwuid uses); unresolved ids stay numeric. */
-    fun userName(uid: Int): String? = androidIdName(uid)
-
-    /** Android has no group database API; use the platform's fixed AID names and app-id formulas. */
-    fun groupName(gid: Int): String? = androidIdName(gid)
-
+    /** Android has no user or group database API. These are the rules of bionic's getpwuid; other ids stay numeric. */
     private val fixedIds = mapOf(
         0 to "root", 1000 to "system", 1001 to "radio", 1002 to "bluetooth", 1003 to "graphics",
         1004 to "input", 1005 to "audio", 1006 to "camera", 1007 to "log", 1008 to "compass",

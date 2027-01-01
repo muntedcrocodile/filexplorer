@@ -18,7 +18,6 @@ import kotlinx.coroutines.flow.combine
 
 /** A tab's interactive shell. Owned by [TerminalRegistry] (process lifetime), not by any Activity. */
 interface ShellSession {
-    val id: String
     /** The screen; stays the same object across [restart]. Main-thread confined. */
     val terminal: TerminalSession
     /** Last directory confirmed by the shell itself (null until it reports). */
@@ -57,7 +56,6 @@ internal fun firstExisting(vararg folders: String): String? = folders.firstOrNul
 
 internal open class LocalShellSession(
     private val context: Context,
-    override val id: String,
     private val startDir: String,
     private val shells: List<LocalShell> = LocalShell.ALL,
     private val onLifecycleChanged: () -> Unit,

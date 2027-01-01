@@ -34,7 +34,6 @@ import dev.muntedcrocodile.filexplorer.fs.validateName
 import java.io.InputStream
 import java.io.OutputStream
 import java.util.EnumSet
-import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 /** SMB 3.x share access through smbj. Paths are share-relative ("/" = share root). */
@@ -201,7 +200,7 @@ class SmbSession private constructor(
         share.openFile(smbPath(path), access, null, SMB2ShareAccess.ALL, disposition,
             EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE, SMB2CreateOptions.FILE_OPEN_REPARSE_POINT))
 
-    private fun regularFile(path: String, writing: Boolean, create: Boolean, stage: RemoteStat? = null): Pair<SmbFile, Long> {
+    private fun regularFile(path: String, writing: Boolean, create: Boolean, stage: RemoteStat? = null): SmbFile {
         val before = try { stat(path) } catch (e: FsException) {
             if (!create || e.error != FsError.NOT_FOUND) throw e
             null
@@ -224,7 +223,7 @@ class SmbSession private constructor(
                 throw FsException(FsError.IO, "SMB file changed during open")
             }
             if (writing && create && before != null) file.setLength(0)
-            return file to size
+            return file
         } catch (failure: Throwable) {
             runCatching { file.close() }.onFailure { failure.addSuppressed(it) }
             throw failure
@@ -232,7 +231,7 @@ class SmbSession private constructor(
     }
 
     override fun openInput(path: String, offset: Long): InputStream = run(path) {
-        val (f) = regularFile(path, writing = false, create = false)
+        val f = regularFile(path, writing = false, create = false)
         object : InputStream() {
             var pos = offset
             val one = ByteArray(1)
@@ -248,14 +247,14 @@ class SmbSession private constructor(
         }
     }
 
-    override fun openOutput(path: String, append: Boolean): OutputStream = run(path) {
-        val (f, size) = regularFile(path, writing = true, create = !append)
-        smbOutput(path, if (append) size else 0L, CHUNK, f::write, f::flush, f::close)
+    override fun openOutput(path: String): OutputStream = run(path) {
+        val f = regularFile(path, writing = true, create = true)
+        smbOutput(path, CHUNK, f::write, f::flush, f::close)
     }
 
     override fun openStage(expected: RemoteStat): OutputStream = run(expected.path) {
-        val (file) = regularFile(expected.path, writing = true, create = false, stage = expected)
-        smbOutput(expected.path, 0L, CHUNK, file::write, file::flush, file::close)
+        val file = regularFile(expected.path, writing = true, create = false, stage = expected)
+        smbOutput(expected.path, CHUNK, file::write, file::flush, file::close)
     }
 
     override fun mkdir(path: String) = run(path) {
@@ -280,11 +279,11 @@ class SmbSession private constructor(
         )
     }
 
-    private fun renameEntry(from: String, to: String, replace: Boolean) {
+    private fun renameEntry(from: String, to: String) {
         val destination = smbPath(to)
         val entry = share.open(smbPath(from), EnumSet.of(AccessMask.DELETE, AccessMask.FILE_READ_ATTRIBUTES), null,
             SMB2ShareAccess.ALL, SMB2CreateDisposition.FILE_OPEN, EnumSet.of(SMB2CreateOptions.FILE_OPEN_REPARSE_POINT))
-        entry.use { it.rename(destination, replace) }
+        entry.use { it.rename(destination, false) }
     }
 
     override fun validateComponent(name: String) = validateSmbName(name)
@@ -294,12 +293,6 @@ class SmbSession private constructor(
             modified = expected.modified, changed = expected.changed, inode = expected.inode,
             smbWriteTime = expected.smbWriteTime, smbChangeTime = expected.smbChangeTime))
     }
-
-    /**
-     * SMB reports no validator, so [etag] adds nothing. The regular-file check still runs on
-     * a handle that denies competing writers, renames and deletes until delete-on-close.
-     */
-    override fun deleteBackup(path: String, etag: String?) = deleteFileVersion(path, null)
 
     private fun deleteFileVersion(path: String, expected: RemoteStat?) = run(path) {
         deleteSmbBackup(path, expected,
@@ -313,7 +306,7 @@ class SmbSession private constructor(
 
     override fun rename(from: String, to: String) = run(from) {
         if (from == "/") throw FsException(FsError.INVALID, "The share's root folder cannot be renamed")
-        renameEntry(from, to, replace = false)
+        renameEntry(from, to)
     }
 
     override fun setModified(path: String, millis: Long): Boolean = run(path) {
@@ -321,26 +314,6 @@ class SmbSession private constructor(
             FileBasicInformation.DONT_SET, FileBasicInformation.DONT_SET, FileTime.ofEpochMillis(millis), FileBasicInformation.DONT_SET, 0L,
         ))
         true
-    }
-
-    override fun replaceContents(path: String, write: (OutputStream) -> Unit): Boolean {
-        val parent = RemotePaths.parent(path) ?: throw FsException(FsError.INVALID, "Cannot replace the root folder")
-        val original = try { stat(path) } catch (e: FsException) {
-            if (e.error != FsError.NOT_FOUND) throw e
-            null
-        }
-        if (original != null) requireSmbRegular(original.type)
-        val temp = RemotePaths.join(parent, ".fx-${UUID.randomUUID()}.tmp")
-        createFile(temp)
-        try {
-            openOutput(temp, append = false).use(write)
-            if (original != null && original != stat(path)) throw FsException(FsError.IO, "File changed during save")
-        } catch (e: Throwable) {
-            runCatching { deleteFileVersion(temp, stat(temp)) }.onFailure { e.addSuppressed(it) }
-            throw e
-        }
-        run(path) { renameEntry(temp, path, replace = original != null) }
-        return true
     }
 
     override fun capabilities() = smbCapabilities(connection.negotiatedProtocol.dialect.name.removePrefix("SMB_").replace('_', '.'))
@@ -357,7 +330,7 @@ class SmbSession private constructor(
 }
 
 internal fun smbCapabilities(dialect: String) = Capabilities(
-    write = true, rename = true, setModified = true, atomicReplace = true, nativeMove = true,
+    write = true, setModified = true, nativeMove = true,
     emptyOnlyDelete = true, publishNoReplace = true, recoverableReplace = true,
     note = "Windows file share (SMB $dialect): no Unix permissions, ownership or links; no terminal",
 )
@@ -487,12 +460,12 @@ internal fun <T : AutoCloseable> deleteSmbEntry(
 }
 
 internal fun smbOutput(
-    path: String, start: Long, chunk: Int,
+    path: String, chunk: Int,
     send: (ByteArray, Long, Int, Int) -> Long,
     flushRemote: () -> Unit,
     closeRemote: () -> Unit,
 ): OutputStream = object : OutputStream() {
-    private var pos = start
+    private var pos = 0L
     private val buffer = ByteArray(chunk)
     private var fill = 0
     private var closed = false

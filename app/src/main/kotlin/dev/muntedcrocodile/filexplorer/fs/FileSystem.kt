@@ -66,18 +66,13 @@ data class Listing(
 
 data class Capabilities(
     val write: Boolean = false,
-    val rename: Boolean = false,
     val chmod: Boolean = false,
     val chown: Boolean = false,
     val symlink: Boolean = false,
     val hardlink: Boolean = false,
     val setModified: Boolean = false,
-    /** Replacement through a staged sibling + rename. */
-    val atomicReplace: Boolean = false,
     /** Same-backend move without copying. */
     val nativeMove: Boolean = false,
-    /** A real local shell can start in this directory. */
-    val localShell: Boolean = false,
     /** Why a capability is limited, shown to the user. */
     val note: String? = null,
     /** Can publish a staged regular file without overwriting another entry. */
@@ -101,7 +96,7 @@ enum class FsError { NOT_FOUND, ACCESS_DENIED, EXISTS, NOT_EMPTY, NOT_DIRECTORY,
 
 /**
  * The message is shown to the user, so never build it from another exception's message. Pass that
- * exception as the cause and take the wording from a [Failure], [asFsException] or [errorText].
+ * exception as the cause and take the wording from a [Failure] or [errorText].
  */
 class FsException private constructor(
     val error: FsError, message: String, cause: Throwable?,
@@ -134,7 +129,8 @@ interface FileSystem {
 
     fun openInput(location: Location, offset: Long = 0): InputStream
     /** Creates or truncates the file and returns a stream writing it. */
-    fun openOutput(location: Location): OutputStream
+    fun openOutput(location: Location): OutputStream =
+        throw FsException(FsError.UNSUPPORTED, "Cannot open a file for writing here")
     /**
      * Writes only to an exclusive, job-owned staging name. Never pass a final destination.
      * WebDAV requires an unused address and creates it conditionally. For other backends
@@ -146,8 +142,6 @@ interface FileSystem {
         openOutput(location).use(write)
         return null
     }
-    /** Opens an existing file for appending (resume support); default unsupported. */
-    fun openAppend(location: Location): OutputStream = throw FsException(FsError.UNSUPPORTED, "Append not supported")
 
     fun createDirectory(dir: Location, name: String): Location
     fun createFile(dir: Location, name: String): Location
@@ -177,9 +171,7 @@ interface FileSystem {
         delete(expected.location)
     }
 
-    /** WebDAV callers can journal the exact sibling name before isolating a collection. */
-    fun delete(location: Location, isolationName: String?) = delete(location)
-    /** Jobs must also bind the isolation MOVE to the validator from [expected]. */
+    /** WebDAV callers journal the exact sibling name before isolating a collection, and bind the MOVE to the validator from [expected]. */
     fun delete(location: Location, isolationName: String, expected: Entry) {
         throw FsException(FsError.UNSUPPORTED, "Cannot condition collection deletion")
     }
@@ -246,19 +238,6 @@ interface FileSystem {
     fun setOwner(location: Location, uid: Int?, gid: Int?): Unit = throw FsException(FsError.UNSUPPORTED, "chown is not supported here")
     fun createSymlink(dir: Location, name: String, target: String): Location = throw FsException(FsError.UNSUPPORTED, "Symbolic links are not supported here")
     fun createHardLink(dir: Location, name: String, existing: Location): Location = throw FsException(FsError.UNSUPPORTED, "Hard links are not supported here")
-
-    /**
-     * Replaces the contents of an existing (or new) file. Backends with [Capabilities.atomicReplace]
-     * write a staged sibling and rename it over the target; others truncate and write in place.
-     * Returns true when the replacement was atomic.
-     */
-    fun replaceContents(location: Location, write: (OutputStream) -> Unit): Boolean {
-        openOutput(location).use(write)
-        return false
-    }
-
-    /** Real filesystem path usable by a local shell or other processes, if any. */
-    fun localPath(location: Location): String? = null
 
     /** Ancestors for the path bar, root first, ending with [location]. */
     fun breadcrumbs(location: Location): List<Location> {

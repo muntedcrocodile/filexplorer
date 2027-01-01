@@ -199,10 +199,8 @@ class DraftStore(
         it.location == opened.location && it.textLength == opened.text.length && text(it) == opened.text
     }
 
-    /** Metadata and payload are read from one open generation, even across concurrent renames. */
-    fun recover(key: String): Opened.Text? = read(key, ::opened)
-
-    /** The draft named [id], whether it is current or set aside. Never another draft of the same file. */
+    /** The draft named [id], whether it is current or set aside. Never another draft of the same file.
+     * Metadata and payload are read from one open generation, even across concurrent renames. */
     internal fun recover(location: Location, id: String): Opened.Text? = keyFor(location).let { key ->
         listOf(key, asideKey(key, id)).firstNotNullOfOrNull { k ->
             read(k) { draft, input -> if (draft.id == id) opened(draft, input) else null }
@@ -222,15 +220,6 @@ class DraftStore(
         if (bytes.size > 3L * draft.textLength) return null
         if (TextCodec.sha256(bytes) != draft.textSha256) return null
         return String(bytes, Charsets.UTF_8).takeIf { it.length == draft.textLength && budget.permits(it) }
-    }
-
-    fun delete(location: Location) = delete(keyFor(location))
-
-    fun delete(key: String) = synchronized(publicationLock) {
-        require(KEY.matches(key))
-        File(dir, "$key.json").delete()
-        File(dir, "$key.txt").delete()
-        Unit
     }
 
     /** Check and unlink under the same lock used by every store publishing a generation.
