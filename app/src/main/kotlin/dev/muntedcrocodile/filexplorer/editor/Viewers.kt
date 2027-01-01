@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -116,6 +117,45 @@ internal data class UnreadBlocks(private val reasons: Map<Long, String> = emptyM
     fun retry() = UnreadBlocks(attempt = attempt + 1)
 }
 
+/** Shows one page of a file at a time in [list]. */
+private class PageLoader<P : Any>(private val scope: CoroutineScope, private val list: LazyListState) {
+    var page by mutableStateOf<P?>(null)
+        private set
+    var loading by mutableStateOf(false)
+        private set
+    var error by mutableStateOf<String?>(null)
+        private set
+    /** Set after a failed read. */
+    var retry by mutableStateOf<(() -> Unit)?>(null)
+        private set
+    private var reading: Job? = null
+
+    /** Shows what [read] returns, from the row [first] on. Null stands for an offset outside the file. */
+    fun load(first: (P) -> Int = { 0 }, read: (checkActive: () -> Unit) -> P?) {
+        // A slow read must not replace the page, or the encoding, that was asked for after it.
+        reading?.cancel()
+        loading = true
+        error = null
+        retry = null
+        reading = scope.launch {
+            try {
+                asResult {
+                    withContext(Dispatchers.IO) { withRemoteCancellation { read { ensureActive() } } }
+                }.onSuccess { next ->
+                    if (next == null) error = "Offset outside the file"
+                    else {
+                        page = next
+                        list.scrollToItem(first(next))
+                    }
+                }.onFailure {
+                    error = readFailure(it)
+                    retry = { load(first, read) }
+                }
+            } finally { if (isActive) loading = false }
+        }
+    }
+}
+
 /** Read-only hex dump of a binary file: offset, hex bytes and printable ASCII. */
 @Composable
 internal fun HexViewer(location: Location, size: Long?, onClose: () -> Unit) {
@@ -163,23 +203,21 @@ internal fun HexViewer(location: Location, size: Long?, onClose: () -> Unit) {
                 )
                 HorizontalDivider(color = Fx.border)
                 if (rows == 0) CenterNote("The file is empty.")
-                run {
-                    LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
-                        items(rows, key = { it }) { row ->
-                            val offset = row.toLong() * perRow
-                            val line by produceState<String?>(null, cache, row, perRow, unread.attempt) {
-                                val blockIndex = offset / BlockCache.BLOCK
-                                value = if (blockIndex in unread) null else cache.block(blockIndex).fold(
-                                    onSuccess = { block ->
-                                        val from = (offset - blockIndex * BlockCache.BLOCK).toInt()
-                                        val count = minOf(perRow, block.size - from).coerceAtLeast(0)
-                                        HexFormat.row(offset, block, from, count, digits, perRow)
-                                    },
-                                    onFailure = { unread = unread.failed(blockIndex, readFailure(it)); null },
-                                )
-                            }
-                            Text(line ?: "", style = style, maxLines = 1, overflow = TextOverflow.Clip, modifier = Modifier.padding(horizontal = 8.dp))
+                LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
+                    items(rows, key = { it }) { row ->
+                        val offset = row.toLong() * perRow
+                        val line by produceState<String?>(null, cache, row, perRow, unread.attempt) {
+                            val blockIndex = offset / BlockCache.BLOCK
+                            value = if (blockIndex in unread) null else cache.block(blockIndex).fold(
+                                onSuccess = { block ->
+                                    val from = (offset - blockIndex * BlockCache.BLOCK).toInt()
+                                    val count = minOf(perRow, block.size - from).coerceAtLeast(0)
+                                    HexFormat.row(offset, block, from, count, digits, perRow)
+                                },
+                                onFailure = { unread = unread.failed(blockIndex, readFailure(it)); null },
+                            )
                         }
+                        Text(line ?: "", style = style, maxLines = 1, overflow = TextOverflow.Clip, modifier = Modifier.padding(horizontal = 8.dp))
                     }
                 }
             }
@@ -219,51 +257,23 @@ internal class HexPage(val start: Long, val bytes: ByteArray) {
 private fun UnknownHexViewer(location: Location, fs: FileSystem, onClose: () -> Unit) {
     val scope = rememberCoroutineScope()
     val list = rememberLazyListState()
-    var page by remember(location) { mutableStateOf<HexPage?>(null) }
-    var loading by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
-    var retry by remember { mutableStateOf<Long?>(null) }
+    val pages = remember(location) { PageLoader<HexPage>(scope, list) }
     var goTo by remember { mutableStateOf(false) }
     val perRow = 8
 
-    fun load(target: Long) {
-        if (loading) return
-        loading = true
-        error = null
-        retry = null
-        scope.launch {
-            try {
-                asResult {
-                    withContext(Dispatchers.IO) {
-                        withRemoteCancellation {
-                            HexPage.load(target) { offset, length ->
-                                fs.openInput(location, offset).use { Documents.readUpTo(it, length.toLong()) }
-                            }
-                        }
-                    }
-                }.onSuccess { next ->
-                    if (next == null) error = "Offset outside the file"
-                    else {
-                        page = next
-                        list.scrollToItem(((target - next.start) / perRow).toInt())
-                    }
-                }.onFailure {
-                    error = readFailure(it)
-                    retry = target
-                }
-            } finally { loading = false }
+    fun load(target: Long) = pages.load(first = { ((target - it.start) / perRow).toInt() }) {
+        HexPage.load(target) { offset, length ->
+            fs.openInput(location, offset).use { Documents.readUpTo(it, length.toLong()) }
         }
     }
     LaunchedEffect(location) { load(0) }
-    val p = page
+    val p = pages.page
     Column(Modifier.fillMaxSize().background(Fx.bg)) {
         EditorTopBar(location.name, "Binary file · read-only", onClose) {
-            TextButton(onClick = { goTo = true }, enabled = !loading) { Text("Go to offset…") }
+            TextButton(onClick = { goTo = true }, enabled = !pages.loading) { Text("Go to offset…") }
         }
-        if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
-        error?.let { message ->
-            Banner(message, Fx.danger, if (retry != null) "Retry" else null) { retry?.let { load(it) } }
-        }
+        if (pages.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+        pages.error?.let { Banner(it, Fx.danger, if (pages.retry != null) "Retry" else null) { pages.retry?.invoke() } }
         LazyColumn(state = list, modifier = Modifier.weight(1f).fillMaxWidth()) {
             if (p != null) items((p.count + perRow - 1) / perRow) { row ->
                 val from = row * perRow
@@ -272,12 +282,12 @@ private fun UnknownHexViewer(location: Location, fs: FileSystem, onClose: () -> 
             }
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = { if (p != null) load(p.start - HexPage.BLOCK) }, enabled = !loading && p != null && p.start > 0) {
+            IconButton(onClick = { if (p != null) load(p.start - HexPage.BLOCK) }, enabled = !pages.loading && p != null && p.start > 0) {
                 Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, contentDescription = "Previous page")
             }
             Text(if (p == null) "" else "Bytes ${p.start}–${p.end}" + if (p.hasNext) "" else " · End of file",
                 modifier = Modifier.weight(1f), color = Fx.muted)
-            IconButton(onClick = { if (p != null) load(p.end) }, enabled = !loading && p?.hasNext == true) {
+            IconButton(onClick = { if (p != null) load(p.end) }, enabled = !pages.loading && p?.hasNext == true) {
                 Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = "Next page")
             }
         }
@@ -305,35 +315,13 @@ internal fun LargeTextViewer(location: Location, size: Long?, initialEncoding: T
     val pager = remember(encoding) {
         TextPager({ off -> fs.openInput(location, off) }, size, encoding)
     }
-    var page by remember { mutableStateOf<TextPage?>(null) }
-    var loading by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
-    var last by remember { mutableStateOf<((() -> Unit) -> TextPage)?>(null) }
-    var reading by remember { mutableStateOf<Job?>(null) }
     var menu by remember { mutableStateOf(false) }
     var goTo by remember { mutableStateOf(false) }
     var pickEncoding by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
+    val pages = remember { PageLoader<TextPage>(scope, listState) }
 
-    fun load(block: (() -> Unit) -> TextPage) {
-        // A slow read must not replace the page, or the encoding, that was asked for after it.
-        reading?.cancel()
-        loading = true
-        error = null
-        last = block
-        reading = scope.launch {
-            try {
-                asResult {
-                    withContext(Dispatchers.IO) { withRemoteCancellation { block { ensureActive() } } }
-                }.onSuccess {
-                    page = it
-                    error = null
-                    listState.scrollToItem(0)
-                }.onFailure { error = readFailure(it) }
-            } finally { if (isActive) loading = false }
-        }
-    }
-    LaunchedEffect(pager) { load { pager.pageAt(page?.start ?: 0, checkActive = it) } }
+    LaunchedEffect(pager) { pages.load { pager.pageAt(pages.page?.start ?: 0, checkActive = it) } }
 
     Column(Modifier.fillMaxSize().background(Fx.bg)) {
         EditorTopBar(location.name, "${formatBytes(size)} · read-only (edit limit ${formatBytes(editLimit)} or memory safety limit reached)", onClose) {
@@ -343,9 +331,9 @@ internal fun LargeTextViewer(location: Location, size: Long?, initialEncoding: T
                 DropdownMenuItem(text = { Text("Show with another encoding…") }, onClick = { menu = false; pickEncoding = true })
             }
         }
-        if (loading) LinearProgressIndicator(Modifier.fillMaxWidth(), color = Fx.accent, trackColor = Fx.panel2)
-        error?.let { message -> Banner(message, Fx.danger, "Retry") { last?.let { load(it) } } }
-        val p = page
+        if (pages.loading) LinearProgressIndicator(Modifier.fillMaxWidth(), color = Fx.accent, trackColor = Fx.panel2)
+        pages.error?.let { Banner(it, Fx.danger, "Retry") { pages.retry?.invoke() } }
+        val p = pages.page
         LazyColumn(state = listState, modifier = Modifier.weight(1f).fillMaxWidth()) {
             if (p != null) itemsIndexed(p.rows) { _, row ->
                 Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp)) {
@@ -364,7 +352,7 @@ internal fun LargeTextViewer(location: Location, size: Long?, initialEncoding: T
         Row(Modifier.fillMaxWidth().background(Fx.panel).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             val atStart = p == null || p.start <= encoding.bomBytes().size
             val atEnd = p == null || (size != null && p.end >= size) || (size == null && p.rows.isEmpty())
-            IconButton(onClick = { p?.let { cur -> load { pager.pageBefore(cur.start, checkActive = it) } } }, enabled = !atStart && !loading) {
+            IconButton(onClick = { p?.let { cur -> pages.load { pager.pageBefore(cur.start, checkActive = it) } } }, enabled = !atStart && !pages.loading) {
                 Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, contentDescription = "Previous page", tint = if (atStart) Fx.muted else Fx.fg)
             }
             Text(
@@ -372,7 +360,7 @@ internal fun LargeTextViewer(location: Location, size: Long?, initialEncoding: T
                 style = MaterialTheme.typography.labelMedium, color = Fx.muted, modifier = Modifier.weight(1f),
             )
             Text(encoding.label, style = MaterialTheme.typography.labelMedium, color = Fx.fg, modifier = Modifier.clickable { pickEncoding = true }.padding(8.dp))
-            IconButton(onClick = { p?.let { cur -> load { pager.pageAt(cur.end, checkActive = it) } } }, enabled = !atEnd && !loading) {
+            IconButton(onClick = { p?.let { cur -> pages.load { pager.pageAt(cur.end, checkActive = it) } } }, enabled = !atEnd && !pages.loading) {
                 Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = "Next page", tint = if (atEnd) Fx.muted else Fx.fg)
             }
         }
@@ -385,7 +373,7 @@ internal fun LargeTextViewer(location: Location, size: Long?, initialEncoding: T
             when {
                 target == null -> if (input.endsWith("%") && size == null) "The file size is unknown; enter a byte offset" else "Enter a percentage or a byte offset"
                 target < 0 || (size != null && target > size) -> "Outside the file"
-                else -> { goTo = false; load { pager.pageAt(target, align = true, checkActive = it) }; null }
+                else -> { goTo = false; pages.load { pager.pageAt(target, align = true, checkActive = it) }; null }
             }
         }, onDismiss = { goTo = false })
     }
