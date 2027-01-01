@@ -105,7 +105,7 @@ class JobQueueTest {
         return JobQueue({
             check(Thread.currentThread() !== caller)
             journal
-        }, mapOf(kind.kind to kind), foreground, { error("No Android context") }, owner).also { it.start() }
+        }, mapOf(kind.kind to kind), foreground, owner).also { it.start() }
     }
 
     private suspend fun JobQueue.submit() = submit("test", "Job", JSONObject())
@@ -356,7 +356,7 @@ class JobQueueTest {
             val spec = JSONObject().put("sources", JSONArray().put(server.at(source).toJson()))
                 .put("dest", dest.loc().toJson()).put("move", true)
             val q = JobQueue({ JobJournal(temp.root) }, mapOf(TransferJob.kind to TransferJob),
-                foreground, { error("No Android context") }, owner, matches = { true })
+                foreground, owner, matches = { true })
             q.start()
             val id = q.submit(TransferJob.kind, "Move", spec)
             starts.receive().promoted()
@@ -392,7 +392,7 @@ class JobQueueTest {
             val spec = JSONObject().put("sources", JSONArray().put(server.at(source).toJson()))
                 .put("dest", dest.loc().toJson()).put("move", true).put("preserveTime", true)
             val q = JobQueue({ JobJournal(temp.root) }, mapOf(TransferJob.kind to TransferJob),
-                foreground, { error("No Android context") }, owner, matches = { true })
+                foreground, owner, matches = { true })
             q.start()
             val id = q.submit(TransferJob.kind, "Move", spec)
             starts.receive().promoted()
@@ -432,7 +432,7 @@ class JobQueueTest {
                 val spec = JSONObject().put("sources", JSONArray().put(server.at(source).toJson()))
                     .put("dest", dest.loc().toJson()).put("move", true)
                 val q = JobQueue({ JobJournal(temp.newFolder()) }, mapOf(TransferJob.kind to TransferJob),
-                    foreground, { error("No Android context") }, owner, matches = { true })
+                    foreground, owner, matches = { true })
                 q.start()
                 val id = q.submit(TransferJob.kind, "Move", spec)
                 starts.receive().promoted()

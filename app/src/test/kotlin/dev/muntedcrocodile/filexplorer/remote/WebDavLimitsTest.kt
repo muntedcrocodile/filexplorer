@@ -19,7 +19,7 @@ class WebDavLimitsTest {
                 val declaration = "$bom<?xml version=\"1.0\" encoding=\"$encoding\"?>"
                 fun xml(content: String, doctype: String = "") =
                     (declaration + doctype + header + content + footer).toByteArray(charset).inputStream()
-                assertEquals("/x", WebDavXml.parseMultistatus(xml(response), url).single().serverPath)
+                assertEquals("/x", WebDavXml.listing(xml(response), url).resources.single().serverPath)
                 assertEquals(204, WebDavXml.parseMutationStatus(xml(mutation), url).single().code)
                 val forbidden = "<!DOCTYPE multistatus>"
                 assertThrows(IllegalArgumentException::class.java) { WebDavXml.listing(xml(response, forbidden), url) }
@@ -55,9 +55,6 @@ class WebDavLimitsTest {
             val listing = WebDavXml.listing(xml.byteInputStream(), url)
             assertFalse(listing.complete)
             assertEquals("/valid", listing.resources.single().serverPath)
-            assertThrows(IllegalArgumentException::class.java) {
-                WebDavXml.parseMultistatus(xml.byteInputStream(), url, requireComplete = true)
-            }
         }
     }
 
@@ -77,9 +74,6 @@ class WebDavLimitsTest {
         val result = WebDavXml.listing(xml.byteInputStream(), url)
         assertFalse(result.complete)
         assertEquals(WebDavXml.MAX_ENTRIES, result.resources.size)
-        assertThrows(IllegalArgumentException::class.java) {
-            WebDavXml.parseMultistatus(xml.byteInputStream(), url, requireComplete = true)
-        }
     }
 
     @Test fun decodedByteDepthAndFieldLimitsReportPartial() {
@@ -96,7 +90,6 @@ class WebDavLimitsTest {
         val result = WebDavXml.listing(xml.byteInputStream(), url)
         assertFalse(result.complete)
         assertEquals("/x", result.resources.single().serverPath)
-        assertThrows(IllegalArgumentException::class.java) { WebDavXml.parseMultistatus(xml.byteInputStream(), url) }
     }
 
     @Test fun doctypeRejectedAcrossReadBoundariesEvenWithoutEntities() {

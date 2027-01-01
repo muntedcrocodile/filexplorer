@@ -128,25 +128,4 @@ class SftpAttributesTest {
             assertEquals(listOf("lstat $target", "$request $target"), server.requests)
         }
     }
-
-    @Test fun replacedFileKeepsItsModeAndALinkInPlaceOfTheNewOneIsRefused() {
-        for (extensions in listOf(plain, extended)) {
-            val server = server(extensions)
-            server.files.getValue(path).mode = 384
-            session(server) { session ->
-                session.replaceContents(path) { it.write(1) }
-                val original = server.files.getValue(path)
-                assertEquals(384, original.mode)
-                assertEquals(1, original.data.size)
-                assertThrows(FsException::class.java) {
-                    session.replaceContents(path) {
-                        it.write(2)
-                        server.files[server.files.keys.single { name -> name.endsWith(".tmp") }] = server.link(other)
-                    }
-                }
-                assertSame(original, server.files[path])
-                assertEquals(untouched, values(server.files.getValue(other)))
-            }
-        }
-    }
 }

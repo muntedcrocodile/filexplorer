@@ -93,7 +93,7 @@ class PoolIdleSessionBorrowerTest {
             val file = find(path)
             return RemoteStat(path, path.substringAfterLast('/'), EntryType.FILE, size = file.data.size.toLong())
         }
-        override fun openOutput(path: String, append: Boolean): OutputStream = throw AssertionError("thumbnails never write")
+        override fun openOutput(path: String): OutputStream = throw AssertionError("thumbnails never write")
         override fun mkdir(path: String) = throw AssertionError("thumbnails never write")
         override fun createFile(path: String) = throw AssertionError("thumbnails never write")
         override fun delete(path: String) = throw AssertionError("thumbnails never write")

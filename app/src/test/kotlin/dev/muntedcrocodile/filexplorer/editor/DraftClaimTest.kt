@@ -31,7 +31,7 @@ class DraftClaimTest {
     private fun DraftClaim.write(text: String) = write(null, TextEncoding.UTF8, NewlineStyle.LF, text)
 
     /** Every draft a restarted app can list and restore. */
-    private fun texts(dir: File) = DraftStore(dir).run { list().map { recover(it.key)!!.text }.sorted() }
+    private fun texts(dir: File) = DraftStore(dir).run { list().map { recover(it.location, it.id)!!.text }.sorted() }
 
     private fun legacy(dir: File, location: Location, text: String) {
         val key = DraftStore(dir).keyFor(location)
@@ -148,7 +148,7 @@ class DraftClaimTest {
         val store = DraftStore(dir)
         val a = store.keep(location, "A")
         store.keep(location, "B", now = 2)
-        val opened = store.recover(store.list().single { it.generation == a.generation }.key)!!
+        val opened = store.recover(location, a.id)!!
         val claim = DraftClaim(store, location).apply { adopt(store.source(opened)) }
         claim.write("A edited")
         assertEquals(listOf("A edited", "B"), texts(dir))

@@ -37,7 +37,8 @@ class ArchiveCredentialTest {
         fun read() = ArchiveFileSystem.openInput(Location.Archive(path.loc(), "a.txt")).use { String(it.readBytes()) }
         val request = ArchiveErrors.passwordNeeded(runCatching { read() }.exceptionOrNull()!!)!!
         val password = "päss密".toCharArray()
-        assertEquals("old", ArchiveFileSystem.retryWithPassword(request, password, "tab") { read() })
+        password.usePassword { ArchivePasswords.set(request.container, it!!, "tab") }
+        assertEquals("old", ArchivePasswords.withTab("tab") { read() })
         assertTrue(password.all { it.code == 0 })
         ArchivePasswords.closeTab("tab")
         assertNotNull(ArchiveErrors.passwordNeeded(runCatching { read() }.exceptionOrNull()!!))

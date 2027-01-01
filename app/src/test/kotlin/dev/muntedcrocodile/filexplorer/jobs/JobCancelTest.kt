@@ -143,7 +143,7 @@ class JobCancelTest {
         // A worker's completion handler can post just after the test has shut its owner down.
         val owner = ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS, LinkedBlockingQueue(), ThreadPoolExecutor.DiscardPolicy())
         owners.add(owner)
-        return JobQueue({ journal }, mapOf(kind.kind to kind), foreground, { error("No Android context") }, owner,
+        return JobQueue({ journal }, mapOf(kind.kind to kind), foreground, owner,
             unwindLimit, abortMillis) { true }
             .also { it.start() }
     }
@@ -251,7 +251,7 @@ class JobCancelTest {
                 }
             }
             override fun createFile(path: String): Unit = call { files[path] = byteArrayOf() to clock.incrementAndGet() }
-            override fun openOutput(path: String, append: Boolean): OutputStream = call {
+            override fun openOutput(path: String): OutputStream = call {
                 object : ByteArrayOutputStream() {
                     override fun write(b: ByteArray, off: Int, len: Int) {
                         super.write(b, off, len)
@@ -502,7 +502,7 @@ class JobCancelTest {
         val q = queue(journal, transfer { _, _ ->
             val fs = FileSystems.of(dest)
             val stage = fs.createFile(dest, ".fx-stage-1")
-            fs.openOutput(stage).use { it.write("new contents".toByteArray()) }
+            fs.writeWithReceipt(stage) { it.write("new contents".toByteArray()) }
             fs.replaceRecoverably(stage, fs.stat(fs.child(dest, "a.txt")), ".fx-backup-1", verifyOriginal = { _, _ -> verify() })
         })
         val id = q.submit(emptyList(), dest)

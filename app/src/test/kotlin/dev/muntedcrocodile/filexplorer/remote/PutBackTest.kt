@@ -154,7 +154,7 @@ class PutBackTest {
             }
             override fun list(path: String) = files.keys.filter { RemotePaths.parent(it) == path }.map(::stat)
             override fun openInput(path: String, offset: Long): InputStream = run(path) { files.getValue(path).bytes.inputStream() }
-            override fun openOutput(path: String, append: Boolean): OutputStream = error("unexpected write")
+            override fun openOutput(path: String): OutputStream = error("unexpected write")
             override fun writeWithReceipt(path: String, write: (OutputStream) -> Unit): String? {
                 val out = ByteArrayOutputStream()
                 write(out)
@@ -170,13 +170,15 @@ class PutBackTest {
             override fun rename(from: String, to: String) = run(from) {
                 if (sftp) names.rename(from, to) else change("move", "$from $to") { move(from, to) }
             }
-            override fun publishNoReplace(from: String, to: String, etag: String?) = run(from) {
+            override fun publishNoReplace(from: String, to: String, expected: dev.muntedcrocodile.filexplorer.fs.Entry) = run(from) {
                 if (sftp) names.publish(from, to) else rename(from, to)
             }
             override fun setAside(from: String, to: String, expected: dev.muntedcrocodile.filexplorer.fs.Entry) = run(from) {
                 if (sftp) names.setAside(from, to) else rename(from, to)
             }
-            override fun restoreBackup(from: String, to: String, type: EntryType) = publishNoReplace(from, to, null)
+            override fun restoreBackup(from: String, to: String, type: EntryType) = run(from) {
+                if (sftp) names.publish(from, to) else rename(from, to)
+            }
             override fun checkRestore(path: String) { if (sftp) run(path) { names.checkRestore(path) } }
             override val nameGuaranteed get() = !sftp || names.guaranteed
             override fun close() {}

@@ -18,8 +18,9 @@ class NameSearchTest {
     // Only compiled and matched against names here; nothing is listed.
     private fun query(pattern: String, mode: MatchMode, caseSensitive: Boolean = false) =
         SearchQuery(Location.Local("/unused"), pattern, mode, caseSensitive)
+    private fun matcher(q: SearchQuery): (String) -> Boolean = Search.nameMatch(q).let { m -> { name -> m.matches(name, Search.Guard()) } }
     private fun matches(pattern: String, name: String, mode: MatchMode = MatchMode.GLOB, caseSensitive: Boolean = false) =
-        Search.nameMatcher(query(pattern, mode, caseSensitive))(name)
+        matcher(query(pattern, mode, caseSensitive))(name)
 
     @Test fun backtrackingNamePatternsAreDecidedAndTimeoutsAreReported() {
         FileSystems.register(JavaIoFileSystem)
@@ -55,7 +56,7 @@ class NameSearchTest {
 
     @Test fun unsupportedPatternsAreErrors() {
         for (bad in listOf("(?:(?=)){2000000000}b", "(?x)a{2000, 2000}", "((a{100}){100})b", "a(?!b)", "(?<=a)b", "(a)\\1", "a++", "(")) {
-            val e = assertThrows(bad, SearchPatternException::class.java) { Search.nameMatcher(query(bad, MatchMode.REGEX)) }
+            val e = assertThrows(bad, SearchPatternException::class.java) { matcher(query(bad, MatchMode.REGEX)) }
             assertFalse(e.message.isNullOrBlank())
         }
     }
@@ -69,10 +70,10 @@ class NameSearchTest {
             "^[a-z&&[^aeiou]]+[.]txt$", "[a-z&&b]", "[^a&&b]", "[a[bc]]", "[\\w--[a]]", "[[]", "[[:a]",
             "\\v", "[\\v]", "(?U)a", "(?i-U:a)", "a\\b{g}", "\\0101",
         )) {
-            val e = assertThrows(bad, SearchPatternException::class.java) { Search.nameMatcher(query(bad, MatchMode.REGEX)) }
+            val e = assertThrows(bad, SearchPatternException::class.java) { matcher(query(bad, MatchMode.REGEX)) }
             assertTrue(e.message, e.message!!.startsWith("Invalid pattern: "))
         }
-        val reference = assertThrows(SearchPatternException::class.java) { Search.nameMatcher(query("(a)\\10", MatchMode.REGEX)) }
+        val reference = assertThrows(SearchPatternException::class.java) { matcher(query("(a)\\10", MatchMode.REGEX)) }
         assertTrue(reference.message, reference.message!!.endsWith("(lookaround and backreferences aren't supported)"))
         for ((good, name) in listOf("[[:alpha:]]+" to "x", "[^[:digit:]x]" to "a", "[(?x]" to "?", "[(?U]" to "U", "a&&b" to "a&&b", "[a&b]" to "&",
             "\\[a[\\[]\\]" to "[a[]", "[]a]" to "]", "[^]a]" to "b", "\\Q[a[&&\\10]\\E" to "[a[&&\\10]", "\\Q[[" to "[[", "\\012" to "\n", "\\\\1" to "\\1",
@@ -208,7 +209,7 @@ class NameSearchTest {
             if (listOf("&&&", "&&]", "[&&", "[!&&", "[^&&").any { it in glob }) return@repeat
             val sensitive = random.nextBoolean()
             val before = try { previousGlob(glob, sensitive) } catch (_: java.util.regex.PatternSyntaxException) { null }
-            val now = try { Search.nameMatcher(query(glob, MatchMode.GLOB, sensitive)) } catch (_: SearchPatternException) { null }
+            val now = try { matcher(query(glob, MatchMode.GLOB, sensitive)) } catch (_: SearchPatternException) { null }
             val label = "round $round, case ${if (sensitive) "matched" else "ignored"}: $glob"
             assertEquals(label, before == null, now == null)
             if (before == null || now == null) return@repeat

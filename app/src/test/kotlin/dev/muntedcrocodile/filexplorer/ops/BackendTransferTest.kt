@@ -932,6 +932,9 @@ class BackendTransferTest {
         }
     }
 
+    private fun davFolder(tag: String? = null, modified: Long? = null) =
+        Entry(Location.Remote("dav", "/folder"), "folder", EntryType.DIRECTORY, etag = tag, modified = modified)
+
     @Test fun webDavCollectionUsesTheJournalledNameAndConditionalExclusiveMove() = collectionDelete("\"current\"")
     @Test fun explicitWebDavCollectionDeleteWorksWithoutAnEtag() = collectionDelete(null)
     @Test fun explicitWebDavCollectionDeleteRefusesWeakValidators() = collectionDelete("W/\"weak\"")
@@ -954,7 +957,7 @@ class BackendTransferTest {
                 body = """<multistatus xmlns="DAV:">$response</multistatus>"""
                 assertFalse(dav.listing("/folder").complete)
                 assertThrows(FsException::class.java) {
-                    dav.deleteObserved("/folder", EntryType.DIRECTORY, null, hidden)
+                    dav.deleteObserved("/folder", davFolder(), hidden)
                 }
             }
         }
@@ -990,17 +993,17 @@ class BackendTransferTest {
         WebDavSession(profile, client, WebDavSession.baseUrl(profile), HttpAuth("", "", profile.host, 443)).use {
             if (expectedTag != tag || expectedModified != null) {
                 assertThrows(FsException::class.java) {
-                    it.deleteObserved("/folder", EntryType.DIRECTORY, expectedTag, hidden, expectedModified)
+                    it.deleteObserved("/folder", davFolder(expectedTag, expectedModified), hidden)
                 }
                 assertEquals(listOf("PROPFIND"), methods)
                 return
             }
             if (tag?.startsWith("W/") == true) {
                 // A weak validator cannot condition the recursive DELETE. Restore instead.
-                val error = assertThrows(FsException::class.java) { it.deleteObserved("/folder", EntryType.DIRECTORY, tag, hidden) }
+                val error = assertThrows(FsException::class.java) { it.deleteObserved("/folder", davFolder(tag), hidden) }
                 assertEquals(FsError.UNSUPPORTED, error.error)
             } else {
-                it.deleteObserved("/folder", EntryType.DIRECTORY, tag, hidden)
+                it.deleteObserved("/folder", davFolder(tag), hidden)
                 it.restoreBackup("/$hidden", "/folder", EntryType.DIRECTORY)
             }
         }
@@ -1044,7 +1047,7 @@ class BackendTransferTest {
             }.build()
             WebDavSession(profile, client, WebDavSession.baseUrl(profile), HttpAuth("", "", profile.host, 443)).use { dav ->
                 val failure = runCatching {
-                    dav.deleteObserved("/folder", EntryType.DIRECTORY, seen, webDavIsolationName("folder"), seenTime)
+                    dav.deleteObserved("/folder", davFolder(seen, seenTime), webDavIsolationName("folder"))
                 }.exceptionOrNull()
                 assertTrue("$failure", failure == null || failure is FsException)
                 assertEquals("DELETE" in methods, failure == null)

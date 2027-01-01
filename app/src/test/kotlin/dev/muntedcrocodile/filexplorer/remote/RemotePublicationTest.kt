@@ -165,7 +165,7 @@ class RemotePublicationTest {
     @Test fun smbStageRequiresFullWriteFlushAndClose() {
         for (failure in listOf("short", "flush", "close", "none")) {
             val events = mutableListOf<String>()
-            val output = smbOutput("/stage", 0, 4, { _, _, _, size ->
+            val output = smbOutput("/stage", 4, { _, _, _, size ->
                 events += "write"
                 if (failure == "short") 1L else size.toLong()
             }, {
@@ -199,7 +199,7 @@ class RemotePublicationTest {
     @Test fun smbExplicitFlushFailureCannotBeRetriedAsSuccessfulClose() {
         var flushes = 0
         var closed = false
-        val output = smbOutput("/stage", 0, 4, { _, _, _, n -> n.toLong() }, {
+        val output = smbOutput("/stage", 4, { _, _, _, n -> n.toLong() }, {
             if (++flushes == 1) throw IOException("flush failed")
         }, { closed = true })
         output.write(1)
@@ -236,6 +236,10 @@ class RemotePublicationTest {
             <resourcetype>${if (collection) "<collection/>" else ""}</resourcetype>
             <getetag>$etag</getetag><getcontentlength>5</getcontentlength></prop>
             <status>HTTP/1.1 200 OK</status></propstat></response></multistatus>"""
+
+    /** What [resource] reports for a file. */
+    private fun tagged(path: String, type: EntryType = EntryType.FILE) = dev.muntedcrocodile.filexplorer.fs.Entry(
+        Location.Remote("dav", path), path.removePrefix("/"), type, size = 5, etag = tag)
 
     private val mixed = """<multistatus xmlns="DAV:">
         <response><href>/one</href><status>HTTP/1.1 204 OK</status></response>
@@ -370,7 +374,7 @@ class RemotePublicationTest {
                         val failure = CompletableDeferred<Throwable?>()
                         val job = launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
                             failure.complete(runCatching {
-                                withRemoteCancellation { RemoteFileSystem(pool).delete(location, isolationName) }
+                                withRemoteCancellation { RemoteFileSystem(pool).delete(location, isolationName, tagged("/folder", EntryType.DIRECTORY).copy(location = location)) }
                             }.exceptionOrNull())
                         }
                         operation.complete(job)
@@ -378,8 +382,8 @@ class RemotePublicationTest {
                         withTimeout(10000) { failure.await() }
                     }
                     assertFalse(session.alive)
-                    assertEquals(listOf("PROPFIND", "PROPFIND", "MOVE", "PROPFIND", "MOVE"), requests.map { it.method })
-                    val hidden = requests[3].path.trimEnd('/')
+                    assertEquals(listOf("PROPFIND", "MOVE", "PROPFIND", "MOVE"), requests.map { it.method })
+                    val hidden = requests[2].path.trimEnd('/')
                     assertEquals("/$isolationName", hidden)
                     val restore = requests.last()
                     assertEquals(hidden, restore.path.trimEnd('/'))
@@ -417,8 +421,9 @@ class RemotePublicationTest {
                 else -> Reply(207, resource(request.path, true))
             }
         }) { session ->
-            assertThrows(FsException::class.java) { session.delete("/$folder", "../wrong") }
-            session.delete("/$folder", requested)
+            val seen = tagged("/$folder", EntryType.DIRECTORY)
+            assertThrows(FsException::class.java) { session.deleteObserved("/$folder", seen, "../wrong") }
+            session.deleteObserved("/$folder", seen, requested)
         }
         assertTrue(requests.single { it.method == "MOVE" }.headers.getFirst("Destination").endsWith("/$requested/"))
         assertEquals("/$requested/", requests.single { it.method == "DELETE" }.path)
@@ -429,7 +434,7 @@ class RemotePublicationTest {
         fun nested(levels: Int) = mixed.replace("</multistatus>",
             "<x a='>'>".repeat(levels) + "</x>".repeat(levels) + "</multistatus>")
         val deep = nested(WebDavXml.MAX_DEPTH)
-        assertThrows(IllegalArgumentException::class.java) { WebDavXml.parseMultistatus(deep.byteInputStream(), url) }
+        assertFalse(WebDavXml.listing(deep.byteInputStream(), url).complete)
         assertThrows(IllegalArgumentException::class.java) { WebDavXml.parseMutationStatus(deep.byteInputStream(), url) }
         val valid = nested(WebDavXml.MAX_DEPTH - 1).replace("</multistatus>", "<!-- <x> --><?test <y>?><![CDATA[<tag>]]></multistatus>")
         assertEquals(2, WebDavXml.parseMutationStatus(valid.byteInputStream(), url).size)
@@ -479,13 +484,12 @@ class RemotePublicationTest {
                     assertEquals(FsError.AUTH, assertThrows(FsException::class.java) { action() }.error)
                 }
                 refused { session.rename("/one", "/two") }
-                refused { session.copy("/one", "/two") }
                 refused { session.delete("/one") }
                 refused { session.mkdir("/dir") }
                 refused { session.createFile("/new") }
             }
             val mutations = requests.filter { it.method != "PROPFIND" }
-            val methods = listOf("MOVE", "COPY", "DELETE", "MKCOL", "PUT")
+            val methods = listOf("MOVE", "DELETE", "MKCOL", "PUT")
             assertEquals(methods.flatMap { method -> List(if (stale) 2 else 1) { method } }, mutations.map { it.method })
             assertTrue(mutations.all { it.headers.getFirst("Authorization").startsWith("Digest ") })
         }
@@ -518,12 +522,11 @@ class RemotePublicationTest {
             requests.clear()
             withServer({ if (it.method == "PROPFIND") Reply(207, resource(it.path)) else response }) {
                 assertThrows(FsException::class.java) { it.rename("/one", "/two") }
-                assertThrows(FsException::class.java) { it.copy("/one", "/two") }
                 assertThrows(FsException::class.java) { it.delete("/one") }
                 assertThrows(FsException::class.java) { it.mkdir("/dir") }
                 assertThrows(FsException::class.java) { it.createFile("/one") }
             }
-            assertEquals(listOf("MOVE", "COPY", "DELETE", "MKCOL", "PUT"),
+            assertEquals(listOf("MOVE", "DELETE", "MKCOL", "PUT"),
                 requests.map { it.method }.filter { it != "PROPFIND" })
             assertTrue(requests.none { it.path == "/follow" })
         }
@@ -603,7 +606,8 @@ class RemotePublicationTest {
     @Test fun bothMultiStatusParsersRejectLargeBodiesAndDeclarations() {
         val base = "https://example.org/"
         fun reject(bytes: ByteArray) {
-            assertThrows(IllegalArgumentException::class.java) { WebDavXml.parseMultistatus(bytes.inputStream(), base) }
+            assertTrue(runCatching { WebDavXml.listing(bytes.inputStream(), base) }
+                .fold({ !it.complete && it.resources.isEmpty() }, { it is IllegalArgumentException }))
             assertThrows(IllegalArgumentException::class.java) { WebDavXml.parseMutationStatus(bytes.inputStream(), base) }
         }
         reject(ByteArray(WebDavXml.MAX_BYTES + 1) { ' '.code.toByte() })
@@ -662,7 +666,7 @@ class RemotePublicationTest {
                 else -> Reply(207, resource(request.path))
             }
         }) { session ->
-            session.publishNoReplace("/original", "/.backup", tag)
+            session.publishNoReplace("/original", "/.backup", tagged("/original"))
             assertThrows(FsException::class.java) { session.stat("/.backup") }
             session.restoreBackup("/.backup", "/original", EntryType.FILE)
         }
@@ -823,7 +827,7 @@ class RemotePublicationTest {
 
     @Test fun conditionalMoveDoesNotAssume412IsACollision() {
         withServer({ if (it.method == "PROPFIND") Reply(207, resource("/stage")) else Reply(412) }) {
-            val error = assertThrows(FsException::class.java) { it.publishNoReplace("/stage", "/target", tag) }
+            val error = assertThrows(FsException::class.java) { it.publishNoReplace("/stage", "/target", tagged("/stage")) }
             assertEquals(FsError.IO, error.error)
             assertTrue(error.message!!.contains("condition failed"))
         }
@@ -840,14 +844,12 @@ class RemotePublicationTest {
         assertEquals("*", requests.single().headers.getFirst("If-None-Match"))
     }
 
-    @Test fun receiptRefusesExistingStageAndLegacySaveKeepsItsContract() {
-        withServer({ if (it.headers.getFirst("If-None-Match") == "*") Reply(412) else Reply(204) }) { session ->
+    @Test fun receiptRefusesExistingStage() {
+        withServer({ if (it.headers.getFirst("If-None-Match") == "*") Reply(412) else Reply(201) }) { session ->
             val error = assertThrows(FsException::class.java) { session.writeWithReceipt("/.stage") { it.write(1) } }
             assertEquals(FsError.EXISTS, error.error)
-            assertFalse(session.replaceContents("/existing") { it.write(2) })
         }
-        assertEquals(listOf("/.stage", "/existing"), requests.map { it.path })
-        assertNull(requests.last().headers.getFirst("If-None-Match"))
+        assertEquals(listOf("/.stage"), requests.map { it.path })
     }
 
     @Test fun throwingWriterDoesNotFinishAPartialPut() {
@@ -882,7 +884,7 @@ class RemotePublicationTest {
 
     @Test fun conditionalMoveReportsConfirmedCollision() {
         withServer({ if (it.method == "PROPFIND") Reply(207, resource(it.path)) else Reply(412) }) {
-            val error = assertThrows(FsException::class.java) { it.publishNoReplace("/stage", "/new", tag) }
+            val error = assertThrows(FsException::class.java) { it.publishNoReplace("/stage", "/new", tagged("/stage")) }
             assertEquals(FsError.EXISTS, error.error)
         }
     }
@@ -891,7 +893,7 @@ class RemotePublicationTest {
         for (code in listOf(200, 204)) {
             withServer({ if (it.method == "PROPFIND") Reply(207, resource(it.path)) else Reply(code) }) {
                 assertTrue(it.moveChangesValidators)
-                val error = assertThrows(FsException::class.java) { it.publishNoReplace("/stage", "/new", tag) }
+                val error = assertThrows(FsException::class.java) { it.publishNoReplace("/stage", "/new", tagged("/stage")) }
                 assertEquals(FsError.IO, error.error)
                 assertTrue(error.message!!.contains("/stage") && error.message!!.contains("/new"))
                 assertEquals(tag, requests.last().headers.getFirst("If-Match"))
@@ -958,8 +960,7 @@ class RemotePublicationTest {
         val operations = listOf<Pair<String, (WebDavSession) -> Unit>>(
             "delete" to { it.delete("/item") },
             "backup" to { it.deleteBackup("/item", weakEntry("/item", now)) },
-            "publish" to { it.publishNoReplace("/item", "/target", "W/$tag") },
-            "publishEntry" to { it.publishNoReplace("/item", "/target", weakEntry("/item", now)) },
+            "publish" to { it.publishNoReplace("/item", "/target", weakEntry("/item", now)) },
             "check" to { it.checkPublish("/item", weakEntry("/item", now)) },
         )
         for ((name, operation) in operations) {
@@ -1007,7 +1008,7 @@ class RemotePublicationTest {
             val delete = assertThrows(FsException::class.java) { session.delete("/item") }
             assertEquals(FsError.UNSUPPORTED, delete.error)
             assertEquals("WebDAV deletion requires a strong ETag", delete.message)
-            val publish = assertThrows(FsException::class.java) { session.publishNoReplace("/item", "/target", "W/$tag") }
+            val publish = assertThrows(FsException::class.java) { session.publishNoReplace("/item", "/target", weakEntry("/item", old)) }
             assertEquals(FsError.UNSUPPORTED, publish.error)
             assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started) < 5_000)
         }

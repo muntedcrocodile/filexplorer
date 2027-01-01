@@ -187,7 +187,7 @@ class RemoteLifetimeTest {
             val job = launch(Dispatchers.IO) {
                 withRemoteCancellation {
                     runCatching {
-                        RemoteFileSystem(pool).openOutput(root.copy(path = "/stage")).use { it.write(1) }
+                        RemoteFileSystem(pool).writeWithReceipt(root.copy(path = "/stage")) { it.write(1) }
                     }
                 }
             }

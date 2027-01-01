@@ -141,15 +141,15 @@ class CancelledSignInTest {
                 object : FilterInputStream(Files.newInputStream(file(path)).also { it.skip(offset) }) {
                     override fun read(b: ByteArray, off: Int, len: Int): Int { request(); return super.read(b, off, len) }
                 }
-            override fun openOutput(path: String, append: Boolean): OutputStream = object : FilterOutputStream(Files.newOutputStream(
-                file(path), StandardOpenOption.CREATE, if (append) StandardOpenOption.APPEND else StandardOpenOption.TRUNCATE_EXISTING)) {
+            override fun openOutput(path: String): OutputStream = object : FilterOutputStream(Files.newOutputStream(
+                file(path), StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING)) {
                 override fun write(b: ByteArray, off: Int, len: Int) {
                     if (cut.upload && !wasCut) end(broken = true)
                     request()
                     out.write(b, off, len)
                 }
             }
-            override fun openStage(expected: RemoteStat) = openOutput(expected.path, append = false)
+            override fun openStage(expected: RemoteStat) = openOutput(expected.path)
             override fun mkdir(path: String) { Files.createDirectory(file(path)) }
             override fun createFile(path: String) { Files.createFile(file(path)) }
             override fun delete(path: String) { Files.delete(file(path)); deleted += path }
@@ -160,7 +160,7 @@ class CancelledSignInTest {
                 return true
             }
             override fun setMode(path: String, mode: Int) { file(path) }
-            override fun capabilities() = Capabilities(write = true, rename = true, chmod = true, setModified = true, nativeMove = true,
+            override fun capabilities() = Capabilities(write = true, chmod = true, setModified = true, nativeMove = true,
                 emptyOnlyDelete = true, publishNoReplace = true, recoverableReplace = true)
             override fun close() { open = false }
         }
@@ -237,7 +237,7 @@ class CancelledSignInTest {
         }
         try {
             val journal = JobJournal(here.resolve("jobs").toFile())
-            val queue = JobQueue({ journal }, mapOf(job.kind.kind to WithoutWaits(job.kind)), foreground, { error("No Android context") }, owner)
+            val queue = JobQueue({ journal }, mapOf(job.kind.kind to WithoutWaits(job.kind)), foreground, owner)
             queue.start()
             val id = queue.submit(job.kind.kind, "Job", job.spec)
             await({ "the job is not listed" }) { queue.jobs.value.any { it.id == id } }
@@ -426,7 +426,7 @@ class CancelledSignInTest {
         val before = Server(disk, Cut(between = 8))
         before.store.password("right")
         val spec = withRemoteCancellation { transfer(before.sources(), to.loc(), move = false) }.spec
-        val stopped = JobQueue({ JobJournal(here.resolve("old").toFile()) }, mapOf(kind to WithoutWaits(TransferJob)), foreground, { error("No Android context") })
+        val stopped = JobQueue({ JobJournal(here.resolve("old").toFile()) }, mapOf(kind to WithoutWaits(TransferJob)), foreground)
         stopped.start()
         val id = stopped.submit(kind, "Job", spec)
         await({ "no question before the stop: ${stopped.jobs.value}" }) { question() != null }
@@ -439,7 +439,7 @@ class CancelledSignInTest {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val workspace = WorkspaceStore(scope, { to.toString() })
         val refreshing = RefreshingJob(WithoutWaits(TransferJob)) { workspace.refreshShowing(null) }
-        val queue = JobQueue({ JobJournal(jobs.toFile()) }, mapOf(kind to refreshing), foreground, { error("No Android context") })
+        val queue = JobQueue({ JobJournal(jobs.toFile()) }, mapOf(kind to refreshing), foreground)
         fun now() = queue.jobs.value.singleOrNull { it.id == id }
         var tab = ""
         fun shown() = workspace.dirs.value[tab]

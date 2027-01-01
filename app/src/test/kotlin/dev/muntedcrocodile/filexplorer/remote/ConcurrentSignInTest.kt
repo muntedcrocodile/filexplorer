@@ -336,7 +336,7 @@ class ConcurrentSignInTest {
             override suspend fun run(spec: JSONObject, ctx: JobContext) = login(current)
         }
         val journal = JobJournal(temp.newFolder())
-        val queue = JobQueue({ journal }, mapOf("test" to kind), foreground, { error("No Android context") }, owner).also { it.start() }
+        val queue = JobQueue({ journal }, mapOf("test" to kind), foreground, owner).also { it.start() }
         suspend fun ends(id: String, status: JobStatus) = withTimeout(20_000) {
             queue.jobs.first { all -> all.any { it.id == id && (it.status.finished || it.status == status) && it.status != JobStatus.RUNNING } }
                 .single { it.id == id }.also { assertEquals("${it.current}", status, it.status) }
