@@ -18,11 +18,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.remote.Remote
-import dev.muntedcrocodile.filexplorer.terminal.ShellSession
+import dev.muntedcrocodile.filexplorer.terminal.LocalShellSession
 import dev.muntedcrocodile.filexplorer.terminal.SshSessions
 import dev.muntedcrocodile.filexplorer.terminal.TerminalPane
 import dev.muntedcrocodile.filexplorer.terminal.TerminalRegistry
-import dev.muntedcrocodile.filexplorer.terminal.changes
 import dev.muntedcrocodile.filexplorer.workspace.Workspace
 import dev.muntedcrocodile.filexplorer.workspace.remoteOrigin
 import kotlinx.coroutines.CoroutineScope
@@ -63,7 +62,7 @@ object FeatureScreens {
     /** One-line shell status for the tabs drawer. */
     fun terminalState(tabId: String): String? {
         val s = TerminalRegistry.get(tabId) ?: return null
-        return if (s.exitCode.value != null) "Shell exited" else s.cwd.value?.let { "Shell in $it" } ?: "Shell open"
+        return if (s.exitCode.value != null) "Shell exited" else s.folder.value.cwd?.let { "Shell in $it" } ?: "Shell open"
     }
 
     /** [low]: the terminal needs what little height there is. */
@@ -98,13 +97,13 @@ object FeatureScreens {
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
-    private val observers = mutableMapOf<String, Pair<ShellSession, Job>>()
+    private val observers = mutableMapOf<String, Pair<LocalShellSession, Job>>()
 
-    private fun observe(session: ShellSession, id: String) {
+    private fun observe(session: LocalShellSession, id: String) {
         if (observers[id]?.first === session) return
         observers.remove(id)?.second?.cancel()
         val job = scope.launch {
-            session.changes().collect {
+            session.folder.collect {
                 if (TerminalRegistry.get(id) === session) report(id, session)
             }
         }
@@ -112,10 +111,9 @@ object FeatureScreens {
     }
 
     // Re-read the latest snapshot on Main. A queued emission may predate another request.
-    private fun report(id: String, session: ShellSession) {
-        val waiting = session.pendingCd.value != null
-        val connected = session.syncAvailable.value && session.exitCode.value == null
-        Workspace.shellReport(id, waiting, session.cwd.value, connected)
+    private fun report(id: String, session: LocalShellSession) {
+        val folder = session.folder.value
+        Workspace.shellReport(id, folder.pending != null, folder.cwd, folder.synced && session.exitCode.value == null)
     }
 
     /** The local path each tab last asked its shell for. A rejection is always about that one. */
@@ -153,7 +151,7 @@ object FeatureScreens {
 
         Workspace.requestShell = { id, path ->
             val session = TerminalRegistry.get(id)
-            if (session == null || session.exitCode.value != null || !session.syncAvailable.value) false
+            if (session == null || session.exitCode.value != null || !session.folder.value.synced) false
             else {
                 observe(session, id)
                 requested[id] = path
@@ -163,7 +161,7 @@ object FeatureScreens {
                 true
             }
         }
-        Workspace.onRejected = { AppState.show(shellStayedMessage(requested.remove(it), TerminalRegistry.get(it)?.lastCdError?.value)) }
+        Workspace.onRejected = { AppState.show(shellStayedMessage(requested.remove(it), TerminalRegistry.get(it)?.folder?.value?.error)) }
         Workspace.onNavigate = { Integration.cancelAdmission(it); AppState.clearSelection(it) }
         Workspace.closeListeners += { id ->
             observers.remove(id)?.second?.cancel()

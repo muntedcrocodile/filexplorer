@@ -142,11 +142,13 @@ class LocalShellSessionTest {
                 TerminalRegistry.close("closed")
                 assertTrue(folder.mkdirs()) // the preparation goes on
                 running.exit!!(0)
+                assertTrue("Linux can't be removed yet", TerminalRegistry.inUse(ShellKind.LINUX))
                 assertEquals("only running shells need the service", 0, TerminalRegistry.liveCount.value)
                 assertTrue(folder.exists())
                 closed.turn()
                 assertFalse(closed.isAlive)
                 assertEquals("given back", 0, cache.list()!!.size)
+                assertFalse(TerminalRegistry.inUse(ShellKind.LINUX))
                 TerminalRegistry.close("running")
             }
         }
@@ -365,7 +367,7 @@ class LocalShellSessionTest {
         assertTrue(session.isPreparing)
         assertTrue("Starting Linux…" in session.terminal.emulator.screen.transcriptText)
         session.requestCd("/opened/meanwhile")
-        assertEquals("/opened/meanwhile", session.pendingCd.value)
+        assertEquals("/opened/meanwhile", session.folder.value.pending)
         session.turn()
         assertTrue(session.isAlive)
         assertEquals(1, counted.users)
@@ -437,8 +439,8 @@ class LocalShellSessionTest {
         session.startIfNeeded()
         session.turn()
         session.requestCd("/somewhere")
-        assertNull(session.pendingCd.value)
-        assertEquals("Shell directory sync is unavailable", session.lastCdError.value)
+        assertNull(session.folder.value.pending)
+        assertEquals("Shell directory sync is unavailable", session.folder.value.error)
         session.exit!!(0)
     }
 
@@ -508,14 +510,14 @@ class LocalShellSessionTest {
         session.report(ShellProtocol.Message.Cwd("/a"))
         var looks = 0
         var seen: String? = null
-        val looking = launch { session.changes().collect { looks++; seen = session.lastCdError.value } }
+        val looking = launch { session.folder.collect { looks++; seen = it.error } }
         delay(100)
         val before = looks
         assertTrue(before > 0)
         session.requestCd("/locked")
-        assertEquals("/locked", session.pendingCd.value)
+        assertEquals("/locked", session.folder.value.pending)
         session.report(ShellProtocol.Message.CdError(1, "/locked", "denied"))
-        assertNull(session.pendingCd.value)
+        assertNull(session.folder.value.pending)
         withTimeout(5000) { while (looks == before) delay(5) }
         assertEquals("/locked: permission denied", seen)
         looking.cancel()
@@ -527,7 +529,7 @@ class LocalShellSessionTest {
 
     @Test fun waitsForReadyAndKeepsOnlyLatestRequest() {
         sync.handle(ShellProtocol.Message.Cwd("/unexpected"))
-        assertNull(sync.cwd.value)
+        assertNull(sync.folder.value.cwd)
         sync.requestCd("/first")
         sync.requestCd("/next")
         assertTrue(sent.isEmpty())
@@ -535,8 +537,8 @@ class LocalShellSessionTest {
         sync.handle(ready)
         assertEquals(listOf("/next"), sent)
         sync.handle(ShellProtocol.Message.CdOk(2, "/next"))
-        assertEquals("/next", sync.cwd.value)
-        assertNull(sync.pendingCd.value)
+        assertEquals("/next", sync.folder.value.cwd)
+        assertNull(sync.folder.value.pending)
     }
 
     @Test fun aRefusedFolderIsForgottenOnceTheShellIsSomewhereElseOrWhereTheUserWants() {
@@ -546,13 +548,13 @@ class LocalShellSessionTest {
         sync.handle(ShellProtocol.Message.Cwd("/a"))
         sync.refuse("no")
         sync.handle(ShellProtocol.Message.Idle)
-        assertEquals("no", sync.lastCdError.value)
+        assertEquals("no", sync.folder.value.error)
         sync.handle(ShellProtocol.Message.Cwd("/b"))
-        assertNull(sync.lastCdError.value)
+        assertNull(sync.folder.value.error)
         sync.refuse("no")
         sync.requestCd("/b")
-        assertNull(sync.lastCdError.value)
-        assertNull(sync.pendingCd.value)
+        assertNull(sync.folder.value.error)
+        assertNull(sync.folder.value.pending)
     }
 
     @Test fun unavailableOrMismatchedChannelCannotPublishPaths() {
@@ -561,10 +563,10 @@ class LocalShellSessionTest {
         sync.handle(ready)
         sync.handle(ShellProtocol.Message.Cwd("/unexpected"))
         assertTrue(sent.isEmpty())
-        assertFalse(sync.syncAvailable.value)
-        assertNull(sync.cwd.value)
-        assertNull(sync.pendingCd.value)
-        assertNotNull(sync.lastCdError.value)
+        assertFalse(sync.folder.value.synced)
+        assertNull(sync.folder.value.cwd)
+        assertNull(sync.folder.value.pending)
+        assertNotNull(sync.folder.value.error)
     }
 
     @Test fun closureClearsPendingStateAndRejectsLateReports() {
@@ -574,24 +576,24 @@ class LocalShellSessionTest {
         sync.stop(clearCwd = true)
         sync.handle(ShellProtocol.Message.CdOk(1, "/new"))
         sync.unavailable()
-        assertFalse(sync.syncAvailable.value)
-        assertNull(sync.pendingCd.value)
-        assertNull(sync.lastCdError.value)
-        assertNull(sync.cwd.value)
+        assertFalse(sync.folder.value.synced)
+        assertNull(sync.folder.value.pending)
+        assertNull(sync.folder.value.error)
+        assertNull(sync.folder.value.cwd)
     }
 
     @Test fun eofCancelsRequestAndRestartRequiresNewHandshake() {
         sync.handle(ready)
         sync.requestCd("/new")
         sync.unavailable()
-        assertNull(sync.pendingCd.value)
-        assertNotNull(sync.lastCdError.value)
+        assertNull(sync.folder.value.pending)
+        assertNotNull(sync.folder.value.error)
         sync.stop()
         sync.start()
-        assertFalse(sync.syncAvailable.value)
-        assertNull(sync.lastCdError.value)
+        assertFalse(sync.folder.value.synced)
+        assertNull(sync.folder.value.error)
         sync.handle(ready)
-        assertTrue(sync.syncAvailable.value)
+        assertTrue(sync.folder.value.synced)
         assertEquals(listOf("/new"), sent)
     }
 }

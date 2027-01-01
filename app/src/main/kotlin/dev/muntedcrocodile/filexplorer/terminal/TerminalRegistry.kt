@@ -3,7 +3,10 @@ package dev.muntedcrocodile.filexplorer.terminal
 
 import android.content.Context
 import android.os.Looper
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -13,22 +16,25 @@ import kotlinx.coroutines.flow.asStateFlow
  * [TerminalService] keeps the process in the foreground while any shell is running.
  * Main thread only.
  */
-object TerminalRegistry {
-    private data class Key(val tabId: String, val kind: ShellKind)
-
-    private val sessions = LinkedHashMap<Key, LocalShellSession>()
+internal object TerminalRegistry {
     /**
-     * The kind each tab shows. A tab can keep a running shell of the other kind. The entry of a closed tab stays:
-     * a pane that is still drawn would take its loss for a change and start another shell.
+     * The local shells of a tab. It can keep a running one of the kind that it does not show. The record of a closed
+     * tab stays: a pane that is still drawn would take its loss for a change and start another shell.
      */
-    private val shown = mutableStateMapOf<String, ShellKind>()
-    /** Where each tab's first shell started. */
-    private val firstDirs = mutableMapOf<String, String>()
-    // Hold closing sessions (and the service) until the transport has reaped its supervisor. One that
-    // is still being prepared uses the temporary folder, so it is held too.
+    private class Tab(kind: ShellKind) {
+        /** The kind that the tab shows. Compose sees when it changes. */
+        var kind by mutableStateOf(kind)
+        /** Where the tab's first shell started. */
+        var firstDir: String? = null
+        val sessions = LinkedHashMap<ShellKind, LocalShellSession>()
+        val shown get() = sessions[kind]
+    }
+
+    private val tabs = mutableStateMapOf<String, Tab>()
+    /** Sessions that left their tab. Each stays here until its shell is prepared or the transport has reaped its supervisor. */
     private val retiring = mutableSetOf<LocalShellSession>()
     /** The terminal that the user sees. */
-    private var onScreen: Key? = null
+    private var onScreen: Pair<String, ShellKind>? = null
     private var appContext: Context? = null
     internal var temp: ShellTemp? = null // tests replace this and [create]
     internal var create: (Context, String, ShellKind, String, () -> Unit) -> LocalShellSession =
@@ -44,17 +50,19 @@ object TerminalRegistry {
         temp = ShellTemp(context.applicationContext.cacheDir).also { it.clear() }
     }
 
-    /** Returns the session of the kind that the tab shows, ready to start in [startDir] after layout. */
-    fun getOrStart(context: Context, tabId: String, startDir: String): ShellSession {
+    private fun tab(context: Context, tabId: String): Tab {
         checkMain()
-        val key = Key(tabId, shown.getOrPut(tabId) { ShellKind.preferred(context) })
-        sessions[key]?.let { return it }
-        val app = context.applicationContext
-        appContext = app
-        val session = create(app, startDir, key.kind, firstDirs.getOrPut(tabId) { startDir }) { changed() }
-        sessions[key] = session
-        changed()
-        return session
+        return tabs.getOrPut(tabId) { Tab(ShellKind.preferred(context)) }
+    }
+
+    /** Returns the session of the kind that the tab shows, ready to start in [startDir] after layout. */
+    fun getOrStart(context: Context, tabId: String, startDir: String): LocalShellSession {
+        val tab = tab(context, tabId)
+        return tab.sessions.getOrPut(tab.kind) {
+            val app = context.applicationContext
+            appContext = app
+            create(app, startDir, tab.kind, tab.firstDir ?: startDir.also { tab.firstDir = it }, ::changed)
+        }
     }
 
     /**
@@ -62,16 +70,16 @@ object TerminalRegistry {
      * in the folder of the shell that showed before, or in [startDir].
      */
     fun choose(context: Context, tabId: String, kind: ShellKind, startDir: String) {
-        checkMain()
-        val folder = sessions[Key(tabId, kind(tabId))]?.cwd?.value ?: startDir
-        shown[tabId] = kind
+        val tab = tab(context, tabId)
+        val folder = tab.shown?.folder?.value?.cwd ?: startDir
+        tab.kind = kind
         ShellKind.prefer(context, kind)
         getOrStart(context, tabId, folder)
     }
 
     /** What the menu says about this kind of shell in the tab. */
     fun state(tabId: String, kind: ShellKind): String {
-        val session = sessions[Key(tabId, kind)]
+        val session = tabs[tabId]?.sessions?.get(kind)
         return when {
             kind == kind(tabId) -> "On screen"
             session == null -> "Not started yet"
@@ -80,19 +88,18 @@ object TerminalRegistry {
         }
     }
 
-    /** The kind that the tab shows. Compose sees when it changes. */
-    fun kind(tabId: String): ShellKind = shown[tabId] ?: ShellKind.ANDROID
+    fun kind(tabId: String): ShellKind = tabs[tabId]?.kind ?: ShellKind.ANDROID
 
     /** The session that the tab shows. */
-    fun get(tabId: String): ShellSession? {
+    fun get(tabId: String): LocalShellSession? {
         checkMain()
-        return sessions[Key(tabId, kind(tabId))]?.takeUnless { it.exitCode.value == LocalShellSession.CLOSED }
+        return tabs[tabId]?.shown?.takeUnless { it.exitCode.value == LocalShellSession.CLOSED }
     }
 
     /** Every session of the tab, also one that is not shown. */
-    fun all(tabId: String): List<ShellSession> {
+    fun all(tabId: String): List<LocalShellSession> {
         checkMain()
-        return sessions.filterKeys { it.tabId == tabId }.values.toList()
+        return tabs[tabId]?.sessions?.values.orEmpty().toList()
     }
 
     /** False for a shell that was told to end, even before its process is gone. */
@@ -100,38 +107,34 @@ object TerminalRegistry {
         all(tabId).any { it.terminal.isRunning && it.exitCode.value != LocalShellSession.CLOSED }
 
     /** True while a shell of this kind runs, starts or is still being stopped. */
-    internal fun inUse(kind: ShellKind): Boolean {
+    fun inUse(kind: ShellKind): Boolean {
         checkMain()
-        return (retiring + sessions.values).any { it.kind == kind && (it.isAlive || it.isPreparing) }
+        return held().any { it.kind == kind }
     }
 
     /** Hangs up the tab's shells and forgets the sessions. */
     fun close(tabId: String) {
-        checkMain()
-        firstDirs.remove(tabId)
-        val ending = sessions.keys.filter { it.tabId == tabId }.mapNotNull(sessions::remove)
-        if (ending.isEmpty()) return
-        ending.forEach(::retire)
+        val ending = all(tabId)
+        retiring += ending
+        tabs[tabId]?.firstDir = null
+        tabs[tabId]?.sessions?.clear()
+        ending.forEach { it.close() }
         changed()
     }
 
+    /** The sessions stay CLOSED across page switches and Activity recreation. Only the end of the tab forgets them. */
     fun closeAll() {
         checkMain()
-        // Keep CLOSED at tab scope across page switches and Activity recreation.
-        // These sessions stay counted until reaped. Only tab removal forgets them.
-        sessions.values.toList().forEach { it.close() }
+        tabs.keys.toList().flatMap(::all).forEach { it.close() }
         changed()
     }
 
     /** Starts the shell that the tab shows again, in the folder of the tab. A closed session never runs again, so a new one takes its place. */
-    internal fun restart(context: Context, tabId: String, startDir: String): ShellSession {
-        checkMain()
-        val key = Key(tabId, kind(tabId))
-        val closed = sessions[key]?.takeIf { it.exitCode.value == LocalShellSession.CLOSED }
-            ?: return getOrStart(context, tabId, startDir).also { it.restart(startDir) }
-        sessions.remove(key)
-        retire(closed)
-        changed()
+    fun restart(context: Context, tabId: String, startDir: String): LocalShellSession {
+        val session = getOrStart(context, tabId, startDir)
+        if (session.exitCode.value != LocalShellSession.CLOSED) return session.also { it.restart(startDir) }
+        retiring += session
+        tabs[tabId]?.sessions?.remove(kind(tabId))
         return getOrStart(context, tabId, startDir)
     }
 
@@ -139,33 +142,32 @@ object TerminalRegistry {
      * Call it when the tab's terminal comes on screen. A shell that ended before is started again, once.
      * One that could not start stays, so that the user can read why.
      */
-    internal fun entered(context: Context, tabId: String, startDir: String): ShellSession {
-        checkMain()
-        val key = Key(tabId, kind(tabId))
-        val wasOnScreen = onScreen == key
-        onScreen = key
-        val exitCode = sessions[key]?.exitCode?.value
-        return if (wasOnScreen || exitCode == null || exitCode == LocalShellSession.NOT_STARTED) getOrStart(context, tabId, startDir)
+    fun entered(context: Context, tabId: String, startDir: String): LocalShellSession {
+        val session = getOrStart(context, tabId, startDir)
+        val entered = tabId to kind(tabId)
+        val wasOnScreen = onScreen == entered
+        onScreen = entered
+        val exitCode = session.exitCode.value
+        return if (wasOnScreen || exitCode == null || exitCode == LocalShellSession.NOT_STARTED) session
         else restart(context, tabId, startDir)
     }
 
     /** Call it when the terminal leaves the screen. [recreating]: Android only replaces the Activity, and the terminal is back at once. */
-    internal fun left(recreating: Boolean) {
+    fun left(recreating: Boolean) {
         checkMain()
         if (!recreating) onScreen = null
     }
 
-    private fun retire(session: LocalShellSession) {
-        if (session.isAlive || session.isPreparing) retiring += session
-        session.close()
-    }
+    /** The sessions that keep the temporary folder and the Linux system: their shell is being prepared, runs or is not reaped yet. */
+    private fun held() = (retiring + tabs.values.flatMap { it.sessions.values }).filter { it.isAlive || it.isPreparing }
 
+    /** A session calls it whenever its shell runs, is gone or could not be prepared. */
     private fun changed() {
-        retiring.removeAll { !it.isAlive && !it.isPreparing }
-        val all = retiring + sessions.values
-        val live = all.count { it.isAlive }
+        val held = held()
+        retiring.retainAll(held.toSet())
+        val live = held.count { it.isAlive }
         _liveCount.value = live
-        temp?.running(live + all.count { it.isPreparing })
+        temp?.running(held.size)
         appContext?.let { TerminalService.sync(it, live) }
     }
 

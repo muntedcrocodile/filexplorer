@@ -81,7 +81,7 @@ class ShellSwitchTest {
             TerminalRegistry.close(tab)
             // A pane that is drawn once more after this must not see another kind and start a shell of it.
             assertEquals(LINUX, TerminalRegistry.kind(tab))
-            assertEquals(emptyList<ShellSession>(), TerminalRegistry.all(tab))
+            assertEquals(emptyList<LocalShellSession>(), TerminalRegistry.all(tab))
         } finally {
             TerminalRegistry.close(tab)
         }

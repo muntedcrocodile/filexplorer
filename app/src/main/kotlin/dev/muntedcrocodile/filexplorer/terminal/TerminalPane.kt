@@ -82,20 +82,17 @@ private val Danger = Color(TerminalTheme.DANGER)
  * extra-key strip sits above the soft keyboard. The shell is owned by [TerminalRegistry]
  * and survives this composable and its Activity.
  *
- * [startDir] is where a new shell starts, the first one or one after an end. To follow explorer navigation
- * call `TerminalRegistry.get(tabId)?.requestCd(dir)`.
+ * [startDir] is where a new shell starts, the first one or one after an end.
  * [low]: there is little height, so the line with the folder is left out. The sign of the shell is then in
  * the corner, and a key opens the menu that the bottom bar opens otherwise.
  */
 @Composable
-fun TerminalPane(tabId: String, startDir: String, low: Boolean, modifier: Modifier, onShown: (ShellSession) -> Unit) {
+internal fun TerminalPane(tabId: String, startDir: String, low: Boolean, modifier: Modifier, onShown: (LocalShellSession) -> Unit) {
     val context = LocalContext.current
     var session by remember(tabId, TerminalRegistry.kind(tabId)) { mutableStateOf(TerminalRegistry.getOrStart(context, tabId, startDir)) }
     val kind = TerminalRegistry.kind(tabId)
-    val cwd by session.cwd.collectAsState()
-    val pending by session.pendingCd.collectAsState()
+    val folder by session.folder.collectAsState()
     val lastExit by session.exitCode.collectAsState()
-    val cdError by session.lastCdError.collectAsState()
     val latestStartDir by rememberUpdatedState(startDir)
     val activity = LocalActivity.current
     // False until a shell that ended before has been started again, so that its end does not flash up.
@@ -114,11 +111,11 @@ fun TerminalPane(tabId: String, startDir: String, low: Boolean, modifier: Modifi
 
     Column(modifier.background(Bg).imePadding()) {
         if (low) ShellMarker(kind) else FolderLine(
-            visibleName(cwd ?: if (exitCode != null) "Shell stopped" else if (cdError != null) startDir else "Starting shell…"),
+            visibleName(folder.cwd ?: if (exitCode != null) "Shell stopped" else if (folder.error != null) startDir else "Starting shell…"),
             kind, onChoose = { TerminalRegistry.choose(context, tabId, it, startDir) },
         )
-        pending?.let { Banner("Waiting for an idle prompt to cd to ${visibleName(it)} — typing still goes to the running program", Warn) }
-        cdError?.let { Banner("Directory sync failed: ${visibleName(it)}", Danger) }
+        folder.pending?.let { Banner("Waiting for an idle prompt to cd to ${visibleName(it)} — typing still goes to the running program", Warn) }
+        folder.error?.let { Banner("Directory sync failed: ${visibleName(it)}", Danger) }
         exitCode?.let { code ->
             Banner(
                 when (code) {
