@@ -25,6 +25,7 @@ import dev.muntedcrocodile.filexplorer.jobs.JobRecord
 import dev.muntedcrocodile.filexplorer.jobs.JobSnapshot
 import dev.muntedcrocodile.filexplorer.jobs.JobStatus
 import dev.muntedcrocodile.filexplorer.jobs.RESUME_CONFIRMATION
+import dev.muntedcrocodile.filexplorer.remote.LocalNetworkPause
 import dev.muntedcrocodile.filexplorer.remote.WebDavCollections
 import dev.muntedcrocodile.filexplorer.remote.webDavDeletePrefix
 import dev.muntedcrocodile.filexplorer.remote.webDavIsolationName
@@ -143,10 +144,12 @@ class OperationJournalTest {
         lateinit var isolated: String
         var restores = 0
         var deletes = 0
+        var failure: FsException? = null
         override fun handles(location: Location) = location is Location.Remote && location.connectionId == original.connectionId
         override fun isWebDav(location: Location.Remote) = handles(location)
         override fun capabilities(location: Location) = Capabilities()
         override fun stat(location: Location): Entry {
+            failure?.let { throw it }
             if (location.name !in folders) throw FsException(FsError.NOT_FOUND, "missing")
             return Entry(location, location.name, EntryType.DIRECTORY, etag = "\"confirmed\"")
         }
@@ -191,6 +194,46 @@ class OperationJournalTest {
         assertEquals(ItemOutcome.FAILED, next.results.single().outcome)
         assertTrue(next.results.single().message!!.contains("Restored"))
         assertFalse(next.state.has("isolation"))
+    }
+
+    /** What a connection reports while Android does not allow access to the local network. */
+    private fun blocked() = FsException(FsError.DISCONNECTED, "Not allowed",
+        LocalNetworkPause("Allow it, then choose Resume."))
+
+    private fun assertPausesForPermission(run: suspend () -> Unit) {
+        val failure = assertThrows(FsException::class.java) { runBlocking { run() } }
+        assertEquals("Allow it, then choose Resume.",
+            (failure.cause as LocalNetworkPause).prompt)
+    }
+
+    @Test fun anInterruptedDeleteWaitsForThePermissionAndThenRestoresTheFolder() {
+        val dav = Collections()
+        val (spec, next) = interruptedCollection(dav)
+        dav.failure = blocked()
+        assertPausesForPermission { DeleteJob.run(spec, next) }
+        assertTrue(next.results.isEmpty())
+        assertEquals(dav.isolated, next.state.getJSONObject("isolation").getString("hidden"))
+        dav.failure = null
+        runBlocking { DeleteJob.run(spec, next) }
+        assertEquals(1, dav.restores)
+        assertEquals(setOf(dav.original.name, dav.unrelated), dav.folders)
+        assertTrue(next.results.single().message!!.contains("Restored"))
+    }
+
+    @Test fun anInterruptedCopyWaitsForThePermissionAndThenFinishes() {
+        val other = Files.writeString(source.resolve("other"), "second")
+        val spec = move(source).put("move", false)
+        val next = interrupt(TransferJob.kind, spec) { TransferJob.run(spec, it) }
+        var allowed = false
+        FileSystems.register(object : TransferTestFs(root) {
+            override fun stat(location: Location): Entry =
+                if (!allowed && location == dest.loc()) throw blocked() else super.stat(location)
+        })
+        assertPausesForPermission { TransferJob.run(spec, next) }
+        allowed = true
+        runBlocking { TransferJob.run(spec, next) }
+        assertEquals("verified", Files.readString(dest.resolve("source/file")))
+        assertEquals("second", Files.readString(dest.resolve("source/${other.fileName}")))
     }
 
     @Test fun recreatedWebDavFolderBlocksRestoreAndReportsBothNames() {

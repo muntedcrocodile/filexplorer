@@ -22,13 +22,16 @@ import dev.muntedcrocodile.filexplorer.jobs.JobContext
 import dev.muntedcrocodile.filexplorer.jobs.Leftovers
 import dev.muntedcrocodile.filexplorer.jobs.SignOfLife
 import dev.muntedcrocodile.filexplorer.jobs.Transfer
+import dev.muntedcrocodile.filexplorer.remote.LocalNetwork
 import dev.muntedcrocodile.filexplorer.remote.Protocol
 import dev.muntedcrocodile.filexplorer.remote.Remote
+import dev.muntedcrocodile.filexplorer.remote.RemoteCancellation
 import dev.muntedcrocodile.filexplorer.remote.RemoteFileSystem
 import dev.muntedcrocodile.filexplorer.remote.RemoteNotes
 import dev.muntedcrocodile.filexplorer.remote.SftpChecks
 import dev.muntedcrocodile.filexplorer.remote.WebDavSession
 import dev.muntedcrocodile.filexplorer.remote.signInGivenUp
+import dev.muntedcrocodile.filexplorer.remote.waitsForUser
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
@@ -129,6 +132,10 @@ internal class ArchivePublication(
      */
     private fun createStage(intent: JSONObject, parent: String, writeFailed: () -> Boolean, request: (Location) -> String?): String? {
         var sent = false
+        val scope = RemoteCancellation.current
+        scope?.unsent = RemoteCancellation.Unsent(
+            takeBack = { intent.put("refused", true); ctx.saveState() },
+            restore = { intent.remove("refused"); ctx.saveState() })
         try {
             return dest.mutate(parent) { dir -> sent = true; request(dir) }
         } catch (failure: FsException) {
@@ -137,6 +144,8 @@ internal class ArchivePublication(
                 else failure.error in setOf(FsError.ACCESS_DENIED, FsError.UNSUPPORTED, FsError.AUTH)
             if (!sent || (refused && !writeFailed())) intent.put("refused", true)
             throw failure
+        } finally {
+            scope?.unsent = null
         }
     }
 
@@ -169,6 +178,7 @@ internal class ArchivePublication(
         var writeFailed = false
         val counted: suspend (OutputStream) -> Unit = { output ->
             writeFailed = true
+            RemoteCancellation.current?.unsent = null
             write(object : java.io.FilterOutputStream(output) {
                 override fun write(b: Int) { out.write(b); digest.update(b.toByte()); length++ }
                 override fun write(b: ByteArray, off: Int, len: Int) { out.write(b, off, len); digest.update(b, off, len); length += len }
@@ -266,6 +276,8 @@ internal class ArchivePublication(
     }
 
     private fun failed(intent: JSONObject, failure: Throwable, validateLink: ((Entry) -> Boolean)? = null): Nothing {
+        // The server can't be asked now. The job pauses and keeps the intent, so [recover] cleans up later.
+        (failure as? FsException)?.let(LocalNetwork::pausing)?.let { throw it }
         // Then the job pauses, and [recover] looks after what is left when it goes on.
         val pausing = failure.signInGivenUp()
         try {
@@ -273,9 +285,12 @@ internal class ArchivePublication(
                 cleanup(intent, validateLink)
             } else if (!pausing) reportLeftover(intent, failure)
         } catch (cleanup: Exception) {
-            if (!pausing && cleanup.signInGivenUp() && failure !is CancellationException) {
-                cleanup.addSuppressed(failure)
-                throw cleanup // pauses, and the record of the stage stays
+            if (!pausing && failure !is CancellationException) {
+                val pause = if (cleanup.signInGivenUp()) cleanup else (cleanup as? FsException)?.let(LocalNetwork::pausing)
+                if (pause != null) {
+                    if (pause !== failure) pause.addSuppressed(failure)
+                    throw pause // and the record of the stage stays
+                }
             }
             if (failure !== cleanup) failure.addSuppressed(cleanup)
             if (!pausing) reportLeftover(intent, cleanup)
@@ -399,10 +414,12 @@ internal class ArchivePublication(
 
     /** Local and SAF files need both identity and content proof. Only a strong server
      * validator on an already recorded publication can stand in for a bounded re-read.
+     * [stageGone] allows a server file that no receipt was saved for: its contents are read, and
+     * nothing is left that this job could still publish.
      */
-    fun proves(proof: JSONObject, entry: Entry, moved: Boolean = false): Boolean {
+    fun proves(proof: JSONObject, entry: Entry, moved: Boolean = false, stageGone: Boolean = false): Boolean {
         val created = if (moved) pending?.optJSONObject("created") else null
-        if (moved && entry.location is Location.Remote && created == null) return false
+        if (moved && entry.location is Location.Remote && created == null && !stageGone) return false
         if (entry.location is Location.Local) {
             if (created != null) {
                 if (!created.identifies(entry) || !proof.has("sha256")) return false
@@ -453,7 +470,7 @@ internal class ArchivePublication(
     fun recover(): Entry? {
         val intent = pending ?: return null
         return try { reconcile(intent) } catch (failure: Exception) {
-            if (failure.signInGivenUp()) throw failure
+            if (failure.waitsForUser()) throw failure
             reportLeftover(intent, failure)
             throw failure
         }
@@ -480,7 +497,7 @@ internal class ArchivePublication(
             }
             val published = intent.optJSONObject("published")
             val staged = dest.existing(parent, temp)
-            if (result != null && (if (published != null) proves(published, result) else proves(sealed, result, moved = true))) {
+            if (result != null && (if (published != null) proves(published, result) else proves(sealed, result, moved = true, stageGone = staged == null))) {
                 if (staged == null) return result
                 if (result.location is Location.Remote) conflict("Both remote names exist. Check " + name + " and " + temp)
                 // The local link/unlink fallback can be interrupted with both names visible.
