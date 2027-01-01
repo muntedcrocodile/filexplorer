@@ -210,14 +210,10 @@ object HexFormat {
     /** One dump line: offset, [perRow] hex bytes (padded when [count] is short), then printable ASCII. */
     fun row(offset: Long, bytes: ByteArray, from: Int, count: Int, offsetDigits: Int, perRow: Int = ROW): String {
         val sb = StringBuilder(offsetDigits + 2 + perRow * 3 + 2 + perRow)
-        val off = java.lang.Long.toHexString(offset)
-        repeat(offsetDigits - off.length) { sb.append('0') }
-        sb.append(off).append("  ")
+        val hex = java.util.HexFormat.of()
+        sb.append(hex.toHexDigits(offset, offsetDigits)).append("  ")
         for (k in 0 until perRow) {
-            if (k < count) {
-                val v = bytes[from + k].toInt() and 0xff
-                sb.append(HEX[v ushr 4]).append(HEX[v and 15])
-            } else sb.append("  ")
+            sb.append(if (k < count) hex.toHexDigits(bytes[from + k]) else "  ")
             sb.append(if (k == 7 && perRow > 8) "  " else " ")
         }
         sb.append(' ')
@@ -229,6 +225,4 @@ object HexFormat {
     }
 
     fun offsetDigits(size: Long): Int = maxOf(8, java.lang.Long.toHexString(maxOf(0, size - 1)).length)
-
-    private const val HEX = "0123456789abcdef"
 }

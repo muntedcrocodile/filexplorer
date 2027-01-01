@@ -21,14 +21,7 @@ data class TextEncoding(val charset: String, val bom: Boolean = false) {
 
     val isUnicode get() = charset.startsWith("UTF-")
 
-    fun bomBytes(): ByteArray = if (!bom) ByteArray(0) else when (charset) {
-        "UTF-8" -> byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte())
-        "UTF-16LE" -> byteArrayOf(0xFF.toByte(), 0xFE.toByte())
-        "UTF-16BE" -> byteArrayOf(0xFE.toByte(), 0xFF.toByte())
-        "UTF-32LE" -> byteArrayOf(0xFF.toByte(), 0xFE.toByte(), 0, 0)
-        "UTF-32BE" -> byteArrayOf(0, 0, 0xFE.toByte(), 0xFF.toByte())
-        else -> ByteArray(0)
-    }
+    fun bomBytes(): ByteArray = if (bom && isUnicode) "\uFEFF".toByteArray(charset()) else ByteArray(0)
 
     fun charset(): Charset = Charset.forName(charset)
 
@@ -93,17 +86,11 @@ sealed interface EncodeResult {
 
 object TextCodec {
     /** Byte-order mark at the start of [bytes], if any. UTF-32 is checked before UTF-16 because their LE marks overlap. */
-    fun detectBom(bytes: ByteArray): TextEncoding? {
-        fun b(i: Int) = if (i < bytes.size) bytes[i].toInt() and 0xff else -1
-        return when {
-            b(0) == 0xEF && b(1) == 0xBB && b(2) == 0xBF -> TextEncoding("UTF-8", bom = true)
-            b(0) == 0xFF && b(1) == 0xFE && b(2) == 0 && b(3) == 0 -> TextEncoding("UTF-32LE", bom = true)
-            b(0) == 0 && b(1) == 0 && b(2) == 0xFE && b(3) == 0xFF -> TextEncoding("UTF-32BE", bom = true)
-            b(0) == 0xFF && b(1) == 0xFE -> TextEncoding("UTF-16LE", bom = true)
-            b(0) == 0xFE && b(1) == 0xFF -> TextEncoding("UTF-16BE", bom = true)
-            else -> null
-        }
-    }
+    fun detectBom(bytes: ByteArray): TextEncoding? =
+        listOf("UTF-8", "UTF-32LE", "UTF-32BE", "UTF-16LE", "UTF-16BE").map { TextEncoding(it, bom = true) }
+            .firstOrNull { bytes.startsWith(it.bomBytes()) }
+
+    private fun ByteArray.startsWith(start: ByteArray) = size >= start.size && start.indices.all { this[it] == start[it] }
 
     /** UTF-16 without a BOM, recognised by mostly-ASCII text whose high bytes are zero. */
     fun detectBomlessUtf16(bytes: ByteArray): TextEncoding? {
@@ -183,7 +170,7 @@ object TextCodec {
      */
     fun decode(bytes: ByteArray, encoding: TextEncoding): DecodeResult {
         val bom = encoding.bomBytes()
-        val start = if (bom.isNotEmpty() && bytes.size >= bom.size && bom.indices.all { bytes[it] == bom[it] }) bom.size else 0
+        val start = if (bytes.startsWith(bom)) bom.size else 0
         if (encoding.bom && start == 0) return DecodeResult.Invalid("The file doesn't start with a ${encoding.label} byte-order mark")
         val charset = runCatching { encoding.charset() }.getOrElse {
             return DecodeResult.Invalid("${encoding.charset} isn't available on this device")
@@ -234,10 +221,7 @@ object TextCodec {
             val (line, column) = lineColumn(text, index)
             return EncodeResult.Unrepresentable(line, column, cp)
         }
-        out.flip()
-        val bytes = ByteArray(out.remaining())
-        out.get(bytes)
-        return EncodeResult.Ok(bytes)
+        return EncodeResult.Ok(out.array().copyOf(out.position()))
     }
 
     /** 1-based line and column of [index]; CRLF, CR and LF each end a line. */
@@ -305,10 +289,5 @@ object TextCodec {
         return total to md.digest().toHex()
     }
 
-    private fun ByteArray.toHex(): String {
-        val hex = "0123456789abcdef"
-        val sb = StringBuilder(size * 2)
-        for (b in this) { val v = b.toInt() and 0xff; sb.append(hex[v ushr 4]).append(hex[v and 15]) }
-        return sb.toString()
-    }
+    private fun ByteArray.toHex() = java.util.HexFormat.of().formatHex(this)
 }

@@ -35,8 +35,10 @@ internal fun sourceFs(location: Location, tabId: String?): FileSystem {
     else dev.muntedcrocodile.filexplorer.archive.ArchivePasswords.scoped(fs, tabId)
 }
 
-internal fun FileSystem.statIfPresent(location: Location): Entry? = try {
-    stat(location)
+internal fun FileSystem.statIfPresent(location: Location): Entry? = ifPresent { stat(location) }
+
+private fun <T> ifPresent(action: () -> T): T? = try {
+    action()
 } catch (e: FsException) {
     if (e.error != FsError.NOT_FOUND) throw e
     null
@@ -89,12 +91,7 @@ internal fun FileSystem.publishCopy(
     validateName(name)
     // A provider child lookup can itself report absence. The final operation still
     // refuses any arrival between this early check and publication.
-    val existing = try {
-        statIfPresent(child(parent, name))
-    } catch (e: FsException) {
-        if (e.error != FsError.NOT_FOUND) throw e
-        null
-    }
+    val existing = ifPresent { stat(child(parent, name)) }
     if (existing != null) throw FsException(FsError.EXISTS, "Already exists: $name")
     ReservedNames.check(parent, name) // before anything is left in the folder
     val staged = stage(parent, size, hash, write = write)
@@ -111,6 +108,18 @@ internal fun FileSystem.publishCopy(
 internal fun establishRecoveryDirectory(dir: File, syncParent: (File) -> Unit = ::syncRecoveryDirectory) {
     if (!dir.mkdirs() && !dir.isDirectory) throw IOException("Could not create recovery folder")
     syncParent(dir.absoluteFile.parentFile ?: throw IOException("Missing recovery parent"))
+}
+
+/** Writes a new file in [dir] and forces it to the disk before [use] moves it to its place. */
+internal fun syncedFile(dir: File, write: (OutputStream) -> Unit, use: (File) -> Unit) {
+    val part = File.createTempFile("new-", ".tmp", dir)
+    try {
+        FileOutputStream(part).use {
+            write(it)
+            it.fd.sync()
+        }
+        use(part)
+    } finally { part.delete() }
 }
 
 internal fun syncDestination(location: Location, sync: (File) -> Unit = ::syncRecoveryDirectory) {
@@ -144,6 +153,8 @@ internal class SaveJournal(
     private fun record(location: Location) =
         File(directory, TextCodec.sha256(location.toJson().toString().toByteArray()) + ".json")
 
+    private fun read(location: Location) = JSONObject(record(location).readText())
+
     fun pending(location: Location) = record(location).exists()
 
     // A callback marker alone cannot prove the publisher's final destination check passed.
@@ -159,7 +170,7 @@ internal class SaveJournal(
     data class Pending(val location: Location, val backup: String, val stage: String, val draft: Draft?)
 
     fun pendingRow(location: Location): Pending {
-        val json = JSONObject(record(location).readText())
+        val json = read(location)
         require(Location.fromJson(json.getJSONObject("destination")) == location)
         // Another editor may have set this save's draft aside and written its own.
         val draft = drafts.find(location, json.optString("generation")) ?: unsavedDraft(location)
@@ -180,7 +191,7 @@ internal class SaveJournal(
     /** Called after confirmation. Never delete unverified siblings or a draft this save did not write. */
     fun discard(row: Pending) = exclusive(row.location) {
         if (pendingRow(row.location) != row) throw IOException("The interrupted save changed. Reopen unsaved changes.")
-        val generation = JSONObject(record(row.location).readText()).optString("generation")
+        val generation = read(row.location).optString("generation")
         if (row.draft?.generation == generation) drafts.retire(row.location, generation)
         finish(row.location)
     }
@@ -190,7 +201,7 @@ internal class SaveJournal(
     fun restoreBackup(fs: FileSystem, row: Pending) = exclusive(row.location) {
         val location = row.location
         if (pendingRow(location) != row) throw IOException("The interrupted save changed")
-        val json = JSONObject(record(location).readText())
+        val json = read(location)
         if (json.optBoolean("complete") || !json.has("original")) throw IOException("No uncommitted original")
         val original = Baseline.fromJson(json.getJSONObject("original"))
         val parent = fs.parent(location) ?: throw IOException("Missing save parent")
@@ -231,31 +242,25 @@ internal class SaveJournal(
 
     private fun persist(file: File, json: JSONObject) {
         establishRecoveryDirectory(directory)
-        val part = File.createTempFile("save-", ".tmp", directory)
-        try {
-            FileOutputStream(part).use {
-                it.write(json.toString().toByteArray())
-                it.fd.sync()
-            }
+        syncedFile(directory, { it.write(json.toString().toByteArray()) }) { part ->
             if (!part.renameTo(file)) throw IOException("Could not record save for recovery")
             sync(directory)
-        } finally { part.delete() }
+        }
     }
 
     /** Keep the verified destination digest and draft ID durable until retirement.
      * Either side of each rename/delete can be replayed after process death. */
     fun recordCompletion(location: Location) {
-        val file = record(location)
-        val json = JSONObject(file.readText())
+        val json = read(location)
         if (json.optBoolean("complete")) return
         // The published name must be durable before its completion marker can
         // authorize backup cleanup or draft retirement, including on replay.
         syncDestination(location, sync)
-        persist(file, json.put("complete", true))
+        persist(record(location), json.put("complete", true))
     }
 
     fun retireCompleted(fs: FileSystem, location: Location) {
-        val json = JSONObject(record(location).readText())
+        val json = read(location)
         check(json.optBoolean("complete"))
         val incoming = Baseline.fromJson(json.getJSONObject("incoming"))
         val current = fs.statIfPresent(location)
@@ -273,7 +278,7 @@ internal class SaveJournal(
 
     fun reconcile(fs: FileSystem, location: Location): String? = exclusive(location) {
         if (!pending(location)) return@exclusive null
-        val json = JSONObject(record(location).readText())
+        val json = read(location)
         require(Location.fromJson(json.getJSONObject("destination")) == location)
         // A crash may have occurred before the publisher's post-callback check.
         if (json.optBoolean("complete")) {
