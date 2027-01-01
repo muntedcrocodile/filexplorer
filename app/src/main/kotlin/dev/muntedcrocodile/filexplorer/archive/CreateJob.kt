@@ -17,7 +17,6 @@ import dev.muntedcrocodile.filexplorer.jobs.JobKind
 import dev.muntedcrocodile.filexplorer.jobs.JobManager
 import dev.muntedcrocodile.filexplorer.jobs.Transfer
 import dev.muntedcrocodile.filexplorer.remote.waitsForUser
-import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
 import java.nio.file.attribute.FileTime
@@ -297,118 +296,112 @@ object CreateJob : JobKind {
         }
     }
 
-    /** Format-specific archive writing. */
+    /**
+     * Writes entries in one format. An entry is opened with its Unix mode (type and permissions), gets its
+     * content through [body], and is closed. [finish] ends the archive and leaves the stream below it open.
+     */
     private abstract class Writer {
-        /** Why a file or link cannot be stored under this name, or null. Asked before any of it is read or written. */
-        open fun refusal(path: String): String? = null
-        abstract fun directory(path: String, e: Entry)
-        abstract fun symlink(path: String, e: Entry, target: String)
-        /** Writes the file; returns bytes stored. */
-        abstract suspend fun file(path: String, e: Entry, input: InputStream, ctx: JobContext, onBytes: (Long) -> Unit): Long
+        protected abstract val body: OutputStream
+        /** [size] is what [body] will get, or null if that isn't known. */
+        protected abstract fun open(path: String, e: Entry, mode: Int, size: Long?)
+        protected abstract fun close()
         abstract fun finish()
 
-        /** Neither ZIP library notices when a source ends early or runs past its [size]. */
-        protected suspend fun copyChecked(
-            input: InputStream, out: OutputStream, size: Long?, ctx: JobContext, onBytes: (Long) -> Unit, path: String,
-        ): Long {
-            val n = Transfer.copy(input, out, ctx) {
-                if (size != null && it > size) throw FsException(FsError.IO, "$path grew while it was being archived")
+        /** Why a file or link cannot be stored under this name, or null. Asked before any of it is read or written. */
+        open fun refusal(path: String): String? = null
+
+        fun directory(path: String, e: Entry) {
+            open("$path/", e, 0x4000 or (e.mode?.and(0xfff) ?: 0x1ed), null) // 0755
+            close()
+        }
+
+        /** The Info-ZIP way: the target is the content. */
+        open fun symlink(path: String, e: Entry, target: String) {
+            val bytes = target.toByteArray(Charsets.UTF_8)
+            open(path, e, LINK_MODE, bytes.size.toLong())
+            body.write(bytes)
+            close()
+        }
+
+        /** Returns the bytes stored. Neither ZIP library notices when a source ends early or runs past its size. */
+        open suspend fun file(path: String, e: Entry, input: InputStream, ctx: JobContext, onBytes: (Long) -> Unit): Long {
+            open(path, e, fileMode(e), e.size)
+            val n = Transfer.copy(input, body, ctx) {
+                if (e.size != null && it > e.size) throw grew(path)
                 onBytes(it)
             }
-            if (size != null && n < size) throw FsException(FsError.IO, "$path became shorter while it was being archived")
+            if (e.size != null && n < e.size) throw shorter(path)
+            close()
             return n
         }
 
-        companion object {
-            fun open(format: ArchiveFormat, out: OutputStream, password: CharArray?): Writer = when {
-                format == ArchiveFormat.ZIP && password != null -> EncryptedZipWriter(out, password)
-                format == ArchiveFormat.ZIP -> ZipWriter(out)
-                format.isTar -> TarWriter(format, out)
-                else -> throw FsException(FsError.UNSUPPORTED, "Cannot create ${format.label} archives")
-            }
+        protected fun fileMode(e: Entry) = 0x8000 or (e.mode?.and(0xfff) ?: 0x1a4) // 0644
+        protected fun grew(path: String) = FsException(FsError.IO, "$path grew while it was being archived")
+        protected fun shorter(path: String) = FsException(FsError.IO, "$path became shorter while it was being archived")
 
-            fun fileMode(e: Entry) = e.mode?.and(0xfff) ?: 0x1a4 // 0644
-            fun dirMode(e: Entry) = e.mode?.and(0xfff) ?: 0x1ed // 0755
+        companion object {
+            const val LINK_MODE = 0xA000 or 0x1ff
+
+            /** A saved job can name a format that this app only reads. */
+            fun open(format: ArchiveFormat, out: OutputStream, password: CharArray?): Writer = when {
+                !format.canCreate -> throw FsException(FsError.UNSUPPORTED, "Cannot create ${format.label} archives")
+                format.isTar -> TarWriter(format, out)
+                password != null -> EncryptedZipWriter(out, password)
+                else -> ZipWriter(out)
+            }
         }
     }
 
     private class ZipWriter(out: OutputStream) : Writer() {
-        private val zip = ZipArchiveOutputStream(out).apply { setUseZip64(Zip64Mode.AsNeeded) }
+        override val body = ZipArchiveOutputStream(out).apply { setUseZip64(Zip64Mode.AsNeeded) }
 
         /** A new entry has DOS rules for its name until it has a Unix mode, so the name is set again after that. */
         private class NamedEntry(name: String, unixMode: Int) : ZipArchiveEntry(name) {
             init { setUnixMode(unixMode); setName(name) }
         }
 
-        private fun entry(name: String, e: Entry, unixMode: Int) = NamedEntry(name, unixMode).apply {
+        override fun open(path: String, e: Entry, mode: Int, size: Long?) = body.putArchiveEntry(NamedEntry(path, mode).apply {
             e.modified?.let { setLastModifiedTime(FileTime.fromMillis(it)) }
-        }
+            size?.let { setSize(it) }
+        })
 
-        override fun directory(path: String, e: Entry) {
-            zip.putArchiveEntry(entry("$path/", e, 0x4000 or dirMode(e)))
-            zip.closeArchiveEntry()
-        }
-
-        override fun symlink(path: String, e: Entry, target: String) {
-            val bytes = target.toByteArray(Charsets.UTF_8)
-            zip.putArchiveEntry(entry(path, e, 0xA000 or 0x1ff).apply { size = bytes.size.toLong() })
-            zip.write(bytes)
-            zip.closeArchiveEntry()
-        }
-
-        override suspend fun file(path: String, e: Entry, input: InputStream, ctx: JobContext, onBytes: (Long) -> Unit): Long {
-            zip.putArchiveEntry(entry(path, e, 0x8000 or fileMode(e)).apply { e.size?.let { size = it } })
-            val n = copyChecked(input, zip, e.size, ctx, onBytes, path)
-            zip.closeArchiveEntry()
-            return n
-        }
-
-        override fun finish() = zip.finish()
+        override fun close() = body.closeArchiveEntry()
+        override fun finish() = body.finish()
     }
 
     /** AES-256 ZIP through zip4j. Names stay readable; contents are encrypted. */
     private class EncryptedZipWriter(out: OutputStream, password: CharArray) : Writer() {
-        private val zip = net.lingala.zip4j.io.outputstream.ZipOutputStream(out, password)
-
-        private fun params(name: String, e: Entry, encrypt: Boolean) = ZipParameters().apply {
-            fileNameInZip = name
-            compressionMethod = CompressionMethod.DEFLATE
-            isEncryptFiles = encrypt
-            if (encrypt) { encryptionMethod = EncryptionMethod.AES; aesKeyStrength = AesKeyStrength.KEY_STRENGTH_256 }
-            lastModifiedFileTime = e.modified ?: System.currentTimeMillis()
-        }
-
-        /** Records the Unix mode (and so the file type) the Info-ZIP way in the central directory. */
-        private fun unix(header: net.lingala.zip4j.model.FileHeader?, unixMode: Int, dir: Boolean) {
-            header ?: return
-            val attrs = (unixMode shl 16) or (if (dir) 0x10 else 0)
-            header.externalFileAttributes = byteArrayOf(attrs.toByte(), (attrs shr 8).toByte(), (attrs shr 16).toByte(), (attrs shr 24).toByte())
-            header.versionMadeBy = (3 shl 8) or 51 // Unix, spec 5.1 (AES)
-        }
+        override val body = net.lingala.zip4j.io.outputstream.ZipOutputStream(out, password)
+        private var path = ""
+        private var mode = 0
+        private val dir get() = mode and 0xf000 == 0x4000
 
         /** zip4j takes such a name for a folder. */
         override fun refusal(path: String) =
             if (path.endsWith('\\')) "A ZIP archive with a password cannot hold a file or link whose name ends with a backslash" else null
 
-        override fun directory(path: String, e: Entry) {
-            zip.putNextEntry(params("$path/", e, encrypt = false))
-            unix(zip.closeEntry(), 0x4000 or dirMode(e), dir = true)
+        override fun open(path: String, e: Entry, mode: Int, size: Long?) {
+            this.path = path
+            this.mode = mode
+            body.putNextEntry(ZipParameters().apply {
+                fileNameInZip = path
+                compressionMethod = CompressionMethod.DEFLATE
+                isEncryptFiles = !dir
+                if (!dir) { encryptionMethod = EncryptionMethod.AES; aesKeyStrength = AesKeyStrength.KEY_STRENGTH_256 }
+                lastModifiedFileTime = e.modified ?: System.currentTimeMillis()
+            })
         }
 
-        override fun symlink(path: String, e: Entry, target: String) {
-            zip.putNextEntry(params(path, e, encrypt = true))
-            zip.write(target.toByteArray(Charsets.UTF_8))
-            unix(requireEncrypted(zip.closeEntry(), path), 0xA000 or 0x1ff, dir = false)
+        /** Records the Unix mode (and so the file type) the Info-ZIP way in the central directory. */
+        override fun close() {
+            val closed = body.closeEntry()
+            val header = (if (dir) closed else requireEncrypted(closed, path)) ?: return
+            val attrs = (mode shl 16) or (if (dir) 0x10 else 0)
+            header.externalFileAttributes = byteArrayOf(attrs.toByte(), (attrs shr 8).toByte(), (attrs shr 16).toByte(), (attrs shr 24).toByte())
+            header.versionMadeBy = (3 shl 8) or 51 // Unix, spec 5.1 (AES)
         }
 
-        override suspend fun file(path: String, e: Entry, input: InputStream, ctx: JobContext, onBytes: (Long) -> Unit): Long {
-            zip.putNextEntry(params(path, e, encrypt = true))
-            val n = copyChecked(input, zip, e.size, ctx, onBytes, path)
-            unix(requireEncrypted(zip.closeEntry(), path), 0x8000 or fileMode(e), dir = false)
-            return n
-        }
-
-        override fun finish() = zip.close()
+        override fun finish() = body.close()
     }
 
     /** Ends the job, so that no archive is published, unless the entry just written is encrypted. */
@@ -421,56 +414,49 @@ object CreateJob : JobKind {
 
     private class TarWriter(format: ArchiveFormat, out: OutputStream) : Writer() {
         private val compressed: OutputStream = when (format) {
-            ArchiveFormat.TAR -> out
             ArchiveFormat.TAR_GZ -> GzipCompressorOutputStream(out)
             ArchiveFormat.TAR_XZ -> XZCompressorOutputStream(out, 6)
-            else -> throw FsException(FsError.UNSUPPORTED, "Cannot create ${format.label} archives")
+            else -> out
         }
-        private val tar = TarArchiveOutputStream(compressed).apply {
+        override val body = TarArchiveOutputStream(compressed).apply {
             setLongFileMode(TarArchiveOutputStream.LONGFILE_POSIX)
             setBigNumberMode(TarArchiveOutputStream.BIGNUMBER_POSIX)
             setAddPaxHeadersForNonAsciiNames(true)
         }
 
-        private fun TarArchiveEntry.owner(e: Entry) = apply {
-            e.modified?.let { setModTime(FileTime.fromMillis(it)) }
-            e.uid?.let { setUserId(it.toLong()) }
-            e.gid?.let { setGroupId(it.toLong()) }
-            e.owner?.let { userName = it }
-            e.group?.let { groupName = it }
+        private fun put(entry: TarArchiveEntry, e: Entry, mode: Int) {
+            entry.mode = mode
+            e.modified?.let { entry.setModTime(FileTime.fromMillis(it)) }
+            e.uid?.let { entry.setUserId(it.toLong()) }
+            e.gid?.let { entry.setGroupId(it.toLong()) }
+            e.owner?.let { entry.userName = it }
+            e.group?.let { entry.groupName = it }
+            body.putArchiveEntry(entry)
         }
 
-        override fun directory(path: String, e: Entry) {
-            tar.putArchiveEntry(TarArchiveEntry("$path/").owner(e).apply { mode = 0x4000 or dirMode(e) })
-            tar.closeArchiveEntry()
-        }
+        override fun open(path: String, e: Entry, mode: Int, size: Long?) =
+            put(TarArchiveEntry(path).apply { size?.let { setSize(it) } }, e, mode)
 
         override fun symlink(path: String, e: Entry, target: String) {
-            tar.putArchiveEntry(TarArchiveEntry(path, TarConstants.LF_SYMLINK).owner(e).apply { linkName = target; mode = 0xA000 or 0x1ff })
-            tar.closeArchiveEntry()
+            put(TarArchiveEntry(path, TarConstants.LF_SYMLINK).apply { linkName = target }, e, LINK_MODE)
+            close()
         }
 
         override suspend fun file(path: String, e: Entry, input: InputStream, ctx: JobContext, onBytes: (Long) -> Unit): Long {
             // TAR headers carry the size up front; sources that do not report one are buffered first.
-            var spool: File? = null
-            var source = input
-            var size = e.size
+            val spool = if (e.size == null) ArchiveStaging.spool(input) { ctx.checkpoint() } else null
             try {
-                if (size == null) {
-                    spool = ArchiveStaging.spool(input) { ctx.checkpoint() }
-                    size = spool.length()
-                    source = spool.inputStream()
-                }
-                tar.putArchiveEntry(TarArchiveEntry(path).owner(e).apply { this.size = size; mode = 0x8000 or fileMode(e) })
-                val n = source.use { copyExactly(it, size, ctx, onBytes, path) }
-                tar.closeArchiveEntry()
-                return n
+                val size = e.size ?: spool!!.length()
+                open(path, e, fileMode(e), size)
+                (spool?.inputStream() ?: input).use { copyExactly(it, size, ctx, onBytes, path) }
+                close()
+                return size
             } finally {
                 spool?.let(ArchiveStaging::discard)
             }
         }
 
-        private suspend fun copyExactly(input: InputStream, size: Long, ctx: JobContext, onBytes: (Long) -> Unit, path: String): Long {
+        private suspend fun copyExactly(input: InputStream, size: Long, ctx: JobContext, onBytes: (Long) -> Unit, path: String) {
             val buf = ByteArray(Transfer.BUFFER)
             var total = 0L
             var sinceCheck = 0L
@@ -478,19 +464,20 @@ object CreateJob : JobKind {
                 // Pause waits for 4 MB, because a server can drop an upload that stands still. Cancel doesn't.
                 currentCoroutineContext().ensureActive()
                 val n = input.read(buf, 0, minOf(buf.size.toLong(), size - total).toInt())
-                if (n < 0) throw FsException(FsError.IO, "$path became shorter while it was being archived")
-                tar.write(buf, 0, n)
+                if (n < 0) throw shorter(path)
+                body.write(buf, 0, n)
                 total += n
                 onBytes(total)
                 sinceCheck += n
                 if (sinceCheck >= 4L shl 20) { sinceCheck = 0; ctx.checkpoint() }
             }
-            if (input.read() >= 0) throw FsException(FsError.IO, "$path grew while it was being archived")
-            return total
+            if (input.read() >= 0) throw grew(path)
         }
 
+        override fun close() = body.closeArchiveEntry()
+
         override fun finish() {
-            tar.finish()
+            body.finish()
             if (compressed is GzipCompressorOutputStream) compressed.finish()
             if (compressed is XZCompressorOutputStream) compressed.finish()
         }
