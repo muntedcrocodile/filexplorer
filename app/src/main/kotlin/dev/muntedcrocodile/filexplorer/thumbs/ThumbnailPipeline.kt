@@ -3,7 +3,6 @@ package dev.muntedcrocodile.filexplorer.thumbs
 
 import android.graphics.Bitmap
 import dev.muntedcrocodile.filexplorer.fs.Entry
-import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -47,7 +46,7 @@ interface ThumbRequest {
 }
 
 /**
- * The thumbnail core: resolves an entry to a source and key, serves memory and disk cache hits,
+ * The thumbnail core: serves memory and disk cache hits,
  * shares one load per key among concurrent requesters (reference counted, cancelled when the last
  * one releases), schedules source loads newest-first on a bounded limiter, and remembers failures
  * for the session until [retryFailed].
@@ -86,18 +85,19 @@ class ThumbnailPipeline(
     /** Currently requested keys that failed (shown with "!" until Refresh). */
     val failed: StateFlow<Int> = failedCount.asStateFlow()
 
-    /** Adds a source after those already registered; the first source whose plan is not NotMine wins. */
+    /** Adds a source after those already registered; the first source that owns the location loads it. */
     fun register(source: ThumbnailSource) { sources.add(source) }
 
     fun request(entry: Entry, px: Int): ThumbRequest {
         require(px > 0) { "px must be positive" }
-        val resolved = resolve(entry, px)
-        if (resolved !is Resolved.Load) return FixedRequest((resolved as Resolved.Fixed).state)
-        synchronized(lock) {
-            val slot = slots.getOrPut(resolved.key) { newSlot(resolved.key, entry, resolved.source) }
-            slot.refs++
-            updateCounts()
-            return SlotRequest(slot)
+        return when (val plan = thumbPlan(entry, px)) {
+            is ThumbState.Icon -> FixedRequest(plan)
+            is ThumbLoad -> synchronized(lock) {
+                val slot = slots.getOrPut(plan.key) { newSlot(plan) }
+                slot.refs++
+                updateCounts()
+                SlotRequest(slot)
+            }
         }
     }
 
@@ -105,15 +105,12 @@ class ThumbnailPipeline(
      * What a request would show right now without starting anything: the fixed icon, a cached or
      * remembered outcome, or null when a load would be needed. No I/O.
      */
-    fun peek(entry: Entry, px: Int): ThumbState? = when (val resolved = resolve(entry, px)) {
-        is Resolved.Fixed -> resolved.state
-        is Resolved.Load -> synchronized(lock) {
-            slots[resolved.key]?.state?.value ?: remembered(resolved.key) ?: memory.peek(resolved.key)?.let { ThumbState.Ready(it) }
+    fun peek(entry: Entry, px: Int): ThumbState? = when (val plan = thumbPlan(entry, px)) {
+        is ThumbState.Icon -> plan
+        is ThumbLoad -> synchronized(lock) {
+            slots[plan.key]?.state?.value ?: remembered(plan.key) ?: memory.peek(plan.key)?.let { ThumbState.Ready(it) }
         }
     }
-
-    /** The cache key a request for [entry] at [px] uses, or null when no source would load it. */
-    fun keyOf(entry: Entry, px: Int): ThumbKey? = (resolve(entry, px) as? Resolved.Load)?.key
 
     /** Forgets session failures and [NoThumbnailYet] icons, and reloads those still on screen (Refresh). */
     fun retryFailed() {
@@ -168,24 +165,9 @@ class ThumbnailPipeline(
     /** Disk bytes used by thumbnails. Blocking disk I/O. */
     fun usedBytes(): Long = disk?.usedBytes() ?: 0
 
-    private sealed interface Resolved {
-        data class Fixed(val state: ThumbState) : Resolved
-        data class Load(val key: ThumbKey, val source: ThumbnailSource) : Resolved
-    }
-
-    private fun resolve(entry: Entry, px: Int): Resolved {
-        nonRegularReason(entry.type)?.let { return Resolved.Fixed(ThumbState.Icon(it)) }
-        for (source in sources) {
-            when (val plan = source.plan(entry)) {
-                SourcePlan.NotMine -> continue
-                is SourcePlan.Skip -> return Resolved.Fixed(ThumbState.Icon(plan.reason))
-                SourcePlan.Try -> return Resolved.Load(keyFor(source, entry, px), source)
-            }
-        }
-        return Resolved.Fixed(ThumbState.Icon(NO_PREVIEW))
-    }
-
-    private inner class Slot(val key: ThumbKey, val entry: Entry, val source: ThumbnailSource) {
+    private inner class Slot(val load: ThumbLoad) {
+        val key get() = load.key
+        val source = sources.first { it.owns(load.location) }
         var refs = 0
         var released = false
         /** Bumped on every (re)start so a superseded load cannot publish. */
@@ -194,9 +176,9 @@ class ThumbnailPipeline(
         val state = MutableStateFlow<ThumbState>(ThumbState.Loading)
     }
 
-    private fun newSlot(key: ThumbKey, entry: Entry, source: ThumbnailSource): Slot {
-        val slot = Slot(key, entry, source)
-        val known = remembered(key) ?: memory.get(key)?.let { ThumbState.Ready(it) }
+    private fun newSlot(load: ThumbLoad): Slot {
+        val slot = Slot(load)
+        val known = remembered(load.key) ?: memory.get(load.key)?.let { ThumbState.Ready(it) }
         if (known != null) slot.state.value = known else startLoad(slot)
         return slot
     }
@@ -223,9 +205,9 @@ class ThumbnailPipeline(
                 fromDisk = true
                 ThumbState.Ready(cached)
             } else {
-                val bitmap = if (slot.source is SelfLimitingThumbnailSource) slot.source.load(slot.entry, slot.key.px)
-                else loadLimiter.withPermit { slot.source.load(slot.entry, slot.key.px) }
-                if (bitmap == null) ThumbState.Icon(NO_PREVIEW) else ThumbState.Ready(bitmap)
+                val bitmap = if (slot.source is SelfLimitingThumbnailSource) slot.source.load(slot.load)
+                else loadLimiter.withPermit { slot.source.load(slot.load) }
+                if (bitmap == null) ThumbState.Icon(ThumbPlans.NO_PREVIEW) else ThumbState.Ready(bitmap)
             }
         } catch (e: CancellationException) {
             // Our own cancellation propagates; a source's internal timeout is a failure.
@@ -233,7 +215,7 @@ class ThumbnailPipeline(
             ThumbState.Failed(TIMED_OUT)
         } catch (_: NoThumbnailYet) {
             notYet = true
-            ThumbState.Icon(NO_PREVIEW)
+            ThumbState.Icon(ThumbPlans.NO_PREVIEW)
         } catch (e: Exception) {
             ThumbState.Failed((e as? FsException)?.userMessage ?: LOAD_FAILED)
         } catch (_: OutOfMemoryError) {
@@ -304,21 +286,9 @@ class ThumbnailPipeline(
         /** Session memory of failed and "no preview" keys. */
         const val REMEMBERED_OUTCOMES = 4096
 
-        const val NO_PREVIEW = "No preview"
-        const val FOLDER = "Folder"
-        const val LINK = "Link"
-        const val SPECIAL_FILE = "Special file"
         const val LOAD_FAILED = "Preview failed"
         const val TIMED_OUT = "Preview timed out"
         const val OUT_OF_MEMORY = "Not enough memory for a preview"
-
-        /** Why a non-regular entry never asks a source; null for regular files. */
-        fun nonRegularReason(type: EntryType): String? = when (type) {
-            EntryType.FILE -> null
-            EntryType.DIRECTORY -> FOLDER
-            EntryType.SYMLINK -> LINK
-            EntryType.FIFO, EntryType.SOCKET, EntryType.CHAR_DEVICE, EntryType.BLOCK_DEVICE, EntryType.OTHER -> SPECIAL_FILE
-        }
 
         /**
          * Whether a thumbnail may outlive the session on disk. Without a modification time or a
@@ -326,10 +296,6 @@ class ThumbnailPipeline(
          * across restarts, so such keys stay in memory only.
          */
         fun persistable(key: ThumbKey): Boolean = key.modified != null || key.version != null
-
-        /** The source's scope and identity (and version, when it supplies one) plus the entry's size, mtime and [px]. */
-        fun keyFor(source: ThumbnailSource, entry: Entry, px: Int): ThumbKey =
-            source.keyOf(entry, px).copy(size = entry.size, modified = entry.modified, px = px)
 
         private fun <V> boundedMap(max: Int) = object : LinkedHashMap<ThumbKey, V>(64, 0.75f, true) {
             override fun removeEldestEntry(eldest: MutableMap.MutableEntry<ThumbKey, V>?) = size > max

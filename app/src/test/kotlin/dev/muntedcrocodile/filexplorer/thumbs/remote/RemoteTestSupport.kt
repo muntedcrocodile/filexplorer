@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.thumbs.remote
 
+import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.jobs.JobSnapshot
 import dev.muntedcrocodile.filexplorer.jobs.JobStatus
+import dev.muntedcrocodile.filexplorer.thumbs.NoThumbnailYet
+import dev.muntedcrocodile.filexplorer.thumbs.ThumbLoad
+import dev.muntedcrocodile.filexplorer.thumbs.thumbPlan
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
@@ -142,3 +146,10 @@ internal fun jobOn(vararg connections: String, status: JobStatus = JobStatus.RUN
     "j-$status-${connections.joinToString()}", "ops.transfer", "Copy", status,
     remoteBindings = connections.map { Location.Remote(it, "/x", it, "f-$it") },
 )
+
+/** As a tile asks: null for an icon, also when no session was usable. */
+internal suspend fun <B : Any> RemoteThumbFetcher<B>.fetch(entry: Entry, px: Int): B? = try {
+    (thumbPlan(entry, px) as? ThumbLoad)?.let { fetch(it) }
+} catch (e: NoThumbnailYet) {
+    null
+}

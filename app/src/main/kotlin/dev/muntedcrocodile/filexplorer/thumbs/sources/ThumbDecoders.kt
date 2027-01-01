@@ -35,6 +35,10 @@ interface ThumbDecoders {
     /** Renders text-head lines as a [px] × [px] tile. */
     fun textTile(lines: List<String>, px: Int): Bitmap
 
+    /** A tile of the text that starts with [head], or null when it is binary or blank. */
+    fun textHead(head: ByteArray, px: Int): Bitmap? =
+        TextHead.lines(head).takeUnless { lines -> lines.all { it.isBlank() } }?.let { textTile(it, px) }
+
     /** Bounds an already-decoded bitmap (e.g. a provider thumbnail) per [Sampling.plan]. */
     fun fit(bitmap: Bitmap, px: Int): Bitmap
 

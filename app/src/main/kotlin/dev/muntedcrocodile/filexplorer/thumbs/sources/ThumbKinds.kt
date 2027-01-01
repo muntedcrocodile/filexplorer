@@ -10,8 +10,6 @@ enum class ThumbKind { IMAGE, VIDEO, PDF, APK, TEXT, AUDIO }
  * classifies names whose extension is missing or unknown. Never does I/O.
  */
 object ThumbKinds {
-    const val NO_THUMBNAIL = "No thumbnail for this type"
-
     private val byExtension: Map<String, ThumbKind> = buildMap {
         listOf("jpg", "jpeg", "png", "webp", "gif", "heic", "heif", "avif", "bmp").forEach { put(it, ThumbKind.IMAGE) }
         listOf("mp4", "m4v", "mkv", "webm", "mov", "3gp").forEach { put(it, ThumbKind.VIDEO) }

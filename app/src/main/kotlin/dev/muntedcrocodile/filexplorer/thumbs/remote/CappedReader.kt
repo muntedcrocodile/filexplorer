@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.thumbs.remote
 
+import dev.muntedcrocodile.filexplorer.thumbs.ThumbPlans
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -49,7 +50,7 @@ class ThumbFetchTimeout(cause: Throwable? = null) : ThumbFetchException(TIMED_OU
 class CappedReader(
     private val opener: RangeOpener,
     private val reportedSize: Long?,
-    private val budget: Long = RemoteThumbPolicy.MAX_BYTES,
+    private val budget: Long = ThumbPlans.REMOTE_MAX_BYTES,
     private val chunk: Int = CHUNK,
     /** Upper bound on bytes a stream may pull past what it delivered (read-ahead in flight). */
     private val readAheadSlack: Long = READ_AHEAD_SLACK,
