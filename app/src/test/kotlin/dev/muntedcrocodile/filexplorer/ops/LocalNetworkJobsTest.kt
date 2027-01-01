@@ -728,15 +728,23 @@ class LocalNetworkJobsTest {
 
     private fun again(name: String) = "Approve the copy of $name again: cancel this job and start a new extraction."
 
-    /** An extraction from the server, with an approval for each copy it needs. None is made yet. */
-    private suspend fun Setup.fromServer(nested: Boolean): JSONObject {
+    /**
+     * An extraction from the server, with an approval for each copy it needs. None is made yet. If the
+     * archive [changed] after the user approved its copy, there is an approval for each version.
+     */
+    private suspend fun Setup.fromServer(nested: Boolean, changed: Boolean = false): JSONObject {
         val inner = Files.readAllBytes(newZip())
         val bytes = if (!nested) inner else ByteArrayOutputStream().also { out ->
             java.util.zip.ZipOutputStream(out).use { it.putNextEntry(java.util.zip.ZipEntry("inner.zip")); it.write(inner); it.closeEntry() }
         }.toByteArray()
-        server.files["/a.zip"] = Node(bytes, 1_600_000_000_000, 1_000)
         val outer = at("/a.zip")
-        val requests = mutableListOf(ArchiveStaging.needed(outer)!!)
+        val requests = mutableListOf<ArchiveStaging.Request>()
+        if (changed) {
+            server.files["/a.zip"] = Node(bytes, 1_500_000_000_000, 999)
+            requests += ArchiveStaging.needed(outer)!!
+        }
+        server.files["/a.zip"] = Node(bytes, 1_600_000_000_000, 1_000)
+        requests += ArchiveStaging.needed(outer)!!
         val archive = if (nested) Location.Archive(Location.Archive(outer, "inner.zip"), "") else outer
         if (archive is Location.Archive) {
             ArchivePasswords.withTab("tab") {
@@ -757,7 +765,7 @@ class LocalNetworkJobsTest {
      * go on: not if the approval of a copy is used and the copy is not there. Returns how many jobs
      * could go on, and how many could not. On SMB a copy belongs to its job, on WebDAV others may use it.
      */
-    private fun copyInterrupted(protocol: Protocol, nested: Boolean, restart: Boolean, maxHolds: Int = 16): Pair<Int, Int> = runBlocking {
+    private fun copyInterrupted(protocol: Protocol, nested: Boolean, restart: Boolean, maxHolds: Int = 16, changed: Boolean = false): Pair<Int, Int> = runBlocking {
         var wentOn = 0
         var ended = 0
         val dead = setOf(again("a.zip"), again("inner.zip"))
@@ -767,7 +775,7 @@ class LocalNetworkJobsTest {
             val setup = if (server.dav) Setup(server, folder, Http(server).also { closers += it::close }::open) else Setup(server, folder)
             try {
                 withTimeout(20_000) {
-                    val spec = setup.fromServer(nested)
+                    val spec = setup.fromServer(nested, changed)
                     setup.queue.maxHolds = maxHolds
                     server.connections.set(0)
                     server.blockedFrom = blockAt
@@ -817,6 +825,11 @@ class LocalNetworkJobsTest {
             val (wentOn, ended) = copyInterrupted(protocol, nested, restart = true)
             assertTrue("$protocol, nested $nested: $wentOn went on, $ended did not", wentOn > 1 && ended > 1)
         }
+    }
+
+    @Test fun anApprovalForAnEarlierVersionDoesNotEndAJobWhoseCopyIsComplete() {
+        for (protocol in SERVERS) assertEquals("$protocol", copyInterrupted(protocol, nested = true, restart = true),
+            copyInterrupted(protocol, nested = true, restart = true, changed = true))
     }
 
     @Test fun aCopyThatFailsWithoutThePermissionSaysThatItNeedsANewApproval() {

@@ -136,12 +136,14 @@ object ExtractJob : JobKind {
                 legacy.isNotEmpty() && runCatching { Location.fromJson(JSONArray(legacy).getJSONObject(0)) }.getOrNull() == copy
             })
 
-    /** An archive whose copy was started, and so has used its approval, but is not there. */
-    private fun lostCopy(id: String, spec: JSONObject, state: JSONObject): Location? = consents(spec).firstNotNullOfOrNull { consent ->
-        runCatching {
-            Location.fromJson(JSONArray(consent).getJSONObject(0)).takeIf { copyUsed(it, spec, state) && !ArchiveStaging.copied(consent, id) }
-        }.getOrNull()
-    }
+    /**
+     * An archive whose copy was started, and so has used its approval, but is not there. If the archive
+     * changed while the user was asked, there is an approval for each version, and only one was copied.
+     */
+    private fun lostCopy(id: String, spec: JSONObject, state: JSONObject): Location? = consents(spec)
+        .mapNotNull { consent -> runCatching { Location.fromJson(JSONArray(consent).getJSONObject(0)) to consent }.getOrNull() }
+        .groupBy({ it.first }, { it.second }).entries
+        .firstOrNull { (copy, approvals) -> copyUsed(copy, spec, state) && approvals.none { ArchiveStaging.copied(it, id) } }?.key
 
     private fun approveAgainText(copy: Location) = "Approve the copy of ${copy.name} again: cancel this job and start a new extraction."
 

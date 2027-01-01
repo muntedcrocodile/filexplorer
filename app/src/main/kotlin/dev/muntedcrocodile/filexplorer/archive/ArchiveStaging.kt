@@ -358,8 +358,9 @@ object ArchiveStaging {
     @Synchronized internal fun copied(consent: String, job: String): Boolean {
         val parts = JSONArray(consent)
         val container = Location.fromJson(parts.getJSONObject(0))
+        val version = parts.optString(1)
         return listOf(null, JOB + job).any { owner ->
-            staged[Key(container, owner)]?.let { it.version == parts.getString(1) && it.file.isFile && it.file.length() == it.length } == true
+            staged[Key(container, owner)]?.let { it.version == version && it.file.isFile && it.file.length() == it.length } == true
         }
     }
 
