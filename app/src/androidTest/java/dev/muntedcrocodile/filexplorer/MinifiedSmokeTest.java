@@ -116,6 +116,23 @@ public final class MinifiedSmokeTest {
         await(folder.getCanonicalPath(), true);
     }
 
+    /**
+     * The active window, or null. On a slow emulator another app, such as the launcher, can hang and cover
+     * this one with a dialog. That one is answered. If the dialog is about this app, the test fails.
+     */
+    private AccessibilityNodeInfo screen() {
+        AccessibilityNodeInfo root = ui.getRootInActiveWindow();
+        if (root == null || !"android".contentEquals(String.valueOf(root.getPackageName()))) return root;
+        AccessibilityNodeInfo button = find(root, "Wait", true, true);
+        if (button == null) button = find(root, "Close app", true, true);
+        if (button == null) return root;
+        Context app = instrumentation.getTargetContext();
+        String name = app.getApplicationInfo().loadLabel(app.getPackageManager()).toString();
+        if (find(root, name, false, false) != null) throw new AssertionError(name + " hangs or has crashed");
+        button.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+        return null;
+    }
+
     private void click(String label) {
         // A label can also be plain text elsewhere, such as the search screen's title.
         AccessibilityNodeInfo node = await(label, true, true);
@@ -126,7 +143,7 @@ public final class MinifiedSmokeTest {
     private void type(String label, String text) {
         long deadline = SystemClock.elapsedRealtime() + 30_000;
         do {
-            AccessibilityNodeInfo root = ui.getRootInActiveWindow();
+            AccessibilityNodeInfo root = screen();
             AccessibilityNodeInfo field = root == null ? null : find(root, label, true, false);
             while (field != null && !field.isEditable()) field = field.getParent();
             if (field != null) {
@@ -148,7 +165,8 @@ public final class MinifiedSmokeTest {
     private void choose(String label) {
         await(label, true);
         AccessibilityNodeInfo[] last = new AccessibilityNodeInfo[1];
-        assertTrue("No radio button for " + label, radioBefore(ui.getRootInActiveWindow(), label, last) && last[0] != null);
+        AccessibilityNodeInfo root = screen();
+        assertTrue("No radio button for " + label, root != null && radioBefore(root, label, last) && last[0] != null);
         assertTrue("Could not choose " + label, last[0].performAction(AccessibilityNodeInfo.ACTION_CLICK));
         awaitChange(last[0], last[0]::isChecked, label + " to be selected");
     }
@@ -194,7 +212,7 @@ public final class MinifiedSmokeTest {
     private AccessibilityNodeInfo await(String label, boolean exact, boolean clickable) {
         long deadline = SystemClock.elapsedRealtime() + 30_000;
         do {
-            AccessibilityNodeInfo root = ui.getRootInActiveWindow();
+            AccessibilityNodeInfo root = screen();
             if (root != null) {
                 AccessibilityNodeInfo match = find(root, label, exact, clickable);
                 if (match != null) return match;
