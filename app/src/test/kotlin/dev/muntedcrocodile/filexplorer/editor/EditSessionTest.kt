@@ -58,7 +58,7 @@ class EditSessionTest {
 
     private fun session(limit: Long = 1L shl 20): EditSession {
         view = SoraEditorFixture.create()
-        return EditSession(context, location, limit, null) { replaced += it }.also { it.attach(view) }
+        return EditSession(context, view, location, limit, null) { replaced += it }
     }
 
     private fun opened(limit: Long = 1L shl 20) = Documents.open(files, location, limit)

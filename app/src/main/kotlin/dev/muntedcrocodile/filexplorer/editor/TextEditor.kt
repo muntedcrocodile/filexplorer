@@ -47,6 +47,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.input.ImeAction
@@ -56,7 +57,6 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import dev.muntedcrocodile.filexplorer.fs.Capabilities
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.EntryType
@@ -130,7 +130,7 @@ internal class DraftTransition(private val freeze: (Boolean) -> Unit) {
 
 /** Editing state for one open file. Everything here runs on the main thread; file work hops to IO. */
 internal class EditSession(
-    val context: Context, val location: Location, val editLimit: Long, val tabId: String?, val onReplaced: (Opened) -> Unit,
+    val context: Context, val view: CodeEditor, val location: Location, val editLimit: Long, tabId: String?, val onReplaced: (Opened) -> Unit,
 ) {
     val fs by lazy { sourceFs(location, tabId) }
     val drafts = DraftStore.of(context)
@@ -138,7 +138,6 @@ internal class EditSession(
     private val budget = EditBudget()
     private val draftLock = Mutex()
 
-    var view by mutableStateOf<CodeEditor?>(null)
     var syntax by mutableStateOf(Syntax.PLAIN)
     var encoding by mutableStateOf(TextEncoding.UTF8)
     var encodingKnown by mutableStateOf(true)
@@ -146,7 +145,7 @@ internal class EditSession(
     var newlineForNew by mutableStateOf(NewlineStyle.LF)
     var baseline: Baseline? = null
     var undecodable: ByteArray? = null
-    var caps: Capabilities? = null
+    private var writable = true
     var readOnly by mutableStateOf<String?>(null)
     var notice by mutableStateOf<String?>(null)
     var dirty by mutableStateOf(false)
@@ -179,40 +178,41 @@ internal class EditSession(
 
     val searchQuery get() = SearchQuery(query, regex, matchCase, wholeWord)
 
-    fun attach(v: CodeEditor) {
-        v.subscribeAlways(ContentChangeEvent::class.java) { e ->
+    init {
+        view.subscribeAlways(ContentChangeEvent::class.java) { e ->
             if (e.action != ContentChangeEvent.ACTION_SET_NEW_TEXT) { changes++; dirty = true }
-            if (syntax != Syntax.PLAIN && v.text.length > budget.highlightLimit) {
-                syntax = Syntax.PLAIN
-                v.setEditorLanguage(SyntaxLanguage(syntax))
-            }
-            canUndo = v.canUndo(); canRedo = v.canRedo(); lineCount = v.lineCount
+            if (syntax != Syntax.PLAIN && view.text.length > budget.highlightLimit) highlight(Syntax.PLAIN)
+            canUndo = view.canUndo(); canRedo = view.canRedo(); lineCount = view.lineCount
             textVersion++
         }
-        v.subscribeAlways(SelectionChangeEvent::class.java) { _ ->
-            line = v.cursor.leftLine + 1; column = v.cursor.leftColumn + 1
+        view.subscribeAlways(SelectionChangeEvent::class.java) { _ ->
+            line = view.cursor.leftLine + 1; column = view.cursor.leftColumn + 1
         }
-        v.isWordwrap = wrap
-        view = v
+        view.isWordwrap = wrap
+    }
+
+    private fun highlight(with: Syntax) {
+        syntax = with
+        view.setEditorLanguage(SyntaxLanguage(with))
     }
 
     // ---- dialogs ----
 
-    suspend fun choose(title: String, text: String, choices: List<String>, destructive: Set<Int> = emptySet()): Int {
-        val answer = CompletableDeferred<Int>()
-        // One question can follow another at once, with its buttons in the same place.
-        dialog = {
-            ChoiceDialog(answer, title, text, choices, onChoice = { answer.complete(it) }, onDismiss = { answer.complete(-1) }, destructive = destructive)
-        }
+    private suspend fun <T> ask(question: @Composable (CompletableDeferred<T>) -> Unit): T {
+        val answer = CompletableDeferred<T>()
+        dialog = { question(answer) }
         return try { answer.await() } finally { dialog = null }
+    }
+
+    // One question can follow another at once, with its buttons in the same place.
+    suspend fun choose(title: String, text: String, choices: List<String>, destructive: Set<Int> = emptySet()): Int = ask { answer ->
+        ChoiceDialog(answer, title, text, choices, onChoice = { answer.complete(it) }, onDismiss = { answer.complete(-1) }, destructive = destructive)
     }
 
     suspend fun tell(title: String, text: String) { choose(title, text, listOf("OK")) }
 
-    suspend fun pickEncoding(title: String, note: String?): TextEncoding? {
-        val answer = CompletableDeferred<TextEncoding?>()
-        dialog = { EncodingPicker(title, note, if (encodingKnown) encoding else null, onPick = { answer.complete(it) }, onDismiss = { answer.complete(null) }) }
-        return try { answer.await() } finally { dialog = null }
+    suspend fun pickEncoding(title: String, note: String?): TextEncoding? = ask { answer ->
+        EncodingPicker(title, note, if (encodingKnown) encoding else null, onPick = { answer.complete(it) }, onDismiss = { answer.complete(null) })
     }
 
     private val claim = DraftClaim(drafts, location) {
@@ -221,261 +221,222 @@ internal class EditSession(
 
     private val draftTransition = DraftTransition { frozen ->
         busy = if (frozen) "Updating draft…" else null
-        view?.isEditable = !frozen && readOnly == null
+        view.isEditable = !frozen && readOnly == null
     }
 
     // ---- loading ----
 
-    private fun writeBlocker(): String? = caps?.let { if (!it.write) "This file is read-only for FileXplorer." else null }
-
-    /** Builds the editor's line structure off the main thread, then swaps it in. */
-    private suspend fun setWholeText(v: CodeEditor, text: String) {
+    /** [about] replaces what the notice would say about recovered text. */
+    private suspend fun show(o: Opened, about: String = "These are recovered unsaved changes.") {
+        val draft = (o as? Opened.Text)?.draft
+        val text: String
+        when (o) {
+            is Opened.Text -> {
+                text = o.text
+                encoding = o.encoding; undecodable = null; baseline = o.baseline
+                newlines = o.newlines
+                newlineForNew = draft?.newline ?: o.newlines.dominant ?: NewlineStyle.LF
+                view.lineSeparator = newlineForNew.sora()
+            }
+            is Opened.UnknownEncoding -> {
+                text = TextCodec.decodeForDisplay(o.bytes)
+                undecodable = o.bytes; baseline = o.baseline
+            }
+            else -> return onReplaced(o)
+        }
+        encodingKnown = o is Opened.Text
+        highlight(if (!encodingKnown || text.length > budget.highlightLimit) Syntax.PLAIN else Syntax.detect(location.name, text.take(256).substringBefore('\n')))
+        // The line structure is built off the main thread, then swapped in.
         val content = withContext(Dispatchers.Default) {
             BoundedContent(text, budget) { notice = "Edit exceeds the safe document or line size limit." }
         }
-        v.setText(content, true, null)
-        canUndo = false; canRedo = false; lineCount = v.lineCount
+        view.setText(content, true, null)
+        canUndo = false; canRedo = false; lineCount = view.lineCount
         results = SearchResult.EMPTY; current = -1
-    }
-
-    suspend fun show(o: Opened) {
-        val v = view ?: return
-        when (o) {
-            is Opened.Text -> {
-                syntax = if (o.text.length > budget.highlightLimit) Syntax.PLAIN else Syntax.detect(location.name, o.text.take(256).substringBefore('\n'))
-                v.setEditorLanguage(SyntaxLanguage(syntax))
-                encoding = o.encoding; encodingKnown = true; undecodable = null; baseline = o.baseline
-                newlines = o.newlines
-                newlineForNew = o.draftNewline ?: o.newlines.dominant ?: NewlineStyle.LF
-                v.lineSeparator = newlineForNew.sora()
-                setWholeText(v, o.text)
-                readOnly = writeBlocker()
-                notice = when {
-                    o.recovered -> "These are recovered unsaved changes."
-                    o.newlines.mixed -> "This file mixes line endings (${o.newlines.label}). They are kept exactly as they are; new lines use ${newlineForNew.label}."
-                    else -> null
-                }
-                // Recovered text counts as undrafted, so this editor soon holds a draft of its own.
-                changes = if (o.recovered) 1 else 0
-                drafted = 0
-                dirty = o.recovered
-            }
-            is Opened.UnknownEncoding -> {
-                syntax = Syntax.PLAIN
-                v.setEditorLanguage(SyntaxLanguage(syntax))
-                undecodable = o.bytes; baseline = o.baseline; encodingKnown = false
-                setWholeText(v, TextCodec.decodeForDisplay(o.bytes))
-                readOnly = "${o.problem}. Choose the file's encoding to edit it."
-                notice = null
-                changes = 0; drafted = 0; dirty = false
-            }
-            else -> { onReplaced(o); return }
+        readOnly = when {
+            o is Opened.UnknownEncoding -> "${o.problem}. Choose the file's encoding to edit it."
+            writable -> null
+            else -> "This file is read-only for FileXplorer."
         }
-        v.isEditable = readOnly == null
+        notice = when {
+            draft != null -> about
+            encodingKnown && newlines.mixed -> "This file mixes line endings (${newlines.label}). They are kept exactly as they are; new lines use ${newlineForNew.label}."
+            else -> null
+        }
+        // Recovered text counts as undrafted, so this editor soon holds a draft of its own.
+        dirty = draft != null
+        changes = if (dirty) 1 else 0
+        drafted = 0
+        view.isEditable = readOnly == null
     }
 
     suspend fun start(initial: Opened) {
-        if (initial is Opened.Text && initial.recovered) {
-            claim.adopt(withContext(Dispatchers.IO) { drafts.source(initial) })
-            show(initial)
-            return
-        }
-        caps = withContext(Dispatchers.IO) { runCatching { fs.capabilities(location) }.getOrNull() }
+        val recovered = (initial as? Opened.Text)?.draft
+        if (recovered != null) claim.adopt(recovered)
+        else writable = withContext(Dispatchers.IO) { runCatching { fs.capabilities(location).write }.getOrDefault(true) }
         show(initial)
-        draftTransition.run { offerDraft() }
+        if (recovered == null) draftTransition.run { offerDraft() }
     }
 
     private suspend fun offerDraft() {
         val draft = withContext(Dispatchers.IO) { journal.unsavedDraft(location) } ?: return
-        if (writeBlocker() != null) return
+        if (!writable) return
         val changedSince = draft.baseline == null || baseline?.let { !Documents.sameVersion(draft.baseline, it) } == true
         val text = "Changes to ${visibleName(location.name)} from ${formatTime(draft.savedAt)} were not saved before the editor closed." +
             if (changedSince) "\n\nThe file has changed since then. If you restore and save, you'll be asked before it is overwritten." else ""
         when (choose("Restore unsaved changes?", text, listOf("Discard", "Not now", "Restore"), destructive = setOf(0))) {
             0 -> { claim.adopt(draft); deleteDraft() }
-            2 -> restore(draft)
+            2 -> {
+                val opened = withContext(Dispatchers.IO) { drafts.open(draft) }
+                    ?: return tell("Can't restore", "The unsaved changes are damaged and can't be restored. The file is unchanged.")
+                claim.adopt(draft)
+                show(opened, "Restored unsaved changes from ${formatTime(draft.savedAt)}.")
+            }
             // Otherwise the draft stays unclaimed, and the first write here sets it aside.
         }
-    }
-
-    private suspend fun restore(draft: Draft) {
-        val v = view ?: return
-        val text = withContext(Dispatchers.IO) { drafts.text(draft) }
-            ?: return tell("Can't restore", "The unsaved changes are damaged and can't be restored. The file is unchanged.")
-        claim.adopt(draft)
-        encoding = draft.encoding; encodingKnown = true; undecodable = null
-        newlines = TextCodec.newlines(text)
-        newlineForNew = draft.newline
-        v.lineSeparator = newlineForNew.sora()
-        syntax = if (text.length > budget.highlightLimit) Syntax.PLAIN else Syntax.detect(location.name, text.take(256).substringBefore('\n'))
-        v.setEditorLanguage(SyntaxLanguage(syntax))
-        setWholeText(v, text)
-        baseline = draft.baseline
-        readOnly = writeBlocker()
-        notice = "Restored unsaved changes from ${formatTime(draft.savedAt)}."
-        changes++; dirty = true
     }
 
     // ---- drafts ----
 
     suspend fun writeDraft() {
-        val v = view ?: return
         if (draftTransition.active || !dirty || readOnly != null || changes == drafted) return
         draftLock.withLock {
             if (draftTransition.active || !dirty || changes == drafted) return
-            val count = changes
-            val text = v.text.toString()
-            val enc = encoding
-            val nl = newlineForNew
-            val base = baseline
             try {
-                withContext(Dispatchers.IO) { claim.write(base, enc, nl, text) }
-                drafted = count
+                keepDraft(changes, view.text.toString(), encoding)
             } catch (e: Exception) {
                 notice = "Couldn't keep a recovery copy of your changes: ${errorText(e)}"
             }
         }
     }
 
+    /** Call it under [draftLock]. */
+    private suspend fun keepDraft(revision: Long, text: String, enc: TextEncoding): Draft {
+        val base = baseline
+        val newline = newlineForNew
+        return withContext(Dispatchers.IO) { claim.write(base, enc, newline, text) }.also { drafted = revision }
+    }
+
     private suspend fun deleteDraft() = draftLock.withLock { withContext(Dispatchers.IO) { runCatching { claim.discard() } } }
 
     // ---- saving ----
 
+    /** What one save writes, however the text changes meanwhile. */
+    private class Snapshot(val revision: Long, val text: String, val encoding: TextEncoding, val bytes: ByteArray, val draft: Draft)
+
     /** Returns true when the file now holds the editor's text. */
     suspend fun save(): Boolean {
-        val v = view ?: return false
         if (busy != null || dialog != null) return false
         busy = "Preparing to save…"
         val job = coroutineContext.job
-        return try { saveSnapshot(v) } finally {
-            if (checking === job) checking = null
-            if (job.isActive) busy = null
-        }
+        return try { snapshot()?.let { publish(it) } == true } finally { if (job.isActive) busy = null }
     }
 
-    private suspend fun saveSnapshot(v: CodeEditor): Boolean {
-        readOnly?.let { tell("Can't save", it); return false }
-        val snapshot = changes
-        val text = v.text.toString()
+    private fun unrepresentable(r: EncodeResult.Unrepresentable, enc: TextEncoding) =
+        "Line ${r.line}, column ${r.column} contains ${r.display}, which ${enc.label} can't represent."
+
+    /** Null after telling the user why this text can't be saved. */
+    private suspend fun snapshot(): Snapshot? {
+        readOnly?.let { tell("Can't save", it); return null }
+        val revision = changes
+        val text = view.text.toString()
         val enc = encoding
         val bytes = when (val r = withContext(Dispatchers.Default) { TextCodec.encode(text, enc) }) {
             is EncodeResult.Ok -> r.bytes
             is EncodeResult.Unrepresentable -> {
-                tell("Can't save as ${enc.label}", "Line ${r.line}, column ${r.column} contains ${r.display}, which ${enc.label} can't represent. " +
-                    "Nothing was written. Remove the character or choose another encoding from the status bar.")
-                return false
+                tell("Can't save as ${enc.label}", "${unrepresentable(r, enc)} Nothing was written. Remove the character or choose another encoding from the status bar.")
+                return null
             }
         }
-        val recovery = try {
+        val draft = try {
             draftLock.withLock {
-                if (changes != snapshot) {
+                if (changes != revision) {
                     notice = "Newer edits are still unsaved. Save again to include them."
-                    return false
+                    return null
                 }
-                val base = baseline
-                val newline = newlineForNew
-                withContext(Dispatchers.IO) {
-                    claim.write(base, enc, newline, text)
-                }.also { drafted = snapshot }
+                keepDraft(revision, text, enc)
             }
         } catch (e: Exception) {
             tell("Can't save", "Could not persist a recovery draft. The original is unchanged. ${errorText(e)}")
-            return false
+            return null
         }
+        return Snapshot(revision, text, enc, bytes, draft)
+    }
+
+    /** Reads what the save depends on. Until it is done, Back can abandon it. */
+    private suspend fun <T> check(read: (checkActive: () -> Unit) -> T): T {
+        val job = coroutineContext.job
+        checking = job
+        return try { withContext(Dispatchers.IO) { read { job.ensureActive() } } } finally { if (checking === job) checking = null }
+    }
+
+    private suspend fun publish(s: Snapshot): Boolean {
+        val name = visibleName(location.name)
         busy = "Checking for changes made elsewhere… Back cancels the check."
         try {
             // An unresolved save still protects its backup. Allow recovery into a
             // separate file without starting another replacement at that location.
-            if (withContext(Dispatchers.IO) { journal.pending(location) }) {
-                return saveAs(snapshot, text, enc, bytes, recovery)
-            }
-            val probe = coroutineContext.job
-            checking = probe
-            val options = try {
-                withContext(Dispatchers.IO) { fs.parent(location)?.let { fs.capabilities(it) } }
-            } finally {
-                if (checking === probe) checking = null
-            }
+            if (withContext(Dispatchers.IO) { journal.pending(location) }) return saveAs(s)
+            val options = check { fs.parent(location)?.let { fs.capabilities(it) } }
             if (options?.recoverableReplace != true || !options.publishNoReplace ||
-                baseline?.entry?.type?.let { it != EntryType.FILE } == true) {
-                return saveAs(snapshot, text, enc, bytes, recovery)
-            }
+                baseline?.entry?.type?.let { it != EntryType.FILE } == true) return saveAs(s)
             var conflict = false
             while (true) {
+                val loaded = baseline
                 val observed = try {
-                    val job = coroutineContext.job
-                    checking = job
-                    try {
-                        val loadedSize = baseline?.size?.takeIf { it >= 0 }
-                        withContext(Dispatchers.IO) {
-                            Documents.observe(fs, location, loadedSize, minOf(editLimit, budget.maxChars.toLong())) {
-                                job.ensureActive()
-                            }
-                        }
-                    } finally {
-                        if (checking === job) checking = null
-                    }
+                    check { Documents.observe(fs, location, loaded?.size?.takeIf { it >= 0 }, minOf(editLimit, budget.maxChars.toLong()), it) }
                 } catch (e: Documents.BeyondCheckLimit) {
                     coroutineContext.ensureActive()
                     // Never read an unbounded file to prove a conflict. Offer the conflict
                     // choices that need no check: reload it, or keep the edits in a new file.
                     when (choose("File changed elsewhere",
-                        "${visibleName(location.name)} changed since it was opened and is too large to check before replacing it. " +
+                        "$name changed since it was opened and is too large to check before replacing it. " +
                             "Reload it and lose your edits, or save your edits as a new file?",
                         listOf("Cancel", "Reload", "Save as…"), destructive = setOf(1))) {
-                        2 -> return saveAs(snapshot, text, enc, bytes, recovery,
-                            "${visibleName(location.name)} changed elsewhere, so it stays unchanged. Save your edits as a new file in")
-                        1 -> { reload(); return false }
-                        else -> return false
+                        2 -> return saveAs(s, "$name changed elsewhere, so it stays unchanged. Save your edits as a new file in")
+                        1 -> reload()
                     }
+                    return false
                 } catch (e: FsException) {
                     coroutineContext.ensureActive()
-                    if (e.error == FsError.UNSUPPORTED) return saveAs(snapshot, text, enc, bytes, recovery)
+                    if (e.error == FsError.UNSUPPORTED) return saveAs(s)
                     if (e.error != FsError.EXISTS && e.error != FsError.NOT_FOUND) throw e
                     if (choose("File changed elsewhere", "The file changed while checking it.", listOf("Cancel", "Check again")) != 1) return false
                     conflict = true
                     continue
                 }
-                val loaded = baseline
                 val approved = when {
                     observed == null -> {
-                        if (choose("File no longer exists",
-                                "${visibleName(location.name)} was deleted or moved. Create a new file at ${visibleName(location.display)}?",
+                        if (choose("File no longer exists", "$name was deleted or moved. Create a new file at ${visibleName(location.display)}?",
                                 listOf("Cancel", "Save")) != 1) return false
                         null
                     }
-                    !conflict && loaded != null && Documents.sameVersion(loaded, observed) ->
-                        if (loaded.entry != null) loaded else observed
+                    !conflict && loaded != null && Documents.sameVersion(loaded, observed) -> if (loaded.entry != null) loaded else observed
                     else -> {
-                        when (choose("File changed elsewhere",
-                            "${visibleName(location.name)} changed since it was opened. Overwrite this version, or reload it and lose your edits?",
-                            listOf("Cancel", "Reload", "Overwrite"), destructive = setOf(1, 2))) {
-                            2 -> observed
-                            1 -> { reload(); return false }
-                            else -> return false
-                        }
+                        val choice = choose("File changed elsewhere", "$name changed since it was opened. Overwrite this version, or reload it and lose your edits?",
+                            listOf("Cancel", "Reload", "Overwrite"), destructive = setOf(1, 2))
+                        if (choice == 1) reload()
+                        if (choice != 2) return false
+                        observed
                     }
                 }
                 if (approved != null && !nonAtomicAccepted) {
-                    if (choose("Save ${visibleName(location.name)}?", "The original will move to a backup before the new file takes its place. A concurrent change may escape the final check. An interruption can leave both files for recovery.",
+                    if (choose("Save $name?", "The original will move to a backup before the new file takes its place. A concurrent change may escape the final check. An interruption can leave both files for recovery.",
                             listOf("Cancel", "Save")) != 1) return false
                     nonAtomicAccepted = true
                 }
                 busy = "Saving…"
-                val saved = try {
-                    withContext(Dispatchers.IO) { Documents.save(fs, location, bytes, approved, journal, recovery) }
+                try {
+                    baseline = withContext(Dispatchers.IO) { Documents.save(fs, location, s.bytes, approved, journal, s.draft) }
                 } catch (e: FsException) {
                     if (e.error != FsError.EXISTS && e.error != FsError.NOT_FOUND && e.error != FsError.UNSUPPORTED) throw e
                     notice = withContext(Dispatchers.IO) { journal.reconcile(fs, location) } ?: e.userMessage
-                    if (e.error == FsError.UNSUPPORTED) return saveAs(snapshot, text, enc, bytes, recovery)
+                    if (e.error == FsError.UNSUPPORTED) return saveAs(s)
                     conflict = true
                     continue
                 }
-                baseline = saved
-                newlines = withContext(Dispatchers.Default) { TextCodec.newlines(text) }
-                val current = markSaved(snapshot)
-                toast(context, if (current) "Saved ${visibleName(location.name)}" else "Newer changes are still unsaved")
-                return current
+                newlines = withContext(Dispatchers.Default) { TextCodec.newlines(s.text) }
+                return markSaved(s.revision).also { toast(context, if (it) "Saved $name" else "Newer changes are still unsaved") }
             }
         } catch (e: CancellationException) {
             throw e
@@ -502,36 +463,32 @@ internal class EditSession(
     }
 
     private suspend fun saveAs(
-        snapshot: Long, text: String, enc: TextEncoding, bytes: ByteArray, recovery: Draft,
-        reason: String = "Safe replacement is unavailable. The original stays unchanged. Save a new file in",
+        s: Snapshot, reason: String = "Safe replacement is unavailable. The original stays unchanged. Save a new file in",
     ): Boolean {
         val parent = withContext(Dispatchers.IO) { copyDirectory(location) }
-        val answer = CompletableDeferred<String?>()
         val guard = PromptGuard<Any>()
-        dialog = {
+        val name = ask<String?> { answer ->
             NumberDialog("Save as…", "New file name", "$reason ${visibleName(parent.display)}.",
                 onValue = { name ->
                     try { validateName(name); answer.complete(name); null }
                     catch (e: FsException) { e.userMessage }
                 }, onDismiss = { guard.answer(answer) { answer.complete(null) } }, confirmText = "Save",
                 inWindow = { ReadInFront(guard, answer) })
-        }
-        val name = try { answer.await() } finally { dialog = null } ?: return false
+        } ?: return false
         val (target, saved) = withContext(Dispatchers.IO) {
-            Documents.saveCopy(FileSystems.of(parent), parent, name, bytes, drafts, recovery)
+            Documents.saveCopy(FileSystems.of(parent), parent, name, s.bytes, drafts, s.draft)
         }
-        val current = markSaved(snapshot)
+        val current = markSaved(s.revision)
         if (current) {
-            onReplaced(Opened.Text(target, text, enc, TextCodec.newlines(text), saved))
+            onReplaced(Opened.Text(target, s.text, s.encoding, TextCodec.newlines(s.text), saved))
             toast(context, "Saved ${visibleName(target.display)}")
         } else tell("Copy saved", "Saved ${visibleName(target.display)}. Newer changes are still open here.")
         return current
     }
 
     private suspend fun replaceFromFile(action: String, load: suspend () -> Opened) {
-        val v = view ?: return
         busy = action
-        v.isEditable = false
+        view.isEditable = false
         try {
             val opened = load()
             deleteDraft()
@@ -539,7 +496,7 @@ internal class EditSession(
         } catch (e: Exception) {
             tell("Couldn't open file", errorText(e))
         } finally {
-            v.isEditable = readOnly == null
+            view.isEditable = readOnly == null
             busy = null
         }
     }
@@ -591,158 +548,134 @@ internal class EditSession(
     }
 
     suspend fun saveWithEncoding() {
-        if (busy != null) return
-        val v = view ?: return
-        if (readOnly != null) return
+        if (busy != null || readOnly != null) return
         val enc = pickEncoding("Save with encoding", "The text stays the same; the next save writes it as the encoding you pick.") ?: return
         if (enc == encoding) return
-        val text = v.text.toString()
+        val text = view.text.toString()
         busy = "Checking encoding…"
-        val r = try {
-            withContext(Dispatchers.Default) { TextCodec.encode(text, enc) }
-        } finally { busy = null }
-        if (r is EncodeResult.Unrepresentable) {
-            tell("Can't use ${enc.label}", "Line ${r.line}, column ${r.column} contains ${r.display}, which ${enc.label} can't represent. The encoding was not changed.")
-            return
-        }
+        val r = try { withContext(Dispatchers.Default) { TextCodec.encode(text, enc) } } finally { busy = null }
+        if (r is EncodeResult.Unrepresentable) return tell("Can't use ${enc.label}", "${unrepresentable(r, enc)} The encoding was not changed.")
         encoding = enc
         changes++; dirty = true
         toast(context, "Will save as ${enc.label}")
     }
 
     fun convertNewlines(style: NewlineStyle) {
-        if (busy != null) return
-        val v = view ?: return
-        if (readOnly != null) return
-        val text = v.text.toString()
+        if (busy != null || readOnly != null) return
+        val text = view.text.toString()
         val converted = TextCodec.convertNewlines(text, style)
         if (!budget.permits(converted)) {
             notice = "Conversion exceeds the editor memory limit."
             return
         }
         newlineForNew = style
-        v.lineSeparator = style.sora()
-        if (converted != text) replaceWhole(v, converted)
+        view.lineSeparator = style.sora()
+        if (converted != text) replaceWhole(converted)
         newlines = TextCodec.newlines(converted)
         if (notice?.startsWith("This file mixes") == true) notice = null
     }
 
     /** Replaces the whole content as one undoable edit. */
-    private fun replaceWhole(v: CodeEditor, text: String) {
-        (v.text as BoundedContent).replaceDocument(text)
-    }
+    private fun replaceWhole(text: String) = (view.text as BoundedContent).replaceDocument(text)
 
     // ---- find & replace ----
 
-    suspend fun runSearch() {
-        val v = view ?: return
-        if (!findOpen || query.isEmpty()) { results = SearchResult.EMPTY; current = -1; findError = null; return }
-        val text = v.text.toString()
-        val q = searchQuery
-        try {
-            val r = withContext(Dispatchers.Default) { TextSearch.findAll(text, q) }
-            results = r
-            current = -1
-            findError = if (r.truncated) "Showing the first ${TextSearch.MAX_MATCHES} matches" else null
-            if (advanceAfterSearch) { advanceAfterSearch = false; goTo(forward = true) }
-        } catch (e: SearchPatternException) {
-            results = SearchResult.EMPTY; findError = e.message
-        } catch (e: SearchTimeoutException) {
-            results = SearchResult.EMPTY; findError = e.message
+    /** Null after showing why the pattern can't be used or took too long. */
+    private suspend fun <T : Any> search(work: (checkActive: () -> Unit) -> T): T? = try {
+        withContext(Dispatchers.Default) {
+            val job = coroutineContext.job
+            work { job.ensureActive() }
         }
+    } catch (e: SearchPatternException) {
+        findError = e.message; null
+    } catch (e: SearchTimeoutException) {
+        findError = e.message; null
     }
 
-    private fun selectionIs(i: Int): Boolean {
-        val v = view ?: return false
-        return i in 0 until results.count && v.cursor.left == results.start(i) && v.cursor.right == results.end(i)
+    suspend fun runSearch() {
+        if (!findOpen || query.isEmpty()) { results = SearchResult.EMPTY; current = -1; findError = null; return }
+        val text = view.text.toString()
+        val q = searchQuery
+        val r = search { TextSearch.findAll(text, q) }
+        results = r ?: SearchResult.EMPTY
+        if (r == null) return
+        current = -1
+        findError = if (r.truncated) "Showing the first ${TextSearch.MAX_MATCHES} matches" else null
+        if (advanceAfterSearch) { advanceAfterSearch = false; goTo(forward = true) }
     }
+
+    private fun selectionIs(i: Int) =
+        i in 0 until results.count && view.cursor.left == results.start(i) && view.cursor.right == results.end(i)
 
     fun goTo(forward: Boolean) {
-        val v = view ?: return
         val r = results
         if (r.count == 0) return
-        val i = if (forward) {
-            r.indexAtOrAfter(if (selectionIs(current)) r.start(current) + 1 else v.cursor.left)
-        } else {
-            val target = if (selectionIs(current)) r.start(current) else v.cursor.left
-            val after = r.indexAtOrAfter(target)
-            val firstAtOrAfter = if (after == 0 && r.start(0) < target) r.count else after
-            if (firstAtOrAfter == 0) r.count - 1 else firstAtOrAfter - 1
-        }
-        select(i)
+        val from = if (selectionIs(current)) r.start(current) + (if (forward) 1 else 0) else view.cursor.left
+        val after = r.indexAtOrAfter(from) // 0 also if there is none
+        select(if (forward) after else if (after == 0) r.count - 1 else after - 1)
     }
 
     private fun select(i: Int) {
-        val v = view ?: return
-        val ix = v.text.indexer
+        val ix = view.text.indexer
         val s = ix.getCharPosition(results.start(i))
         val e = ix.getCharPosition(results.end(i))
-        v.setSelectionRegion(s.line, s.column, e.line, e.column)
-        v.ensureSelectionVisible()
+        view.setSelectionRegion(s.line, s.column, e.line, e.column)
+        view.ensureSelectionVisible()
         current = i
     }
 
     suspend fun replaceCurrent() {
-        if (busy != null) return
-        val v = view ?: return
-        if (readOnly != null) return
-        if (!selectionIs(current)) { goTo(forward = true); return }
+        if (busy != null || readOnly != null) return
+        if (!selectionIs(current)) return goTo(forward = true)
         val revision = changes
         val start = results.start(current)
         val end = results.end(current)
-        val text = v.text.toString()
+        val text = view.text.toString()
         val q = searchQuery
         val repl = replacement
-        val out = try {
-            withContext(Dispatchers.Default) {
-                val job = coroutineContext.job
-                TextSearch.replacementAt(text, q, start, end, repl) { job.ensureActive() }
-            }
-        } catch (e: SearchPatternException) {
-            findError = e.message; return
-        } catch (e: SearchTimeoutException) { findError = e.message; return }
+        // Not the same as a failed search: the pattern no longer matches here.
+        var gone = false
+        val out = search { TextSearch.replacementAt(text, q, start, end, repl, it) ?: "".also { gone = true } } ?: return
         if (revision != changes) return
-        if (out == null) { runSearch(); return }
-        val ix = v.text.indexer
+        if (gone) return runSearch()
+        val ix = view.text.indexer
         val s = ix.getCharPosition(start)
         val e = ix.getCharPosition(end)
-        v.text.replace(s.line, s.column, e.line, e.column, out)
+        view.text.replace(s.line, s.column, e.line, e.column, out)
         if (revision == changes) return
-        val after = v.text.indexer.getCharPosition(start + out.length)
-        v.setSelection(after.line, after.column)
+        val after = view.text.indexer.getCharPosition(start + out.length)
+        view.setSelection(after.line, after.column)
         advanceAfterSearch = true
     }
 
     suspend fun replaceAll() {
-        val v = view ?: return
         if (busy != null || readOnly != null || query.isEmpty()) return
-        val text = v.text.toString()
+        val text = view.text.toString()
         val q = searchQuery
         val repl = replacement
         val revision = changes
         busy = "Replacing…"
         try {
-            val r = withContext(Dispatchers.Default) {
-                val job = coroutineContext.job
-                TextSearch.replaceAll(text, q, repl) { job.ensureActive() }
+            val r = search { TextSearch.replaceAll(text, q, repl, checkActive = it) } ?: return
+            when {
+                revision != changes -> findError = "The text changed. Try replacing again."
+                !budget.permits(r.text) -> findError = "Replacement exceeds the safe document or line size limit"
+                else -> {
+                    if (r.count > 0) replaceWhole(r.text)
+                    toast(context, if (r.count == 1) "Replaced 1 match" else "Replaced ${r.count} matches")
+                }
             }
-            if (revision != changes) {
-                findError = "The text changed. Try replacing again."
-                return
-            }
-            if (!budget.permits(r.text)) throw SearchPatternException("Replacement exceeds the safe document or line size limit")
-            if (r.count > 0) replaceWhole(v, r.text)
-            toast(context, if (r.count == 1) "Replaced 1 match" else "Replaced ${r.count} matches")
-        } catch (e: SearchPatternException) { findError = e.message } catch (e: SearchTimeoutException) { findError = e.message } finally { busy = null }
+        } finally { busy = null }
     }
 }
 
+/** The caller composes it anew for each [initial], so the session and its view end together. */
 @Composable
 internal fun TextEditor(initial: Opened, editLimit: Long, onClose: () -> Unit, onReplaced: (Opened) -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val tabId = LocalArchiveTab.current
-    val session = remember(initial) { EditSession(context, initial.location, editLimit, tabId, onReplaced) }
+    val session = remember { EditSession(context, createCodeEditor(context), initial.location, editLimit, tabId, onReplaced) }
     var menu by remember { mutableStateOf(false) }
     var goToLine by remember { mutableStateOf(false) }
     var encodingMenu by remember { mutableStateOf(false) }
@@ -751,7 +684,7 @@ internal fun TextEditor(initial: Opened, editLimit: Long, onClose: () -> Unit, o
     BackHandler { scope.launch { session.requestClose(onClose) } }
 
     val view = session.view
-    LaunchedEffect(view) { if (view != null) session.start(initial) }
+    LaunchedEffect(session) { session.start(initial) }
     LaunchedEffect(session) {
         while (true) { delay(5_000); session.writeDraft() }
     }
@@ -771,20 +704,12 @@ internal fun TextEditor(initial: Opened, editLimit: Long, onClose: () -> Unit, o
         val subtitle = (if (session.dirty) "Unsaved · " else "") + session.location.display
         EditorTopBar(session.location.name, subtitle, onBack = { scope.launch { session.requestClose(onClose) } }) {
             val editable = session.readOnly == null && session.busy == null
-            IconButton(onClick = { view?.undo() }, enabled = editable && session.canUndo) {
-                Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = "Undo", tint = if (editable && session.canUndo) Fx.fg else Fx.border)
-            }
-            IconButton(onClick = { view?.redo() }, enabled = editable && session.canRedo) {
-                Icon(Icons.AutoMirrored.Filled.Redo, contentDescription = "Redo", tint = if (editable && session.canRedo) Fx.fg else Fx.border)
-            }
-            IconButton(onClick = { session.findOpen = !session.findOpen }) {
-                Icon(Icons.Filled.Search, contentDescription = "Find", tint = if (session.findOpen) Fx.focus else Fx.fg)
-            }
-            IconButton(onClick = { scope.launch { session.save() } }, enabled = editable && session.dirty && session.busy == null) {
-                Icon(Icons.Filled.Save, contentDescription = "Save", tint = if (editable && session.dirty) Fx.focus else Fx.border)
-            }
+            Tool(Icons.AutoMirrored.Filled.Undo, "Undo", enabled = editable && session.canUndo) { view.undo() }
+            Tool(Icons.AutoMirrored.Filled.Redo, "Redo", enabled = editable && session.canRedo) { view.redo() }
+            Tool(Icons.Filled.Search, "Find", if (session.findOpen) Fx.focus else Fx.fg) { session.findOpen = !session.findOpen }
+            Tool(Icons.Filled.Save, "Save", Fx.focus, enabled = editable && session.dirty) { scope.launch { session.save() } }
             Box {
-                IconButton(onClick = { menu = true }) { Icon(Icons.Filled.MoreVert, contentDescription = "More", tint = Fx.fg) }
+                Tool(Icons.Filled.MoreVert, "More") { menu = true }
                 DropdownMenu(menu, { menu = false }, containerColor = Fx.panel) {
                     DropdownMenuItem(text = { Text("Go to line…") }, onClick = { menu = false; goToLine = true })
                     DropdownMenuItem(text = { Text("Find and replace") }, enabled = editable, onClick = { menu = false; session.findOpen = true; session.showReplace = true })
@@ -794,7 +719,7 @@ internal fun TextEditor(initial: Opened, editLimit: Long, onClose: () -> Unit, o
                         onClick = {
                             menu = false
                             session.wrap = !session.wrap
-                            view?.isWordwrap = session.wrap
+                            view.isWordwrap = session.wrap
                             EditorSettings.setWordWrap(context, session.wrap)
                         },
                     )
@@ -816,7 +741,7 @@ internal fun TextEditor(initial: Opened, editLimit: Long, onClose: () -> Unit, o
         if (session.findOpen) FindBar(session, onClose = { session.findOpen = false; session.showReplace = false }, launch = { block -> scope.launch { block() } })
 
         AndroidView(
-            factory = { ctx -> createCodeEditor(ctx).also { session.attach(it) } },
+            factory = { view },
             onRelease = { it.release() },
             modifier = Modifier.weight(1f).fillMaxWidth(),
         )
@@ -862,14 +787,13 @@ internal fun TextEditor(initial: Opened, editLimit: Long, onClose: () -> Unit, o
     if (goToLine) {
         NumberDialog("Go to line", "Line number", "1 – ${session.lineCount}", onValue = { input ->
             val n = input.toIntOrNull()
-            val v = session.view
             when {
-                n == null || v == null -> "Enter a line number"
-                n < 1 || n > v.lineCount -> "This file has ${v.lineCount} lines"
+                n == null -> "Enter a line number"
+                n < 1 || n > view.lineCount -> "This file has ${view.lineCount} lines"
                 else -> {
                     goToLine = false
-                    v.setSelection(n - 1, 0)
-                    v.ensureSelectionVisible()
+                    view.setSelection(n - 1, 0)
+                    view.ensureSelectionVisible()
                     null
                 }
             }
@@ -877,6 +801,10 @@ internal fun TextEditor(initial: Opened, editLimit: Long, onClose: () -> Unit, o
     }
     session.dialog?.invoke()
 }
+
+@Composable
+private fun Tool(icon: ImageVector, label: String, tint: Color = Fx.fg, enabled: Boolean = true, onClick: () -> Unit) =
+    IconButton(onClick, enabled = enabled) { Icon(icon, contentDescription = label, tint = if (enabled) tint else Fx.border) }
 
 @Composable
 private fun FindBar(session: EditSession, onClose: () -> Unit, launch: (suspend () -> Unit) -> Unit) {
@@ -904,9 +832,9 @@ private fun FindBar(session: EditSession, onClose: () -> Unit, launch: (suspend 
                 },
                 style = MaterialTheme.typography.labelMedium, color = Fx.muted, modifier = Modifier.padding(horizontal = 4.dp),
             )
-            IconButton(onClick = { session.goTo(forward = false) }) { Icon(Icons.Filled.KeyboardArrowUp, contentDescription = "Previous match", tint = Fx.fg) }
-            IconButton(onClick = { session.goTo(forward = true) }) { Icon(Icons.Filled.KeyboardArrowDown, contentDescription = "Next match", tint = Fx.fg) }
-            IconButton(onClick = onClose) { Icon(Icons.Filled.Close, contentDescription = "Close find", tint = Fx.fg) }
+            Tool(Icons.Filled.KeyboardArrowUp, "Previous match") { session.goTo(forward = false) }
+            Tool(Icons.Filled.KeyboardArrowDown, "Next match") { session.goTo(forward = true) }
+            Tool(Icons.Filled.Close, "Close find", onClick = onClose)
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Toggle("Aa", "Match case", session.matchCase) { session.matchCase = it }

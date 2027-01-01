@@ -45,9 +45,8 @@ sealed interface Opened {
         val encoding: TextEncoding,
         val newlines: NewlineInfo,
         val baseline: Baseline,
-        /** Opened from a recovery draft independently of the file on disk. */
-        val recovered: Boolean = false,
-        val draftNewline: NewlineStyle? = null,
+        /** The recovery draft that this was opened from, independently of the file on disk. */
+        val draft: Draft? = null,
     ) : Opened
 
     /** Text that is not valid in the detected encoding; read-only until the user picks one. */

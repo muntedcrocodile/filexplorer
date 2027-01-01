@@ -190,13 +190,9 @@ class DraftStore(
         .mapNotNull { read(it.nameWithoutExtension) { draft, _ -> draft } }
         .sortedByDescending { it.savedAt }
 
-    fun text(draft: Draft): String? = read(draft.key) { current, input ->
-        if (current == draft) verifiedText(current, input) else null
-    }
-
-    /** The draft [opened] was recovered from, matched by content. */
-    internal fun source(opened: Opened.Text): Draft? = list().firstOrNull {
-        it.location == opened.location && it.textLength == opened.text.length && text(it) == opened.text
+    /** Exactly [draft], and only where it was when the caller learned of it. */
+    internal fun open(draft: Draft): Opened.Text? = read(draft.key) { current, input ->
+        if (current == draft) opened(current, input) else null
     }
 
     /** The draft named [id], whether it is current or set aside. Never another draft of the same file.
@@ -210,7 +206,7 @@ class DraftStore(
     private fun opened(draft: Draft, input: DataInputStream): Opened.Text? {
         val text = verifiedText(draft, input) ?: return null
         return Opened.Text(draft.location, text, draft.encoding, TextCodec.newlines(text),
-            draft.baseline ?: Baseline(-1, null, ""), recovered = true, draftNewline = draft.newline)
+            draft.baseline ?: Baseline(-1, null, ""), draft)
     }
 
     private fun verifiedText(draft: Draft, input: DataInputStream): String? {
