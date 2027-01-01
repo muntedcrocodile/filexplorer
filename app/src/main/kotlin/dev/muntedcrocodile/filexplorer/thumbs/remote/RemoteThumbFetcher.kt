@@ -3,6 +3,7 @@ package dev.muntedcrocodile.filexplorer.thumbs.remote
 
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.thumbs.LifoLimiter
 import dev.muntedcrocodile.filexplorer.thumbs.SourcePlan
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
@@ -20,7 +21,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  * One remote thumbnail load, platform-independent ([B] is the bitmap type).
  *
  * Order: wait while user jobs pressure the connection -> borrow a session (the borrower
- * serialises fetches per connection; never prompts) -> take a [RemoteThumbLimiter] permit ->
+ * serialises fetches per connection; never prompts) -> take one of [MAX_PARALLEL] permits ->
  * bounded fetch and decode within [deadlineMillis]. A fetch waiting for its connection holds no
  * permit, so the second permit can serve another connection. The deadline covers connect,
  * sign-in, open and reads ([RemoteReader.attempt] aborts them), not a decoder stuck in one call. If a job starts needing the
@@ -34,12 +35,13 @@ import java.util.concurrent.atomic.AtomicBoolean
 class RemoteThumbFetcher<B : Any>(
     val policy: RemoteThumbPolicy,
     private val borrower: IdleSessionBorrower,
-    private val limiter: RemoteThumbLimiter,
     private val pressure: JobPressure,
     private val decoders: RemoteDecoders<B>,
     private val temp: PrivateTempFiles,
     /** Overall bound per fetch attempt (transport timeouts only bound the gap between bytes). */
     private val deadlineMillis: Long = DEADLINE_MILLIS,
+    /** App-wide, newest first: the tiles the user just scrolled to load before ones that have scrolled away. */
+    private val limiter: LifoLimiter = LifoLimiter(MAX_PARALLEL),
 ) {
     private sealed interface Attempt<out T> {
         data class Done<T>(val value: T) : Attempt<T>
@@ -178,6 +180,9 @@ class RemoteThumbFetcher<B : Any>(
     }
 
     companion object {
+        /** Remote fetches at once. */
+        const val MAX_PARALLEL = 2
+
         /** Per-attempt deadline. The full 25 MiB still fits at about 0.5 MB/s; a dripping server does not. */
         const val DEADLINE_MILLIS = 60_000L
 

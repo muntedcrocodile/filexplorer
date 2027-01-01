@@ -38,8 +38,6 @@ class RemoteThumbPolicy(val kindOf: (Entry) -> RemoteThumbKind? = { remoteKind(i
     companion object {
         /** Remote files larger than this are skipped; also the per-thumbnail read budget. */
         const val MAX_BYTES: Long = 25L * 1024 * 1024
-        /** Remote fetches at once. */
-        const val MAX_PARALLEL = 2
 
         const val TOO_LARGE = "Larger than 25 MB: not fetched for a thumbnail"
         const val SIZE_UNKNOWN = "Size unknown"
