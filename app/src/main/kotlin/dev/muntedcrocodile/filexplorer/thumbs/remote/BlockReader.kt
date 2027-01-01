@@ -10,11 +10,11 @@ import android.media.MediaDataSource
  */
 class BlockReader(
     private val reader: CappedReader,
-    /** File size as the server reported it (the policy guarantees it is known and capped). */
-    val size: Long,
     private val blockSize: Int = CappedReader.CHUNK,
     private val maxBlocks: Int = 16,
 ) {
+    val size: Long get() = reader.reportedSize
+
     private val blocks = object : LinkedHashMap<Long, ByteArray>(maxBlocks, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, ByteArray>?) = this.size > maxBlocks
     }

@@ -128,7 +128,7 @@ class RemoteThumbFetcher<B : Any>(
         return when (load.kind) {
             ThumbKind.IMAGE -> capped.cancellable { image(it, size, px) }
             ThumbKind.VIDEO -> capped.cancellable { r ->
-                val blocks = BlockReader(r, size)
+                val blocks = BlockReader(r)
                 val frame = try {
                     decoders.videoFrame(blocks, px)
                 } catch (e: RuntimeException) {
@@ -149,14 +149,12 @@ class RemoteThumbFetcher<B : Any>(
 
     /** Embedded EXIF thumbnail from the head when it is big enough, else the whole (capped) file. */
     private fun image(r: CappedReader, size: Long, px: Int): B? {
-        val head = r.read(0, minOf(size, ExifThumbnail.HEAD_BYTES.toLong()).toInt())
-        // Bytes [0, known.size) already read; reused so no range counts twice against the budget.
-        var known = head
-        var exif = ExifThumbnail.find(head)
-        if (exif is ExifThumbnail.Result.NeedRange) {
-            val extra = r.read(exif.offset, exif.length)
-            if (exif.offset == head.size.toLong()) known = head + extra
-            exif = ExifThumbnail.complete(head, exif.offset, extra)
+        // The start of the file; kept so that no byte is fetched twice.
+        var known = r.read(0, ExifThumbnail.HEAD_BYTES)
+        var exif = ExifThumbnail.find(known)
+        if (exif is ExifThumbnail.Result.NeedMore) {
+            known += r.read(known.size.toLong(), exif.size - known.size)
+            exif = ExifThumbnail.find(known, last = true)
         }
         if (exif is ExifThumbnail.Result.Found && bigEnough(exif.jpeg, px)) {
             decoders.decodeImage(exif.jpeg, px, exif.orientation)?.let { return it }
