@@ -14,7 +14,7 @@ class ContentSearchTest {
 
     private fun literal(text: String) = ContentMatch.of(text, regex = false, caseSensitive = true)
     private fun regex(text: String) = ContentMatch.of(text, regex = true, caseSensitive = true)
-    private fun grep(text: String, m: ContentMatch, limit: Long = 1_000_000, guard: Search.Guard = Search.Guard()) =
+    private fun grep(text: String, m: ContentMatch, limit: Long = 1_000_000, guard: Guard = Guard()) =
         Search.grep(text.byteInputStream(), m, limit, guard)
 
     private fun oneByteReads(bytes: ByteArray): InputStream = object : ByteArrayInputStream(bytes) {
@@ -107,13 +107,13 @@ class ContentSearchTest {
         val line = "a".repeat(Search.LINE_CAP)
         var checks = 0
         assertThrows(CancellationException::class.java) {
-            grep(line, regex(SLOW), guard = Search.Guard(isActive = { ++checks < 100 }, budgetNanos = Long.MAX_VALUE / 2))
+            grep(line, regex(SLOW), guard = Guard(Long.MAX_VALUE / 2) { if (++checks == 100) throw CancellationException() })
         }
         assertEquals(100, checks)
         assertEquals(Search.Grep(null, line.length.toLong(), timedOut = true),
-            grep(line, regex(SLOW), guard = Search.Guard(budgetNanos = 5_000_000)))
+            grep(line, regex(SLOW), guard = Guard(budgetNanos = 5_000_000)))
         // And on a very long line.
-        assertTrue(grep("a".repeat(900_000), regex(SLOW), guard = Search.Guard(budgetNanos = 200_000_000)).timedOut)
+        assertTrue(grep("a".repeat(900_000), regex(SLOW), guard = Guard(budgetNanos = 200_000_000)).timedOut)
     }
 
     @Test fun backtrackingPatternsAreLinear() {

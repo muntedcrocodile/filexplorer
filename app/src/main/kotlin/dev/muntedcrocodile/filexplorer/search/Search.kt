@@ -3,6 +3,7 @@ package dev.muntedcrocodile.filexplorer.search
 
 import com.google.re2j.Pattern
 import dev.muntedcrocodile.filexplorer.editor.SearchPatternException
+import dev.muntedcrocodile.filexplorer.editor.SearchTimeoutException
 import dev.muntedcrocodile.filexplorer.archive.Stopping
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
@@ -15,10 +16,8 @@ import java.io.IOException
 import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.CharBuffer
-import java.util.concurrent.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
@@ -61,7 +60,7 @@ object Search {
     const val CONTENT_LIMIT_TEXT = "8 MiB"
 
     /** Matches one name. Glob and regex matching run under [guard], so Stop and the time budget
-     * end it ([Guard.Timeout] when the budget runs out). */
+     * end it ([SearchTimeoutException] when the budget runs out). */
     internal fun interface NameMatch { fun matches(name: String, guard: Guard): Boolean }
 
     /** Compiles the name matcher; throws IllegalArgumentException for an invalid pattern. */
@@ -97,17 +96,17 @@ object Search {
         val queue = ArrayDeque<Triple<Location, String, Int>>()
         queue.add(Triple(q.root, "", 0))
         while (queue.isNotEmpty()) {
-            currentCoroutineContext().ensureActive()
+            coroutine.ensureActive()
             val (dir, rel, depth) = queue.removeFirst()
             val listing = try { Stopping.with(coroutine[Job]) { fs.list(dir) } } catch (e: FsException) {
                 emit(SearchEvent.Problem(dir, e.userMessage)); continue
             } catch (e: IOException) {
-                currentCoroutineContext().ensureActive()
+                coroutine.ensureActive()
                 emit(SearchEvent.Problem(dir, problemText(e, dir))); continue
             }
             if (!listing.complete) emit(SearchEvent.Problem(dir, listing.note ?: "Some entries could not be read."))
             for (e in listing.entries.sortedBy { it.name }) {
-                currentCoroutineContext().ensureActive()
+                coroutine.ensureActive()
                 visited++
                 if (visited % 200 == 0) emit(SearchEvent.Progress(visited, dir.display, matches))
                 if (!q.includeHidden && e.isHidden) continue
@@ -118,7 +117,7 @@ object Search {
                 }
                 // Metadata first: it is cheap, and an excluded entry must not count as skipped.
                 if (!passesFilters(e, q)) continue
-                val named = try { match.matches(e.name, Guard({ coroutine.isActive }, nameBudgetNanos)) } catch (_: Guard.Timeout) {
+                val named = try { match.matches(e.name, Guard(nameBudgetNanos, coroutine::ensureActive)) } catch (_: SearchTimeoutException) {
                     // Skipped, never "no match": the summary counts it.
                     emit(SearchEvent.Problem(e.location, TIMED_OUT)); continue
                 }
@@ -132,14 +131,14 @@ object Search {
                     emit(SearchEvent.Problem(e.location, unknown))
                     continue
                 }
-                if (contentMatcher != null) {
+                val line = if (contentMatcher == null) null else {
                     val result = try {
-                        grep(Stopping.with(coroutine[Job]) { fs.openInput(e.location) }, contentMatcher, q.contentByteLimit, Guard({ coroutine.isActive }, regexBudgetNanos))
+                        grep(Stopping.with(coroutine[Job]) { fs.openInput(e.location) }, contentMatcher, q.contentByteLimit, Guard(regexBudgetNanos, coroutine::ensureActive))
                     } catch (x: FsException) {
                         emit(SearchEvent.Problem(e.location, x.userMessage)); continue
                     } catch (x: IOException) {
                         // Failed while being read: this file only. Stop can also surface as an IOException.
-                        currentCoroutineContext().ensureActive()
+                        coroutine.ensureActive()
                         emit(SearchEvent.Problem(e.location, problemText(x, e.location))); continue
                     }
                     bytesRead += result.read
@@ -147,11 +146,9 @@ object Search {
                     if (result.timedOut) emit(SearchEvent.Problem(e.location, TIMED_OUT))
                     if (result.binary) emit(SearchEvent.Problem(e.location, "Could not search this file as UTF-8 text."))
                     if (result.truncated) emit(SearchEvent.CutShort(e.location))
-                    val hit = result.hit ?: continue
-                    if (++matches <= MAX_MATCHES) emit(SearchEvent.Match(e, childRel, dir, hit))
-                } else {
-                    if (++matches <= MAX_MATCHES) emit(SearchEvent.Match(e, childRel, dir))
+                    result.hit ?: continue
                 }
+                if (++matches <= MAX_MATCHES) emit(SearchEvent.Match(e, childRel, dir, line))
             }
         }
         emit(SearchEvent.Finished(visited, matches, bytesRead))
@@ -201,38 +198,6 @@ object Search {
     /** [truncated] when nothing was found up to the limit and the file goes on. */
     internal data class Grep(val hit: String?, val read: Long, val timedOut: Boolean = false, val truncated: Boolean = false, val binary: Boolean = false)
 
-    /** Stop and time limits for one file or name, checked before and, through [Checked], inside each match. */
-    internal class Guard(val isActive: () -> Boolean = { true }, val budgetNanos: Long = REGEX_BUDGET_NANOS) {
-        private var spent = 0L
-        private var deadline = Long.MAX_VALUE
-
-        fun <T> timed(block: () -> T): T {
-            val start = System.nanoTime()
-            val remaining = budgetNanos - spent
-            deadline = if (remaining > Long.MAX_VALUE - start) Long.MAX_VALUE else start + remaining
-            try { check(); return Patterns.bounded(block) } finally { spent += System.nanoTime() - start; deadline = Long.MAX_VALUE }
-        }
-
-        fun check() {
-            if (!isActive()) throw CancellationException("Search stopped")
-            if (System.nanoTime() >= deadline) throw Timeout()
-        }
-
-        class Timeout : RuntimeException("Regex timed out")
-    }
-
-    /** Lets Stop and the time budget interrupt a match. RE2/J may take [Patterns.MAX_PROGRAM] steps per read. */
-    internal class Checked(private val s: String, private val guard: Guard) : CharSequence {
-        private var reads = 0
-        override val length get() = s.length
-        override fun get(index: Int): Char {
-            if (++reads and 63 == 0) guard.check()
-            return s[index]
-        }
-        override fun subSequence(startIndex: Int, endIndex: Int): CharSequence = s.substring(startIndex, endIndex)
-        override fun toString() = s
-    }
-
     /** Text kept before the first match start a window tests, for `^`, `\b` and the snippet. */
     private const val BEFORE = 64
 
@@ -264,7 +229,7 @@ object Search {
                 if (to <= from) return null
                 val text = line.substring(0, end)
                 val window = if (following == null) text else text + following
-                val at = try { guard.timed { matcher.find(window, from, to, guard) } } catch (_: Guard.Timeout) { throw TimedOut() }
+                val at = guard.timed { matcher.find(window, from, to, guard) }
                 if (at >= 0) return snippet(text, at)
                 if (!lineEnd && following == null) {
                     // Every start before this one had room for the longest match.
@@ -296,7 +261,7 @@ object Search {
             try {
                 var eof = false
                 while (read < limit && !eof) {
-                    if (!guard.isActive()) throw CancellationException("Search stopped")
+                    guard.checkActive()
                     val start = bytes.position()
                     val n = stream.read(bytes.array(), start, minOf(bytes.remaining().toLong(), limit - read).toInt())
                     if (n < 0) { eof = true; break }
@@ -328,13 +293,11 @@ object Search {
                     test(end, following.takeUnless { end })?.let { return Grep(it, read) }
                 }
                 return Grep(null, read, truncated = more)
-            } catch (_: TimedOut) {
+            } catch (_: SearchTimeoutException) {
                 return Grep(null, read, timedOut = true)
             }
         }
     }
-
-    private class TimedOut : RuntimeException()
 
     private fun snippet(text: String, at: Int): String {
         if (text.length <= 200) return text.trim()
@@ -352,11 +315,11 @@ internal sealed class ContentMatch {
      * Start of the first match lying entirely within [from, to) of [text], or -1. The line goes on
      * after [text] when [to] is below its length.
      */
-    abstract fun find(text: String, from: Int, to: Int, guard: Search.Guard): Int
+    abstract fun find(text: String, from: Int, to: Int, guard: Guard): Int
 
     class Literal(private val text: String, private val ignoreCase: Boolean) : ContentMatch() {
         override val maxMatch get() = text.length
-        override fun find(text: String, from: Int, to: Int, guard: Search.Guard): Int {
+        override fun find(text: String, from: Int, to: Int, guard: Guard): Int {
             val at = text.indexOf(this.text, from, ignoreCase)
             return if (at >= 0 && at + this.text.length <= to) at else -1
         }
@@ -364,8 +327,8 @@ internal sealed class ContentMatch {
 
     class RegexMatch(private val atLineEnd: Pattern, private val beforeCut: Pattern) : ContentMatch() {
         override val maxMatch get() = MAX_REGEX
-        override fun find(text: String, from: Int, to: Int, guard: Search.Guard): Int {
-            val m = (if (to < text.length) beforeCut else atLineEnd).matcher(Search.Checked(text, guard))
+        override fun find(text: String, from: Int, to: Int, guard: Guard): Int {
+            val m = (if (to < text.length) beforeCut else atLineEnd).matcher(Checked(text, guard))
             return if (m.find(from)) m.start() else -1
         }
     }

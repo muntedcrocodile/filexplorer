@@ -3,6 +3,7 @@ package dev.muntedcrocodile.filexplorer.search
 
 import dev.muntedcrocodile.filexplorer.archive.JavaIoFileSystem
 import dev.muntedcrocodile.filexplorer.editor.SearchPatternException
+import dev.muntedcrocodile.filexplorer.editor.SearchTimeoutException
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.Location
 import kotlinx.coroutines.flow.toList
@@ -18,7 +19,7 @@ class NameSearchTest {
     // Only compiled and matched against names here; nothing is listed.
     private fun query(pattern: String, mode: MatchMode, caseSensitive: Boolean = false) =
         SearchQuery(Location.Local("/unused"), pattern, mode, caseSensitive)
-    private fun matcher(q: SearchQuery): (String) -> Boolean = Search.nameMatch(q).let { m -> { name -> m.matches(name, Search.Guard()) } }
+    private fun matcher(q: SearchQuery): (String) -> Boolean = Search.nameMatch(q).let { m -> { name -> m.matches(name, Guard()) } }
     private fun matches(pattern: String, name: String, mode: MatchMode = MatchMode.GLOB, caseSensitive: Boolean = false) =
         matcher(query(pattern, mode, caseSensitive))(name)
 
@@ -49,9 +50,9 @@ class NameSearchTest {
         val match = Search.nameMatch(query("(?:a?b?c?d?e?){350}=", MatchMode.REGEX))
         val name = "a".repeat(5_000)
         var checks = 0
-        assertThrows(CancellationException::class.java) { match.matches(name, Search.Guard({ ++checks < 20 })) }
+        assertThrows(CancellationException::class.java) { match.matches(name, Guard { if (++checks == 20) throw CancellationException() }) }
         assertEquals(20, checks)
-        assertThrows(Search.Guard.Timeout::class.java) { match.matches(name, Search.Guard(budgetNanos = 5_000_000)) }
+        assertThrows(SearchTimeoutException::class.java) { match.matches(name, Guard(budgetNanos = 5_000_000)) }
     }
 
     @Test fun unsupportedPatternsAreErrors() {
