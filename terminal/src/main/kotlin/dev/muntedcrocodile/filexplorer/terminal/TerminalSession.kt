@@ -174,7 +174,7 @@ class TerminalSession(columns: Int = 80, rows: Int = 24, private val transcriptR
      */
     private inner class Program(val transport: TerminalTransport) : Runnable {
         private val lock = Object()
-        private val buffer = ByteArray(256 * 1024)
+        private val buffer = ByteArray(256 * 1024 + WAKE_BYTES)
         private var head = 0
         private var size = 0
         private var closed = false

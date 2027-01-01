@@ -83,6 +83,17 @@ class TerminalFeedTest {
         assertEquals(before + 50, shown)
     }
 
+    /** A local shell that has ended waits only a second for its last output to be taken. Drawing can take longer. */
+    @Test(timeout = 30_000) fun lastOutputIsTakenBeforeAnythingIsDrawn() {
+        session.clock = { 0L }
+        repeat(17) { send(16 * 1024) }
+        assertEquals(0, shown)
+        finish(0)
+        while (posted.isNotEmpty()) runNext()
+        assertEquals(17 * 16 * 1024, shown)
+        assertEquals(listOf(0), exits)
+    }
+
     @Test fun outputLeftOverFromOneTurnStaysWithItsOwnProgram() {
         send(100)
         runNext()
