@@ -45,7 +45,6 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -132,37 +131,11 @@ internal fun formProblem(error: Throwable, fallback: String): String = when (err
     else -> fallback
 }
 
-/** Only the settings outlive the activity. Typed credentials and unchecked text stay in ConnectionEditor. */
+/** Only the settings outlive the activity. Typed credentials and unchecked text stay in [ConnectionFields]. */
 internal class ConnectionForm(val initial: Connection, val isNew: Boolean, val direct: Boolean = false) {
     val settings = mutableStateOf(initial)
     val port = mutableStateOf(if (isNew) "" else initial.port.toString())
 }
-
-/** The certificate field of an editor. [settings] gets its text only once it is a certificate, or empty. */
-internal class CertificateField(private val settings: MutableState<Connection>) {
-    var text by mutableStateOf(settings.value.caCertificatePem)
-        private set
-    /** Whether [settings] holds what the field shows. */
-    var checked by mutableStateOf(true)
-        private set
-
-    fun change(new: String) {
-        text = new
-        val pem = runCatching { normalizeCa(new) }.getOrNull()
-        checked = pem != null
-        if (pem != null) settings.value = settings.value.copy(caCertificatePem = pem)
-    }
-}
-
-/** The connection that Save would store for the form's fields. */
-internal fun formConnection(c: Connection, port: String): Connection = c.copy(
-    port = port.trim().toIntOrNull() ?: c.protocol.defaultPort,
-    label = c.label.ifBlank { c.host }.trim(), host = c.host.trim(),
-)
-
-/** Whether leaving the editor would lose something: a setting, an accepted server key or a typed secret. */
-internal fun connectionFormChanged(initial: Connection, edited: Connection, typed: Secrets): Boolean =
-    edited != initial || !typed.isEmpty
 
 /** What the editor shows under "Test connection". */
 internal sealed interface TestState {
@@ -174,42 +147,123 @@ internal sealed interface TestState {
     data class Done(val report: Remote.TestReport) : TestState
 }
 
-/** A result for settings that have changed since proves nothing, and a server key accepted for them is not kept. */
-internal fun testFinished(result: Result<Remote.TestReport>, sameSettings: Boolean): TestState =
-    if (!sameSettings) TestState.Note("The settings changed during the test, so its result does not apply. Test again.")
-    else result.fold({ TestState.Done(it) }, {
-        TestState.Problem((it as? FsException)?.userMessage ?: "Could not test the connection. Try again.")
-    })
+/** The connection and secrets that Save would store, or that one test is about. */
+internal data class FormContent(val connection: Connection, val typed: Secrets)
 
-/** The settings and secrets of one test. Its result says nothing about any others. */
-internal data class TestedForm(val settings: Connection, val typed: Secrets) {
-    /** The form after a server key accepted in the test was put into it. */
-    fun after(result: TestState): TestedForm =
-        (result as? TestState.Done)?.report?.acceptedHostKey?.let { copy(settings = settings.copy(hostKey = it)) } ?: this
-}
+/** One editor on [form], with what was typed into it and its test. [tests] runs the test. */
+internal class ConnectionFields(private val form: ConnectionForm, private val tests: LatestAttempt) {
+    var c by form.settings
+    var port by form.port
+        private set
+    var password by mutableStateOf("")
+    var privateKey by mutableStateOf("")
+    var passphrase by mutableStateOf("")
+    /** The text of the field. [c] gets it only once it is a certificate, or empty. */
+    var certificate by mutableStateOf(c.caCertificatePem)
+        private set
+    var certificateChecked by mutableStateOf(true)
+        private set
+    var problems by mutableStateOf<List<String>>(emptyList())
+    var fileProblem by mutableStateOf<String?>(null)
+    /** Another one means that the server, account or certificate is no longer the same. */
+    var revision = 0
+        private set
+    var test by mutableStateOf<TestState>(TestState.Idle)
+        private set
+    private var tested by mutableStateOf<FormContent?>(null)
+    private var removed by mutableStateOf(false)
 
-/** What to show for the form [now]: the result of a test of other settings is hidden. */
-internal fun testShown(state: TestState, tested: TestedForm?, now: TestedForm): TestState = when (state) {
-    is TestState.Done, is TestState.Problem -> if (tested == now) state else TestState.Idle
-    else -> state
-}
+    /** Another server was entered after a password, key or certificate, which was removed for that. */
+    val typedRemoved get() = removed && content().typed.isEmpty && certificate.isEmpty()
 
-/** A new address or account stops a running test and clears an old result. */
-internal fun testAfterEndpointChange(state: TestState): TestState = when (state) {
-    TestState.Running -> TestState.Note("The test was stopped because the settings changed. Test again.")
-    is TestState.Note -> state
-    else -> TestState.Idle
-}
+    /** A result says nothing about other settings or secrets, so it is hidden for them. */
+    val testShown: TestState
+        get() = if ((test is TestState.Done || test is TestState.Problem) && tested != content()) TestState.Idle else test
 
-/**
- * Whether two states of the form lead to the same server. What was typed to sign in stays then, also with
- * another account, share or folder. It must not reach another server.
- */
-internal fun sameServer(from: Connection, fromPort: String, to: Connection, toPort: String): Boolean {
-    // Compared as Save and Test use them: without spaces around the address, and with the usual port for none.
-    val old = formConnection(from, fromPort)
-    val new = formConnection(to, toPort)
-    return old.protocol == new.protocol && old.host == new.host && old.port == new.port
+    fun content() = FormContent(
+        c.copy(port = port.trim().toIntOrNull() ?: c.protocol.defaultPort, label = c.label.ifBlank { c.host }.trim(), host = c.host.trim()),
+        Secrets(password.ifEmpty { null }, privateKey.ifBlank { null }, passphrase.ifEmpty { null }),
+    )
+
+    /** Whether leaving would lose something: a setting, an accepted server key, a typed secret or a certificate. */
+    val changed get() = !certificateChecked || content() != FormContent(form.initial, Secrets())
+
+    fun changeProtocol(protocol: Protocol) {
+        fileProblem = null
+        val ownPort = port.isNotBlank() && port.toIntOrNull() !in Protocol.entries.map { it.defaultPort }
+        changeEndpoint(c.copy(protocol = protocol), if (ownPort) port else "")
+    }
+
+    fun changeEndpoint(next: Connection, port: String = this.port) {
+        stopTest()
+        val old = content()
+        c = next.copy(hostKey = null)
+        this.port = port
+        val new = content().connection
+        // What was typed to sign in stays with another account, share or folder. It must not reach another server.
+        if (new.protocol == old.connection.protocol && new.host == old.connection.host && new.port == old.connection.port) return
+        if (!old.typed.isEmpty || certificate.isNotEmpty()) removed = true
+        password = ""
+        privateKey = ""
+        passphrase = ""
+        showCertificate("")
+    }
+
+    /** What was typed stays: the server is the same. A saved password is not used with another certificate. */
+    fun changeCertificate(text: String) {
+        if (text == certificate) return
+        stopTest()
+        fileProblem = null
+        showCertificate(text)
+    }
+
+    // A certificate is parsed when its field changes. Recomposition only compares.
+    private fun showCertificate(text: String) {
+        certificate = text
+        val pem = runCatching { normalizeCa(text) }.getOrNull()
+        certificateChecked = pem != null
+        if (pem != null) c = c.copy(caCertificatePem = pem)
+    }
+
+    private fun stopTest() {
+        revision++
+        tests.cancel()
+        test = when (test) {
+            TestState.Running -> TestState.Note("The test was stopped because the settings changed. Test again.")
+            is TestState.Note -> test
+            else -> TestState.Idle
+        }
+    }
+
+    fun cancelTest() {
+        tests.cancel()
+        test = TestState.Note("Test cancelled.")
+    }
+
+    /** [ended] is called when there is a result to look at. */
+    fun startTest(run: suspend (FormContent) -> Remote.TestReport, ended: () -> Unit) {
+        val started = content()
+        if (!certificateChecked) {
+            tested = started
+            test = TestState.Problem(CERTIFICATE_PROBLEM)
+            return ended()
+        }
+        problems = emptyList()
+        test = TestState.Running
+        tests.start({ run(started) }) { result ->
+            if (content() != started) {
+                // A server key accepted for other settings is not kept.
+                test = TestState.Note("The settings changed during the test, so its result does not apply. Test again.")
+                return@start
+            }
+            test = result.fold({ TestState.Done(it) }, {
+                TestState.Problem((it as? FsException)?.userMessage ?: "Could not test the connection. Try again.")
+            })
+            result.getOrNull()?.acceptedHostKey?.let { c = c.copy(hostKey = it) }
+            tested = content()
+            ended()
+        }
+    }
 }
 
 internal fun protocolTag(p: Protocol): String = when (p) { Protocol.SFTP -> "SFTP"; Protocol.SMB -> "SMB"; Protocol.WEBDAV -> "WebDAV" }
@@ -317,9 +371,9 @@ fun ConnectionsScreen(screen: Overlay.Connections, onOpen: (Location.Remote) -> 
                     Spacer(Modifier.size(10.dp))
                     Column(Modifier.weight(1f)) {
                         Text(c.label, style = MaterialTheme.typography.bodyLarge)
-                        Text(visibleName(c.address), style = MaterialTheme.typography.bodySmall, color = Fx.muted)
+                        Remark(visibleName(c.address))
                         terminalNote(c, Remote.shellAvailability(c.id))?.let {
-                            Text(it, style = MaterialTheme.typography.bodySmall, color = Fx.muted)
+                            Remark(it)
                         }
                         if (connecting) Text("Connecting…", style = MaterialTheme.typography.bodySmall, color = Fx.focus)
                     }
@@ -385,6 +439,10 @@ private fun Field(
 private fun Section(text: String) =
     Text(text, style = MaterialTheme.typography.labelLarge, color = Fx.muted, modifier = Modifier.semantics { heading() })
 
+@Composable
+private fun Remark(text: String, modifier: Modifier = Modifier) =
+    Text(text, modifier, style = MaterialTheme.typography.bodySmall, color = Fx.muted)
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun Choice(options: List<Pair<String, Boolean>>, onSelect: (Int) -> Unit) {
@@ -402,83 +460,41 @@ private fun Choice(options: List<Pair<String, Boolean>>, onSelect: (Int) -> Unit
 private fun ConnectionEditor(editor: ConnectionForm, onDone: () -> Unit) {
     val initial = editor.initial
     val isNew = editor.isNew
+    val scope = rememberCoroutineScope()
+    val tests = remember(scope) { LatestAttempt(scope) }
+    val fields = remember(initial.id, tests) { ConnectionFields(editor, tests) }
     var c by editor.settings
-    var portText by editor.port
-    val certificate = remember(initial.id) { CertificateField(editor.settings) }
-    var password by remember(initial.id) { mutableStateOf("") }
-    var privateKey by remember(initial.id) { mutableStateOf("") }
-    var passphrase by remember(initial.id) { mutableStateOf("") }
-    var problems by remember(initial.id) { mutableStateOf<List<String>>(emptyList()) }
-    var fileProblem by remember(initial.id) { mutableStateOf<String?>(null) }
-    var test by remember(initial.id) { mutableStateOf<TestState>(TestState.Idle) }
-    var tested by remember(initial.id) { mutableStateOf<TestedForm?>(null) }
-    val testing = test == TestState.Running
+    val testing = fields.test == TestState.Running
     var discarding by remember(initial.id) { mutableStateOf(false) }
-    /** Another server was entered after a password, key or certificate, which was removed for that. */
-    var removed by remember(initial.id) { mutableStateOf(false) }
     var stored by remember(initial.id) { mutableStateOf(Secrets()) }
-    var revision by remember(initial.id) { mutableStateOf(0L) }
     var saveJob by remember(initial.id) { mutableStateOf<Job?>(null) }
     val saving = saveJob != null
     LaunchedEffect(initial.id) {
         if (!isNew) runCatching { withContext(Dispatchers.IO) { Remote.store.secrets(initial) } }
             .onSuccess { stored = it }
-            .onFailure { problems = listOf(formProblem(it, "Could not read the saved password or key. Enter it again.")) }
+            .onFailure { fields.problems = listOf(formProblem(it, "Could not read the saved password or key. Enter it again.")) }
     }
-    val scope = rememberCoroutineScope()
     val context = LocalContext.current
-    val tests = remember(scope) { LatestAttempt(scope) }
     val scroll = rememberScrollState()
 
-    fun current(): Connection = formConnection(c, portText)
-    fun typedSecrets() = Secrets(
-        password = password.ifEmpty { null },
-        privateKey = privateKey.ifBlank { null },
-        passphrase = passphrase.ifEmpty { null },
-    )
-    fun form() = TestedForm(current(), typedSecrets())
     fun leave() {
         saveJob?.cancel()
         tests.cancel()
         onDone()
     }
     fun close() {
-        if (!certificate.checked || connectionFormChanged(initial, current(), typedSecrets())) discarding = true else leave()
+        if (fields.changed) discarding = true else leave()
     }
     BackHandler(onBack = ::close)
 
-    // Recomposition only compares. A certificate is parsed when its field changes.
-    val known = if (certificate.checked && current().fingerprint == initial.fingerprint && c.caCertificatePem == initial.caCertificatePem)
-        stored else Secrets()
-    fun changeCa(pem: String) {
-        if (pem == certificate.text) return
-        revision++
-        tests.cancel()
-        test = testAfterEndpointChange(test)
-        // What was typed stays: the server is the same. A saved password is not used with another certificate.
-        fileProblem = null
-        certificate.change(pem)
-    }
-    fun changeEndpoint(next: Connection, port: String = portText) {
-        revision++
-        tests.cancel()
-        test = testAfterEndpointChange(test)
-        val stays = sameServer(c, portText, next, port)
-        c = next.copy(hostKey = null)
-        if (!stays) {
-            if (!typedSecrets().isEmpty || certificate.text.isNotEmpty()) removed = true
-            password = ""
-            privateKey = ""
-            passphrase = ""
-            certificate.change("")
-        }
-        portText = port
-    }
+    val sameServer = fields.certificateChecked && fields.content().connection.fingerprint == initial.fingerprint &&
+        c.caCertificatePem == initial.caCertificatePem
+    val known = if (sameServer) stored else Secrets()
 
     fun load(uri: Uri?, certificate: Boolean) {
         if (uri == null) return
-        val start = revision
-        fileProblem = null
+        val start = fields.revision
+        fields.fileProblem = null
         scope.launch {
             val result = runCatching {
                 withContext(Dispatchers.IO) {
@@ -486,11 +502,11 @@ private fun ConnectionEditor(editor: ConnectionForm, onDone: () -> Unit) {
                     if (certificate) normalizeCa(text).also { require(it.isNotEmpty()) } else text
                 }
             }
-            if (start != revision) return@launch
+            if (start != fields.revision) return@launch
             result.onSuccess {
-                if (certificate) changeCa(it) else privateKey = it
+                if (certificate) fields.changeCertificate(it) else fields.privateKey = it
             }.onFailure {
-                fileProblem = if (certificate) "Cannot read this certificate. Select only PEM certificates up to 256 KiB."
+                fields.fileProblem = if (certificate) "Cannot read this certificate. Select only PEM certificates up to 256 KiB."
                     else "Cannot read this private key. Select a UTF-8 file up to 256 KiB."
             }
         }
@@ -505,37 +521,19 @@ private fun ConnectionEditor(editor: ConnectionForm, onDone: () -> Unit) {
             scroll.animateScrollTo(scroll.maxValue)
         }
     }
-    fun startTest() {
-        val started = form()
-        if (!certificate.checked) {
-            tested = started
-            test = TestState.Problem(CERTIFICATE_PROBLEM)
-            return showTestResult()
-        }
-        val (conn, input) = started
-        problems = emptyList()
-        test = TestState.Running
-        tests.start({
-            withContext(Dispatchers.IO) {
-                withRemoteCancellation {
-                    val errors = conn.validate()
-                    if (errors.isNotEmpty()) throw FsException(FsError.INVALID, errors.joinToString(". "))
-                    Remote.test(conn, Remote.store.secretsForTest(initial.takeUnless { isNew }, conn, input))
-                }
+    fun startTest() = fields.startTest({ (conn, typed) ->
+        withContext(Dispatchers.IO) {
+            withRemoteCancellation {
+                val errors = conn.validate()
+                if (errors.isNotEmpty()) throw FsException(FsError.INVALID, errors.joinToString(". "))
+                Remote.test(conn, Remote.store.secretsForTest(initial.takeUnless { isNew }, conn, typed))
             }
-        }) { result ->
-            val ended = testFinished(result, sameSettings = form() == started)
-            (ended as? TestState.Done)?.report?.acceptedHostKey?.let { c = c.copy(hostKey = it) }
-            tested = started.after(ended)
-            test = ended
-            if (ended !is TestState.Note) showTestResult()
         }
-    }
-    fun cancelTest() {
-        tests.cancel()
-        test = TestState.Note("Test cancelled.")
-        showTestResult()
-    }
+    }, ::showTestResult)
+
+    @Composable
+    fun PasswordField() = Field("Password", fields.password, { fields.password = it }, secret = true,
+        hint = if (known.password != null) "Leave empty to keep the current password" else "Leave empty to be asked when connecting")
 
     Column(Modifier.fillMaxSize().background(Fx.bg)) {
         Row(Modifier.fillMaxWidth().background(Fx.panel).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -543,21 +541,20 @@ private fun ConnectionEditor(editor: ConnectionForm, onDone: () -> Unit) {
             Text(if (isNew) "New connection" else "Edit ${initial.label}", style = MaterialTheme.typography.titleMedium,
                 modifier = Modifier.weight(1f).semantics { heading() })
             TextButton(enabled = !saving && !testing, onClick = {
-                if (!certificate.checked) {
-                    problems = listOf(CERTIFICATE_PROBLEM)
+                if (!fields.certificateChecked) {
+                    fields.problems = listOf(CERTIFICATE_PROBLEM)
                     return@TextButton
                 }
-                val conn = current()
-                val input = typedSecrets()
-                problems = emptyList()
+                val (conn, typed) = fields.content()
+                fields.problems = emptyList()
                 saveJob = scope.launch {
                     try {
-                        Remote.store.saveFromEditor(initial.takeUnless { isNew }, conn, input)
+                        Remote.store.saveFromEditor(initial.takeUnless { isNew }, conn, typed)
                         onDone()
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
-                        problems = listOf(formProblem(e, "Could not save the connection. Check device storage and try again."))
+                        fields.problems = listOf(formProblem(e, "Could not save the connection. Check device storage and try again."))
                         scope.launch { scroll.animateScrollTo(0) } // the reason is at the top of the form
                     } finally {
                         saveJob = null
@@ -568,25 +565,19 @@ private fun ConnectionEditor(editor: ConnectionForm, onDone: () -> Unit) {
         HorizontalDivider(color = Fx.border)
         Column(Modifier.fillMaxSize().verticalScroll(scroll).padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Announced {
-                if (problems.isNotEmpty()) Text(problems.joinToString("\n"), color = Fx.danger, style = MaterialTheme.typography.bodyMedium)
+                if (fields.problems.isNotEmpty()) Text(fields.problems.joinToString("\n"), color = Fx.danger, style = MaterialTheme.typography.bodyMedium)
             }
             Section("Type")
             Choice(Protocol.entries.map { it.title to (it == c.protocol) }) { i ->
-                val p = Protocol.entries[i]
-                if (p != c.protocol) {
-                    fileProblem = null
-                    changeEndpoint(c.copy(protocol = p))
-                    if (portText.isBlank() || portText.toIntOrNull() in Protocol.entries.map { it.defaultPort }) portText = ""
-                }
+                if (Protocol.entries[i] != c.protocol) fields.changeProtocol(Protocol.entries[i])
             }
             Field("Name", c.label, { c = c.copy(label = it) }, hint = "e.g. Home server")
-            Field("Server address", c.host, { changeEndpoint(c.copy(host = it)) }, hint = "host name or IP address")
-            Field("Port", portText, { changeEndpoint(c, it.filter(Char::isDigit).take(5)) }, hint = c.protocol.defaultPort.toString(), number = true)
-            Field("User name", c.username, { changeEndpoint(c.copy(username = it)) })
-            if (removed && typedSecrets().isEmpty && certificate.text.isEmpty()) {
-                Text("The server changed, so the password, key or certificate entered here was removed. Enter it again.",
-                    style = MaterialTheme.typography.bodySmall, color = Fx.muted,
-                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+            Field("Server address", c.host, { fields.changeEndpoint(c.copy(host = it)) }, hint = "host name or IP address")
+            Field("Port", fields.port, { fields.changeEndpoint(c, it.filter(Char::isDigit).take(5)) }, hint = c.protocol.defaultPort.toString(), number = true)
+            Field("User name", c.username, { fields.changeEndpoint(c.copy(username = it)) })
+            if (fields.typedRemoved) {
+                Remark("The server changed, so the password, key or certificate entered here was removed. Enter it again.",
+                    Modifier.semantics { liveRegion = LiveRegionMode.Polite })
             }
 
             when (c.protocol) {
@@ -596,65 +587,56 @@ private fun ConnectionEditor(editor: ConnectionForm, onDone: () -> Unit) {
                         c = c.copy(sftpAuth = if (it == 0) SftpAuth.PASSWORD else SftpAuth.KEY)
                     }
                     if (c.sftpAuth == SftpAuth.PASSWORD) {
-                        Field("Password", password, { password = it }, secret = true,
-                            hint = if (known.password != null) "Leave empty to keep the current password" else "Leave empty to be asked when connecting")
+                        PasswordField()
                     } else {
-                        Field("Private key", privateKey, { privateKey = it; fileProblem = null }, multiline = true,
+                        Field("Private key", fields.privateKey, { fields.privateKey = it; fields.fileProblem = null }, multiline = true,
                             hint = if (known.privateKey != null) "Leave empty to keep the current key" else "Paste an OpenSSH or PEM private key")
                         OutlinedButton(onClick = { pickKey.launch(arrayOf("*/*")) }) { Text("Load key from a file") }
-                        FileProblem(fileProblem)
-                        Field("Key passphrase (if any)", passphrase, { passphrase = it }, secret = true,
+                        FileProblem(fields.fileProblem)
+                        Field("Key passphrase (if any)", fields.passphrase, { fields.passphrase = it }, secret = true,
                             hint = if (known.passphrase != null) "Leave empty to keep the current passphrase" else "Leave empty to be asked if needed")
                     }
                     val hk = c.hostKey
                     Section("Server identity")
                     if (hk == null) {
-                        Text("Not yet trusted. You will be shown the server's key fingerprint to check when you first connect.",
-                            style = MaterialTheme.typography.bodySmall, color = Fx.muted)
+                        Remark("Not yet trusted. You will be shown the server's key fingerprint to check when you first connect.")
                     } else {
                         Text("${hk.algorithm}\n${hk.fingerprint}", style = MaterialTheme.typography.bodySmall, color = Fx.focus)
                         OutlinedButton(onClick = { c = c.copy(hostKey = null) }) { Text(Ssh.FORGET_SERVER_KEY) }
-                        Text("Only do this if you know the server was reinstalled or its key was changed on purpose.",
-                            style = MaterialTheme.typography.bodySmall, color = Fx.muted)
+                        Remark("Only do this if you know the server was reinstalled or its key was changed on purpose.")
                     }
                     Field("Start folder (optional)", c.startPath, { c = c.copy(startPath = it) }, hint = "e.g. /srv/data — empty opens your home folder")
                     Field("tmux session for the terminal (optional)", c.tmuxSession, { c = c.copy(tmuxSession = it.trim()) },
                         hint = "e.g. main — reconnects to the same session; tmux must be installed on the server")
                 }
                 Protocol.SMB -> {
-                    Field("Password", password, { password = it }, secret = true,
-                        hint = if (known.password != null) "Leave empty to keep the current password" else "Leave empty to be asked when connecting")
-                    Field("Share name", c.share, { changeEndpoint(c.copy(share = it.trim())) }, hint = "e.g. files")
-                    Field("Domain or workgroup (optional)", c.domain, { changeEndpoint(c.copy(domain = it.trim())) })
+                    PasswordField()
+                    Field("Share name", c.share, { fields.changeEndpoint(c.copy(share = it.trim())) }, hint = "e.g. files")
+                    Field("Domain or workgroup (optional)", c.domain, { fields.changeEndpoint(c.copy(domain = it.trim())) })
                     CheckRow("Require signed traffic (protects against tampering)", c.smbRequireSigning, Modifier.fillMaxWidth()) { c = c.copy(smbRequireSigning = it) }
                     CheckRow("Require encryption", c.smbRequireEncryption, Modifier.fillMaxWidth()) { c = c.copy(smbRequireEncryption = it) }
                     Field("Start folder (optional)", c.startPath, { c = c.copy(startPath = it) }, hint = "folder inside the share, e.g. /photos")
-                    Text("Windows file shares have no terminal and no Unix permissions or links.", style = MaterialTheme.typography.bodySmall, color = Fx.muted)
+                    Remark("Windows file shares have no terminal and no Unix permissions or links.")
                 }
                 Protocol.WEBDAV -> {
-                    Field("Password", password, { password = it }, secret = true,
-                        hint = if (known.password != null) "Leave empty to keep the current password" else "Leave empty to be asked when connecting")
-                    Field("Folder on the server", c.basePath, { changeEndpoint(c.copy(basePath = it.trim())) }, hint = "e.g. /remote.php/dav/files/me")
+                    PasswordField()
+                    Field("Folder on the server", c.basePath, { fields.changeEndpoint(c.copy(basePath = it.trim())) }, hint = "e.g. /remote.php/dav/files/me")
                     Field("Start folder (optional)", c.startPath, { c = c.copy(startPath = it) }, hint = "inside the folder above")
-                    Text("Always uses HTTPS. Certificates are checked against the device's trusted authorities.",
-                        style = MaterialTheme.typography.bodySmall, color = Fx.muted)
-                    Field("Private certificate authority (optional)", certificate.text, ::changeCa, multiline = true,
+                    Remark("Always uses HTTPS. Certificates are checked against the device's trusted authorities.")
+                    Field("Private certificate authority (optional)", fields.certificate, fields::changeCertificate, multiline = true,
                         hint = "-----BEGIN CERTIFICATE----- … only if your server uses its own certificate authority")
                     OutlinedButton(onClick = { pickCa.launch(arrayOf("*/*")) }) { Text("Load certificate from a file") }
-                    FileProblem(fileProblem)
-                    Text("WebDAV folders have no terminal.", style = MaterialTheme.typography.bodySmall, color = Fx.muted)
+                    FileProblem(fields.fileProblem)
+                    Remark("WebDAV folders have no terminal.")
                 }
             }
 
             CheckRow("Remember password and key on this device (encrypted)", c.saveSecrets, Modifier.fillMaxWidth()) { c = c.copy(saveSecrets = it) }
-            Text(
-                if (c.saveSecrets) "Saved with a key that never leaves this device. Not included in backups."
-                else "FileXplorer asks when it needs to sign in. It keeps the password or key in memory until the app stops.",
-                style = MaterialTheme.typography.bodySmall, color = Fx.muted,
-            )
+            Remark(if (c.saveSecrets) "Saved with a key that never leaves this device. Not included in backups."
+                else "FileXplorer asks when it needs to sign in. It keeps the password or key in memory until the app stops.")
 
             Row(verticalAlignment = Alignment.CenterVertically) {
-                OutlinedButton(enabled = !saving, onClick = { if (testing) cancelTest() else startTest() }) {
+                OutlinedButton(enabled = !saving, onClick = { if (testing) { fields.cancelTest(); showTestResult() } else startTest() }) {
                     Text(if (testing) "Cancel test" else "Test connection")
                 }
                 if (testing) {
@@ -663,7 +645,7 @@ private fun ConnectionEditor(editor: ConnectionForm, onDone: () -> Unit) {
                 }
             }
             Announced {
-                when (val shown = testShown(test, tested, form())) {
+                when (val shown = fields.testShown) {
                     TestState.Idle -> {}
                     TestState.Running -> Text("Testing…", style = MaterialTheme.typography.bodyMedium, color = Fx.muted)
                     is TestState.Note -> Text(shown.text, style = MaterialTheme.typography.bodyMedium, color = Fx.muted)
@@ -701,7 +683,6 @@ private fun TestResult(r: Remote.TestReport) {
     Column(Modifier.fillMaxWidth().background(Fx.panel2).padding(10.dp)) {
         Text(if (r.ok) "Connection works" else "Connection failed", color = color, style = MaterialTheme.typography.titleSmall)
         r.lines.forEach { Text(visibleText(it), style = MaterialTheme.typography.bodySmall) }
-        if (r.acceptedHostKey != null) Text("The server key you accepted will be saved with this connection.",
-            style = MaterialTheme.typography.bodySmall, color = Fx.muted)
+        if (r.acceptedHostKey != null) Remark("The server key you accepted will be saved with this connection.")
     }
 }

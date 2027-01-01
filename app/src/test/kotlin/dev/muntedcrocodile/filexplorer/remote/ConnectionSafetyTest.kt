@@ -358,24 +358,25 @@ class ConnectionSafetyTest {
             "\n-----END CERTIFICATE-----"
     }
 
-    @Test fun onlyACheckedCertificateGoesIntoTheForm() {
+    @Test fun onlyACheckedCertificateGoesIntoTheForm() = runBlocking {
         val ca = normalizeCa(certificate())
         val form = ConnectionForm(profile.copy(protocol = Protocol.WEBDAV, caCertificatePem = ca), isNew = false)
-        val field = CertificateField(form.settings)
+        fun editor() = ConnectionFields(form, LatestAttempt(this))
+        val fields = editor()
         for (text in listOf("typed-text", "-----BEGIN PRIVATE KEY-----\ntyped-text", ca + "typed-text")) {
-            field.change(text)
-            assertEquals(text, field.text)
-            assertFalse(field.checked)
+            fields.changeCertificate(text)
+            assertEquals(text, fields.certificate)
+            assertFalse(fields.certificateChecked)
             assertEquals(ca, form.settings.value.caCertificatePem)
             assertFalse("typed-text" in form.settings.value.toString())
         }
         // Another editor for the same form starts with the last certificate that was checked.
-        assertEquals(ca, CertificateField(form.settings).text)
-        field.change(certificate(1))
-        assertTrue(field.checked)
+        assertEquals(ca, editor().certificate)
+        fields.changeCertificate(certificate(1))
+        assertTrue(fields.certificateChecked)
         assertEquals(normalizeCa(certificate(1)), form.settings.value.caCertificatePem)
-        field.change("")
-        assertTrue(field.checked)
+        fields.changeCertificate("")
+        assertTrue(fields.certificateChecked)
         assertEquals("", form.settings.value.caCertificatePem)
     }
 

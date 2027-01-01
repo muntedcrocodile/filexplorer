@@ -6,6 +6,7 @@ import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.ui.Overlay
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
@@ -179,89 +180,174 @@ class ConnectionsScreenTest {
 
     // ---- Leaving the editor ----
 
-    @Test fun untouchedFormClosesAtOnce() {
-        assertFalse(connectionFormChanged(blank, formConnection(blank, ""), Secrets()))
-        assertFalse(connectionFormChanged(saved, formConnection(saved, "2222"), Secrets()))
+    private val report = Remote.TestReport(true, listOf("Signed in"), null, null)
+
+    /** An editor as it opens. A new connection has no port yet. */
+    private fun CoroutineScope.editor(c: Connection, isNew: Boolean = false) =
+        ConnectionFields(ConnectionForm(c, isNew), LatestAttempt(this))
+
+    @Test fun untouchedFormClosesAtOnce() = runBlocking {
+        assertFalse(editor(blank, isNew = true).changed)
+        assertFalse(editor(saved).changed)
     }
 
-    @Test fun anyEditIsWorthAQuestion() {
-        val edits = listOf(saved.copy(label = "x"), saved.copy(host = "x"), saved.copy(username = "x"), saved.copy(hostKey = null),
-            saved.copy(startPath = "/x"), saved.copy(tmuxSession = "x"), saved.copy(saveSecrets = true),
-            saved.copy(sftpAuth = SftpAuth.KEY), saved.copy(protocol = Protocol.WEBDAV))
-        for (edit in edits) assertTrue(edit.toString(), connectionFormChanged(saved, formConnection(edit, "2222"), Secrets()))
-        assertTrue(connectionFormChanged(saved, formConnection(saved, ""), Secrets()))
-        assertTrue(connectionFormChanged(blank, formConnection(blank.copy(host = "x"), ""), Secrets()))
-        for (typed in listOf(Secrets(password = "x"), Secrets(privateKey = "x"), Secrets(passphrase = "x"))) {
-            assertTrue(connectionFormChanged(saved, saved, typed))
+    @Test fun anyEditIsWorthAQuestion() = runBlocking {
+        val edits = listOf<ConnectionFields.() -> Unit>(
+            { c = c.copy(label = "x") }, { c = c.copy(host = "x") }, { c = c.copy(username = "x") }, { c = c.copy(hostKey = null) },
+            { c = c.copy(startPath = "/x") }, { c = c.copy(tmuxSession = "x") }, { c = c.copy(saveSecrets = true) },
+            { c = c.copy(sftpAuth = SftpAuth.KEY) }, { c = c.copy(protocol = Protocol.WEBDAV) }, { changeEndpoint(saved, port = "") },
+            { password = "x" }, { privateKey = "x" }, { passphrase = "x" }, { changeCertificate("not a certificate") },
+        )
+        edits.forEachIndexed { i, edit -> assertTrue("edit $i", editor(saved).apply(edit).changed) }
+        assertTrue(editor(blank, isNew = true).apply { c = c.copy(host = "x") }.changed)
+    }
+
+    @Test fun formFillsInThePortAndName() = runBlocking {
+        fun filledIn(typed: Connection, port: String) =
+            editor(blank, isNew = true).apply { changeEndpoint(typed, port) }.content().connection
+        assertEquals(blank.copy(label = "host", host = "host", port = 22), filledIn(blank.copy(host = " host "), ""))
+        assertEquals(443, filledIn(blank.copy(protocol = Protocol.WEBDAV), "").port)
+        assertEquals(8022, filledIn(blank, "8022").port)
+    }
+
+    @Test fun anotherServerClearsSecretsTrustAndCertificateButAnotherCertificateDoesNot() = runBlocking {
+        val fields = editor(saved)
+        fun type() = with(fields) { password = "a"; privateKey = "b"; passphrase = "c" }
+        type()
+        val before = fields.revision
+        fields.changeCertificate("unfinished")
+        assertEquals(Secrets("a", "b", "c"), fields.content().typed)
+        assertEquals(pin, fields.c.hostKey)
+        assertNotEquals(before, fields.revision)
+        fields.changeEndpoint(fields.c.copy(host = "other"))
+        assertEquals(Secrets(), fields.content().typed)
+        assertNull(fields.c.hostKey)
+        assertEquals("", fields.certificate)
+        assertTrue(fields.certificateChecked)
+        assertEquals("2222", fields.port)
+    }
+
+    @Test fun onlyTheServerDecidesWhetherTypedSecretsStay() = runBlocking {
+        fun stays(next: Connection, from: String = "2222", to: String = "2222"): Boolean {
+            val fields = editor(saved).apply { changeEndpoint(c, from); password = "a"; changeCertificate("unfinished"); changeEndpoint(next, to) }
+            assertNull(fields.c.hostKey)
+            assertEquals(fields.certificate == "unfinished", fields.password == "a")
+            assertEquals(fields.password.isEmpty(), fields.typedRemoved)
+            return fields.password == "a"
         }
+        for (c in listOf(saved.copy(username = "other"), saved.copy(share = "files"), saved.copy(domain = "WORK"),
+            saved.copy(basePath = "/dav"), saved.copy(hostKey = null), saved)) assertTrue(stays(c))
+        assertTrue(stays(saved.copy(host = " host ")))
+        assertTrue(stays(saved, "", "22"))
+        assertFalse(stays(saved.copy(host = "host2")))
+        assertFalse(stays(saved.copy(protocol = Protocol.SMB)))
+        assertFalse(stays(saved, "2222", "222"))
+        assertFalse(stays(saved, "", "2222"))
+        // Nothing was typed, so there is nothing to say. What is typed again ends the message.
+        assertFalse(editor(saved).apply { changeEndpoint(c.copy(host = "host2")) }.typedRemoved)
+        assertFalse(editor(saved).apply { password = "a"; changeEndpoint(c.copy(host = "host2")); password = "b" }.typedRemoved)
     }
 
-    @Test fun formFillsInThePortAndName() {
-        assertEquals(blank.copy(label = "host", host = "host", port = 22), formConnection(blank.copy(host = " host "), ""))
-        assertEquals(443, formConnection(blank.copy(protocol = Protocol.WEBDAV), "").port)
-        assertEquals(8022, formConnection(blank, "8022").port)
+    @Test fun anotherTypeKeepsOnlyAPortOfTheUsersOwn() = runBlocking {
+        for ((port, kept) in listOf("2222" to "2222", "22" to "", "443" to "", "" to "")) {
+            val fields = editor(saved).apply { changeEndpoint(c, port) }
+            fields.changeProtocol(Protocol.SMB)
+            assertEquals(kept, fields.port)
+            assertEquals(Protocol.SMB, fields.c.protocol)
+        }
     }
 
     // ---- Testing ----
 
-    @Test fun resultForChangedSettingsCarriesNoTrust() {
-        val report = Remote.TestReport(true, listOf("Signed in"), pin, null)
-        assertEquals(TestState.Done(report), testFinished(Result.success(report), sameSettings = true))
-        assertTrue(testFinished(Result.success(report), sameSettings = false) is TestState.Note)
-        assertTrue(testFinished(Result.failure(IOException("x")), sameSettings = false) is TestState.Note)
+    /** Runs a test that ends with [result], after [during]. Returns how often there was something to look at. */
+    private suspend fun ConnectionFields.testWith(
+        result: Result<Remote.TestReport>, during: ConnectionFields.() -> Unit = {},
+    ): Int {
+        var looked = 0
+        val answer = CompletableDeferred<Unit>()
+        startTest({ answer.await(); result.getOrThrow() }) { looked++ }
+        yield()
+        assertEquals(TestState.Running, testShown)
+        during()
+        answer.complete(Unit)
+        repeat(3) { yield() }
+        return looked
     }
 
-    @Test fun resultIsHiddenOnceTheFormDiffersFromWhatWasTested() {
-        val form = TestedForm(saved.copy(hostKey = null), Secrets(password = "a"))
-        val done = TestState.Done(Remote.TestReport(true, listOf("Signed in"), pin, null))
-        val tested = form.after(done)
-        assertEquals(pin, tested.settings.hostKey)
-        for (state in listOf(done, TestState.Problem("x"))) {
-            assertEquals(state, testShown(state, tested, form.copy(settings = form.settings.copy(hostKey = pin))))
-            val others = listOf(form, tested.copy(typed = Secrets(password = "b")), tested.copy(typed = Secrets()),
-                tested.copy(settings = tested.settings.copy(sftpAuth = SftpAuth.KEY)),
-                tested.copy(settings = tested.settings.copy(smbRequireEncryption = !tested.settings.smbRequireEncryption)),
-                tested.copy(settings = tested.settings.copy(startPath = "/x")),
-                tested.copy(settings = tested.settings.copy(tmuxSession = "x")))
-            for (other in others) assertEquals(TestState.Idle, testShown(state, tested, other))
+    @Test fun resultForChangedSettingsCarriesNoTrust() = runBlocking {
+        val trusting = report.copy(acceptedHostKey = pin)
+        val untrusted = saved.copy(hostKey = null)
+        val kept = editor(untrusted)
+        assertEquals(1, kept.testWith(Result.success(trusting)))
+        assertEquals(TestState.Done(trusting), kept.testShown)
+        assertEquals(pin, kept.c.hostKey)
+        for (result in listOf(Result.success(trusting), Result.failure(IOException("x")))) {
+            for (change in listOf<ConnectionFields.() -> Unit>({ c = c.copy(startPath = "/x") }, { password = "x" })) {
+                val changed = editor(untrusted)
+                assertEquals(0, changed.testWith(result, change))
+                assertEquals(TestState.Note("The settings changed during the test, so its result does not apply. Test again."), changed.testShown)
+                assertNull(changed.c.hostKey)
+            }
         }
-        assertEquals(form, form.after(TestState.Problem("x")))
-        for (state in listOf(TestState.Running, TestState.Note("x"))) assertEquals(state, testShown(state, null, form))
     }
 
-    @Test fun unexpectedTestFailuresNeverShowExceptionText() {
-        for (failure in listOf(IllegalArgumentException("raw"), IllegalStateException("raw"))) {
-            assertEquals(TestState.Problem("Could not test the connection. Try again."),
-                testFinished(Result.failure(failure), sameSettings = true))
+    @Test fun resultIsHiddenOnceTheFormDiffersFromWhatWasTested() = runBlocking {
+        val changes = listOf<ConnectionFields.() -> Unit>(
+            { c = c.copy(hostKey = null) }, { password = "b" }, { password = "" }, { c = c.copy(sftpAuth = SftpAuth.KEY) },
+            { c = c.copy(smbRequireEncryption = true) }, { c = c.copy(startPath = "/x") }, { c = c.copy(tmuxSession = "x") },
+        )
+        for (result in listOf(Result.success(report.copy(acceptedHostKey = pin)), Result.failure(FsException(FsError.IO, "x")))) {
+            for (change in changes) {
+                val fields = editor(saved).apply { password = "a" }
+                fields.testWith(result)
+                val tested = fields.c
+                assertNotEquals(TestState.Idle, fields.testShown)
+                fields.change()
+                assertEquals(TestState.Idle, fields.testShown)
+                fields.c = tested
+                fields.password = "a"
+                assertNotEquals(TestState.Idle, fields.testShown)
+            }
         }
     }
 
-    @Test fun missingFieldIsReportedAtTheTest() {
-        assertEquals(TestState.Problem("Enter the server address"),
-            testFinished(Result.failure(FsException(FsError.INVALID, "Enter the server address")), sameSettings = true))
-        assertEquals(TestState.Problem("Could not test the connection. Try again."),
-            testFinished(Result.failure(IOException("EIO")), sameSettings = true))
+    @Test fun failedTestSaysWhyButNeverShowsExceptionText() = runBlocking {
+        val unknown = "Could not test the connection. Try again."
+        for ((failure, text) in listOf(IllegalArgumentException("raw") to unknown, IllegalStateException("raw") to unknown,
+            IOException("EIO") to unknown, FsException(FsError.INVALID, "Enter the server address") to "Enter the server address")) {
+            val fields = editor(saved)
+            assertEquals(1, fields.testWith(Result.failure(failure)))
+            assertEquals(TestState.Problem(text), fields.testShown)
+        }
     }
 
-    @Test fun newAddressStopsTheTestAndSaysSo() {
-        val stopped = testAfterEndpointChange(TestState.Running)
-        assertTrue(stopped is TestState.Note)
-        assertEquals(stopped, testAfterEndpointChange(stopped)) // still there after the next letter
-        assertEquals(TestState.Idle, testAfterEndpointChange(TestState.Done(Remote.TestReport(true, emptyList(), null, null))))
-        assertEquals(TestState.Idle, testAfterEndpointChange(TestState.Problem("x")))
-        assertEquals(TestState.Idle, testAfterEndpointChange(TestState.Idle))
+    @Test fun unreadableCertificateIsNotTested() = runBlocking {
+        val fields = editor(saved.copy(protocol = Protocol.WEBDAV)).apply { changeCertificate("unfinished") }
+        var looked = 0
+        fields.startTest({ fail("Tested without the certificate"); report }) { looked++ }
+        yield()
+        assertEquals(1, looked)
+        assertEquals(TestState.Problem(CERTIFICATE_PROBLEM), fields.testShown)
     }
 
-    /** What was typed to sign in is removed from the form only when this says no. */
-    @Test fun onlyTheServerDecidesWhetherTypedSecretsStay() {
-        for (c in listOf(saved.copy(username = "other"), saved.copy(share = "files"), saved.copy(domain = "WORK"),
-            saved.copy(basePath = "/dav"), saved.copy(hostKey = null), saved)) assertTrue(sameServer(saved, "2222", c, "2222"))
-        assertTrue(sameServer(saved, "2222", saved.copy(host = " host "), "2222"))
-        assertTrue(sameServer(saved, "", saved, "22"))
-        assertFalse(sameServer(saved, "2222", saved.copy(host = "host2"), "2222"))
-        assertFalse(sameServer(saved, "2222", saved.copy(protocol = Protocol.SMB), "2222"))
-        assertFalse(sameServer(saved, "2222", saved, "222"))
-        assertFalse(sameServer(saved, "", saved, "2222"))
+    @Test fun newAddressOrCertificateStopsTheTestAndSaysSo() = runBlocking {
+        val stopped = TestState.Note("The test was stopped because the settings changed. Test again.")
+        for (change in listOf<ConnectionFields.() -> Unit>({ changeEndpoint(c.copy(host = c.host + "x")) }, { changeCertificate(certificate + "x") })) {
+            val fields = editor(saved)
+            assertEquals(0, fields.testWith(Result.success(report), change))
+            assertEquals(stopped, fields.testShown)
+            fields.change() // still there after the next letter
+            assertEquals(stopped, fields.testShown)
+            for (result in listOf(Result.success(report), Result.failure(IOException("x")))) {
+                val finished = editor(saved)
+                finished.testWith(result)
+                finished.change()
+                assertEquals(TestState.Idle, finished.testShown)
+            }
+        }
+        val fields = editor(saved)
+        assertEquals(0, fields.testWith(Result.success(report)) { cancelTest() })
+        assertEquals(TestState.Note("Test cancelled."), fields.testShown)
     }
 
     // ---- List labels ----
