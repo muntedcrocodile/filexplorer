@@ -4,7 +4,7 @@ package dev.muntedcrocodile.filexplorer.archive
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -34,8 +34,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
-import dev.muntedcrocodile.filexplorer.ui.AppDialog
-import dev.muntedcrocodile.filexplorer.ui.dialogScroll
+import dev.muntedcrocodile.filexplorer.ui.PanelDialog
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.fs.validateName
@@ -60,23 +59,9 @@ import kotlinx.coroutines.withContext
 // --- shared bits ---------------------------------------------------------------
 
 @Composable
-private fun FxDialog(
-    title: String,
-    onDismiss: () -> Unit,
-    confirm: @Composable () -> Unit,
-    dismiss: @Composable () -> Unit,
-    content: @Composable () -> Unit,
-) {
-    AppDialog(
-        onDismissRequest = onDismiss,
-        containerColor = Fx.panel,
-        shape = RoundedCornerShape(6.dp),
-        title = { Text(title, style = MaterialTheme.typography.titleMedium, color = Fx.fg) },
-        text = { Column(Modifier.dialogScroll(), verticalArrangement = Arrangement.spacedBy(8.dp)) { content() } },
-        confirmButton = confirm,
-        dismissButton = dismiss,
-    )
-}
+private fun ArchiveDialog(
+    title: String, onDismiss: () -> Unit, confirm: @Composable () -> Unit, dismiss: @Composable () -> Unit, content: @Composable ColumnScope.() -> Unit,
+) = PanelDialog(title, onDismiss, confirm, dismiss, RoundedCornerShape(6.dp), content = content)
 
 @Composable
 private fun Line(text: String, color: Color = Fx.fg) = Text(text, style = MaterialTheme.typography.bodyMedium, color = color)
@@ -141,7 +126,7 @@ fun ArchivePasswordDialog(
     canSubmit: () -> Boolean = { true }, onSubmitted: () -> Unit,
 ) {
     var password by remember { mutableStateOf("") }
-    FxDialog(
+    ArchiveDialog(
         title = "Password for ${visibleName(container.name)}",
         onDismiss = onDismiss,
         confirm = {
@@ -180,7 +165,7 @@ fun ArchiveJobPasswordHost() {
             prompt.cancel()
         }
     }
-    FxDialog(
+    ArchiveDialog(
         title = "Password for " + visibleName(prompt.container.name),
         onDismiss = ::cancel,
         confirm = {
@@ -274,7 +259,7 @@ fun StagingConsentDialog(
         }
         return
     }
-    FxDialog(
+    ArchiveDialog(
         title = "Copy ${visibleName(current.name)} to open it?",
         onDismiss = ::cancel,
         confirm = { if (!copying) Action(if (error != null) "Try again" else "Copy and open") { answers.answer(asked) { start() } } },
@@ -465,7 +450,7 @@ fun ExtractDialog(
         }
     }
 
-    FxDialog(
+    ArchiveDialog(
         title = "Extract ${visibleName(container.name)}",
         onDismiss = { submission.cancel { ArchiveStaging.doneCopying(tabId, submission.work); onDismiss() } },
         confirm = {
@@ -556,7 +541,7 @@ fun CreateArchiveDialog(
         }
     }
 
-    FxDialog(
+    ArchiveDialog(
         title = "Create archive",
         onDismiss = { submission.cancel(onDismiss) },
         confirm = { Action("Create", enabled = !busy) { start() } },

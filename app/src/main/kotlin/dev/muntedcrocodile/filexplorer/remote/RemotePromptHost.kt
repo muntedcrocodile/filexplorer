@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.remote
 
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.text.KeyboardOptions
@@ -25,10 +22,9 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
-import dev.muntedcrocodile.filexplorer.ui.AppDialog
+import dev.muntedcrocodile.filexplorer.ui.PanelDialog
 import dev.muntedcrocodile.filexplorer.fs.visibleName
 import dev.muntedcrocodile.filexplorer.ui.CheckRow
-import dev.muntedcrocodile.filexplorer.ui.DialogBody
 import dev.muntedcrocodile.filexplorer.ui.Fx
 import dev.muntedcrocodile.filexplorer.ui.PromptGuard
 import dev.muntedcrocodile.filexplorer.ui.ReadInFront
@@ -71,12 +67,6 @@ fun RemotePromptHost() {
     }
 }
 
-/** Scrolls, so that a fingerprint and the warning under it can be read in full at any font size. */
-@Composable
-private fun PromptBody(content: @Composable ColumnScope.() -> Unit) = DialogBody {
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp), content = content)
-}
-
 @Composable
 private fun SecretDialog(prompt: RemotePrompt, title: String, body: String, label: String, multiline: Boolean) {
     var value by remember(prompt.id) { mutableStateOf("") }
@@ -88,59 +78,53 @@ private fun SecretDialog(prompt: RemotePrompt, title: String, body: String, labe
         else -> false
     }
     val answers = remember { RemoteAnswers() }
-    AppDialog(
-        onDismissRequest = { answers.answer(prompt, PromptAnswer.Cancel) },
+    PanelDialog(
+        onDismiss = { answers.answer(prompt, PromptAnswer.Cancel) },
         properties = DialogProperties(dismissOnClickOutside = false),
-        title = { ReadInFront(answers, prompt); Text(title, style = MaterialTheme.typography.titleMedium) },
-        text = {
-            PromptBody {
-                // After a refused answer the body says why the question is back.
-                Text(body, style = MaterialTheme.typography.bodyMedium, color = Fx.muted,
-                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-                OutlinedTextField(
-                    value = value, onValueChange = { value = it }, label = { Text(label) },
-                    singleLine = !multiline,
-                    visualTransformation = if (multiline) androidx.compose.ui.text.input.VisualTransformation.None else PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = if (multiline) KeyboardType.Ascii else KeyboardType.Password, autoCorrectEnabled = false),
-                    modifier = Modifier.fillMaxWidth().then(if (multiline) Modifier.heightIn(min = 120.dp) else Modifier),
-                    textStyle = MaterialTheme.typography.bodyMedium,
-                )
-                if (canSave) {
-                    CheckRow("Remember on this device (encrypted)", save, Modifier.fillMaxWidth()) { if (answers.readable(prompt)) save = it }
-                    if (!save) Text("Otherwise it is kept only until the app closes.", style = MaterialTheme.typography.bodySmall, color = Fx.muted)
-                }
-            }
-        },
-        confirmButton = {
+        title = title,
+        confirm = {
             TextButton(enabled = value.isNotEmpty(), onClick = { answers.answer(prompt, PromptAnswer.Text(value, save)) }) { Text("Sign in") }
         },
-        dismissButton = { TextButton(onClick = { answers.answer(prompt, PromptAnswer.Cancel) }) { Text("Cancel") } },
-        containerColor = Fx.panel,
-    )
+        dismiss = { TextButton(onClick = { answers.answer(prompt, PromptAnswer.Cancel) }) { Text("Cancel") } },
+    ) {
+        ReadInFront(answers, prompt)
+        // After a refused answer the body says why the question is back.
+        Text(body, style = MaterialTheme.typography.bodyMedium, color = Fx.muted,
+            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+        OutlinedTextField(
+            value = value, onValueChange = { value = it }, label = { Text(label) },
+            singleLine = !multiline,
+            visualTransformation = if (multiline) androidx.compose.ui.text.input.VisualTransformation.None else PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(keyboardType = if (multiline) KeyboardType.Ascii else KeyboardType.Password, autoCorrectEnabled = false),
+            modifier = Modifier.fillMaxWidth().then(if (multiline) Modifier.heightIn(min = 120.dp) else Modifier),
+            textStyle = MaterialTheme.typography.bodyMedium,
+        )
+        if (canSave) {
+            CheckRow("Remember on this device (encrypted)", save, Modifier.fillMaxWidth()) { if (answers.readable(prompt)) save = it }
+            if (!save) Text("Otherwise it is kept only until the app closes.", style = MaterialTheme.typography.bodySmall, color = Fx.muted)
+        }
+    }
 }
 
 @Composable
 private fun TrustDialog(prompt: RemotePrompt.TrustHostKey) {
     val answers = remember { RemoteAnswers() }
-    AppDialog(
-        onDismissRequest = { answers.answer(prompt, PromptAnswer.Cancel) },
+    PanelDialog(
+        onDismiss = { answers.answer(prompt, PromptAnswer.Cancel) },
         properties = DialogProperties(dismissOnClickOutside = false),
-        title = { ReadInFront(answers, prompt); Text("New server: ${prompt.connectionName}", style = MaterialTheme.typography.titleMedium) },
-        text = {
-            PromptBody {
-                Text(
-                    "This is the first connection to ${visibleName(prompt.address)}. Check that the server's key fingerprint below " +
-                        "matches the one the server's administrator gave you.",
-                    style = MaterialTheme.typography.bodyMedium, color = Fx.muted,
-                )
-                Text("Key type: ${prompt.algorithm}", style = MaterialTheme.typography.bodyMedium)
-                Text(prompt.fingerprint, style = MaterialTheme.typography.bodyMedium, color = Fx.focus)
-                Text("If you trust it, FileXplorer remembers this key and will refuse to connect if it ever changes.",
-                    style = MaterialTheme.typography.bodySmall, color = Fx.muted)
-            }
-        },
-        confirmButton = { TextButton(onClick = { answers.answer(prompt, PromptAnswer.Accept) }) { Text("Trust and connect") } },
-        dismissButton = { TextButton(onClick = { answers.answer(prompt, PromptAnswer.Cancel) }) { Text("Don't connect") } },
-        containerColor = Fx.panel,
-    )
+        title = "New server: ${prompt.connectionName}",
+        confirm = { TextButton(onClick = { answers.answer(prompt, PromptAnswer.Accept) }) { Text("Trust and connect") } },
+        dismiss = { TextButton(onClick = { answers.answer(prompt, PromptAnswer.Cancel) }) { Text("Don't connect") } },
+    ) {
+        ReadInFront(answers, prompt)
+        Text(
+            "This is the first connection to ${visibleName(prompt.address)}. Check that the server's key fingerprint below " +
+                "matches the one the server's administrator gave you.",
+            style = MaterialTheme.typography.bodyMedium, color = Fx.muted,
+        )
+        Text("Key type: ${prompt.algorithm}", style = MaterialTheme.typography.bodyMedium)
+        Text(prompt.fingerprint, style = MaterialTheme.typography.bodyMedium, color = Fx.focus)
+        Text("If you trust it, FileXplorer remembers this key and will refuse to connect if it ever changes.",
+            style = MaterialTheme.typography.bodySmall, color = Fx.muted)
+    }
 }

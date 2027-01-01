@@ -2,15 +2,22 @@
 package dev.muntedcrocodile.filexplorer.ui
 
 import android.net.Uri
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.material3.AlertDialogDefaults
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.TextUnit
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.DialogProperties
 import dev.muntedcrocodile.filexplorer.fs.visibleName
 import dev.muntedcrocodile.filexplorer.jobs.JobSnapshot
 import dev.muntedcrocodile.filexplorer.jobs.JobStatus
@@ -61,6 +68,15 @@ internal fun QuestionDialog(
         confirmButton = { TextButton({ answers.answer(asked, onConfirm) }) { Text(question.action, color = color) } },
         dismissButton = { TextButton(cancel) { Text("Cancel") } })
 }
+
+/** The dialogs of archives and servers. [content] scrolls, so that a fingerprint and the warning under it can be read in full at any font size. */
+@Composable
+internal fun PanelDialog(
+    title: String, onDismiss: () -> Unit, confirm: @Composable () -> Unit, dismiss: @Composable () -> Unit,
+    shape: Shape = AlertDialogDefaults.shape, properties: DialogProperties = DialogProperties(), content: @Composable ColumnScope.() -> Unit,
+) = AppDialog(onDismiss, confirm, dismiss, title = { Text(title, style = MaterialTheme.typography.titleMedium) },
+    text = { DialogBody { Column(verticalArrangement = Arrangement.spacedBy(8.dp), content = content) } },
+    shape = shape, containerColor = Fx.panel, properties = properties)
 
 /** Asks before something is lost. [onClose] runs for both answers, before [onConfirm]. */
 @Composable
