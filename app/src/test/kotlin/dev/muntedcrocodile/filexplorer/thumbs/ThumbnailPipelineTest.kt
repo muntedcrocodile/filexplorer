@@ -24,6 +24,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
@@ -238,6 +239,53 @@ class ThumbnailPipelineTest {
         assertEquals(ThumbState.Icon(ThumbPlans.NO_PREVIEW), p.request(localFile("b.jpg"), 96).state.value)
         assertEquals(1, source.started.size)
         assertEquals(0, p.failed.value)
+    }
+
+    @Test fun clearForgetsIconsOfFilesWithoutAPreview() = runTest {
+        val source = FakeSource(loader = { null })
+        val p = pipeline(source)
+        fun show() { p.request(remoteFile("conn1", "b.jpg"), 96).also { advanceUntilIdle() }.release() }
+        show(); show()
+        assertEquals(1, source.started.size)
+        p.clearScope("conn1")
+        show()
+        assertEquals(2, source.started.size)
+        p.clearAll()
+        show()
+        assertEquals(3, source.started.size)
+    }
+
+    @Test fun rememberedIconsAreBounded() = runTest {
+        val p = pipeline(FakeSource(loader = { null }))
+        for (i in 0..ThumbnailPipeline.REMEMBERED_OUTCOMES) p.request(localFile("$i.jpg"), 96).also { runCurrent() }.release()
+        assertNull(p.peek(localFile("0.jpg"), 96))
+        assertEquals(ThumbState.Icon(ThumbPlans.NO_PREVIEW), p.peek(localFile("1.jpg"), 96))
+    }
+
+    /** One picture is being written and holds the disk; the other waits for its turn when the cache is cleared. */
+    @Test fun aPictureThatWaitsForTheDiskDuringAClearIsNotStored() = runBlocking {
+        val encoding = CountDownLatch(1)
+        val diskReady = CountDownLatch(1)
+        codec.beforeEncode = { encoding.countDown(); check(diskReady.await(10, TimeUnit.SECONDS)) }
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val loaded = CompletableDeferred<Unit>()
+            val source = FakeSource(loader = { loaded.await(); codec.bitmap() })
+            val p = ThumbnailPipeline(memory, disk, scope, source.loaders(), diskParallelism = 1)
+            val requests = listOf("a.jpg", "b.jpg").map { p.request(localFile(it), 96) }
+            withTimeout(5000) { while (source.started.size < 2) delay(5) } // neither looks for its own file any more
+            loaded.complete(Unit)
+            withTimeout(5000) { while (requests.any { it.state.value !is ThumbState.Ready }) delay(5) }
+            requests.forEach { it.release() }
+            assertTrue(encoding.await(5, TimeUnit.SECONDS))
+            p.clearAll()
+            diskReady.countDown()
+            withTimeout(5000) { while (scope.coroutineContext.job.children.any()) delay(5) }
+            assertTrue(disk.paths().isEmpty())
+        } finally {
+            diskReady.countDown()
+            scope.cancel()
+        }
     }
 
     @Test fun aSkippedFileIsAnIconWithoutLoading() = runTest {
