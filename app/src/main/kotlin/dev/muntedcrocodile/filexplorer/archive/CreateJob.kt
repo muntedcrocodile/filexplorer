@@ -82,17 +82,13 @@ object CreateJob : JobKind {
         val ref = spec.optString("passwordRef").takeIf { it.isNotEmpty() }
         val dest = ArchiveDestination(Location.fromJson(spec.getJSONObject("destination")), ctx)
         val publication = ArchivePublication(dest, ctx)
-        val receipt = ctx.state.optJSONObject("output")
-        if (receipt != null) {
-            val entry = dest.existing("", receipt.getString("name"))
-            if (entry == null || !publication.proves(receipt, entry)) conflict("Cannot verify the previously created archive")
+        val created = ctx.state.optJSONObject("output")?.let { receipt ->
+            dest.existing("", receipt.getString("name"))?.takeIf { publication.proves(receipt, it) }
+                ?: conflict("Cannot verify the previously created archive")
+        } ?: publication.recover()
+        if (created != null) {
             correctEarlierSkips(ctx)
-            finish(entry, ctx, publication)
-            return
-        }
-        publication.recover()?.let {
-            correctEarlierSkips(ctx)
-            finish(it, ctx, publication)
+            finish(created, ctx, publication)
             return
         }
         (ref?.let { ArchivePasswords.byRef(it) }).usePassword { password ->
@@ -181,46 +177,41 @@ object CreateJob : JobKind {
             stored = 0
             val buffered = raw.buffered(Transfer.BUFFER)
             val writer = Writer.open(format, buffered, password)
+            /** Returns why the item can't be stored, or null. */
+            suspend fun store(item: Item): String? {
+                val e = item.entry
+                if (e.type == EntryType.DIRECTORY) {
+                    writer.directory(item.path, e)
+                    return null
+                }
+                writer.refusal(item.path)?.let { return it }
+                if (e.type == EntryType.SYMLINK) {
+                    val target = e.linkTarget ?: return "The link target could not be read"
+                    if (retry) requireUnchanged(item)
+                    writer.symlink(item.path, e, target)
+                    return null
+                }
+                if (retry) requireUnchanged(item)
+                val input = try {
+                    FileSystems.of(item.location).openInput(item.location)
+                } catch (x: FsException) {
+                    // The first attempt may have stored it. Don't finish an archive that lost it.
+                    if (retry || x.waitsForUser()) throw x
+                    return x.userMessage
+                }
+                val before = watch.pauses
+                done += input.use { writer.file(item.path, e, it, watch) { n -> ctx.progress(done + n, totalBytes, count, items.size, item.path) } }
+                // Otherwise the file could be part old and part new.
+                if (watch.pauses > before) requireUnchanged(item)
+                return null
+            }
             for (item in items) {
                 watch.checkpoint()
                 ctx.progress(done, totalBytes, count, items.size, item.path)
-                val e = item.entry
-                var problem: String? = null
-                if (item !in leftOut && e.type != EntryType.DIRECTORY) {
-                    problem = writer.refusal(item.path)?.also { leftOut.add(item) }
-                }
                 // What the first attempt reported as left out stays out.
-                if (item !in leftOut) when (e.type) {
-                    EntryType.DIRECTORY -> { writer.directory(item.path, e); stored++ }
-                    EntryType.SYMLINK -> {
-                        val target = e.linkTarget
-                        if (target == null) {
-                            leftOut.add(item)
-                            problem = "The link target could not be read"
-                        } else {
-                            if (retry) requireUnchanged(item)
-                            writer.symlink(item.path, e, target)
-                            stored++
-                        }
-                    }
-                    EntryType.FILE -> {
-                        if (retry) requireUnchanged(item)
-                        val input = try {
-                            FileSystems.of(item.location).openInput(item.location)
-                        } catch (x: FsException) {
-                            // The first attempt may have stored it. Don't finish an archive that lost it.
-                            if (retry || x.waitsForUser()) throw x
-                            leftOut.add(item)
-                            problem = x.userMessage; null
-                        }
-                        val before = watch.pauses
-                        input?.use { writer.file(item.path, e, it, watch) { n -> ctx.progress(done + n, totalBytes, count, items.size, item.path) } }
-                            ?.let { done += it; stored++ }
-                        // Otherwise the file could be part old and part new.
-                        if (input != null && watch.pauses > before) requireUnchanged(item)
-                    }
-                    else -> Unit // collect() has already left out and reported special files.
-                }
+                val problem = if (item in leftOut) null else store(item)
+                if (problem != null) leftOut.add(item)
+                if (item !in leftOut) stored++
                 count++
                 ctx.progress(done, totalBytes, count, items.size, item.path)
                 problem?.let { report(item.path, ItemOutcome.FAILED, it) }
