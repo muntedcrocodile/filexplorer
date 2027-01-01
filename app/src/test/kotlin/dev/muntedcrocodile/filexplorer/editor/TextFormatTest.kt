@@ -136,4 +136,19 @@ class TextFormatTest {
         assertFalse(TextCodec.isProbablyText("text\u0000with nul".toByteArray()))
         assertFalse(TextCodec.isProbablyText(bytes(1, 2, 3, 4, 5, 6, 7, 0x41)))
     }
+
+    @Test fun everyByteOrderMarkIsWrittenAndRecognised() {
+        for ((charset, mark) in listOf(
+            "UTF-8" to "EFBBBF", "UTF-16LE" to "FFFE", "UTF-16BE" to "FEFF", "UTF-32LE" to "FFFE0000", "UTF-32BE" to "0000FEFF",
+        )) {
+            val encoding = TextEncoding(charset, bom = true)
+            val bytes = encoding.bomBytes()
+            assertEquals(charset, mark, bytes.joinToString("") { "%02X".format(it) })
+            assertEquals(encoding, TextCodec.detectBom(bytes))
+            assertNull(charset, TextCodec.detectBom(bytes.copyOf(bytes.size - 1)).takeIf { it == encoding })
+            assertEquals(0, encoding.copy(bom = false).bomBytes().size)
+        }
+        assertNull(TextCodec.detectBom(ByteArray(0)))
+        assertEquals("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", TextCodec.sha256("abc".toByteArray()))
+    }
 }
