@@ -8,7 +8,6 @@ import android.system.Os
 import android.system.OsConstants
 import android.system.StructStat
 import dev.muntedcrocodile.filexplorer.archive.ArchivePaths
-import dev.muntedcrocodile.filexplorer.jobs.SignOfLife
 import dev.muntedcrocodile.filexplorer.ops.externalPath
 import java.io.File
 import java.io.FileInputStream
@@ -16,8 +15,6 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
-import java.security.DigestInputStream
-import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
@@ -780,14 +777,14 @@ internal fun LocalMoveOps.installExclusive(
 private fun LocalMoveOps.copyExclusive(
     stage: Entry, from: String, to: String, restore: RollbackMetadata?, onCreated: ((Entry) -> Unit)?,
 ): Entry {
-    val digest = MessageDigest.getInstance("SHA-256")
     lateinit var created: Entry
+    lateinit var sent: Content
     writeExclusive(to, restore) { identity, out ->
         created = stat(to)
         if (!identity.matches(created)) throw FsException(FsError.IO, "Destination changed: $to")
         onCreated?.invoke(created)
-        val count = DigestInputStream(SignOfLife.reading(open(from, stage)), digest).use { it.copyTo(out) }
-        if (count != stage.size) throw FsException(FsError.IO, "Stage length changed: $from")
+        sent = open(from, stage).use { readContent(it, write = out::write) }
+        if (sent.size != stage.size) throw FsException(FsError.IO, "Stage length changed: $from")
     }
     // Keep both names on any failure. Never delete an unverified public file.
     val written = stat(to)
@@ -799,17 +796,9 @@ private fun LocalMoveOps.copyExclusive(
             (restore.mode != null && written.mode != restore.mode))) {
         throw FsException(FsError.IO, "Restored metadata could not be verified: $to")
     }
-    val expected = digest.digest()
-    SignOfLife.reading(open(to, written)).use { input ->
-        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
-        while (true) {
-            val n = input.read(buffer)
-            if (n < 0) break
-            digest.update(buffer, 0, n)
-        }
-    }
+    val readBack = open(to, written).use { readContent(it) }
     fun unchanged(name: String, prior: Entry) = stat(name).copy(accessed = prior.accessed) == prior
-    if (!expected.contentEquals(digest.digest()) || !unchanged(to, written) || !unchanged(from, stage)) {
+    if (readBack != sent || !unchanged(to, written) || !unchanged(from, stage)) {
         throw FsException(FsError.IO, "Could not verify $to. Check stage $from")
     }
     unlink(from, false)
