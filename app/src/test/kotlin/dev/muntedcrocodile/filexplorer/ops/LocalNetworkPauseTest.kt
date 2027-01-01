@@ -67,21 +67,21 @@ class LocalNetworkPauseTest {
             FsException(FsError.DISCONNECTED, "Cannot reach it", LocalNetworkBlocked(null)))!!
     }
 
-    private suspend fun ended(id: String, status: (JobStatus) -> Boolean): JobSnapshot =
-        queue.jobs.first { list -> list.any { it.id == id && status(it.status) } }.single { it.id == id }
+    private suspend fun ended(id: String, end: (JobSnapshot) -> Boolean): JobSnapshot =
+        queue.jobs.first { list -> list.any { it.id == id && end(it) } }.single { it.id == id }
 
     /** Runs the job into the pause, allows access, and resumes it. */
     private fun pausedThenResumed(kind: String, spec: JSONObject, names: () -> String? = { null }): JobSnapshot = runBlocking {
         withTimeout(10_000) {
             val id = queue.submit(kind, "Job", spec)
-            val paused = ended(id) { it == JobStatus.PAUSED || it.finished }
+            val paused = ended(id) { it.status == JobStatus.PAUSED || it.status.finished }
             assertEquals(JobStatus.PAUSED, paused.status)
             assertEquals(listOfNotNull(LocalNetwork.pausedText(conn.host), names()).joinToString(" "), paused.current)
             assertTrue(paused.results.isEmpty())
             allowed = true
             queue.resume(id)
             // A second pause has no way out here, so it ends the wait as well.
-            ended(id) { it.finished || (it == JobStatus.PAUSED && queue.jobs.value.single { j -> j.id == id }.current != paused.current) }
+            ended(id) { it.status.finished || (it.status == JobStatus.PAUSED && it.current != paused.current) }
         }
     }
 
