@@ -3,6 +3,8 @@ package dev.muntedcrocodile.filexplorer.terminal
 
 import org.junit.Assert.*
 import org.junit.Test
+import java.util.concurrent.LinkedBlockingQueue
+import kotlin.concurrent.thread
 
 /** Output that is slow to process must leave room for input and drawing on the main thread. */
 class TerminalFeedTest {
@@ -93,5 +95,41 @@ class TerminalFeedTest {
         while (posted.isNotEmpty()) runNext()
         assertEquals(150, shown)
         assertTrue(session.isRunning)
+    }
+
+    /** More than the buffer holds, as numbered titles, so that a lost or misplaced byte shows. */
+    private fun flood(turns: LinkedBlockingQueue<Runnable>): Thread {
+        session.post = { turns.add(it) }
+        session.clock = { 0L }
+        val sender = thread {
+            (0 until 40_000).chunked(400).forEach { part ->
+                val bytes = part.joinToString("") { "\u001b]0;$it\u0007" }.toByteArray()
+                emit(bytes, bytes.size)
+            }
+            finish(0)
+        }
+        while (sender.state != Thread.State.WAITING) Thread.sleep(1)
+        return sender
+    }
+
+    @Test(timeout = 30_000) fun aFloodingProgramWaitsForRoomAndLosesNothing() {
+        val titles = mutableListOf<String?>()
+        session.addListener(object : TerminalSession.Listener {
+            override fun onTitleChanged(title: String?) { titles += title }
+        })
+        val turns = LinkedBlockingQueue<Runnable>()
+        flood(turns)
+        while (session.isRunning) turns.take().run()
+        assertEquals((0 until 40_000).map { "$it" }, titles)
+        assertEquals(listOf(0), exits)
+    }
+
+    @Test(timeout = 30_000) fun closingReleasesAProgramThatWaitsForRoom() {
+        val turns = LinkedBlockingQueue<Runnable>()
+        val sender = flood(turns)
+        session.close()
+        sender.join()
+        while (session.isRunning) turns.take().run()
+        assertEquals(listOf(0), exits)
     }
 }
