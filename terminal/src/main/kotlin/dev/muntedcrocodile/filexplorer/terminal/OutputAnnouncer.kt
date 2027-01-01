@@ -199,14 +199,7 @@ internal class OutputAnnouncer {
         rows = emulator.mRows
         scrolled = 0
         fullScreen = false
-        lines = buildList {
-            var row = 0
-            while (row < rows) {
-                val line = emulator.lineAt(row)
-                add(line)
-                row = line.end + 1
-            }
-        }
+        lines = emulator.lines().toList()
     }
 
     /** True if nothing above the cursor's old line is where it was, allowing for scrolling. */
@@ -231,11 +224,8 @@ internal class OutputAnnouncer {
         val top = -emulator.screen.activeTranscriptRows
         val start = maxOf(from, top, emulator.lineStart(maxOf(cursor.row - MAX_LINES, top)))
         skipped += start - from // rows, which is close enough for lines nobody will hear
-        var row = start
-        while (row < cursor.row) {
-            val line = emulator.lineAt(row, cursor.row - 1)
-            if (line.text !in known) say(if (row == from) unheard(heardOfFirst, line.text) else line.text)
-            row = line.end + 1
+        for (line in emulator.lines(start, cursor.row - 1)) {
+            if (line.text !in known) say(if (line.row == from) unheard(heardOfFirst, line.text) else line.text)
         }
         if (cursor.text !in known) say(cursor.text)
     }

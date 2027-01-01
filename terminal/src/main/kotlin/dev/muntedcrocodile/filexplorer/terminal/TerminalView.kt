@@ -79,13 +79,9 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
     private var flingLastY = 0
     private var combiningAccent = 0
 
-    // Selection in external emulator coordinates (rows may be negative = transcript).
+    private var chosen: TextSelection? = null
+    private val selection get() = chosen?.takeIf { it.isCurrent(emulator) }
     private var selecting = false
-    private var selAnchorX = 0; private var selAnchorY = 0
-    private var selX = 0; private var selY = 0
-    /** The screen those coordinates were taken from. On any other screen they would point at other text. */
-    private var selectionScreen: SelectionScreen? = null
-    private val hasSelection get() = selectionScreen?.isCurrent(emulator) == true
     private var draggingSelection = false
     private var dragCancelled = false
     private var actionMode: ActionMode? = null
@@ -106,28 +102,30 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
     private val listener = object : TerminalViewListener({ session?.isRunning == true }) {
         override fun onScreenUpdated() = this@TerminalView.onScreenUpdated()
         override fun onCopyToClipboard(text: String) = programClipboard.set(text)
-        // The input connection, the selection and what the screen reader has read belong to the old emulator.
-        override fun onEmulatorReplaced() {
-            resetInput()
-            clearSelection()
-            restartAnnouncer()
-            resetReading()
-        }
+        override fun onEmulatorReplaced() = forgetEmulator()
         override fun onStopped() {
             stopFling()
             resetInput(false)
             invalidate()
         }
-        override fun onStarted() {
-            stopFling()
-            resetInput()
-            modifiers?.clear()
-            clearSelection()
-            topRow = 0
-            invalidate()
-            restartAnnouncer()
-            resetReading()
-        }
+        override fun onStarted() = startOver()
+    }
+
+    /** The input connection, the selection and what the screen reader has read belong to the old emulator. */
+    private fun forgetEmulator() {
+        resetInput()
+        clearSelection()
+        restartAnnouncer()
+        resetReading()
+    }
+
+    /** Another program shows now. */
+    private fun startOver() {
+        stopFling()
+        modifiers?.clear()
+        topRow = 0
+        forgetEmulator()
+        invalidate()
     }
 
     init {
@@ -142,18 +140,11 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
     fun attach(newSession: TerminalSession) {
         if (session === newSession) return
         if (isAttachedToWindow) session?.removeListener(listener)
-        stopFling()
         session = newSession
-        modifiers?.clear()
-        resetInput()
-        topRow = 0
-        clearSelection()
+        startOver()
         newSession.emulator.clearScrollCounter() // counted while no view was looking
         if (isAttachedToWindow) newSession.addListener(listener)
         updateSize()
-        invalidate()
-        restartAnnouncer()
-        resetReading()
     }
 
     override fun onAttachedToWindow() {
@@ -220,17 +211,15 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
 
     private fun onScreenUpdated() {
         val emu = emulator ?: return
-        if (selectionScreen != null && !hasSelection) clearSelection()
+        if (chosen != null && selection == null) clearSelection()
         val scrolled = emu.scrollCounter
         emu.clearScrollCounter()
-        if (topRow != 0 || hasSelection) {
-            // Keep looking at the same transcript content while new output scrolls in.
-            val minTop = -emu.screen.activeTranscriptRows
-            if (topRow != 0) topRow = (topRow - scrolled).coerceIn(minTop, 0)
-            if (hasSelection) {
-                selAnchorY -= scrolled; selY -= scrolled
-                if (max(selAnchorY, selY) < minTop) clearSelection()
-            }
+        // Keep looking at the same transcript content while new output scrolls in.
+        val minTop = -emu.screen.activeTranscriptRows
+        if (topRow != 0) topRow = (topRow - scrolled).coerceIn(minTop, 0)
+        selection?.let {
+            it.scroll(scrolled)
+            if (it.last.row < minTop) clearSelection()
         }
         invalidate()
         textChanged()
@@ -249,9 +238,8 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
         canvas.drawColor(emu.mColors.mCurrentColors[TextStyle.COLOR_INDEX_BACKGROUND])
         canvas.save()
         canvas.translate(pad.toFloat(), pad.toFloat())
-        val sel = selectionBounds()
-        if (sel != null) renderer.render(emu, canvas, topRow, sel[1], sel[3], sel[0], sel[2])
-        else renderer.render(emu, canvas, topRow, -1, -1, -1, -1)
+        val (first, last) = selection?.run { first to last } ?: (NO_CELL to NO_CELL)
+        renderer.render(emu, canvas, topRow, first.row, last.row, first.column, last.column)
         canvas.restore()
     }
 
@@ -264,7 +252,7 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
         }
 
         override fun onSingleTapUp(e: MotionEvent): Boolean {
-            if (hasSelection) { clearSelection(); return true }
+            if (selection != null) { clearSelection(); return true }
             if (e.isFromSource(InputDevice.SOURCE_MOUSE) && sendMouseClick(e)) return true
             showKeyboard()
             return true
@@ -319,7 +307,7 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
         if (dragCancelled) return true
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                draggingSelection = hasSelection && grabSelectionEnd(event.x, event.y)
+                draggingSelection = grabSelectionEnd(event.x, event.y)
                 if (draggingSelection) { parent?.requestDisallowInterceptTouchEvent(true); return true }
             }
             MotionEvent.ACTION_MOVE -> if (selecting || draggingSelection) {
@@ -367,8 +355,7 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
             emu.isAlternateBufferActive -> {
                 // Full-screen programs without mouse support (less, man): send arrow keys.
                 val key = if (rows < 0) KeyEvent.KEYCODE_DPAD_UP else KeyEvent.KEYCODE_DPAD_DOWN
-                val code = TerminalKeys.encodeKey(key, false, false, false, emu.isCursorKeysApplicationMode, emu.isKeypadApplicationMode)
-                if (code != null) session?.write(code.repeat(abs(rows)))
+                emu.encode(key)?.let { session?.write(it.repeat(abs(rows))) }
             }
             else -> {
                 val newTop = (topRow + rows).coerceIn(-emu.screen.activeTranscriptRows, 0)
@@ -377,12 +364,12 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
         }
     }
 
-    private fun cellAt(x: Float, y: Float): Pair<Int, Int> {
+    private fun cellAt(x: Float, y: Float): Cell {
         val emu = emulator!!
         val col = ((x - pad) / renderer.fontWidth).toInt().coerceIn(0, emu.mColumns - 1)
         val row = (((y - pad) / renderer.fontLineSpacing).toInt() + topRow)
             .coerceIn(-emu.screen.activeTranscriptRows, emu.mRows - 1)
-        return col to row
+        return Cell(col, row)
     }
 
     private fun sendMouseClick(e: MotionEvent): Boolean {
@@ -400,60 +387,47 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
         val emu = emulator ?: return
         actionMode?.finish()
         val (col, row) = cellAt(x, y)
+        fun blank(column: Int) = emu.screen.getSelectedText(column, row, column, row).isBlank()
         // Start with the word under the finger, if any.
         var start = col
         var end = col
-        while (start > 0 && !cellBlank(emu, start - 1, row)) start--
-        while (end < emu.mColumns - 1 && !cellBlank(emu, end + 1, row)) end++
-        if (cellBlank(emu, col, row)) { start = col; end = col }
-        selAnchorX = start; selAnchorY = row
-        selX = end; selY = row
-        selectionScreen = SelectionScreen(emu)
+        if (!blank(col)) {
+            while (start > 0 && !blank(start - 1)) start--
+            while (end < emu.mColumns - 1 && !blank(end + 1)) end++
+        }
+        chosen = TextSelection(emu, Cell(start, row), Cell(end, row))
         emu.clearScrollCounter() // rows that scrolled while no view was looking
         selecting = true
         parent?.requestDisallowInterceptTouchEvent(true)
         invalidate()
     }
 
-    private fun cellBlank(emu: TerminalEmulator, col: Int, row: Int): Boolean =
-        emu.screen.getSelectedText(col, row, col, row).isBlank()
-
     /** If the touch is near a selection end, make the other end the anchor and drag this one. */
     private fun grabSelectionEnd(x: Float, y: Float): Boolean {
+        val s = selection ?: return false
         val (col, row) = cellAt(x, y)
-        val b = selectionBounds() ?: return false
-        fun near(c: Int, r: Int) = abs(c - col) <= GRAB_CELLS && abs(r - row) <= 1
-        return when {
-            near(b[2], b[3]) -> { selAnchorX = b[0]; selAnchorY = b[1]; true }
-            near(b[0], b[1]) -> { selAnchorX = b[2]; selAnchorY = b[3]; true }
-            else -> false
-        }.also { if (it) actionMode?.finish() }
+        fun near(end: Cell) = abs(end.column - col) <= GRAB_CELLS && abs(end.row - row) <= 1
+        s.anchor = if (near(s.last)) s.first else if (near(s.first)) s.last else return false
+        actionMode?.finish()
+        return true
     }
 
     private fun extendSelection(x: Float, y: Float) {
-        val (col, row) = cellAt(x, y)
+        val cell = cellAt(x, y)
         // Drag past the edges to scroll the transcript.
         if (y < pad) scrollByRows(-1) else if (y > height - pad) scrollByRows(1)
-        if (col != selX || row != selY) { selX = col; selY = row; invalidate() }
+        chosen?.moving = cell
+        invalidate()
     }
 
-    /** [x1, y1, x2, y2] with (y1, x1) <= (y2, x2), or null. */
-    private fun selectionBounds(): IntArray? {
-        if (!hasSelection) return null
-        return if (selAnchorY < selY || (selAnchorY == selY && selAnchorX <= selX))
-            intArrayOf(selAnchorX, selAnchorY, selX, selY)
-        else intArrayOf(selX, selY, selAnchorX, selAnchorY)
-    }
-
-    private fun selectedText(): String? {
-        val emu = emulator ?: return null
-        val b = selectionBounds() ?: return null
-        return emu.getSelectedText(b[0], b[1], b[2], b[3])
+    private fun copySelection() {
+        selection?.run { emulator?.getSelectedText(first.column, first.row, last.column, last.row) }?.let(::copyToClipboard)
+        clearSelection()
     }
 
     fun clearSelection() {
-        val had = selectionScreen != null
-        selectionScreen = null
+        val had = chosen != null
+        chosen = null
         if (selecting || draggingSelection) dragCancelled = true
         selecting = false
         draggingSelection = false
@@ -462,7 +436,7 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
     }
 
     private fun showSelectionToolbar() {
-        if (!hasSelection) return
+        if (selection == null) return
         actionMode?.finish()
         actionMode = startActionMode(object : ActionMode.Callback2() {
             override fun onCreateActionMode(mode: ActionMode, menu: Menu): Boolean {
@@ -479,12 +453,12 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
 
             override fun onActionItemClicked(mode: ActionMode, item: MenuItem): Boolean {
                 when (item.itemId) {
-                    MENU_COPY -> { selectedText()?.let { copyToClipboard(it) }; clearSelection() }
+                    MENU_COPY -> copySelection()
                     MENU_PASTE -> { clearSelection(); pasteFromClipboard() }
                     MENU_SELECT_ALL -> {
                         val emu = emulator ?: return true
-                        selAnchorX = 0; selAnchorY = -emu.screen.activeTranscriptRows
-                        selX = emu.mColumns - 1; selY = emu.mRows - 1
+                        chosen?.anchor = Cell(0, -emu.screen.activeTranscriptRows)
+                        chosen?.moving = Cell(emu.mColumns - 1, emu.mRows - 1)
                         invalidate()
                         mode.invalidateContentRect()
                     }
@@ -497,10 +471,10 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
             }
 
             override fun onGetContentRect(mode: ActionMode, view: View, outRect: Rect) {
-                val b = selectionBounds()
-                if (b == null) { outRect.set(0, 0, width, height); return }
-                val top = ((b[1] - topRow) * renderer.fontLineSpacing + pad).coerceIn(0, height)
-                val bottom = ((b[3] - topRow + 1) * renderer.fontLineSpacing + pad).coerceIn(0, height)
+                val s = selection ?: return outRect.set(0, 0, width, height)
+                fun edge(row: Int) = ((row - topRow) * renderer.fontLineSpacing + pad).coerceIn(0, height)
+                val top = edge(s.first.row)
+                val bottom = edge(s.last.row + 1)
                 outRect.set(pad, top, width - pad, max(bottom, top + 1))
             }
         }, ActionMode.TYPE_FLOATING)
@@ -718,8 +692,11 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
 
     private fun scrollToBottom() {
         if (topRow != 0) { topRow = 0; invalidate(); textChanged() }
-        if (hasSelection) clearSelection()
+        if (selection != null) clearSelection()
     }
+
+    private fun TerminalEmulator.encode(keyCode: Int, ctrl: Boolean = false, alt: Boolean = false, shift: Boolean = false) =
+        TerminalKeys.encodeKey(keyCode, ctrl, alt, shift, isCursorKeysApplicationMode, isKeypadApplicationMode)
 
     /** Sends already-encoded input to the program (used by keys and the extra-key strip). */
     fun sendInput(text: String) {
@@ -758,7 +735,7 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
         if (count <= 0) return
         val (ctrl, alt) = modifiers?.consume() ?: (false to false)
         val emu = emulator ?: return
-        val one = TerminalKeys.encodeKey(KeyEvent.KEYCODE_DEL, ctrl, alt, false, emu.isCursorKeysApplicationMode, emu.isKeypadApplicationMode) ?: "\u007f"
+        val one = emu.encode(KeyEvent.KEYCODE_DEL, ctrl, alt) ?: "\u007f"
         sendInput(one.repeat(count))
     }
 
@@ -813,24 +790,21 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
         override fun sendKeyEvent(event: KeyEvent): Boolean =
             active() && this@TerminalView.dispatchKeyEvent(event)
 
-        override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
-            if (!active()) return false
-            val e = editable
-            val local = if (e == null) 0 else min(beforeLength, max(0, Selection.getSelectionStart(e)))
-            if (local > 0) super.deleteSurroundingText(local, 0)
-            sendDelete(beforeLength - local)
-            invalidate()
-            return true
-        }
+        /** The part of the pending word before its cursor. */
+        private fun pending() = editable?.run { substring(0, max(0, Selection.getSelectionStart(this))) }.orEmpty()
 
-        override fun deleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int): Boolean {
+        override fun deleteSurroundingText(beforeLength: Int, afterLength: Int) =
+            delete(beforeLength, pending().length) { super.deleteSurroundingText(it, 0) }
+
+        override fun deleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int) =
+            delete(beforeLength, pending().run { codePointCount(0, length) }) { super.deleteSurroundingTextInCodePoints(it, 0) }
+
+        /** Deletes in the word that is [pending] first, and the rest in the program. */
+        private fun delete(count: Int, pending: Int, inWord: (Int) -> Unit): Boolean {
             if (!active()) return false
-            val e = editable
-            val cursor = if (e == null) 0 else max(0, Selection.getSelectionStart(e))
-            val localCodePoints = if (e == null) 0 else Character.codePointCount(e, 0, cursor)
-            val local = min(beforeLength, localCodePoints)
-            if (local > 0) super.deleteSurroundingTextInCodePoints(local, 0)
-            sendDelete(beforeLength - local)
+            val local = min(count, pending)
+            if (local > 0) inWord(local)
+            sendDelete(count - local)
             invalidate()
             return true
         }
@@ -862,7 +836,7 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
         if (event.isCtrlPressed && event.isShiftPressed) {
             when (keyCode) {
                 KeyEvent.KEYCODE_V -> { pasteFromClipboard(); return true }
-                KeyEvent.KEYCODE_C -> { selectedText()?.let { copyToClipboard(it) }; clearSelection(); return true }
+                KeyEvent.KEYCODE_C -> { copySelection(); return true }
             }
         }
         if (event.isShiftPressed && keyCode == KeyEvent.KEYCODE_INSERT) { pasteFromClipboard(); return true }
@@ -874,15 +848,14 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
         val composing = inputConnection?.takeIf { it.hasComposition() }?.composition
         if (composing != null && (keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER)) {
             val sent = sendAfterComposition(composing, modifiers, { latchCtrl, latchAlt ->
-                TerminalKeys.encodeKey(keyCode, event.isCtrlPressed || latchCtrl, leftAlt || latchAlt, shift,
-                    emu.isCursorKeysApplicationMode, emu.isKeypadApplicationMode)
+                emu.encode(keyCode, event.isCtrlPressed || latchCtrl, leftAlt || latchAlt, shift)
             }, ::sendInput) {}
             if (sent) return true
         }
         val ctrl = event.isCtrlPressed || modifiers?.ctrlActive == true
         val alt = leftAlt || modifiers?.altActive == true
 
-        TerminalKeys.encodeKey(keyCode, ctrl, alt, shift, emu.isCursorKeysApplicationMode, emu.isKeypadApplicationMode)?.let {
+        emu.encode(keyCode, ctrl, alt, shift)?.let {
             modifiers?.consume()
             sendInput(it)
             return true
@@ -926,6 +899,7 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
         const val MAX_TEXT_DP = 36f
         const val WHEEL_ROWS = 3f
         const val GRAB_CELLS = 2
+        val NO_CELL = Cell(-1, -1)
         const val REPORT_INTERVAL_MS = 100L
         /** androidx's key for a role description; the platform has no setter. */
         const val ROLE_DESCRIPTION = "AccessibilityNodeInfo.roleDescription"

@@ -127,12 +127,7 @@ internal fun TerminalPane(tabId: String, startDir: String, low: Boolean, modifie
             )
         }
         val bound = session
-        TerminalArea(Modifier.weight(1f).fillMaxWidth(), low, kind.takeIf { low }, menu = { ShellMenu(tabId, startDir, low) }) { workspace ->
-            workspace.bind(bound.terminal)
-            workspace.terminal.doOnLayout {
-                if (workspace.terminal.session === bound.terminal) bound.startIfNeeded()
-            }
-        }
+        TerminalArea(bound.terminal, Modifier.weight(1f).fillMaxWidth(), low, kind.takeIf { low }, { ShellMenu(tabId, startDir, low) }, bound::startIfNeeded)
     }
 }
 
@@ -142,10 +137,11 @@ private data class KeysShown(val low: Boolean, val rows: Int, val side: KeySide?
 /**
  * The terminal and its keys. With [low] on a phone on its side the keys stand beside the text if there is room for
  * that, otherwise below it, with as many rows as the height allows. [corner] has a key for its menu then.
+ * [onSized]: [session] has the size of the view now.
  */
 @Composable
 internal fun TerminalArea(
-    modifier: Modifier, low: Boolean = false, corner: ShellKind? = null, menu: @Composable () -> Unit = {}, update: (TerminalWorkspace) -> Unit,
+    session: TerminalSession, modifier: Modifier, low: Boolean, corner: ShellKind? = null, menu: @Composable () -> Unit = {}, onSized: () -> Unit = {},
 ) = BoxWithConstraints(modifier) {
     val width = constraints.maxWidth
     val height = constraints.maxHeight
@@ -167,7 +163,8 @@ internal fun TerminalArea(
         }
         it.keys.showMenuKey(corner?.let { kind -> menuKeyLabel(kind) }, (corner ?: ShellKind.ANDROID).keyTint.toArgb()) { AppState.shellMenu = true }
         it.fit(width, height, side, margin)
-        update(it)
+        it.terminal.attach(session)
+        it.terminal.doOnLayout { view -> if ((view as TerminalView).session === session) onSized() }
     }, modifier = Modifier.fillMaxSize())
     if (corner == null) return@BoxWithConstraints
     val keys = shown?.takeIf { it.low } ?: return@BoxWithConstraints
@@ -257,27 +254,17 @@ internal class TerminalWorkspace(context: Context) : LinearLayout(context) {
         addView(keys, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         keys.terminalView = terminal
         terminal.onProgramCopy = { AppState.show(clipboardNotice(it)) }
-        terminal.onTextSize = { fit(fitWidth, fitHeight, fitSide, fitMargin) }
-    }
-
-    fun bind(session: TerminalSession) {
-        terminal.attach(session)
+        terminal.onTextSize = { fitAgain() }
     }
 
     /** Hears how many rows of keys show, or on which side they stand. */
     var onKeys: (rows: Int, side: KeySide?) -> Unit = { _, _ -> }
 
-    private var fitWidth = 0
-    private var fitHeight = 0
-    private var fitSide: KeySide? = null
-    private var fitMargin = 0
+    private var fitAgain: () -> Unit = {}
 
     /** Places the keys for [width] by [height]: on [side] with [margin] to the edge if it is given and they fit, else below. */
     fun fit(width: Int, height: Int, side: KeySide?, margin: Int) {
-        fitWidth = width
-        fitHeight = height
-        fitSide = side
-        fitMargin = margin
+        fitAgain = { fit(width, height, side, margin) }
         val (beside, rows) = placeKeys(
             side, width, height, keys.widthBeside(margin), keys.leastHeightBeside, terminal::columnsIn, terminal::heightOf, keys::heightOf,
         )

@@ -17,18 +17,12 @@ internal class ScreenLine(val row: Int, val end: Int, val text: String)
 private const val MAX_JOINED_ROWS = 200
 
 /** The rows a view scrolled to [topRow] shows. */
-internal fun TerminalEmulator.visibleText(topRow: Int): String {
-    val last = topRow + mRows - 1
-    val out = StringBuilder()
-    var row = topRow
-    while (row <= last) {
-        val line = lineAt(row, last)
-        if (row > topRow) out.append('\n')
-        out.append(line.text)
-        row = line.end + 1
-    }
-    return out.trimEnd('\n').toString()
-}
+internal fun TerminalEmulator.visibleText(topRow: Int): String =
+    lines(topRow, topRow + mRows - 1).joinToString("\n") { it.text }.trimEnd('\n')
+
+/** The lines from row [first] to row [last]. */
+internal fun TerminalEmulator.lines(first: Int = 0, last: Int = mRows - 1): Sequence<ScreenLine> =
+    generateSequence(first.takeIf { it <= last }?.let { lineAt(it, last) }) { if (it.end < last) lineAt(it.end + 1, last) else null }
 
 /** The line that starts at [row], read no further than row [last]. */
 internal fun TerminalEmulator.lineAt(row: Int, last: Int = mRows - 1): ScreenLine {
