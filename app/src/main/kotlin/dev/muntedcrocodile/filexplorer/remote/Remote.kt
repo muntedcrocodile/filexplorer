@@ -31,17 +31,21 @@ object Remote {
         if (::store.isInitialized) return
         init(ConnectionStore(File(context.filesDir, "remote"), context.noBackupFilesDir, KeystoreCipher()))
         FileSystems.register(fileSystem)
+        LocalNetwork.start(context)
     }
 
     /** Wires the feature with an explicit store/credentials (host tests). Does not register with [FileSystems]. */
-    fun init(store: ConnectionStore, credentials: RemoteCredentials = InteractiveCredentials(store)) {
+    fun init(
+        store: ConnectionStore, credentials: RemoteCredentials = InteractiveCredentials(store),
+        pool: SessionPool = SessionPool(store::get, credentials),
+    ) {
         this.store = store
         this.credentials = credentials
-        pool = SessionPool(store::get, credentials)
+        this.pool = pool
         fileSystem = RemoteFileSystem(pool)
         store.onChanged = { old, new ->
             val id = (old ?: new)?.id
-            if (id != null && (new == null || old == null || needsReconnect(old, new))) {
+            if (id != null && (new == null || old == null || old.sessionGeneration !== new.sessionGeneration)) {
                 if (old != null) pool.invalidate(old)
                 shell.remove(id)
             }
@@ -87,6 +91,8 @@ object Remote {
         val conn = pool.connection(connectionId)
         val root = Location.Remote(conn.id, "/", conn.address, conn.fingerprint)
         if (conn.protocol == Protocol.SMB) SmbSession.smbPath(conn.startPath)
+        // The user is waiting here, so connect now if Android has to ask first. The listing never asks.
+        if (LocalNetwork.missing()) LocalNetwork.asking { pool.use(root) {} }
         val path = when {
             conn.startPath.isNotBlank() -> RemotePaths.normalize(conn.startPath)
             conn.protocol == Protocol.SFTP -> pool.use(root) { (it as SftpSession).home() }
@@ -149,7 +155,7 @@ object Remote {
         val lines = ArrayList<String>()
         var shellOk: Boolean? = null
         return try {
-            pool.openSession(conn, creds).use { s ->
+            LocalNetwork.asking { pool.openSession(conn, creds) }.use { s ->
                 RemoteCancellation.current?.onCancel(s::abort).use {
                     lines += "Signed in to ${conn.address}"
                     val start = when {

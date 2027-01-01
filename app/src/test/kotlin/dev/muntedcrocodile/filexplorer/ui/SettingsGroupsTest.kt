@@ -18,7 +18,7 @@ class SettingsGroupsTest {
     }
 
     @Test fun groupsStandInTheAgreedOrderAndOnlyViewIsOpenAtTheStart() {
-        assertEquals(listOf("View", "Editor", "Copy and move", "Cache", "Remote", "About", "Storage access"),
+        assertEquals(listOf("View", "Editor", "Terminal", "Copy and move", "Cache", "Remote", "About", "Storage access"),
             SettingsGroup.entries.map { it.title })
         assertEquals(setOf(SettingsGroup.VIEW), start)
     }

@@ -10,6 +10,10 @@ import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Listing
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.remote.Connection
+import dev.muntedcrocodile.filexplorer.remote.LocalNetwork
+import dev.muntedcrocodile.filexplorer.remote.LocalNetworkBlocked
+import dev.muntedcrocodile.filexplorer.remote.Protocol
 import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
@@ -26,6 +30,58 @@ class WorkspaceStoreTest {
     private val a = Location.Local("/a")
     private val b = Location.Local("/b")
     private val c = Location.Local("/c")
+
+    /** Only a tap on a bookmark or Retry may lead to Android's question. */
+    @Test fun onlyATapMarksTheListingThatItStarts() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val conn = Connection("lan", Protocol.SFTP, "NAS", "192.168.1.20")
+        val tries = AtomicInteger()
+        LocalNetwork.missing = { true }
+        LocalNetwork.defaultNetwork = { listOf(java.net.InetAddress.getByName("192.168.1.2") to 24) }
+        LocalNetwork.hosts.set(1)
+        try {
+            val store = WorkspaceStore(scope) { _, _ ->
+                tries.incrementAndGet()
+                LocalNetwork.connecting(conn) {
+                    throw FsException(FsError.DISCONNECTED, "No answer", LocalNetworkBlocked(null))
+                }
+            }
+            suspend fun failed(id: String) = store.dirs.first { it[id]?.error != null && it[id]?.loading == false }
+            suspend fun refused(id: String) {
+                LocalNetwork.question.first { it != null }!!.answer.complete(false)
+                LocalNetwork.question.first { it == null }
+                failed(id)
+            }
+            withTimeout(10_000) {
+                val home = store.openTab(a)
+                val restored = store.openTab(Location.Remote("lan", "/a"))
+                failed(restored)
+                assertTrue(store.dirs.value[restored]!!.error!!.userMessage.endsWith("Choose Retry to allow it."))
+                store.refresh(restored); failed(restored)
+                store.invalidate(); failed(restored)
+                store.refreshShowing(null); failed(restored)
+                store.activate(home); store.activate(restored); failed(restored)
+                store.navigate(restored, Location.Remote("lan", "/b")); failed(restored)
+                assertNull(LocalNetwork.question.value)
+                assertTrue(tries.get() >= 5)
+
+                store.refresh(restored, tapped = true); refused(restored)
+                val before = tries.get()
+                store.refresh(restored); failed(restored)
+                assertNull("Refused, so nothing asks again by itself", LocalNetwork.question.value)
+                assertTrue(tries.get() > before)
+                // The bookmark of the tab that is on screen already, of a hidden one, and of none.
+                store.activate(restored, tapped = true); refused(restored)
+                store.activate(home); store.activate(restored, tapped = true); refused(restored)
+                refused(store.openTab(Location.Remote("lan", "/c"), tapped = true))
+            }
+        } finally {
+            scope.cancel()
+            LocalNetwork.missing = { false }
+            LocalNetwork.defaultNetwork = { emptyList() }
+            LocalNetwork.hosts.set(0)
+        }
+    }
 
     @Test fun blockingListingCannotOverwriteNewerRefreshOrRoundTrip() = runBlocking {
         for (roundTrip in listOf(false, true)) {
