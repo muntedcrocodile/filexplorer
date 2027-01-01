@@ -7,12 +7,14 @@ import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.jobs.JobSnapshot
 import dev.muntedcrocodile.filexplorer.thumbs.FakeCodec
-import dev.muntedcrocodile.filexplorer.thumbs.FakeSource
 import dev.muntedcrocodile.filexplorer.thumbs.MemoryThumbCache
+import dev.muntedcrocodile.filexplorer.thumbs.ThumbLoaders
+import dev.muntedcrocodile.filexplorer.thumbs.ThumbPlans
 import dev.muntedcrocodile.filexplorer.thumbs.ThumbRequest
 import dev.muntedcrocodile.filexplorer.thumbs.ThumbState
 import dev.muntedcrocodile.filexplorer.thumbs.ThumbnailPipeline
 import dev.muntedcrocodile.filexplorer.thumbs.localFile
+import dev.muntedcrocodile.filexplorer.thumbs.sources.ThumbKind
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -53,20 +55,22 @@ class RemoteSourcePipelineTest {
     private val decoders = object : RemoteDecoders<Bitmap> {
         override fun imageSize(bytes: ByteArray): Pair<Int, Int>? = null
         override fun decodeImage(bytes: ByteArray, px: Int, orientation: Int) = codec.bitmap()
-        override fun decodeImageFile(file: File, px: Int) = codec.bitmap()
         override fun videoFrame(source: BlockReader, px: Int): Bitmap? = null
-        override fun pdfPage(file: File, px: Int): Bitmap? = if (renders) codec.bitmap() else null
+        override fun decodeFile(kind: ThumbKind, file: File, px: Int): Bitmap? = if (renders) codec.bitmap() else null
     }
 
     private val refreshes = AtomicInteger()
     private val source by lazy {
         RemoteThumbnailSource(
-            RemoteThumbFetcher(RemoteThumbPolicy(), borrower, JobPressure(jobs), decoders, PrivateTempFiles(File(tmp.root, "staging"))),
-            refresh = { refreshes.incrementAndGet() },
-        )
+            RemoteThumbFetcher(borrower, JobPressure(jobs), decoders, PrivateTempFiles(File(tmp.root, "staging"))),
+            RemoteThumbScopes(File(tmp.root, "scopes.json")),
+        ) { true }
     }
 
-    private val pipeline by lazy { ThumbnailPipeline(MemoryThumbCache(1_000_000, codec::byteCount), null, scope) }
+    private val pipeline by lazy {
+        ThumbnailPipeline(MemoryThumbCache(1_000_000, codec::byteCount), null, scope,
+            ThumbLoaders({ codec.bitmap() }, { null }, source::load, onRefresh = { refreshes.incrementAndGet() }))
+    }
 
     @After fun stop() = scope.cancel()
 
@@ -75,11 +79,9 @@ class RemoteSourcePipelineTest {
     private suspend fun ThumbRequest.settled(): ThumbState = withTimeout(5000) { state.first { it != ThumbState.Loading } }
 
     @Test fun remoteLoadsWaitingForAJobDoNotHoldUpLocalThumbnails() = runBlocking {
-        pipeline.register(FakeSource { _, _ -> codec.bitmap() })
-        pipeline.register(source)
         jobs.value = listOf(jobOn("a"))
         // More waiting remote tiles than the pipeline has load permits.
-        val waiting = (1..ThumbnailPipeline.LOAD_PARALLELISM * 3).map { pipeline.request(remote("r$it.pdf"), 64) }
+        val waiting = (1..ThumbLoaders.LOCAL_PERMITS * 3).map { pipeline.request(remote("r$it.pdf"), 64) }
         assertTrue(pipeline.request(localFile("here.jpg"), 64).settled() is ThumbState.Ready)
         assertTrue(waiting.all { it.state.value == ThumbState.Loading })
         jobs.value = emptyList()
@@ -87,17 +89,16 @@ class RemoteSourcePipelineTest {
     }
 
     @Test fun aTileWithoutAUsableSessionIsAnIconUntilRefreshAfterSigningIn() = runBlocking {
-        pipeline.register(source)
         signedIn = false
         val shown = pipeline.request(remote("a.pdf"), 64)
-        assertEquals(ThumbState.Icon(ThumbnailPipeline.NO_PREVIEW), shown.settled())
+        assertEquals(ThumbState.Icon(ThumbPlans.NO_PREVIEW), shown.settled())
         assertEquals(0, pipeline.failed.value)
         // Scrolling away and back shows the remembered icon without asking again.
         val gone = pipeline.request(remote("b.pdf"), 64).also { it.settled() }
         gone.release()
         val asked = borrows.get()
         val back = pipeline.request(remote("b.pdf"), 64)
-        assertEquals(ThumbState.Icon(ThumbnailPipeline.NO_PREVIEW), back.state.value)
+        assertEquals(ThumbState.Icon(ThumbPlans.NO_PREVIEW), back.state.value)
         assertEquals(asked, borrows.get())
         // The user signs in and presses Refresh: tiles on screen and remembered ones load.
         signedIn = true
@@ -109,12 +110,11 @@ class RemoteSourcePipelineTest {
     }
 
     @Test fun refreshDoesNotFetchAFileWithNoPreviewAgain() = runBlocking {
-        pipeline.register(source)
         renders = false
         val shown = pipeline.request(remote("a.pdf"), 64)
-        assertEquals(ThumbState.Icon(ThumbnailPipeline.NO_PREVIEW), shown.settled())
+        assertEquals(ThumbState.Icon(ThumbPlans.NO_PREVIEW), shown.settled())
         pipeline.retryFailed()
-        assertEquals(ThumbState.Icon(ThumbnailPipeline.NO_PREVIEW), shown.state.value)
+        assertEquals(ThumbState.Icon(ThumbPlans.NO_PREVIEW), shown.state.value)
         assertEquals(1, borrows.get())
     }
 }

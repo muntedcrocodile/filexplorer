@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.thumbs.remote
 
+import dev.muntedcrocodile.filexplorer.thumbs.ThumbPlans
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -9,7 +10,7 @@ import org.junit.Test
 class BlockReaderTest {
     @Test fun randomAccessAcrossBlocksWithCache() {
         val file = FakeFile(bytes(10_000))
-        val blocks = BlockReader(CappedReader({ file.open(it) }, 10_000), 10_000, blockSize = 1000, maxBlocks = 4)
+        val blocks = BlockReader(CappedReader({ file.open(it) }, 10_000), blockSize = 1000, maxBlocks = 4)
         val buf = ByteArray(2500)
         assertEquals(2500, blocks.readAt(1500, buf, 0, 2500))
         assertArrayEquals(file.data.copyOfRange(1500, 4000), buf)
@@ -29,10 +30,10 @@ class BlockReaderTest {
      * 25 MiB budget, though each reopen wastes read-ahead.
      */
     @Test fun seekHeavyVideoKeepsWireBytesWithinTheBudget() {
-        val size = RemoteThumbPolicy.MAX_BYTES.toInt()
+        val size = ThumbPlans.REMOTE_MAX_BYTES.toInt()
         val file = ReadAheadFile(bytes(size))
         val reader = CappedReader({ file.open(it) }, size.toLong())
-        val blocks = BlockReader(reader, size.toLong())
+        val blocks = BlockReader(reader)
         val random = java.util.Random(7)
         val buf = ByteArray(CappedReader.CHUNK)
         var reads = 0
@@ -42,14 +43,14 @@ class BlockReaderTest {
         }
         reader.close()
         assertTrue(blocks.failure is ThumbFetchException) // the budget, not the deadline, stopped it
-        assertTrue("wire ${file.wire}", file.wire <= RemoteThumbPolicy.MAX_BYTES)
+        assertTrue("wire ${file.wire}", file.wire <= ThumbPlans.REMOTE_MAX_BYTES)
         assertTrue(file.wire <= reader.wireBytes)
         assertTrue(file.opens > 3)
     }
 
     @Test fun failuresAreKeptNotThrown() {
         val file = FakeFile(bytes(10_000))
-        val blocks = BlockReader(CappedReader({ file.open(it) }, 10_000, budget = 1500, readAheadSlack = 0), 10_000, blockSize = 1000)
+        val blocks = BlockReader(CappedReader({ file.open(it) }, 10_000, budget = 1500, readAheadSlack = 0), blockSize = 1000)
         val buf = ByteArray(1000)
         assertEquals(1000, blocks.readAt(0, buf, 0, 1000))
         assertEquals(-1, blocks.readAt(5000, buf, 0, 1000))

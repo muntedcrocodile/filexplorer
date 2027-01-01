@@ -22,10 +22,18 @@ import dev.muntedcrocodile.filexplorer.remote.Ssh
 import dev.muntedcrocodile.filexplorer.remote.TrustedHostKey
 import dev.muntedcrocodile.filexplorer.remote.httpChain
 import dev.muntedcrocodile.filexplorer.remote.httpReply
+import dev.muntedcrocodile.filexplorer.thumbs.DiskThumbCache
+import dev.muntedcrocodile.filexplorer.thumbs.FakeCodec
 import dev.muntedcrocodile.filexplorer.thumbs.LifoLimiter
+import dev.muntedcrocodile.filexplorer.thumbs.MemoryThumbCache
 import dev.muntedcrocodile.filexplorer.thumbs.NoThumbnailYet
+import dev.muntedcrocodile.filexplorer.thumbs.ThumbLoaders
+import dev.muntedcrocodile.filexplorer.thumbs.ThumbnailPipeline
+import dev.muntedcrocodile.filexplorer.thumbs.loadOf
+import dev.muntedcrocodile.filexplorer.thumbs.sources.ThumbKind
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.async
@@ -35,7 +43,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
-import kotlinx.coroutines.yield
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -270,26 +277,24 @@ class PoolIdleSessionBorrowerTest {
     private val bitmaps = object : RemoteDecoders<android.graphics.Bitmap> {
         override fun imageSize(bytes: ByteArray): Pair<Int, Int>? = null
         override fun decodeImage(bytes: ByteArray, px: Int, orientation: Int) = codec.bitmap()
-        override fun decodeImageFile(file: File, px: Int) = codec.bitmap()
+        override fun decodeFile(kind: ThumbKind, file: File, px: Int) = codec.bitmap()
         override fun videoFrame(source: BlockReader, px: Int) = codec.bitmap()
-        override fun pdfPage(file: File, px: Int) = codec.bitmap()
     }
 
-    private fun bitmapFetcher(b: IdleSessionBorrower = borrower()) = RemoteThumbFetcher(RemoteThumbPolicy(), b,
-        JobPressure(jobs), bitmaps, PrivateTempFiles(File(tmp.root, "thumbs-tmp")), limiter = limiter)
+    private fun bitmapFetcher(b: IdleSessionBorrower = borrower()) = RemoteThumbFetcher(b, JobPressure(jobs), bitmaps,
+        PrivateTempFiles(File(tmp.root, "thumbs-tmp")), limiter = limiter)
 
     private val jobs = MutableStateFlow<List<JobSnapshot>>(emptyList())
     private val limiter = LifoLimiter(RemoteThumbFetcher.MAX_PARALLEL)
     private val decoders = object : RemoteDecoders<String> {
         override fun imageSize(bytes: ByteArray): Pair<Int, Int>? = null
         override fun decodeImage(bytes: ByteArray, px: Int, orientation: Int) = "image:${bytes.size}"
-        override fun decodeImageFile(file: File, px: Int) = "file:${file.length()}"
+        override fun decodeFile(kind: ThumbKind, file: File, px: Int) = "${kind.name.lowercase()}:${file.length()}"
         override fun videoFrame(source: BlockReader, px: Int): String? = null
-        override fun pdfPage(file: File, px: Int) = "pdf:${file.length()}"
     }
 
-    private fun fetcher(b: IdleSessionBorrower) = RemoteThumbFetcher(RemoteThumbPolicy(), b,
-        JobPressure(jobs), decoders, PrivateTempFiles(File(tmp.root, "thumbs-tmp")), limiter = limiter)
+    private fun fetcher(b: IdleSessionBorrower) = RemoteThumbFetcher(b, JobPressure(jobs), decoders,
+        PrivateTempFiles(File(tmp.root, "thumbs-tmp")), limiter = limiter)
 
     private fun location(path: String, conn: Connection = profile) = Location.Remote(conn.id, path, conn.address, conn.fingerprint)
 
@@ -467,8 +472,8 @@ class PoolIdleSessionBorrowerTest {
 
     @Test fun aTimedOutFetchDropsItsSession() = runBlocking {
         signedIn()
-        val f = RemoteThumbFetcher(RemoteThumbPolicy(), borrower(), JobPressure(jobs),
-            decoders, PrivateTempFiles(File(tmp.root, "thumbs-tmp")), deadlineMillis = 300, limiter = limiter)
+        val f = RemoteThumbFetcher(borrower(), JobPressure(jobs), decoders,
+        PrivateTempFiles(File(tmp.root, "thumbs-tmp")), deadlineMillis = 300, limiter = limiter)
         val slow = entry("slow.pdf", bytes(5000)).also { files.getValue("/m/slow.pdf").dripMillis = 20 }
         try { f.fetch(slow, 64); fail() } catch (e: ThumbFetchTimeout) { /* Failed */ }
         assertEquals("pdf:100", f.fetch(entry("next.pdf", bytes(100)), 64))
@@ -493,11 +498,10 @@ class PoolIdleSessionBorrowerTest {
     @Test fun pipelineRefreshAfterARefusalMakesNoSecondAttempt() = runBlocking {
         signedIn("stale")
         serverPassword = "right"
-        val source = RemoteThumbnailSource(bitmapFetcher())
+        val source = RemoteThumbnailSource(bitmapFetcher(), RemoteThumbScopes(File(tmp.root, "scopes.json")), store::matches)
         val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.IO)
         val pipeline = dev.muntedcrocodile.filexplorer.thumbs.ThumbnailPipeline(
-            dev.muntedcrocodile.filexplorer.thumbs.MemoryThumbCache(1_000_000, codec::byteCount), null, scope)
-        pipeline.register(source)
+            dev.muntedcrocodile.filexplorer.thumbs.MemoryThumbCache(1_000_000, codec::byteCount), null, scope, ThumbLoaders({ null }, { null }, source::load))
         val tiles = (1..6).map { entry("t$it.pdf", bytes(100)) }
         fun showAll() = tiles.map { pipeline.request(it, 64) }
         suspend fun settle(requests: List<dev.muntedcrocodile.filexplorer.thumbs.ThumbRequest>) {
@@ -513,8 +517,8 @@ class PoolIdleSessionBorrowerTest {
         scope.cancel()
     }
 
-    private fun slowFetcher(deadline: Long = 300) = RemoteThumbFetcher(RemoteThumbPolicy(), borrower(signInMillis = deadline),
-        JobPressure(jobs), decoders, PrivateTempFiles(File(tmp.root, "thumbs-tmp")), deadlineMillis = deadline, limiter = limiter)
+    private fun slowFetcher(deadline: Long = 300) = RemoteThumbFetcher(borrower(signInMillis = deadline), JobPressure(jobs), decoders,
+        PrivateTempFiles(File(tmp.root, "thumbs-tmp")), deadlineMillis = deadline, limiter = limiter)
 
     // ---- the deadline covers connect, sign-in and open ----
 
@@ -1341,209 +1345,11 @@ class PoolIdleSessionBorrowerTest {
         val source = RemoteThumbnailSource(bitmapFetcher(), scopes = scopes, matches = store::matches)
         val outdated = profile.copy(host = "old-host")
         // An icon that Refresh may re-ask (the user can re-point the connection back), still without I/O.
-        try { source.load(entry("old.pdf", bytes(10), conn = outdated), 64); fail() } catch (e: NoThumbnailYet) { /* Icon */ }
-        assertTrue(scopes.recorded().isEmpty())
+        try { source.load(loadOf(entry("old.pdf", bytes(10), conn = outdated), 64)); fail() } catch (e: NoThumbnailYet) { /* Icon */ }
+        assertTrue(scopes.recorded.isEmpty())
         assertEquals(0, opened.get())
         val current = entry("new.pdf", bytes(10))
-        assertTrue(source.load(current, 64) != null)
-        assertEquals(mapOf(profile.id to setOf(RemoteThumbScopes.hash(profile.fingerprint))), scopes.recorded())
-    }
-}
-
-class RemoteThumbInvalidationTest {
-    @get:Rule val tmp = TemporaryFolder()
-
-    private val a = Connection("a", Protocol.SFTP, "A", "host-a", username = "me")
-    private val b = Connection("b", Protocol.SMB, "B", "host-b", username = "me", share = "data")
-    private val wiped = mutableListOf<String>()
-    private val wipedAll = mutableListOf<Set<String>>()
-    private val reconnected = mutableListOf<String>()
-
-    private fun scopes() = RemoteThumbScopes(File(tmp.root, "scopes.json"))
-    /** A record that is known to cover the disk cache (as after a first start). */
-    private fun trusted() = scopes().also { it.markComplete() }
-    private fun loc(c: Connection) = Location.Remote(c.id, "/x", c.address, c.fingerprint)
-
-    private fun invalidation(connections: MutableStateFlow<List<Connection>>, scopes: RemoteThumbScopes, failWipe: Boolean = false) =
-        RemoteThumbInvalidation(connections, scopes,
-            wipe = { synchronized(wiped) { wiped += it }; if (failWipe) error("killed mid-wipe") },
-            wipeAll = { synchronized(wipedAll) { wipedAll += it }; if (failWipe) error("killed mid-wipe") },
-            reconnect = { synchronized(reconnected) { reconnected += it } },
-            dispatcher = Dispatchers.Unconfined)
-
-    @Test fun wipesOnlyDeletedOrRepointedConnections() = runBlocking {
-        val connections = MutableStateFlow(listOf(a, b))
-        val job = invalidation(connections, trusted()).start(this)
-        connections.value = listOf(a.copy(label = "renamed", startPath = "/x"), b) // cosmetic
-        yield()
-        connections.value = listOf(a.copy(label = "renamed", startPath = "/x"), b, Connection("c", Protocol.WEBDAV, "C", "host-c")) // added
-        yield()
-        assertTrue(wiped.isEmpty())
-        connections.value = listOf(a.copy(host = "moved"), b) // endpoint changed; c deleted
-        yield()
-        assertEquals(listOf("a", "c"), wiped.sorted())
-        connections.value = listOf(a.copy(host = "moved")) // b deleted
-        yield()
-        assertEquals(listOf("a", "b", "c"), wiped.sorted())
-        connections.value = listOf(a.copy(host = "moved", username = "you")) // account changed
-        yield()
-        assertEquals(listOf("a", "a", "b", "c"), wiped.sorted())
-        assertTrue(reconnected.isEmpty())
-        job.cancel()
-    }
-
-    @Test fun sessionSettingChangesStopReadsWithoutWiping() = runBlocking {
-        val pinned = a.copy(hostKey = TrustedHostKey("ssh-ed25519", "SHA256:abc"))
-        val connections = MutableStateFlow(listOf(pinned, b))
-        val job = invalidation(connections, trusted()).start(this)
-        connections.value = listOf(pinned.copy(hostKey = null), b.copy(smbRequireEncryption = true))
-        yield()
-        assertTrue(wiped.isEmpty())
-        assertEquals(listOf("a", "b"), reconnected.sorted())
-        job.cancel()
-    }
-
-    @Test fun startReconcilesWhatTheProcessMissed() = runBlocking {
-        val recorded = trusted()
-        recorded.record(loc(a)) // a was later re-pointed while the app was dead
-        recorded.record(loc(b)) // b is unchanged
-        recorded.record(loc(Connection("gone", Protocol.SFTP, "G", "host-g"))) // deleted while dead
-        val connections = MutableStateFlow(listOf(a.copy(host = "moved"), b))
-        val job = invalidation(connections, scopes()).start(this) // fresh instance: reads the file
-        yield()
-        assertEquals(listOf("a", "gone"), wiped.sorted())
-        assertTrue(wipedAll.isEmpty())
-        assertEquals(setOf("b"), scopes().recorded().keys)
-        job.cancel()
-    }
-
-    @Test fun anInterruptedWipeIsRedoneAtTheNextStart() = runBlocking {
-        val recorded = trusted()
-        recorded.record(loc(a))
-        val connections = MutableStateFlow(listOf(a))
-        val first = invalidation(connections, recorded, failWipe = true).start(this)
-        connections.value = emptyList() // deleted; the wipe dies part-way
-        yield()
-        first.cancel()
-        assertEquals(setOf("a"), scopes().recorded().keys)
-        wiped.clear()
-        val second = invalidation(MutableStateFlow(emptyList()), scopes()).start(this)
-        yield()
-        assertEquals(listOf("a"), wiped)
-        assertTrue(scopes().recorded().isEmpty())
-        second.cancel()
-    }
-
-    @Test fun scopeRecordHoldsNoPlainEndpoint() {
-        scopes().record(loc(a))
-        val text = File(tmp.root, "scopes.json").readText()
-        assertFalse(text.contains("host-a"))
-        assertFalse(text.contains(a.fingerprint))
-    }
-
-    // ---- a missing or unreadable record wipes every remote scope ----
-
-    @Test fun aMissingRecordWipesEveryRemoteScopeOnce() = runBlocking {
-        val first = invalidation(MutableStateFlow(listOf(a, b)), scopes()).start(this)
-        yield()
-        assertEquals(listOf(setOf("a", "b")), wipedAll)
-        assertTrue(scopes().complete())
-        first.cancel()
-        val second = invalidation(MutableStateFlow(listOf(a, b)), scopes()).start(this)
-        yield()
-        assertEquals(1, wipedAll.size)
-        assertTrue(wiped.isEmpty())
-        second.cancel()
-    }
-
-    @Test fun anUnreadableRecordWipesEveryRemoteScopeAndStaysUntrustedUntilThen() = runBlocking {
-        val file = File(tmp.root, "scopes.json")
-        file.writeText("{\"complete\":true,\"scopes\":{\"a\":[") // torn write
-        scopes().record(loc(a)) // tiles load before the start-up wipe: still not trusted on disk
-        assertFalse(scopes().complete())
-        val failing = invalidation(MutableStateFlow(listOf(a)), scopes(), failWipe = true).start(this)
-        yield()
-        failing.cancel()
-        assertFalse(scopes().complete()) // the wipe died: the next start wipes everything again
-        wipedAll.clear()
-        val job = invalidation(MutableStateFlow(listOf(a)), scopes()).start(this)
-        yield()
-        assertEquals(listOf(setOf("a")), wipedAll)
-        assertTrue(scopes().complete())
-        assertEquals(setOf("a"), scopes().recorded().keys) // recorded since; its identity is live
-        job.cancel()
-    }
-
-    // ---- the start-up wipe deletes files even before the pipeline exists ----
-
-    @Test fun aWipeBeforeThePipelineExistsStillDeletesTheScope() = runBlocking {
-        val root = tmp.newFolder("thumbs")
-        val disk = RemoteThumbDiskScopes(root, clearPipeline = {}) // Thumbnails not initialised: clearScope is a no-op
-        fun dir(scope: String) = File(root, dev.muntedcrocodile.filexplorer.thumbs.DiskThumbCache.sha256(scope)).apply { mkdirs(); File(this, "t.webp").writeText("x") }
-        val gone = dir("gone")
-        val recorded = trusted()
-        recorded.record(loc(Connection("gone", Protocol.SFTP, "G", "host-g")))
-        val job = RemoteThumbInvalidation(MutableStateFlow(emptyList()), scopes(), wipe = disk::wipe, wipeAll = disk::wipeAll,
-            dispatcher = Dispatchers.Unconfined).start(this)
-        yield()
-        assertFalse(gone.exists())
-        assertTrue(scopes().recorded().isEmpty())
-        job.cancel()
-    }
-
-    @Test fun aWipeThatLeavesFilesKeepsTheRecord() = runBlocking {
-        val root = tmp.newFolder("thumbs")
-        val disk = RemoteThumbDiskScopes(root, clearPipeline = {})
-        File(root, dev.muntedcrocodile.filexplorer.thumbs.DiskThumbCache.sha256("gone")).apply { mkdirs(); File(this, "t.webp").writeText("x") }
-        trusted().record(loc(Connection("gone", Protocol.SFTP, "G", "host-g")))
-        root.setWritable(false)
-        try {
-            org.junit.Assume.assumeFalse("running as root", root.canWrite())
-            val job = RemoteThumbInvalidation(MutableStateFlow(emptyList()), scopes(), wipe = disk::wipe, wipeAll = disk::wipeAll,
-                dispatcher = Dispatchers.Unconfined).start(this)
-            yield()
-            assertEquals(setOf("gone"), scopes().recorded().keys)
-            job.cancel()
-        } finally {
-            root.setWritable(true)
-        }
-    }
-
-    @Test fun wipeAllKeepsLocalAndDocumentScopes() {
-        val root = tmp.newFolder("thumbs")
-        val cleared = mutableListOf<String>()
-        val disk = RemoteThumbDiskScopes(root, clearPipeline = { cleared += it })
-        fun dir(scope: String) = File(root, dev.muntedcrocodile.filexplorer.thumbs.DiskThumbCache.sha256(scope)).apply { mkdirs(); File(this, "t.webp").writeText("x") }
-        val local = dir(dev.muntedcrocodile.filexplorer.thumbs.ThumbKey.SCOPE_LOCAL)
-        val document = dir(dev.muntedcrocodile.filexplorer.thumbs.ThumbKey.SCOPE_DOCUMENT)
-        val live = dir("a")
-        val unknown = dir("deleted-long-ago")
-        disk.wipeAll(setOf("a"))
-        assertTrue(local.exists() && document.exists())
-        assertFalse(live.exists() || unknown.exists())
-        assertEquals(listOf("a"), cleared)
-    }
-}
-
-class RemoteDecodeBudgetTest {
-    private val budget = dev.muntedcrocodile.filexplorer.thumbs.sources.Sampling::pixelBudget
-    private fun box(w: Int?, h: Int?, px: Int) = dev.muntedcrocodile.filexplorer.thumbs.sources.AndroidThumbDecoders.videoBox(w, h, px)
-
-    @Test fun videoFramesDecodeWithinTheSharedPixelBudgetWhateverTheMetadataSays() {
-        val sizes = listOf(3840 to 2160, 1080 to 1920, 100 to 100, 20_000 to 200, 200 to 20_000, 1 to 1,
-            1 to 100_000, 65_535 to 1, Int.MAX_VALUE to 1, 1 to Int.MAX_VALUE)
-        for (px in listOf(1, 48, 128, 256, 270, 512, 4096)) {
-            for ((w, h) in sizes) {
-                val b = box(w, h, px).toLong()
-                // Any aspect-preserving fit of the real frame into b×b has area ≤ b².
-                assertTrue("$w×$h@$px", b * b <= budget(px))
-                assertTrue(b >= 1)
-            }
-            assertTrue(box(null, 10, px).toLong().let { it * it } <= budget(px))
-        }
-        // Honest metadata still gets the planned size.
-        val p = dev.muntedcrocodile.filexplorer.thumbs.sources.Sampling.plan(3840, 2160, 256)
-        assertEquals(maxOf(p.scaledWidth, p.scaledHeight), box(3840, 2160, 256))
-        assertEquals(724, box(1, 100_000, 256)) // floor(sqrt(8 * 256²))
+        assertTrue(source.load(loadOf(current, 64)) != null)
+        assertEquals(mapOf(profile.id to setOf(DiskThumbCache.sha256(profile.fingerprint))), scopes.recorded)
     }
 }

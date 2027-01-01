@@ -2,11 +2,10 @@
 package dev.muntedcrocodile.filexplorer.thumbs
 
 import android.graphics.Bitmap
-import dev.muntedcrocodile.filexplorer.fs.Entry
 
 /*
  * Shared contract for the thumbnail pipeline (ADR-0020). The core owns caching, dedupe,
- * scheduling and cancellation; sources (local, document and remote) only decide and decode.
+ * scheduling and cancellation; [thumbPlan] decides and [ThumbLoaders] decode.
  * The UI only renders [ThumbState].
  */
 
@@ -19,7 +18,7 @@ sealed interface ThumbState {
     data class Ready(val bitmap: Bitmap) : ThumbState
 
     /** No preview by policy or type (folder, symlink, over the remote cap, unsupported); not an error. */
-    data class Icon(val reason: String) : ThumbState
+    data class Icon(val reason: String) : ThumbState, ThumbPlan
 
     /** A load was attempted and failed; shown as the type icon marked "!", retried only on Refresh. */
     data class Failed(val reason: String) : ThumbState
@@ -44,35 +43,4 @@ data class ThumbKey(
         const val SCOPE_LOCAL = "local"
         const val SCOPE_DOCUMENT = "document"
     }
-}
-
-/** A source's cheap, synchronous decision for one entry. */
-sealed interface SourcePlan {
-    /** Not this source's location kind or type; the core asks the next source. */
-    data object NotMine : SourcePlan
-
-    /** This source owns the entry but will not try (reason is shown to TalkBack and in details). */
-    data class Skip(val reason: String) : SourcePlan
-
-    /** Worth loading. */
-    data object Try : SourcePlan
-}
-
-/**
- * Produces thumbnails for some location kinds. Implementations never write, never prompt
- * (credentials, host keys, consent), open only regular files, and bound every read.
- */
-interface ThumbnailSource {
-    /** Must not do I/O. */
-    fun plan(entry: Entry): SourcePlan
-
-    /** Cache scope and identity for [entry]; the core adds size/mtime/px. */
-    fun keyOf(entry: Entry, px: Int): ThumbKey
-
-    /**
-     * Decodes a thumbnail whose shorter edge is at least [px] (callers crop to fill) and whose
-     * longer edge is bounded. Cooperatively cancellable. Returns null for "no preview after all"
-     * (becomes [ThumbState.Icon]); throws for failure (becomes [ThumbState.Failed]).
-     */
-    suspend fun load(entry: Entry, px: Int): Bitmap?
 }

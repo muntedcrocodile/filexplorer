@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.thumbs.remote
 
+import dev.muntedcrocodile.filexplorer.thumbs.ThumbPlans
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -48,8 +49,9 @@ class ThumbFetchTimeout(cause: Throwable? = null) : ThumbFetchException(TIMED_OU
  */
 class CappedReader(
     private val opener: RangeOpener,
-    private val reportedSize: Long?,
-    private val budget: Long = RemoteThumbPolicy.MAX_BYTES,
+    /** File size as the server reported it. */
+    val reportedSize: Long,
+    private val budget: Long = ThumbPlans.REMOTE_MAX_BYTES,
     private val chunk: Int = CHUNK,
     /** Upper bound on bytes a stream may pull past what it delivered (read-ahead in flight). */
     private val readAheadSlack: Long = READ_AHEAD_SLACK,
@@ -84,21 +86,17 @@ class CappedReader(
     fun read(offset: Long, length: Int): ByteArray {
         require(offset >= 0 && length >= 0)
         checkActive()
-        val end = reportedSize?.let { minOf(offset + length, it) } ?: (offset + length)
+        val end = minOf(offset + length, reportedSize)
         if (end <= offset) return ByteArray(0)
         val want = (end - offset).toInt()
         if (cost(offset) + want + readAheadSlack > budget) throw ThumbFetchException(OVER_BUDGET)
         val input = streamAt(offset)
         val out = ByteArray(want)
         var got = 0
-        var stalls = 0
         while (got < want) {
-            checkActive()
-            val n = guarded { input.read(out, got, minOf(chunk, want - got)) }
-            if (n < 0) { ended = true; break }
-            stalls = if (n == 0) stall(stalls) else 0
+            val n = step(input, out, got, (want - got).toLong())
+            if (n < 0) break
             got += n
-            advance(n)
         }
         return if (got == want) out else out.copyOf(got)
     }
@@ -112,29 +110,21 @@ class CappedReader(
         require(from >= 0)
         checkActive()
         // Reading to the end of the file leaves nothing in flight.
-        val byBudget = budget - cost(from)
-        val bySize = reportedSize?.let { it - from }
-        val limit = if (bySize == null) byBudget else minOf(byBudget, bySize)
+        val bySize = reportedSize - from
+        val limit = minOf(budget - cost(from), bySize)
         if (limit < 0) throw ThumbFetchException(OVER_BUDGET)
         val input = streamAt(from)
         val buf = ByteArray(chunk)
         var total = 0L
-        var stalls = 0
         while (true) {
-            checkActive()
             // Ask for one byte past the limit so an over-sending server is caught.
-            val ask = minOf(chunk.toLong(), limit + 1 - total).toInt()
-            val n = guarded { input.read(buf, 0, ask) }
-            if (n < 0) { ended = true; break }
-            stalls = if (n == 0) stall(stalls) else 0
+            val n = step(input, buf, 0, limit + 1 - total)
+            if (n < 0) break
             total += n
-            advance(n)
-            if (total > limit) {
-                throw ThumbFetchException(if (bySize != null && total > bySize) OVER_REPORTED else OVER_BUDGET)
-            }
+            if (total > limit) throw ThumbFetchException(if (total > bySize) OVER_REPORTED else OVER_BUDGET)
             out.write(buf, 0, n)
         }
-        if (bySize != null && total < bySize) throw ThumbFetchException(SHORT)
+        if (total < bySize) throw ThumbFetchException(SHORT)
         return total
     }
 
@@ -164,15 +154,17 @@ class CappedReader(
         else -> if (stream != null) readAheadSlack else 0L
     }
 
-    /** A stream that keeps returning 0 for a non-empty read would spin this thread. */
-    private fun stall(count: Int): Int {
-        if (count + 1 >= MAX_EMPTY_READS) throw ThumbFetchException(STALLED)
-        return count + 1
-    }
-
-    private fun advance(n: Int) {
-        bytesRead += n
-        position += n
+    /** Reads at most one chunk of [want] bytes into [buf] at [at] and counts it. Returns -1 at the real end of the file. */
+    private fun step(input: InputStream, buf: ByteArray, at: Int, want: Long): Int {
+        repeat(MAX_EMPTY_READS) {
+            checkActive()
+            val n = guarded { input.read(buf, at, minOf(chunk.toLong(), want).toInt()) }
+            if (n < 0) ended = true
+            if (n > 0) { bytesRead += n; position += n }
+            if (n != 0) return n
+        }
+        // A stream that keeps returning 0 for a non-empty read would spin this thread.
+        throw ThumbFetchException(STALLED)
     }
 
     private fun streamAt(offset: Long): InputStream {
@@ -180,14 +172,7 @@ class CappedReader(
         if (skips(offset)) {
             val input = stream!!
             val sink = ByteArray(minOf(chunk.toLong(), offset - position).toInt())
-            var stalls = 0
-            while (position < offset) {
-                checkActive()
-                val n = guarded { input.read(sink, 0, minOf(sink.size.toLong(), offset - position).toInt()) }
-                if (n < 0) break
-                stalls = if (n == 0) stall(stalls) else 0
-                advance(n)
-            }
+            while (position < offset) if (step(input, sink, 0, offset - position) < 0) break
             if (position == offset) return input
         }
         close()

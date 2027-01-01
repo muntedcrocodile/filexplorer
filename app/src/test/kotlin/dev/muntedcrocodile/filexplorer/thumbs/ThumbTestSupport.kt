@@ -65,38 +65,26 @@ internal class FakeCodec : ThumbCodec {
     }
 }
 
-/** Scriptable source that records every load start and cancellation. */
-internal open class FakeSource(
-    private val scope: String = ThumbKey.SCOPE_LOCAL,
-    private val version: String? = null,
-    private val accepts: (Entry) -> Boolean = { it.location is Location.Local },
-    private val planOf: (Entry) -> SourcePlan = { SourcePlan.Try },
-    var loader: suspend (Entry, Int) -> Bitmap? = { _, _ -> null },
-) : ThumbnailSource {
-    val planCalls = AtomicInteger()
+/** Scriptable loader that records every load start and cancellation. */
+internal class FakeSource(var loader: suspend (ThumbLoad) -> Bitmap? = { null }) {
     val started: MutableList<String> = Collections.synchronizedList(ArrayList())
     val cancelled: MutableList<String> = Collections.synchronizedList(ArrayList())
 
-    override fun plan(entry: Entry): SourcePlan {
-        planCalls.incrementAndGet()
-        return if (accepts(entry)) planOf(entry) else SourcePlan.NotMine
-    }
-
-    override fun keyOf(entry: Entry, px: Int) = ThumbKey(scope, entry.location.display, null, null, version, 0)
-
-    override suspend fun load(entry: Entry, px: Int): Bitmap? {
-        started += entry.name
+    suspend fun load(load: ThumbLoad): Bitmap? {
+        started += load.location.name
         try {
-            return loader(entry, px)
+            return loader(load)
         } catch (e: CancellationException) {
-            cancelled += entry.name
+            cancelled += load.location.name
             throw e
         }
     }
+
+    /** The production routing and permits, with this behind every kind of location. */
+    fun loaders(localPermits: Int = ThumbLoaders.LOCAL_PERMITS) = ThumbLoaders(::load, ::load, ::load, localPermits)
 }
 
-internal class SelfLimitingFakeSource(loader: suspend (Entry, Int) -> Bitmap?) :
-    FakeSource(loader = loader), SelfLimitingThumbnailSource
+internal fun loadOf(entry: Entry, px: Int) = thumbPlan(entry, px) as ThumbLoad
 
 internal fun localFile(name: String, size: Long? = 100, modified: Long? = 1_000, type: EntryType = EntryType.FILE) =
     Entry(Location.Local("/sdcard/DCIM/$name"), name, type, size = size, modified = modified)

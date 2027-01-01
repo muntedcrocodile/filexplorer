@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.thumbs.remote
 
+import dev.muntedcrocodile.filexplorer.thumbs.ThumbPlans
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -19,7 +20,7 @@ import java.util.concurrent.TimeUnit
 
 class CappedReaderTest {
     /** No read-ahead slack: these tests check delivered bytes; read-ahead has its own tests below. */
-    private fun reader(file: FakeFile, reported: Long? = file.data.size.toLong(), budget: Long = RemoteThumbPolicy.MAX_BYTES, chunk: Int = 1000) =
+    private fun reader(file: FakeFile, reported: Long = file.data.size.toLong(), budget: Long = ThumbPlans.REMOTE_MAX_BYTES, chunk: Int = 1000) =
         CappedReader({ file.open(it) }, reported, budget, chunk, readAheadSlack = 0)
 
     // ---- read-ahead: each stream may pull up to the slack past what it delivered ----
@@ -41,7 +42,7 @@ class CappedReaderTest {
     @Test fun anUnderReportingServerCannotPassTheCapThroughReadAhead() {
         val mib = 1024L * 1024
         val chunk = 64 * 1024
-        val cap = RemoteThumbPolicy.MAX_BYTES
+        val cap = ThumbPlans.REMOTE_MAX_BYTES
         val reported = 20 * mib
         val server = ReadAheadFile(bytes((24 * mib).toInt())) // SSHJ-like read-ahead, stopped only by the real end
         val r = CappedReader({ server.open(it) }, reported)
@@ -100,7 +101,7 @@ class CappedReaderTest {
 
     @Test fun rangeStopsAtRealEndOfFile() {
         val file = FakeFile(bytes(100))
-        assertEquals(40, reader(file, reported = null).read(60, 500).size)
+        assertEquals(40, reader(file, reported = 600).read(60, 500).size)
     }
 
     @Test fun copyEnforcesTheReportedSizeWhenTheServerSendsMore() {
@@ -123,13 +124,6 @@ class CappedReaderTest {
         try { r.copyTo(out); fail() } catch (e: ThumbFetchException) { assertEquals(CappedReader.OVER_BUDGET, e.message) }
         assertTrue(r.bytesRead <= 1024L * 1024 + 1)
         assertTrue(out.count <= 1024L * 1024)
-    }
-
-    @Test fun unknownSizeIsBoundedByTheBudget() {
-        val file = FakeFile(ByteArray(5000))
-        val r = reader(file, reported = null, budget = 4000)
-        try { r.copyTo(CountingOut()); fail() } catch (e: ThumbFetchException) { assertEquals(CappedReader.OVER_BUDGET, e.message) }
-        assertTrue(r.bytesRead <= 4001)
     }
 
     @Test fun budgetIsSharedAcrossRanges() {

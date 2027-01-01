@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.thumbs.remote
 
-import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.thumbs.LifoLimiter
-import dev.muntedcrocodile.filexplorer.thumbs.SourcePlan
+import dev.muntedcrocodile.filexplorer.thumbs.NoThumbnailYet
+import dev.muntedcrocodile.filexplorer.thumbs.ThumbLoad
+import dev.muntedcrocodile.filexplorer.thumbs.sources.ThumbKind
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -28,12 +29,11 @@ import java.util.concurrent.atomic.AtomicBoolean
  * connection, or its session settings change, the fetch is abandoned, the permit released, and
  * the load waits again: it stays Loading (suspended), never Failed, and re-queues.
  *
- * Outcomes: a bitmap; null when there is no preview after all, including when no session is
- * usable without prompting (Icon, never Failed: nothing was attempted); an exception for a real
+ * Outcomes: a bitmap; null when there is no preview after all; [NoThumbnailYet] when no session is
+ * usable without prompting (Icon, never Failed: nothing was attempted); another exception for a real
  * failure, including [ThumbFetchTimeout] (Failed). Cancellation propagates as is.
  */
 class RemoteThumbFetcher<B : Any>(
-    val policy: RemoteThumbPolicy,
     private val borrower: IdleSessionBorrower,
     private val pressure: JobPressure,
     private val decoders: RemoteDecoders<B>,
@@ -45,15 +45,15 @@ class RemoteThumbFetcher<B : Any>(
 ) {
     private sealed interface Attempt<out T> {
         data class Done<T>(val value: T) : Attempt<T>
+        data object NoSession : Attempt<Nothing>
         data object Preempted : Attempt<Nothing>
     }
 
     /** Holds a possibly-null decode result so null from the borrower means "no session". */
     private class Box<B>(val value: B?)
 
-    /** [onNoSession] runs when null means "no session usable without prompting" (nothing was attempted). */
-    suspend fun fetch(entry: Entry, px: Int, onNoSession: () -> Unit = {}): B? = try {
-        fetchOnce(entry, px, onNoSession)
+    suspend fun fetch(load: ThumbLoad): B? = try {
+        fetchOnce(load)
     } catch (e: Throwable) {
         // A cancelled caller never sees a failure (it would be recorded as Failed).
         if (e !is CancellationException && !currentCoroutineContext().isActive) {
@@ -62,31 +62,25 @@ class RemoteThumbFetcher<B : Any>(
         throw e
     }
 
-    private suspend fun fetchOnce(entry: Entry, px: Int, onNoSession: () -> Unit): B? {
-        require(px > 0)
-        if (policy.plan(entry) != SourcePlan.Try) return null
-        val target = entry.location as? Location.Remote ?: return null
-        val kind = policy.kindOf(entry) ?: return null
-        val size = entry.size ?: return null
+    private suspend fun fetchOnce(load: ThumbLoad): B? {
+        val target = load.location as Location.Remote
         val connection = target.connectionId
         while (true) {
             pressure.pressure(connection).first { !it }
             val attempt = unlessPressured<B?>(connection) {
                 val box = borrower.withIdleSession(target) { reader ->
-                    limiter.withPermit { Box(withDeadline { reader.attempt { decode(reader, target.path, kind, size, px) } }) }
+                    limiter.withPermit { Box(withDeadline { reader.attempt { decode(reader, target.path, load) } }) }
                 }
                 when {
                     box != null -> Attempt.Done(box.value)
                     // The borrower refused because a job wants the session: wait, don't show Icon.
                     pressure.pressure(connection).first() -> Attempt.Preempted
-                    else -> {
-                        onNoSession()
-                        Attempt.Done(null)
-                    }
+                    else -> Attempt.NoSession
                 }
             }
             when (attempt) {
                 is Attempt.Done -> return attempt.value
+                Attempt.NoSession -> throw NoThumbnailYet()
                 Attempt.Preempted -> continue
             }
         }
@@ -127,12 +121,14 @@ class RemoteThumbFetcher<B : Any>(
         throw ThumbFetchTimeout(e)
     }
 
-    private suspend fun decode(reader: RemoteReader, path: String, kind: RemoteThumbKind, size: Long, px: Int): B? {
+    private suspend fun decode(reader: RemoteReader, path: String, load: ThumbLoad): B? {
+        val size = checkNotNull(load.key.size) // thumbPlan skips remote files of unknown size
+        val px = load.px
         val capped = CappedReader({ offset -> reader.openInput(path, offset) }, size)
-        return when (kind) {
-            RemoteThumbKind.IMAGE -> capped.cancellable { image(it, size, px) }
-            RemoteThumbKind.VIDEO -> capped.cancellable { r ->
-                val blocks = BlockReader(r, size)
+        return when (load.kind) {
+            ThumbKind.IMAGE -> capped.cancellable { image(it, size, px) }
+            ThumbKind.VIDEO -> capped.cancellable { r ->
+                val blocks = BlockReader(r)
                 val frame = try {
                     decoders.videoFrame(blocks, px)
                 } catch (e: RuntimeException) {
@@ -141,25 +137,24 @@ class RemoteThumbFetcher<B : Any>(
                 }
                 frame ?: run { blocks.rethrow(); null }
             }
-            RemoteThumbKind.PDF -> capped.cancellable { r ->
+            ThumbKind.PDF -> capped.cancellable { r ->
                 temp.use { file ->
                     file.outputStream().use { r.copyTo(it) }
-                    decoders.pdfPage(file, px)
+                    decoders.decodeFile(load.kind, file, px)
                 }
             }
+            else -> null // thumbPlan skips remote files of other kinds
         }
     }
 
     /** Embedded EXIF thumbnail from the head when it is big enough, else the whole (capped) file. */
     private fun image(r: CappedReader, size: Long, px: Int): B? {
-        val head = r.read(0, minOf(size, ExifThumbnail.HEAD_BYTES.toLong()).toInt())
-        // Bytes [0, known.size) already read; reused so no range counts twice against the budget.
-        var known = head
-        var exif = ExifThumbnail.find(head)
-        if (exif is ExifThumbnail.Result.NeedRange) {
-            val extra = r.read(exif.offset, exif.length)
-            if (exif.offset == head.size.toLong()) known = head + extra
-            exif = ExifThumbnail.complete(head, exif.offset, extra)
+        // The start of the file; kept so that no byte is fetched twice.
+        var known = r.read(0, ExifThumbnail.HEAD_BYTES)
+        var exif = ExifThumbnail.find(known)
+        if (exif is ExifThumbnail.Result.NeedMore) {
+            known += r.read(known.size.toLong(), exif.size - known.size)
+            exif = ExifThumbnail.find(known, last = true)
         }
         if (exif is ExifThumbnail.Result.Found && bigEnough(exif.jpeg, px)) {
             decoders.decodeImage(exif.jpeg, px, exif.orientation)?.let { return it }
@@ -170,7 +165,7 @@ class RemoteThumbFetcher<B : Any>(
                 out.write(known)
                 r.copyTo(out, from = known.size.toLong())
             }
-            decoders.decodeImageFile(file, px) ?: throw ThumbFetchException(BROKEN)
+            decoders.decodeFile(ThumbKind.IMAGE, file, px) ?: throw ThumbFetchException(BROKEN)
         }
     }
 
