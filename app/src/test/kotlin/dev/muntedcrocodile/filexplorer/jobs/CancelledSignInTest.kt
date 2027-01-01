@@ -26,6 +26,7 @@ import dev.muntedcrocodile.filexplorer.remote.RemoteFileSystem
 import dev.muntedcrocodile.filexplorer.remote.RemotePrompt
 import dev.muntedcrocodile.filexplorer.remote.RemotePrompts
 import dev.muntedcrocodile.filexplorer.remote.RemoteStat
+import dev.muntedcrocodile.filexplorer.remote.forgetPassword
 import dev.muntedcrocodile.filexplorer.remote.path
 import dev.muntedcrocodile.filexplorer.remote.Secrets
 import dev.muntedcrocodile.filexplorer.remote.SessionPool
@@ -113,7 +114,7 @@ class CancelledSignInTest {
         private fun end(broken: Boolean) {
             wasCut = true
             sessions.forEach { it.open = false; it.broken = broken }
-            store.forget("a", password = true)
+            store.forgetPassword("a")
         }
 
         private inner class Session : ProtocolSession {
@@ -228,7 +229,7 @@ class CancelledSignInTest {
         server.store.password("right")
         val job = withRemoteCancellation { make(server, local) }
         server.pool.shutdown()
-        server.store.forget("a", password = true)
+        server.store.forgetPassword("a")
 
         val target = Server(disk, cut)
         val owner = Executors.newSingleThreadExecutor()

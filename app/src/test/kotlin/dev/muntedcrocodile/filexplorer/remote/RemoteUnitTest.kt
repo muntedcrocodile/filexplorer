@@ -34,7 +34,6 @@ class ConnectionStoreTest {
         assertEquals("hunter2-secret", store.secrets("c1").password)
         assertFalse(allText(dir).contains("hunter2"))
         assertFalse(allText(nb).contains("hunter2"))
-        assertFalse(store.hasSavedSecrets("c1"))
         // A new process (fresh store) does not know the password: it was only kept in memory.
         val reloaded = ConnectionStore(dir, nb, XorCipher())
         assertEquals(sftp(), reloaded.get("c1"))
@@ -45,14 +44,12 @@ class ConnectionStoreTest {
         val dir = tmp.newFolder("files"); val nb = tmp.newFolder("nobackup")
         val store = ConnectionStore(dir, nb, XorCipher())
         store.save(sftp(save = true), Secrets(password = "pw-123456", privateKey = "-----BEGIN OPENSSH PRIVATE KEY-----", passphrase = "pp-987"))
-        assertTrue(store.hasSavedSecrets("c1"))
         val disk = allText(dir) + allText(nb)
         listOf("pw-123456", "OPENSSH", "pp-987").forEach { assertFalse("plaintext $it on disk", disk.contains(it)) }
         val reloaded = ConnectionStore(dir, nb, XorCipher())
         assertEquals(Secrets("pw-123456", "-----BEGIN OPENSSH PRIVATE KEY-----", "pp-987"), reloaded.secrets("c1"))
         // Opting out erases the saved copy.
         reloaded.save(reloaded.get("c1")!!.copy(saveSecrets = false))
-        assertFalse(reloaded.hasSavedSecrets("c1"))
         assertNull(ConnectionStore(dir, nb, XorCipher()).secrets("c1").password)
     }
 
@@ -60,13 +57,13 @@ class ConnectionStoreTest {
         val dir = tmp.newFolder("files"); val nb = tmp.newFolder("nobackup")
         val store = ConnectionStore(dir, nb, XorCipher())
         store.save(sftp(save = true), Secrets(password = "a"))
-        store.forget("c1", password = true)
+        store.forgetPassword("c1")
         assertNull(ConnectionStore(dir, nb, XorCipher()).secrets("c1").password)
         store.remember("c1", Secrets(password = "b"))
         assertEquals("b", ConnectionStore(dir, nb, XorCipher()).secrets("c1").password)
         store.delete("c1")
         assertNull(store.get("c1"))
-        assertFalse(store.hasSavedSecrets("c1"))
+        assertTrue(ConnectionStore(dir, nb, XorCipher()).secrets("c1").isEmpty)
     }
 
     @Test fun secretsNeverAppearInAddressesOrToString() {
@@ -231,7 +228,7 @@ class PromptTest {
             RemotePrompts.answer(id, PromptAnswer.Text("s3cret", save = false))
         }
         t.start()
-        val a = RemotePrompts.ask(RemotePrompt.Password(id, "Box", "sftp://me@h", "me", retry = false, canSave = true))
+        val a = RemotePrompts.ask(RemotePrompt.Secret(id, "Box", "sftp://me@h", SecretKind.PASSWORD, "me", retry = false, canSave = true))
         t.join()
         assertEquals(PromptAnswer.Text("s3cret", false), a)
         assertTrue(RemotePrompts.pending.value.isEmpty())
