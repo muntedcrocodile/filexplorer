@@ -11,7 +11,6 @@ import java.io.DataOutputStream
 import java.io.EOFException
 import java.io.File
 import java.io.FileInputStream
-import java.io.FileOutputStream
 import java.io.IOException
 import java.io.OutputStream
 import java.util.UUID
@@ -106,9 +105,7 @@ class DraftStore(
             .put("textLength", text.length)
             .put("textSha256", TextCodec.sha256(bytes))
         baseline?.let { meta.put("baseline", it.toJson()) }
-        val header = meta.toString().toByteArray()
-        if (header.size > MAX_HEADER) throw IOException("Draft metadata too large")
-        framed(key, header, { it.write(bytes) }) { tmp ->
+        framed(meta.toString().toByteArray(), { it.write(bytes) }) { tmp ->
             synchronized(publicationLock) {
                 val kept = try {
                     setAside(key, replaces)
@@ -126,21 +123,15 @@ class DraftStore(
         return parse(key, meta)
     }
 
-    private fun framed(key: String, header: ByteArray, payload: (OutputStream) -> Unit, use: (File) -> Unit) {
-        val tmp = File.createTempFile(key, ".tmp", dir)
-        try {
-            FileOutputStream(tmp).use { file ->
-                val out = DataOutputStream(file)
-                out.writeInt(MAGIC)
-                out.writeInt(header.size)
-                out.write(header)
-                payload(out)
-                file.fd.sync()
-            }
-            use(tmp)
-        } finally {
-            tmp.delete()
-        }
+    private fun framed(header: ByteArray, payload: (OutputStream) -> Unit, use: (File) -> Unit) {
+        if (header.size > MAX_HEADER) throw IOException("Draft metadata too large")
+        syncedFile(dir, { file ->
+            val out = DataOutputStream(file)
+            out.writeInt(MAGIC)
+            out.writeInt(header.size)
+            out.write(header)
+            payload(out)
+        }, use)
     }
 
     /** Durably moves the current draft of [key] to its own key unless it is [owned].
@@ -170,9 +161,7 @@ class DraftStore(
             val target = File(dir, "${asideKey(key, current.id)}.txt")
             if (legacy) {
                 // Two files cannot be renamed at once. Publish one framed copy and leave the pair in place.
-                val header = sidecar.readBytes()
-                if (header.size > MAX_HEADER) throw IOException("Draft metadata too large")
-                framed(key, header, { out -> file.inputStream().use { it.copyTo(out, 64 * 1024) } }) { move(it, target) }
+                framed(sidecar.readBytes(), { out -> file.inputStream().use { it.copyTo(out, 64 * 1024) } }) { move(it, target) }
             } else move(file, target)
         }
         syncRecoveryDirectory(dir)
@@ -181,9 +170,12 @@ class DraftStore(
 
     fun find(location: Location): Draft? = read(keyFor(location)) { draft, _ -> draft }
 
-    /** The draft named [id], whether it is current or set aside. */
-    internal fun find(location: Location, id: String): Draft? = keyFor(location).let { key ->
-        listOf(key, asideKey(key, id)).firstNotNullOfOrNull { k -> read(k) { draft, _ -> draft }?.takeIf { it.id == id } }
+    internal fun find(location: Location, id: String): Draft? = named(location, id) { draft, _ -> draft }
+
+    /** The draft named [id], whether it is current or set aside. Never another draft of the same file.
+     * Metadata and payload are read from one open generation, even across concurrent renames. */
+    private fun <T : Any> named(location: Location, id: String, block: (Draft, DataInputStream) -> T?): T? = keyFor(location).let { key ->
+        listOf(key, asideKey(key, id)).firstNotNullOfOrNull { k -> read(k) { draft, input -> if (draft.id == id) block(draft, input) else null } }
     }
 
     fun list(): List<Draft> = (dir.listFiles { f -> f.name.endsWith(".txt") } ?: emptyArray())
@@ -195,13 +187,7 @@ class DraftStore(
         if (current == draft) opened(current, input) else null
     }
 
-    /** The draft named [id], whether it is current or set aside. Never another draft of the same file.
-     * Metadata and payload are read from one open generation, even across concurrent renames. */
-    internal fun recover(location: Location, id: String): Opened.Text? = keyFor(location).let { key ->
-        listOf(key, asideKey(key, id)).firstNotNullOfOrNull { k ->
-            read(k) { draft, input -> if (draft.id == id) opened(draft, input) else null }
-        }
-    }
+    internal fun recover(location: Location, id: String): Opened.Text? = named(location, id, ::opened)
 
     private fun opened(draft: Draft, input: DataInputStream): Opened.Text? {
         val text = verifiedText(draft, input) ?: return null
@@ -258,18 +244,13 @@ class DraftStore(
     /** Verify before creating the output. Seek the same descriptor back to the payload,
      * so publication of another generation cannot swap in unchecked bytes between passes. */
     internal fun exportSibling(draft: Draft, fs: FileSystem, parent: Location, name: String): Location =
-        verifiedPayload(draft) { input, size ->
-            fs.publishCopy(parent, name, size, draft.textSha256) { input.copyTo(it, 64 * 1024) }
-        }
-
-    private fun <T> verifiedPayload(draft: Draft, action: (FileInputStream, Long) -> T): T =
         withRecord(draft.key) { current, input ->
             if (current != draft) throw IOException("Draft changed. Reopen the recovery list.")
             val start = input.channel.position()
             val (size, hash) = TextCodec.sha256(input)
             if (hash != draft.textSha256) throw IOException("Draft checksum mismatch")
             input.channel.position(start)
-            action(input, size)
+            fs.publishCopy(parent, name, size, hash) { input.copyTo(it, 64 * 1024) }
         }
 
     private fun <T> read(key: String, block: (Draft, DataInputStream) -> T): T? = try {
