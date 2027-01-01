@@ -65,8 +65,11 @@ class BouncyCastleTest {
     @Test fun removedClassesAreGone() {
         val classes = File("../buildSrc/src/main/resources/bouncy-castle-removed.txt").readLines()
             .filter { it.startsWith("org/") }.map { it.replace('/', '.') }
-        assertEquals(65, classes.size)
-        for (name in classes) assertThrows(name, ClassNotFoundException::class.java) { Class.forName(name, false, javaClass.classLoader) }
+        assertEquals(113, classes.size)
+        // AES asks for this one by name, so an empty class of ours takes its place.
+        val replaced = "org.bouncycastle.crypto.engines.DSTU7624Engine"
+        assertEquals(listOf("FILEXPLORER_REPLACEMENT"), Class.forName(replaced).declaredFields.map { it.name })
+        for (name in classes - replaced) assertThrows(name, ClassNotFoundException::class.java) { Class.forName(name, false, javaClass.classLoader) }
     }
 
     @Test fun removedAlgorithmsAreRefused() {
@@ -80,6 +83,9 @@ class BouncyCastleTest {
             refused(name) { Mac.getInstance(it, provider) }
             refused(name) { KeyGenerator.getInstance(it, provider) }
         }
+        refused("DSTU7624") { Cipher.getInstance(it, provider) }
+        refused("DSTU7624GMAC") { Mac.getInstance(it, provider) }
+        refused("DSTU7624") { KeyGenerator.getInstance(it, provider) }
         for (name in listOf("HMACDSTU7564-256", "HMACGOST3411-2012-256", "HMACGOST3411-2012-512")) refused(name) { Mac.getInstance(it, provider) }
         for (name in listOf("ECGOST3410-2012-256", "ECGOST3410-2012-512")) {
             refused(name) { Signature.getInstance(it, provider) }
@@ -93,7 +99,7 @@ class BouncyCastleTest {
         assertTrue(missing.isNotEmpty())
         val streebog = Regex("GOST3411\\\$(Digest|HashMac|KeyGenerator)2012_|ecgost12\\.(ECGOST2012SignatureSpi|KeyAgreementSpi\\\$ECVKO)(256|512)")
         assertEquals(emptyList<String>(), missing.filterNot { streebog.containsMatchIn(it.className) }.map { "${it.type} ${it.algorithm}" })
-        val removed = Regex("(?i)zuc|7564|3411-?2012|photon|elephant|cofb")
+        val removed = Regex("(?i)zuc|7564|7624|kalyna|3411-?2012|photon|elephant|cofb")
         assertEquals(emptyList<String>(), (provider.services - missing.toSet()).filter { removed.containsMatchIn(it.algorithm + it.className) }
             .map { "${it.type} ${it.algorithm}" })
     }

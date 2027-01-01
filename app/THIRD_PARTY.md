@@ -19,10 +19,12 @@
   syntax highlighting is FileXplorer's own lexer (`editor/Syntax.kt`).
 - **[Bouncy Castle 1.86](https://github.com/bcgit/bc-java)** (`org.bouncycastle:bcprov-jdk18on`,
   `bcpkix-jdk18on` and `bcutil-jdk18on`, MIT) provides the cryptography for SFTP and SMB. The app
-  contains a modified `bcprov`. On 2026-12-25 FileXplorer left out six parts that it does not use:
+  contains a modified `bcprov`. In December 2026 FileXplorer left out seven parts that it does not use:
   - PhotonBeetle, Elephant, GIFT-COFB, Kupyna (DSTU 7564) and Streebog (GOST R 34.11-2012), because
     we found no licence for the code that they follow.
   - ZUC, because the code that it follows has no licence that we can use.
+  - Kalyna (DSTU 7624), because the code that it names as its source has no licence. An empty class of ours
+    has the name of its engine, which the rest of Bouncy Castle asks for.
 
   The build removes them from the library. Everything else in Bouncy Castle is unchanged. About includes
   its [licence](src/main/assets/notices/BouncyCastle-LICENSE.txt) and the
