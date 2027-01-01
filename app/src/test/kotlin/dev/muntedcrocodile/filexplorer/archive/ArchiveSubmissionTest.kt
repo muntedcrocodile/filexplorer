@@ -60,15 +60,26 @@ class ArchiveSubmissionTest {
         assertEquals(listOf("id"), started)
     }
 
-    @Test fun cancelWorksAgainAfterTheQueueRefusesTheJob() = runBlocking {
+    @Test fun aRefusedJobIsToldAndCanBeConfirmedOrCancelled() = runBlocking {
         val submission = Submission(this)
-        var error: Throwable? = null
-        submission.launch {
-            try { submission.commit({ started.add(it) }) { throw IOException("full") } } catch (e: IOException) { error = e }
-        }
+        submission.launch { submission.commit({ started.add(it) }) { throw IOException("full") } }
+        assertTrue(submission.busy)
         yield()
-        assertEquals("full", error?.message)
+        assertEquals("full", submission.error)
+        assertFalse("the user can confirm again", submission.busy)
+        submission.launch { yield() }
+        assertNull("the old problem is gone", submission.error)
         submission.cancel { dismissed++ }
+        yield()
         assertEquals(1, dismissed)
+        assertNull("a cancelled one is no problem to tell", submission.error)
+    }
+
+    @Test fun aStartedJobCannotBeConfirmedAgain() = runBlocking {
+        val submission = Submission(this)
+        submission.launch { submission.commit({ started.add(it) }) { "id" } }
+        yield()
+        assertEquals(listOf("id"), started)
+        assertTrue(submission.busy)
     }
 }
