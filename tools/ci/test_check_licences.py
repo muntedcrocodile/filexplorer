@@ -8,13 +8,14 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from check_licences import (ACCEPTED, GPL2, GPL3, INDEX, INSIDE, LINUX, RULES, check_app, check_crates, check_linux, fits,
-                            main)
+from check_licences import (ACCEPTED, GPL2, GPL3, INDEX, INSIDE, LINUX, RULES, accepted_licences, check_app, check_crates,
+                            check_linux, fits, main)
 
 RULE = json.loads(RULES.read_text())
 REAL = RULE[INSIDE]
 # The packages of these tests have only the licences that they name.
-RULE = RULE | {INSIDE: {}}
+REAL_RULE = RULE
+RULE = RULE | {INSIDE: {}, ACCEPTED: [rule for rule in RULE[ACCEPTED] if 'with' in rule]}
 APP, FISH = set(RULE[GPL3]), set(RULE[GPL2])
 
 
@@ -44,7 +45,7 @@ class CheckLicencesTest(unittest.TestCase):
                 fits(expression, APP)
 
     def test_the_index_of_this_commit_fits(self):
-        self.assertEqual([], check_app(json.loads(INDEX.read_text()), RULE))
+        self.assertEqual([], check_app(json.loads(INDEX.read_text()), REAL_RULE))
 
     def test_a_library_must_fit_the_app(self):
         def problems(**entry):
@@ -109,6 +110,23 @@ class CheckLicencesTest(unittest.TestCase):
     def test_an_exception_that_is_not_needed_must_go(self):
         self.assertEqual({'apk-tools', 'libapk', 'ssl_client'}, {n for rule in RULE[ACCEPTED] for n in rule['packages']})
         self.assertRegex(check_linux(system(libapk='MIT'), RULE)[0], 'libapk no longer needs an exception for libcrypto3')
+
+    def test_a_licence_is_accepted_only_in_the_package_that_the_exception_names(self):
+        odd = 'LicenseRef-Traceroute'
+        rule = RULE | {ACCEPTED: RULE[ACCEPTED] + [{'packages': ['busybox'], 'licences': [odd], 'reason': ''}]}
+        busybox = f'P:busybox\nL:GPL-2.0-only AND {odd}'
+        self.assertEqual([], check_linux(system(busybox), rule))
+        self.assertRegex(check_linux(system(busybox), RULE)[0], f'busybox is under .*{odd}, which does not fit')
+        self.assertRegex(check_linux(system(busybox, f'P:new\nL:{odd}'), rule)[0], 'new is under .* does not fit')
+        self.assertRegex(check_linux(system(busybox + ' AND EPL-1.0'), rule)[0], 'busybox is under .* does not fit')
+        self.assertEqual([f'Linux system: busybox no longer needs an exception for {odd}. Remove it from tools/ci/licences.json'],
+                         check_linux(system('P:busybox\nL:GPL-2.0-only'), rule))
+        self.assertRegex(check_linux(system(), rule)[0], 'busybox is not there. Remove its exception')
+        # It stays GPL 2.0 only, so it still cannot load a library under Apache 2.0 alone.
+        self.assertRegex(check_linux(system(busybox + '\nD:so:libssl.so.3'), rule)[0], 'busybox and what it loads do not go together')
+        # The real rules: only BusyBox has such an exception, and the app itself may not use the licence.
+        self.assertEqual({('busybox', odd)}, accepted_licences(REAL_RULE))
+        self.assertFalse(fits(odd, APP) or fits(odd, FISH))
 
     def test_the_message_says_what_to_do(self):
         with tempfile.TemporaryDirectory() as folder:

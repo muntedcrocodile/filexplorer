@@ -11,7 +11,7 @@
   {
     "name": "Alpine Linux 3.25.1",
     "summary": "GPL 2.0, MIT, BSD, Apache 2.0, MPL 2.0 and zlib • each package under its own licence",
-    "licence": "GPL-2.0-only AND LGPL-2.1-or-later AND MIT AND ISC AND NTP AND SunPro AND BSD-2-Clause AND BSD-3-Clause AND BSD-4-Clause-UC AND bzip2-1.0.6 AND LicenseRef-Crypt-Blowfish AND LicenseRef-MIT-1997 AND LicenseRef-Netcat AND Apache-2.0 AND MPL-2.0 AND Zlib AND X11",
+    "licence": "GPL-2.0-only AND LGPL-2.1-or-later AND MIT AND ISC AND NTP AND SunPro AND BSD-2-Clause AND BSD-3-Clause AND BSD-4-Clause-UC AND bzip2-1.0.6 AND LicenseRef-Crypt-Blowfish AND LicenseRef-MIT-1997 AND LicenseRef-Netcat AND LicenseRef-Traceroute AND Apache-2.0 AND MPL-2.0 AND Zlib AND X11",
     "separate": "packages",
     "files": [
       "filexplorer-linux/notices/SOURCES.txt",

@@ -14,7 +14,7 @@
     "Unlicense", "X11", "Zlib"
   ],
   "also inside a package of the Linux system": {
-    "busybox": "LGPL-2.1-or-later AND MIT AND ISC AND NTP AND BSD-3-Clause AND BSD-4-Clause-UC AND bzip2-1.0.6 AND LicenseRef-Netcat",
+    "busybox": "LGPL-2.1-or-later AND MIT AND ISC AND NTP AND BSD-3-Clause AND BSD-4-Clause-UC AND bzip2-1.0.6 AND LicenseRef-Netcat AND LicenseRef-Traceroute",
     "libapk": "BSD-3-Clause AND LicenseRef-MIT-1997",
     "musl": "BSD-2-Clause AND BSD-3-Clause AND ISC AND SunPro AND LicenseRef-Crypt-Blowfish"
   },
@@ -23,6 +23,11 @@
       "packages": ["apk-tools", "libapk", "ssl_client"],
       "with": ["libcrypto3", "libssl3"],
       "reason": "GPL 2.0 only and OpenSSL 3 under Apache 2.0, which the Free Software Foundation considers incompatible. Alpine Linux ships the same combination. The maintainer decided on 2026-12-31 to leave it like Alpine, and to change it if somebody objects."
+    },
+    {
+      "packages": ["busybox"],
+      "licences": ["LicenseRef-Traceroute"],
+      "reason": "BusyBox is under GPL 2.0 only. Its traceroute contains code whose terms ask for a sentence in advertising that names the Lawrence Berkeley Laboratory. The GPL does not allow such a condition. The University of California dropped it from its own licences in 1999, but it is not clear that this covers the laboratory. Alpine Linux ships the same program. The maintainer decided on 2027-01-01 to leave it like Alpine."
     }
   ]
 }
