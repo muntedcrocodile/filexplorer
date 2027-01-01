@@ -28,6 +28,7 @@ import dev.muntedcrocodile.filexplorer.remote.Remote
 import dev.muntedcrocodile.filexplorer.remote.RemoteFileSystem
 import dev.muntedcrocodile.filexplorer.remote.RemotePaths
 import dev.muntedcrocodile.filexplorer.remote.RemoteStat
+import dev.muntedcrocodile.filexplorer.remote.path
 import dev.muntedcrocodile.filexplorer.remote.SessionPool
 import dev.muntedcrocodile.filexplorer.remote.SftpSession
 import dev.muntedcrocodile.filexplorer.remote.WebDavSession

@@ -42,6 +42,7 @@ import dev.muntedcrocodile.filexplorer.remote.RemotePaths
 import dev.muntedcrocodile.filexplorer.remote.RemoteStat
 import dev.muntedcrocodile.filexplorer.remote.SessionPool
 import dev.muntedcrocodile.filexplorer.remote.WebDavSession
+import dev.muntedcrocodile.filexplorer.remote.path
 import dev.muntedcrocodile.filexplorer.remote.requireStage
 import dev.muntedcrocodile.filexplorer.remote.sftpCapabilities
 import dev.muntedcrocodile.filexplorer.remote.smbCapabilities

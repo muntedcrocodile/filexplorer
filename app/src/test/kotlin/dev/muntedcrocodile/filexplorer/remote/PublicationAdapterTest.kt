@@ -27,7 +27,7 @@ class PublicationAdapterTest {
             events += "stat"
             return when (failAt) {
                 "lost" -> throw FsException(FsError.DISCONNECTED, "connection closed")
-                "wrong" -> entry.copy(path = "/other")
+                "wrong" -> entry.copy(location = here("/other"))
                 "changed" -> entry.copy(size = 99)
                 else -> entry
             }

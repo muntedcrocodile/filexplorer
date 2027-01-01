@@ -16,8 +16,7 @@ import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
 import dev.muntedcrocodile.filexplorer.jobs.JobContext
 import dev.muntedcrocodile.filexplorer.remote.RemoteStat
 import dev.muntedcrocodile.filexplorer.remote.requireStage
-import dev.muntedcrocodile.filexplorer.remote.RemoteFileSystem
-import dev.muntedcrocodile.filexplorer.remote.requireSmbStage
+import dev.muntedcrocodile.filexplorer.remote.smbObservation
 import com.hierynomus.msdtyp.FileTime
 import com.hierynomus.msfscc.fileinformation.FileAccessInformation
 import com.hierynomus.msfscc.fileinformation.FileAlignmentInformation
@@ -170,7 +169,7 @@ class ArchiveDeltaTest {
             changed = 3000, links = 1, inode = 7, smbWriteTime = 20_000_001, smbChangeTime = 30_000_001)
         val observed = RemoteStat("/stage", "stage", EntryType.FILE, 0, 2000, changed = 3000, links = 1,
             inode = 7, smbWriteTime = 20_000_001, smbChangeTime = 30_000_001)
-        observed.requireStage(RemoteFileSystem.stageIdentity("/stage", entry))
+        observed.requireStage(entry)
     }
 
     /** The SMB handle-side check: the stage recorded from stat must match what the opened handle reports,
@@ -181,12 +180,11 @@ class ArchiveDeltaTest {
         val entry = Entry(Location.Remote("smb", "/stage"), "stage", EntryType.FILE, size = 0, modified = 2000,
             changed = 3000, links = 1, inode = 7, smbWriteTime = write.windowsTimeStamp,
             smbChangeTime = change.windowsTimeStamp)
-        val stage = RemoteFileSystem.stageIdentity("/stage", entry)
-        requireSmbStage("/stage", smbInfo(7, write, change), stage)
+        smbObservation("/stage", smbInfo(7, write, change)).requireStage(entry)
         val nudged = { t: FileTime -> FileTime(t.windowsTimeStamp + 1) }
         for (moved in listOf(smbInfo(8, write, change), smbInfo(7, nudged(write), change),
                 smbInfo(7, write, nudged(change)))) {
-            assertThrows(FsException::class.java) { requireSmbStage("/stage", moved, stage) }
+            assertThrows(FsException::class.java) { smbObservation("/stage", moved).requireStage(entry) }
         }
     }
 

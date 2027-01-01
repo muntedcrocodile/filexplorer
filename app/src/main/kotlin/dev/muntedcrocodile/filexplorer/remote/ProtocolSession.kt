@@ -6,54 +6,35 @@ import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
+import dev.muntedcrocodile.filexplorer.fs.Listing
+import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.fs.validateName
 import java.io.Closeable
 import java.io.InputStream
 import java.io.OutputStream
 
-data class RemoteListing(val entries: List<RemoteStat>, val complete: Boolean = true)
-
-/** Metadata as one protocol reported it. Null = not reported. */
-data class RemoteStat(
-    /** Connection-relative absolute path. */
-    val path: String,
-    val name: String,
-    val type: EntryType,
-    val size: Long? = null,
-    val modified: Long? = null,
-    val accessed: Long? = null,
-    val changed: Long? = null,
-    val mode: Int? = null,
-    val uid: Int? = null,
-    val gid: Int? = null,
-    val links: Long? = null,
-    val linkTarget: String? = null,
-    val targetType: EntryType? = null,
-    val etag: String? = null,
-    val mimeType: String? = null,
-    /** SMB file index, scoped to the connected volume. */
-    val inode: Long? = null,
-    /** Raw SMB FILETIME values (100 ns ticks). Epoch milliseconds lose version changes. */
-    val smbWriteTime: Long? = null,
-    val smbChangeTime: Long? = null,
-)
+/** A place on the session's own connection. [on] puts in the location that the caller used. */
+internal fun here(path: String) = Location.Remote("", path)
+internal val Entry.path: String get() = (location as Location.Remote).path
+internal fun Entry.on(base: Location.Remote) =
+    copy(location = base.copy(path = path), name = if (path == "/") base.name else name)
 
 /**
  * One live, authenticated connection speaking a single protocol. Paths are connection-relative
- * absolute paths ("/" = connection root). Methods block and throw [FsException].
+ * absolute paths ("/" = connection root), and entries are [here]. Methods block and throw [FsException].
  */
 interface ProtocolSession : Closeable {
-    fun listing(path: String): RemoteListing = RemoteListing(list(path))
+    fun listing(path: String): Listing = Listing(list(path))
     /** Interrupt blocking I/O without waiting for a graceful protocol shutdown. */
     fun abort() = close()
     val alive: Boolean
-    fun list(path: String): List<RemoteStat>
-    fun stat(path: String): RemoteStat
+    fun list(path: String): List<Entry>
+    fun stat(path: String): Entry
     fun openInput(path: String, offset: Long): InputStream
     /** WebDAV has none: only [writeWithReceipt] can send a file there. */
     fun openOutput(path: String): OutputStream = throw FsException(FsError.UNSUPPORTED, "Cannot open a file for writing here")
     /** Reopen an exclusively created empty stage without creating or truncating a replacement. */
-    fun openStage(expected: RemoteStat): OutputStream =
+    fun openStage(expected: Entry): OutputStream =
         throw FsException(FsError.UNSUPPORTED, "Cannot verify a staging handle on this server")
     /** Exclusive staging only. WebDAV requires a fresh path and may leave a partial stage on failure. */
     fun writeWithReceipt(path: String, write: (OutputStream) -> Unit): String? {
@@ -71,18 +52,27 @@ interface ProtocolSession : Closeable {
      * then sends recursive DELETE. Hidden or late members can be removed.
      */
     fun delete(path: String)
+    /** Deletes only the version in [expected]. WebDAV needs an [isolationName] for a folder. */
+    fun deleteObserved(path: String, expected: Entry, isolationName: String? = null) {
+        if (!stat(path).isVersion(expected) || expected.etag != null ||
+            (expected.type == EntryType.FILE && (expected.size == null || expected.modified == null))) {
+            throw FsException(FsError.INVALID, "Cannot confirm the version of ${expected.name}")
+        }
+        delete(path)
+    }
     /** Renames/moves within this connection; refuses to replace an existing target. */
     fun rename(from: String, to: String)
     fun validateComponent(name: String) = validateName(name)
     /** A successful MOVE can reissue both the validator and the modification timestamp. */
     val moveChangesValidators: Boolean get() = false
-    /** Check protocol requirements for both entries before moving either one. WebDAV may wait for a fresh weak validator. */
-    fun checkPublish(path: String, expected: Entry) {}
-    /** As [checkPublish], naming the app's own file at [staged] that already exists by then. */
-    fun checkPublish(path: String, expected: Entry, staged: String) = checkPublish(path, expected)
+    /**
+     * Checks the protocol's requirements for [expected] at [path] before anything moves. The app's own
+     * file at [staged] already exists by then. WebDAV may wait for a fresh weak validator.
+     */
+    fun checkPublish(path: String, expected: Entry, staged: String) {}
     /** A [stat] for publication. WebDAV briefly waits for a fresh weak validator to become strong. */
-    fun statForPublication(path: String): RemoteStat = stat(path)
-    /** Only used for an admitted sibling publish. Bind server validators where available. */
+    fun statForPublication(path: String): Entry = stat(path)
+    /** Only used for an admitted sibling publish. Bound to the [expected] version where the server can check it. */
     fun publishNoReplace(from: String, to: String, expected: Entry) {
         if (!capabilities().publishNoReplace) throw FsException(FsError.UNSUPPORTED, "Safe publication is unavailable here")
         rename(from, to)
@@ -109,14 +99,13 @@ interface ProtocolSession : Closeable {
     fun hardlink(existing: String, path: String): Unit = throw FsException(FsError.UNSUPPORTED, "This server cannot create hard links")
 }
 
-internal fun RemoteStat.requireStage(expected: RemoteStat) {
-    if (type != EntryType.FILE || size != 0L || (links != null && links != 1L) ||
-        copy(accessed = null) != expected.copy(accessed = null)) {
+/** Whether two looks at one path saw the same version in every field. Reading a file can change its access time. */
+internal fun Entry.isVersion(expected: Entry) = copy(location = expected.location, accessed = expected.accessed) == expected
+
+internal fun Entry.requireStage(expected: Entry) {
+    if (type != EntryType.FILE || size != 0L || (links != null && links != 1L) || !isVersion(expected))
         throw FsException(FsError.EXISTS, "Staging file changed before writing " + expected.path)
-    }
 }
 
-internal fun exists(error: FsError, path: String): Nothing = throw FsException(error, when (error) {
-    FsError.EXISTS -> "Something named \"${RemotePaths.name(path)}\" already exists here"
-    else -> path
-})
+internal fun exists(path: String): Nothing =
+    throw FsException(FsError.EXISTS, "Something named \"${RemotePaths.name(path)}\" already exists here")
