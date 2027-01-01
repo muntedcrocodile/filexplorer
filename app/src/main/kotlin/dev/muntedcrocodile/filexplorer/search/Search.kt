@@ -60,17 +60,11 @@ object Search {
     const val CONTENT_LIMIT = 8L * 1024 * 1024
     const val CONTENT_LIMIT_TEXT = "8 MiB"
 
-    /** Compiles the name matcher; throws IllegalArgumentException for an invalid pattern. */
-    fun nameMatcher(q: SearchQuery): (String) -> Boolean {
-        val match = nameMatch(q)
-        return { name -> match.matches(name, Guard()) }
-    }
-
     /** Matches one name. Glob and regex matching run under [guard], so Stop and the time budget
      * end it ([Guard.Timeout] when the budget runs out). */
     internal fun interface NameMatch { fun matches(name: String, guard: Guard): Boolean }
 
-    /** Like [nameMatcher], with content search's Stop checks and time budget. */
+    /** Compiles the name matcher; throws IllegalArgumentException for an invalid pattern. */
     internal fun nameMatch(q: SearchQuery): NameMatch {
         if (q.pattern.isEmpty()) return NameMatch { _, _ -> true }
         return when (q.mode) {

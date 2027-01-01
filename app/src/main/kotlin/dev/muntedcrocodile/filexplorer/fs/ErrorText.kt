@@ -44,14 +44,6 @@ fun shortErrorText(e: Throwable): String {
     return (failureOf(e) ?: Failure.OTHER).short
 }
 
-/** [e] as an [FsException] with [errorText]'s wording. Use this instead of building one from `e.message`. */
-fun asFsException(e: Throwable, name: String, host: String? = null): FsException {
-    if (e is FsException) return e
-    val explained = chain(e).firstOrNull { ownText(it) != null }
-        ?: return FsException(failureOf(e) ?: Failure.OTHER, name, e, host)
-    return FsException((explained as? FsException)?.error ?: FsError.IO, describe(e, name, host), e)
-}
-
 /** An [IOException] whose message the app wrote for the user, for code whose callers catch [IOException]. */
 open class ExplainedException(message: String, cause: Throwable? = null) : IOException(message, cause)
 
@@ -143,10 +135,6 @@ enum class Failure(val error: FsError, internal val short: String) {
     // Only these two begin with a word of ours. A host or file name keeps its own case.
     private fun start(s: String) = if (s == THIS_ITEM || s == THE_SERVER) s.replaceFirstChar { it.uppercaseChar() } else s
 }
-
-/** For a caller with its own limit, for example the editor. [limit] is already formatted. */
-fun tooLargeText(name: String, limit: String): String =
-    "\"${visibleName(name)}\" is too large to open here (limit $limit)."
 
 /** [errorText] without the log, for wording that goes into another exception. */
 internal fun describe(e: Throwable, name: String, host: String? = null, errno: (Throwable) -> Int? = ::errnoOf): String =

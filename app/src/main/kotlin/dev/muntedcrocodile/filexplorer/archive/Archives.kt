@@ -72,6 +72,3 @@ fun isArchive(entry: Entry): Boolean =
  */
 fun archiveRootOf(location: Location): Location.Archive =
     if (location is Location.Archive && location.path.isEmpty()) location else Location.Archive(location, "")
-
-/** The root of the archive a member belongs to (the archive boundary for "up" navigation). */
-fun enclosingArchiveRoot(member: Location.Archive): Location.Archive = Location.Archive(member.container, "")

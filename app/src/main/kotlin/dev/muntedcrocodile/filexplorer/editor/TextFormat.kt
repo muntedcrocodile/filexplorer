@@ -80,22 +80,21 @@ data class NewlineInfo(val lf: Int, val crlf: Int, val cr: Int) {
 
 sealed interface DecodeResult {
     data class Ok(val text: String, val encoding: TextEncoding) : DecodeResult
-    /** The bytes are not valid in [encoding]; [byteOffset] is the first offending byte when known. */
-    data class Invalid(val encoding: TextEncoding, val byteOffset: Long?, val message: String) : DecodeResult
+    data class Invalid(val message: String) : DecodeResult
 }
 
 sealed interface EncodeResult {
     class Ok(val bytes: ByteArray) : EncodeResult
     /** [line] and [column] are 1-based; [codePoint] is the first character the encoding cannot represent. */
-    data class Unrepresentable(val charIndex: Int, val line: Int, val column: Int, val codePoint: Int) : EncodeResult {
+    data class Unrepresentable(val line: Int, val column: Int, val codePoint: Int) : EncodeResult {
         val display: String get() = String(Character.toChars(codePoint)) + " (U+%04X)".format(codePoint)
     }
 }
 
 object TextCodec {
     /** Byte-order mark at the start of [bytes], if any. UTF-32 is checked before UTF-16 because their LE marks overlap. */
-    fun detectBom(bytes: ByteArray, length: Int = bytes.size): TextEncoding? {
-        fun b(i: Int) = if (i < length) bytes[i].toInt() and 0xff else -1
+    fun detectBom(bytes: ByteArray): TextEncoding? {
+        fun b(i: Int) = if (i < bytes.size) bytes[i].toInt() and 0xff else -1
         return when {
             b(0) == 0xEF && b(1) == 0xBB && b(2) == 0xBF -> TextEncoding("UTF-8", bom = true)
             b(0) == 0xFF && b(1) == 0xFE && b(2) == 0 && b(3) == 0 -> TextEncoding("UTF-32LE", bom = true)
@@ -107,8 +106,8 @@ object TextCodec {
     }
 
     /** UTF-16 without a BOM, recognised by mostly-ASCII text whose high bytes are zero. */
-    fun detectBomlessUtf16(bytes: ByteArray, length: Int = bytes.size): TextEncoding? {
-        val n = minOf(length, 8192) and 1.inv()
+    fun detectBomlessUtf16(bytes: ByteArray): TextEncoding? {
+        val n = minOf(bytes.size, 8192) and 1.inv()
         if (n < 4) return null
         var zeroEven = 0
         var zeroOdd = 0
@@ -122,17 +121,17 @@ object TextCodec {
     }
 
     /** The encoding to try first for a file starting with [bytes]: its BOM, BOM-less UTF-16, else UTF-8. */
-    fun sniff(bytes: ByteArray, length: Int = bytes.size): TextEncoding =
-        detectBom(bytes, length) ?: detectBomlessUtf16(bytes, length) ?: TextEncoding.UTF8
+    fun sniff(bytes: ByteArray): TextEncoding =
+        detectBom(bytes) ?: detectBomlessUtf16(bytes) ?: TextEncoding.UTF8
 
     /**
      * Index of the first byte that is not part of valid UTF-8, or -1 when every byte is valid.
      * Rejects overlong forms, surrogates and values above U+10FFFF. When [allowTruncatedEnd] is set,
      * an incomplete sequence at the very end (a cut-off sample) is accepted.
      */
-    fun firstInvalidUtf8(bytes: ByteArray, from: Int = 0, to: Int = bytes.size, allowTruncatedEnd: Boolean = false): Int {
+    fun firstInvalidUtf8(bytes: ByteArray, from: Int = 0, allowTruncatedEnd: Boolean = false): Int {
         var i = from
-        while (i < to) {
+        while (i < bytes.size) {
             val b0 = bytes[i].toInt() and 0xff
             if (b0 < 0x80) { i++; continue }
             val need: Int
@@ -149,7 +148,7 @@ object TextCodec {
                 else -> return i
             }
             for (k in 1..need) {
-                if (i + k >= to) return if (allowTruncatedEnd) -1 else i
+                if (i + k >= bytes.size) return if (allowTruncatedEnd) -1 else i
                 val b = bytes[i + k].toInt() and 0xff
                 val min = if (k == 1) lo else 0x80
                 val max = if (k == 1) hi else 0xBF
@@ -164,23 +163,18 @@ object TextCodec {
      * Heuristic used before opening: true when the sample looks like text in some encoding.
      * A BOM or BOM-less UTF-16 means text; NUL bytes otherwise mean binary; so do many control bytes.
      */
-    fun isProbablyText(bytes: ByteArray, length: Int = bytes.size): Boolean {
-        if (length == 0) return true
-        if (detectBom(bytes, length) != null) return true
-        val utf16 = detectBomlessUtf16(bytes, length)
-        if (utf16 != null) return true
+    fun isProbablyText(bytes: ByteArray): Boolean {
+        if (bytes.isEmpty() || detectBom(bytes) != null || detectBomlessUtf16(bytes) != null) return true
         var control = 0
-        for (i in 0 until length) {
-            val b = bytes[i].toInt() and 0xff
+        for (byte in bytes) {
+            val b = byte.toInt() and 0xff
             if (b == 0) return false
             if ((b < 0x20 && b != 9 && b != 10 && b != 13 && b != 12 && b != 8 && b != 27) || b == 0x7f) control++
         }
-        if (control * 100 > length * 5) return false
-        if (firstInvalidUtf8(bytes, 0, length, allowTruncatedEnd = true) < 0) return true
+        if (control * 100 > bytes.size * 5) return false
+        if (firstInvalidUtf8(bytes, allowTruncatedEnd = true) < 0) return true
         // Not UTF-8: still text in a legacy encoding unless most high bytes look like noise.
-        var high = 0
-        for (i in 0 until length) if (bytes[i].toInt() and 0x80 != 0) high++
-        return high * 100 <= length * 30
+        return bytes.count { it < 0 } * 100 <= bytes.size * 30
     }
 
     /**
@@ -190,14 +184,14 @@ object TextCodec {
     fun decode(bytes: ByteArray, encoding: TextEncoding): DecodeResult {
         val bom = encoding.bomBytes()
         val start = if (bom.isNotEmpty() && bytes.size >= bom.size && bom.indices.all { bytes[it] == bom[it] }) bom.size else 0
-        if (encoding.bom && start == 0) return DecodeResult.Invalid(encoding, 0, "The file doesn't start with a ${encoding.label} byte-order mark")
+        if (encoding.bom && start == 0) return DecodeResult.Invalid("The file doesn't start with a ${encoding.label} byte-order mark")
         val charset = runCatching { encoding.charset() }.getOrElse {
-            return DecodeResult.Invalid(encoding, null, "${encoding.charset} isn't available on this device")
+            return DecodeResult.Invalid("${encoding.charset} isn't available on this device")
         }
         if (encoding.charset == "UTF-8") {
             // Checked here rather than trusting the platform decoder's leniency (CESU, overlong forms).
-            val bad = firstInvalidUtf8(bytes, start, bytes.size)
-            if (bad >= 0) return DecodeResult.Invalid(encoding, bad.toLong(), "Not valid UTF-8 at byte $bad")
+            val bad = firstInvalidUtf8(bytes, start)
+            if (bad >= 0) return DecodeResult.Invalid("Not valid UTF-8 at byte $bad")
         }
         val decoder = charset.newDecoder().onMalformedInput(CodingErrorAction.REPORT).onUnmappableCharacter(CodingErrorAction.REPORT)
         val input = ByteBuffer.wrap(bytes, start, bytes.size - start)
@@ -205,7 +199,7 @@ object TextCodec {
         var result = decoder.decode(input, out, true)
         if (!result.isError) result = decoder.flush(out)
         if (result.isError) {
-            return DecodeResult.Invalid(encoding, input.position().toLong(), "Not valid ${encoding.label} at byte ${input.position()}")
+            return DecodeResult.Invalid("Not valid ${encoding.label} at byte ${input.position()}")
         }
         out.flip()
         val text = out.toString()
@@ -214,16 +208,15 @@ object TextCodec {
         if (encoding.isUnicode && charset.name().startsWith("UTF-")) return DecodeResult.Ok(text, encoding)
         val again = encode(text, encoding)
         if (again !is EncodeResult.Ok || !again.bytes.contentEquals(bytes)) {
-            return DecodeResult.Invalid(encoding, null, "${encoding.label} can't reproduce this file exactly")
+            return DecodeResult.Invalid("${encoding.label} can't reproduce this file exactly")
         }
         return DecodeResult.Ok(text, encoding)
     }
 
-    /** Lenient decode for read-only display: invalid bytes become U+FFFD. */
-    fun decodeForDisplay(bytes: ByteArray, encoding: TextEncoding, from: Int = 0, to: Int = bytes.size): String {
-        val charset = runCatching { encoding.charset() }.getOrDefault(Charsets.UTF_8)
-        val decoder = charset.newDecoder().onMalformedInput(CodingErrorAction.REPLACE).onUnmappableCharacter(CodingErrorAction.REPLACE)
-        return decoder.decode(ByteBuffer.wrap(bytes, from, to - from)).toString()
+    /** Lenient UTF-8 decode for read-only display: invalid bytes become U+FFFD. */
+    fun decodeForDisplay(bytes: ByteArray): String {
+        val decoder = Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPLACE).onUnmappableCharacter(CodingErrorAction.REPLACE)
+        return decoder.decode(ByteBuffer.wrap(bytes)).toString()
     }
 
     /** Strict encode; refuses instead of substituting characters the encoding can't represent. */
@@ -239,7 +232,7 @@ object TextCodec {
             val index = input.position()
             val cp = Character.codePointAt(text, index.coerceAtMost(text.length - 1))
             val (line, column) = lineColumn(text, index)
-            return EncodeResult.Unrepresentable(index, line, column, cp)
+            return EncodeResult.Unrepresentable(line, column, cp)
         }
         out.flip()
         val bytes = ByteArray(out.remaining())
@@ -293,8 +286,8 @@ object TextCodec {
         return sb.toString()
     }
 
-    fun sha256(bytes: ByteArray, length: Int = bytes.size): String =
-        MessageDigest.getInstance("SHA-256").apply { update(bytes, 0, length) }.digest().toHex()
+    fun sha256(bytes: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(bytes).toHex()
 
     fun sha256(input: java.io.InputStream, limit: Long = Long.MAX_VALUE, checkActive: () -> Unit = {}): Pair<Long, String> {
         val md = MessageDigest.getInstance("SHA-256")

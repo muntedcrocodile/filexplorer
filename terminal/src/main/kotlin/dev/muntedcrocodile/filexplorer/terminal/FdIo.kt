@@ -85,13 +85,12 @@ internal fun pollRead(fd: FileDescriptor, buffer: ByteArray, wakeup: Wakeup): In
 }
 
 /** Writes everything unless woken or the peer is gone; returns false if not fully written. */
-internal fun pollWriteFully(fd: FileDescriptor, bytes: ByteArray, offset: Int, length: Int, wakeup: Wakeup): Boolean {
-    var off = offset
-    val end = offset + length
-    while (off < end) {
+internal fun pollWriteFully(fd: FileDescriptor, bytes: ByteArray, wakeup: Wakeup): Boolean {
+    var off = 0
+    while (off < bytes.size) {
         if (awaitFd(fd, POLLOUT, wakeup) != Ready.FD) return false
         try {
-            off += Os.write(fd, bytes, off, end - off)
+            off += Os.write(fd, bytes, off, bytes.size - off)
         } catch (e: ErrnoException) {
             if (e.errno == EAGAIN || e.errno == EINTR) continue
             if (e.errno == EIO) return false // PTY slave closed

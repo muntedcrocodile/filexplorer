@@ -247,11 +247,6 @@ class DocumentFileSystem internal constructor(
         return null
     }
 
-    override fun openAppend(location: Location): OutputStream {
-        val d = doc(location)
-        return guard(d) { resolver.openOutputStream(d.documentUri(), "wa") }?.let { flushing(d, it) } ?: throw FsException(Failure.PROVIDER, label(d))
-    }
-
     private fun flushing(d: Location.Document, out: OutputStream) = documentOutput(out, fsync = {
         if (out !is FileOutputStream) EINVAL
         else try { Os.fsync(out.fd); 0 } catch (e: ErrnoException) { e.errno }
@@ -450,7 +445,7 @@ internal fun deleteDocumentChecked(entry: Entry, children: () -> Listing, remove
 internal fun documentCapabilities(e: Entry?, unflushed: Boolean = false): Capabilities {
     val flags = e?.synthetic.orEmpty()
     return Capabilities(
-        write = "writable" in flags, rename = "renamable" in flags, nativeMove = "movable" in flags,
+        write = "writable" in flags, nativeMove = "movable" in flags,
         publishNoReplace = e?.type == EntryType.DIRECTORY && "writable" in flags,
         recoverableReplace = false, publishByCopy = true, unflushedWrites = unflushed,
         note = "Document provider: new documents may be visible during publication. Safe replacement is unavailable.",

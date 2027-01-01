@@ -74,8 +74,6 @@ class TerminalSession(columns: Int = 80, rows: Int = 24, private val transcriptR
         object : TerminalSessionClient {},
     )
 
-    val title: String? get() = emulator.title
-
     fun addListener(listener: Listener) { listeners.addIfAbsent(listener) }
     fun removeListener(listener: Listener) { listeners.remove(listener) }
 
@@ -185,15 +183,8 @@ class TerminalSession(columns: Int = 80, rows: Int = 24, private val transcriptR
         }
     }
 
-    /** Sends raw bytes to the running program. */
-    fun write(bytes: ByteArray, offset: Int = 0, length: Int = bytes.size) {
-        transport?.write(bytes, offset, length)
-    }
-
-    fun write(text: String) {
-        val bytes = text.toByteArray(Charsets.UTF_8)
-        write(bytes, 0, bytes.size)
-    }
+    /** Sends [text] to the running program. */
+    fun write(text: String) { transport?.write(text.toByteArray(Charsets.UTF_8)) }
 
     /** Pastes text: strips ESC/C1 controls, maps newlines to CR, brackets it if the program enabled bracketed paste. */
     fun paste(text: String) {

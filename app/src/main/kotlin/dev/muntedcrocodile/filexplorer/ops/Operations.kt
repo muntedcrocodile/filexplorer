@@ -78,30 +78,14 @@ object Operations {
     @Volatile internal var submit: suspend (String, String, JSONObject, String) -> String =
         { kind, title, spec, id -> JobManager.submit(kind, title, spec, id) }
 
-    /** Here and below, [tabId] is the tab the items were chosen in. */
-    suspend fun copy(sources: List<Location>, dest: Location, options: TransferOptions = TransferOptions(), tabId: String? = null) =
-        submitTransfer(sources, dest, false, options, tabId)
-
-    suspend fun move(sources: List<Location>, dest: Location, options: TransferOptions = TransferOptions(), tabId: String? = null) =
-        submitTransfer(sources, dest, true, options, tabId)
-
-    /** Copies exactly the versions in [accepted]. The job compares them again when it makes its plan. */
-    internal suspend fun copy(accepted: Accepted, dest: Location, options: TransferOptions) =
-        submitTransfer(accepted.entries.map { it.location }, dest, false, options, null, accepted)
-
-    /** As [copy], but moves. */
-    internal suspend fun move(accepted: Accepted, dest: Location, options: TransferOptions) =
-        submitTransfer(accepted.entries.map { it.location }, dest, true, options, null, accepted)
-
-    private suspend fun submitTransfer(
-        sources: List<Location>, dest: Location, move: Boolean, o: TransferOptions, tabId: String?, accepted: Accepted? = null,
-    ): String {
+    /** Copies or moves exactly the versions in [accepted]. The job compares them again when it makes its plan. */
+    internal suspend fun transfer(accepted: Accepted, dest: Location, o: TransferOptions, move: Boolean): String {
+        val sources = accepted.entries.map { it.location }
         val title = (if (move) "Move " else "Copy ") + describe(sources) + " → " + dest.display
         val spec = JSONObject()
             .put("sources", JSONArray(sources.map { it.toJson() })).put("dest", dest.toJson()).put("move", move)
             .put("verify", o.verify).put("preserveTime", o.preserveTime).put("preserveMode", o.preserveMode)
-        if (accepted == null) return ArchiveAccess.start(tabId, sources, spec) { id -> submit(TransferJob.kind, title, spec, id) }
-        spec.put(ACCEPTED, JSONArray(accepted.entries.map { it.snapshot() })).put(ACCEPTED_FOLDER, accepted.folder.snapshot())
+            .put(ACCEPTED, JSONArray(accepted.entries.map { it.snapshot() })).put(ACCEPTED_FOLDER, accepted.folder.snapshot())
         return ArchiveAccess.start(accepted.note, accepted.archives, sources, spec) { id ->
             accepted.submitting(id) { submit(TransferJob.kind, title, spec, id) }
         }
@@ -604,9 +588,7 @@ private fun Item.reconcileDelete(isolation: JSONObject?): ItemResult {
 object DeleteJob : JobKind {
     override val kind = "ops.delete"
 
-    override suspend fun run(spec: JSONObject, ctx: JobContext) = execute(spec, ctx)
-
-    private suspend fun execute(spec: JSONObject, ctx: JobContext) {
+    override suspend fun run(spec: JSONObject, ctx: JobContext) {
         val items = (spec.optJSONArray("plan") ?: invalid("Confirm deletion again. No saved plan."))
             .checkedPlan(Operations.locations(spec.getJSONArray("targets")))
         ctx.state.validateDelete(items, ctx.previousResults)

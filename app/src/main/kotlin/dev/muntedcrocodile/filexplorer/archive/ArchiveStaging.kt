@@ -323,7 +323,7 @@ object ArchiveStaging {
     private fun directory() = dir ?: throw FsException(FsError.UNSUPPORTED, "Archive support is not initialised")
 
     private fun localFile(container: Location): File? =
-        if (container is Location.Local) FileSystems.of(container).localPath(container)?.let(::File) else null
+        (container as? Location.Local)?.let { File(it.path) }
 
     /** ADR-0013: the W/ and strong forms of one tag are the same version when the size and
      * modification time are known and equal, which the identity's version also records.

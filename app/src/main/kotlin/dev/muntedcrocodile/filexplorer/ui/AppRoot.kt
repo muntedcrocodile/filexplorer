@@ -69,6 +69,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.muntedcrocodile.filexplorer.editor.DraftsScreen
+import dev.muntedcrocodile.filexplorer.editor.EditorScreen
 import dev.muntedcrocodile.filexplorer.jobs.JobManager
 import dev.muntedcrocodile.filexplorer.terminal.ShellMenu
 import dev.muntedcrocodile.filexplorer.terminal.TerminalRegistry
@@ -149,7 +151,7 @@ internal fun AppRoot(shortcuts: PageShortcuts, onExit: () -> Unit) {
                         Box(Modifier.weight(1f).fillMaxWidth().then(named)) {
                             when (page) {
                                 Page.EXPLORE -> Workspace { folderBarHeight = it }
-                                Page.TERMINAL -> TerminalPage(active.id, low)
+                                Page.TERMINAL -> FeatureScreens.Terminal(active.id, active.location, low)
                                 Page.JOBS -> JobsScreen()
                                 // Text typed there must outlive a visit to another page.
                                 Page.SETTINGS -> leftPages.SaveableStateProvider(page.name) { SettingsScreen(pickTree) }
@@ -165,10 +167,10 @@ internal fun AppRoot(shortcuts: PageShortcuts, onExit: () -> Unit) {
                 if (overlay != null) {
                     Box(Modifier.fillMaxSize().background(Fx.bg).semantics { paneTitle = overlayPaneTitle(overlay) }) {
                         when (overlay) {
-                            is Overlay.Editor -> FeatureScreens.Editor(overlay.location, overlay.tabId) { AppState.pop() }
+                            is Overlay.Editor -> EditorScreen(overlay.location, overlay.tabId) { AppState.pop() }
                             is Overlay.Search -> SearchScreen(overlay) { AppState.pop() }
                             is Overlay.Connections -> FeatureScreens.Connections(overlay) { AppState.pop() }
-                            is Overlay.Drafts -> FeatureScreens.Drafts { AppState.pop() }
+                            is Overlay.Drafts -> DraftsScreen { AppState.pop() }
                             is Overlay.About -> AboutScreen { AppState.pop() }
                         }
                     }
@@ -301,13 +303,4 @@ private fun NavItem(item: BarItem, modifier: Modifier) {
         Text(item.label, color = color, fontSize = 9.sp, autoSize = navLabelAutoSize(LocalDensity.current.fontScale),
             textAlign = TextAlign.Center, softWrap = false, maxLines = 1, modifier = Modifier.padding(horizontal = 3.dp))
     }
-}
-
-/** Terminal page for the active tab. */
-@Composable
-private fun TerminalPage(tabId: String?, low: Boolean) {
-    val ws by Workspace.state.collectAsState()
-    val tab = ws.tab(tabId)
-    if (tab == null) { Text("No tab open", color = Fx.muted, modifier = Modifier.padding(12.dp)); return }
-    FeatureScreens.Terminal(tab.id, tab.location, low)
 }

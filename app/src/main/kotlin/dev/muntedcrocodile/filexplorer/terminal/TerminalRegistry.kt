@@ -31,8 +31,8 @@ object TerminalRegistry {
     private var onScreen: Key? = null
     private var appContext: Context? = null
     internal var temp: ShellTemp? = null // tests replace this and [create]
-    internal var create: (Context, String, String, ShellKind, String, () -> Unit) -> LocalShellSession =
-        { app, tabId, startDir, kind, firstDir, changed -> LocalShellSession(app, tabId, startDir, kind.shells, changed, kind, firstDir) }
+    internal var create: (Context, String, ShellKind, String, () -> Unit) -> LocalShellSession =
+        { app, startDir, kind, firstDir, changed -> LocalShellSession(app, startDir, kind.shells, changed, kind, firstDir) }
     private val _liveCount = MutableStateFlow(0)
 
     /** Number of sessions whose shell is currently running. */
@@ -51,7 +51,7 @@ object TerminalRegistry {
         sessions[key]?.let { return it }
         val app = context.applicationContext
         appContext = app
-        val session = create(app, tabId, startDir, key.kind, firstDirs.getOrPut(tabId) { startDir }) { changed() }
+        val session = create(app, startDir, key.kind, firstDirs.getOrPut(tabId) { startDir }) { changed() }
         sessions[key] = session
         changed()
         return session

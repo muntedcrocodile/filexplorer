@@ -133,7 +133,6 @@ object WebDavXml {
         val resources = ArrayList<DavResource>()
         val statuses = ArrayList<DavStatus>()
         var complete = true
-        var truncated = false
         private val path = ArrayList<String>()
         private val text = StringBuilder()
         private val hrefs = ArrayList<String>()
@@ -268,7 +267,6 @@ object WebDavXml {
             if (mutation && e is Limit) throw IllegalArgumentException("WebDAV response exceeds limit", e)
             if (mutation || (e !is Limit && !interrupted)) throw e
             handler.complete = false
-            handler.truncated = true
         }
         return handler
     }
@@ -278,13 +276,6 @@ object WebDavXml {
         return Result(h.resources, h.complete)
     }
 
-    fun parseMultistatus(body: InputStream, requestUrl: String, requireComplete: Boolean = false): List<DavResource> {
-        // The legacy list-only API cannot report truncation, so fail closed.
-        val result = parse(body, requestUrl, false)
-        require(!result.truncated && (!requireComplete || result.complete)) { "Incomplete WebDAV response" }
-        return result.resources
-    }
-
     fun parseMutationStatus(body: InputStream, requestUrl: String): List<DavStatus> =
         parse(body, requestUrl, true).statuses.also { require(it.isNotEmpty()) }
 
@@ -292,9 +283,7 @@ object WebDavXml {
         Regex("""HTTP/\d+(?:\.\d+)?\s+(\d{3})(?:\s+.*)?""").matchEntire(statusLine.trim())
             ?.groupValues?.get(1)?.toIntOrNull() ?: 0
 
-    /** Resolves an href (absolute URL or path, percent-encoded) to a decoded server path. */
-    fun hrefToPath(href: String, base: URI): String = trimSlash(resolveHref(href, base).path)
-
+    /** Resolves an absolute URL or path, percent-encoded or not. */
     private fun resolveHref(href: String, base: URI): URI {
         val resolved = URI(base.resolve(URI(encodeLoose(href))).toASCIIString())
         fun port(uri: URI) = if (uri.port == -1 && uri.scheme.equals("https", true)) 443 else uri.port

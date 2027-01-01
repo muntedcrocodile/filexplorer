@@ -50,14 +50,14 @@ interface ProtocolSession : Closeable {
     fun list(path: String): List<RemoteStat>
     fun stat(path: String): RemoteStat
     fun openInput(path: String, offset: Long): InputStream
-    /** [append] = continue an existing file at its current end (resume). */
-    fun openOutput(path: String, append: Boolean): OutputStream
+    /** WebDAV has none: only [writeWithReceipt] can send a file there. */
+    fun openOutput(path: String): OutputStream = throw FsException(FsError.UNSUPPORTED, "Cannot open a file for writing here")
     /** Reopen an exclusively created empty stage without creating or truncating a replacement. */
     fun openStage(expected: RemoteStat): OutputStream =
         throw FsException(FsError.UNSUPPORTED, "Cannot verify a staging handle on this server")
     /** Exclusive staging only. WebDAV requires a fresh path and may leave a partial stage on failure. */
     fun writeWithReceipt(path: String, write: (OutputStream) -> Unit): String? {
-        openOutput(path, append = false).use(write)
+        openOutput(path).use(write)
         return null
     }
     fun mkdir(path: String)
@@ -71,28 +71,22 @@ interface ProtocolSession : Closeable {
      * then sends recursive DELETE. Hidden or late members can be removed.
      */
     fun delete(path: String)
-    /** Supply the journalled WebDAV isolation sibling. Other protocols ignore it. */
-    fun delete(path: String, isolationName: String?) = delete(path)
     /** Renames/moves within this connection; refuses to replace an existing target. */
     fun rename(from: String, to: String)
     fun validateComponent(name: String) = validateName(name)
     /** A successful MOVE can reissue both the validator and the modification timestamp. */
     val moveChangesValidators: Boolean get() = false
-    /** Check protocol requirements for both entries before moving either one. */
-    fun checkPublish(type: EntryType, etag: String?) {}
-    /** As [checkPublish], for the version of [expected] at [path]. WebDAV may wait for a fresh weak validator. */
-    fun checkPublish(path: String, expected: Entry) = checkPublish(expected.type, expected.etag)
+    /** Check protocol requirements for both entries before moving either one. WebDAV may wait for a fresh weak validator. */
+    fun checkPublish(path: String, expected: Entry) {}
     /** As [checkPublish], naming the app's own file at [staged] that already exists by then. */
     fun checkPublish(path: String, expected: Entry, staged: String) = checkPublish(path, expected)
     /** A [stat] for publication. WebDAV briefly waits for a fresh weak validator to become strong. */
     fun statForPublication(path: String): RemoteStat = stat(path)
     /** Only used for an admitted sibling publish. Bind server validators where available. */
-    fun publishNoReplace(from: String, to: String, etag: String?) {
+    fun publishNoReplace(from: String, to: String, expected: Entry) {
         if (!capabilities().publishNoReplace) throw FsException(FsError.UNSUPPORTED, "Safe publication is unavailable here")
         rename(from, to)
     }
-    /** As [publishNoReplace], bound to the full [expected] version where the protocol uses it. */
-    fun publishNoReplace(from: String, to: String, expected: Entry) = publishNoReplace(from, to, expected.etag)
     /** Move the original to its private, random backup name. */
     fun setAside(from: String, to: String, expected: Entry) = publishNoReplace(from, to, expected)
     /** Whether the server itself guaranteed that the last published name was free. */
@@ -104,13 +98,8 @@ interface ProtocolSession : Closeable {
      * still arrive, so this throws unless the server was seen to refuse every rename to a taken name.
      */
     fun checkRestore(path: String) {}
-    /** Delete a backup when only its validator is known. */
-    fun deleteBackup(path: String, etag: String?) = delete(path)
-    /**
-     * [expected] is the version recorded immediately after moving the original to the backup.
-     * Sessions that only check validators inherit their `(path, etag)` behaviour.
-     */
-    fun deleteBackup(path: String, expected: Entry) = deleteBackup(path, expected.etag)
+    /** [expected] is the version recorded immediately after moving the original to the backup. */
+    fun deleteBackup(path: String, expected: Entry) = delete(path)
     fun capabilities(): Capabilities
 
     fun setModified(path: String, millis: Long): Boolean = false
@@ -118,14 +107,6 @@ interface ProtocolSession : Closeable {
     fun setOwner(path: String, uid: Int?, gid: Int?): Unit = throw FsException(FsError.UNSUPPORTED, "This kind of server has no Unix ownership")
     fun symlink(path: String, target: String): Unit = throw FsException(FsError.UNSUPPORTED, "This kind of server has no symbolic links")
     fun hardlink(existing: String, path: String): Unit = throw FsException(FsError.UNSUPPORTED, "This server cannot create hard links")
-    /** Server-side copy without downloading; false when the protocol cannot. */
-    fun copy(from: String, to: String): Boolean = false
-
-    /** Replaces file contents; true when the replacement was atomic. */
-    fun replaceContents(path: String, write: (OutputStream) -> Unit): Boolean {
-        openOutput(path, append = false).use(write)
-        return false
-    }
 }
 
 internal fun RemoteStat.requireStage(expected: RemoteStat) {

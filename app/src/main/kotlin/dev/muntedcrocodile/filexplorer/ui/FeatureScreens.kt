@@ -34,10 +34,6 @@ import kotlinx.coroutines.launch
 /** Entry points into feature packages (editor, remote, terminal). */
 object FeatureScreens {
     @Composable
-    fun Editor(location: Location, tabId: String?, onClose: () -> Unit) =
-        dev.muntedcrocodile.filexplorer.editor.EditorScreen(location, tabId, onClose)
-
-    @Composable
     fun Connections(screen: Overlay.Connections, onClose: () -> Unit) {
         dev.muntedcrocodile.filexplorer.remote.ConnectionsScreen(screen, onOpen = { loc ->
             onClose()
@@ -46,10 +42,6 @@ object FeatureScreens {
             AppState.leaveSettings()
         }, onClose = onClose)
     }
-
-    @Composable
-    fun Drafts(onClose: () -> Unit) = dev.muntedcrocodile.filexplorer.editor.DraftsScreen(
-        onOpen = { loc -> onClose(); AppState.push(Overlay.Editor(loc)) }, onClose = onClose)
 
     @Composable
     fun GlobalHosts() {
@@ -88,7 +80,7 @@ object FeatureScreens {
             if (asking) ReplaceSshShellDialog(location, onCancel = { AppState.page = Page.EXPLORE }) {
                 SshSessions.close(tabId)
                 asking = false
-            } else dev.muntedcrocodile.filexplorer.terminal.SshTerminalPane(tabId, location, Modifier.fillMaxSize(), low)
+            } else dev.muntedcrocodile.filexplorer.terminal.SshTerminalPane(tabId, location, low, Modifier.fillMaxSize())
             return
         }
         val (dir, reason) = Integration.shellDirectory(location)
@@ -102,7 +94,7 @@ object FeatureScreens {
             }
             return
         }
-        TerminalPane(tabId, dir, onCwdChanged = {}, modifier = Modifier.fillMaxSize(), low = low, onShown = { observe(it, tabId) })
+        TerminalPane(tabId, dir, low, Modifier.fillMaxSize()) { observe(it, tabId) }
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -181,14 +173,6 @@ object FeatureScreens {
             TerminalRegistry.close(id)
             SshSessions.close(id)
             dev.muntedcrocodile.filexplorer.archive.ArchivePasswords.closeTab(id)
-        }
-    }
-
-    @Composable
-    private fun Placeholder(title: String, text: String, onClose: () -> Unit) {
-        Column(Modifier.fillMaxSize().background(Fx.bg)) {
-            OverlayHeader(title, onClose)
-            Text(text, color = Fx.muted, fontSize = 12.sp, modifier = Modifier.padding(12.dp))
         }
     }
 }

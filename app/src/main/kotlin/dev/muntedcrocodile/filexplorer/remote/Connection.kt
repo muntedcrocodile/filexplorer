@@ -205,7 +205,4 @@ object RemotePaths {
     }
 
     fun name(path: String): String = path.trimEnd('/').substringAfterLast('/')
-
-    /** Single-quotes [s] for a POSIX shell. */
-    fun shellQuote(s: String): String = "'" + s.replace("'", "'\\''") + "'"
 }

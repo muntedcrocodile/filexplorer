@@ -144,7 +144,6 @@ internal fun remoteBindings(spec: JSONObject): List<Location.Remote> {
 /** What a running job may do. All long loops must call [checkpoint] regularly. */
 interface JobContext {
     val id: String
-    val appContext: Context
     /** Suspends while paused; throws CancellationException when cancelled. */
     suspend fun checkpoint()
     // [itemsDone] counts finished items, never the current one. Count an item here before its result or state is
@@ -239,7 +238,7 @@ object JobManager {
     fun start(context: Context) {
         if (::queue.isInitialized) return
         val app = context.applicationContext
-        queue = JobQueue({ JobJournal(File(app.filesDir, "jobs")) }, kinds, JobService.controller(app), { app },
+        queue = JobQueue({ JobJournal(File(app.filesDir, "jobs")) }, kinds, JobService.controller(app),
             wakeLock = PartialWakeLock(app))
         queue.start()
     }
@@ -251,7 +250,6 @@ object JobManager {
     fun cancel(id: String) = queue.cancel(id)
     fun clearFinished() = queue.clearFinished()
     fun remove(id: String) = queue.remove(id)
-    fun hasActiveJobs() = jobs.value.any { !it.status.finished }
 }
 
 internal interface JobForeground {
@@ -290,7 +288,6 @@ internal class JobQueue(
     journalFactory: () -> JobJournal,
     private val kinds: Map<String, JobKind>,
     private val foreground: JobForeground,
-    private val app: () -> Context,
     private val owner: ExecutorService = Executors.newSingleThreadExecutor(),
     /** How long a cancelled worker may clean up before its connections are closed, then to report. */
     private val unwindLimit: suspend () -> Unit = { delay(30_000) },
@@ -838,7 +835,6 @@ internal class JobQueue(
     private inner class ContextImpl(private val task: Task) : JobContext {
         override val id = task.snapshot.id
         override val recovered = task.resumeFromCheckpoint
-        override val appContext get() = app()
         override val state = JSONObject(task.record.state.toString())
         /** At first what an earlier run of this job saved. */
         private var defaultDecision = task.snapshot.conflictChoice?.let { ConflictDecision(it, applyToAll = true) }

@@ -10,7 +10,6 @@ import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Listing
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.fs.joinPath
-import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
 
@@ -27,14 +26,12 @@ internal class ArchiveIndex(
     val unsafe: List<Pair<String, String>>,
     val truncated: Boolean,
     val anyEncrypted: Boolean,
-    val headersEncrypted: Boolean,
     val members: List<RawMember>,
     val totalSize: Long,
     val containerModified: Long?,
     /** About how much memory this index takes. */
     val weight: Long = 0,
 ) {
-    val root: Node get() = nodes.getValue("")
     val memberCount: Int get() = members.size
 
     companion object {
@@ -75,7 +72,7 @@ internal class ArchiveIndex(
             }
             return ArchiveIndex(
                 format, nodes, unsafe, list.truncated, list.members.any { it.encrypted } || headersEncrypted,
-                headersEncrypted, list.members, total, containerModified, budget.metadata,
+                list.members, total, containerModified, budget.metadata,
             )
         }
     }
@@ -99,7 +96,7 @@ object ArchiveFileSystem : FileSystem {
     const val READ_ONLY = "Archives are read-only; extract or create a new archive"
 
     /** Members indexed for browsing; larger archives are listed partially. */
-    var browseLimit = 500_000
+    private const val BROWSE_LIMIT = 500_000
 
     // Indexes are keyed by the generation bound to the pinned source.
     private data class Key(val container: Location, val generation: ArchiveStaging.Generation)
@@ -115,8 +112,6 @@ object ArchiveFileSystem : FileSystem {
     private fun arc(location: Location) = location as Location.Archive
 
     internal class Opened(val source: ArchiveStaging.Resolved, val index: ArchiveIndex) : java.io.Closeable by source {
-        val identity get() = source.identity
-        val generation get() = source.generation
         fun reader(container: Location, password: CharArray?, budget: ArchiveBudget = ArchiveBudget()): ArchiveReader =
             ArchiveReader.open(source.file, index.format, container, password, budget.apply { beforeOpen = source.check })
     }
@@ -145,7 +140,7 @@ object ArchiveFileSystem : FileSystem {
         val meter = (budget ?: ArchiveBudget()).apply { beforeOpen = resolved.check }
         val format = meter.decode { ArchiveFormat.detect(resolved.file, container.name, meter) }
         var headersEncrypted = false
-        val list = members(resolved, format, container, password, meter, budget?.maxEntries ?: browseLimit)
+        val list = members(resolved, format, container, password, meter, budget?.maxEntries ?: BROWSE_LIMIT)
         if (budget == null && format == ArchiveFormat.SEVEN_Z && password != null) {
             // Distinguish "listing needed the password" from "only contents are encrypted".
             // Only browsing needs this distinction. Extraction retries share a decoder budget.
@@ -357,19 +352,8 @@ object ArchiveFileSystem : FileSystem {
         }
     }
 
-    /** Retry a viewer/share operation after ArchiveErrors.passwordNeeded. Takes ownership of
-     * the supplied array. Release the tab via ArchivePasswords.closeTab.
-     */
-    suspend fun <T> retryWithPassword(
-        request: PasswordNeeded, password: CharArray, tabId: String, retry: suspend () -> T,
-    ): T {
-        password.usePassword { ArchivePasswords.set(request.container, it!!, tabId) }
-        return ArchivePasswords.withTab(tabId, retry)
-    }
-
     private fun readOnly(): Nothing = throw FsException(FsError.UNSUPPORTED, READ_ONLY)
     override fun openOutput(location: Location): OutputStream = readOnly()
-    override fun openAppend(location: Location): OutputStream = readOnly()
     override fun createDirectory(dir: Location, name: String): Location = readOnly()
     override fun createFile(dir: Location, name: String): Location = readOnly()
     override fun delete(location: Location) = readOnly()
@@ -378,8 +362,4 @@ object ArchiveFileSystem : FileSystem {
     override fun setOwner(location: Location, uid: Int?, gid: Int?) = readOnly()
     override fun createSymlink(dir: Location, name: String, target: String): Location = readOnly()
     override fun createHardLink(dir: Location, name: String, existing: Location): Location = readOnly()
-    override fun replaceContents(location: Location, write: (OutputStream) -> Unit): Boolean = readOnly()
-
-    /** Archive members never have a path a shell or another app could use. */
-    override fun localPath(location: Location): String? = null
 }

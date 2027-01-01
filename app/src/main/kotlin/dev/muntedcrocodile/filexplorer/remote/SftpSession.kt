@@ -23,7 +23,6 @@ import java.io.FilterOutputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.util.EnumSet
-import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 class SftpSession(private val conn: Connection, internal val client: SSHClient) : ProtocolSession {
@@ -170,13 +169,14 @@ class SftpSession(private val conn: Connection, internal val client: SSHClient) 
         }
     }
 
-    override fun openOutput(path: String, append: Boolean): OutputStream = run(path) {
-        val before = if (append) sftp.lstat(path) else lstatOrNull(path)
-        if (before == null) return@run createOutput(path)
-        openRegular(before, { openWritable(path, EnumSet.of(OpenMode.WRITE)) }) { rf, actual ->
-            if (!append) rf.setLength(0)
-            else if (!actual.has(FileAttributes.Flag.SIZE)) throw FsException(FsError.IO, "Missing file size")
-            output(path, rf, if (append) actual.size else 0L)
+    override fun openOutput(path: String): OutputStream = run(path) {
+        val before = lstatOrNull(path)
+            ?: return@run openRegular(null, { openWritable(path, EnumSet.of(OpenMode.WRITE, OpenMode.CREAT, OpenMode.EXCL)) }) { rf, _ ->
+                output(path, rf)
+            }
+        openRegular(before, { openWritable(path, EnumSet.of(OpenMode.WRITE)) }) { rf, _ ->
+            rf.setLength(0)
+            output(path, rf)
         }
     }
 
@@ -186,22 +186,17 @@ class SftpSession(private val conn: Connection, internal val client: SSHClient) 
         toStat(path, before).requireStage(expected)
         openRegular(before, { openWritable(path, EnumSet.of(OpenMode.WRITE)) }) { rf, actual ->
             toStat(path, actual).requireStage(expected)
-            output(path, rf, 0)
+            output(path, rf)
         }
     }
-
-    private fun createOutput(path: String): OutputStream =
-        openRegular(null, { openWritable(path, EnumSet.of(OpenMode.WRITE, OpenMode.CREAT, OpenMode.EXCL)) }) { rf, _ ->
-            output(path, rf, 0)
-        }
 
     /**
      * Closing confirms every write, then flushes the file on its open handle (ADR-0013). The session
      * cannot tell whether the caller will delete another copy, so every written file is flushed.
      */
-    private fun output(path: String, rf: WritableFile, start: Long): OutputStream {
+    private fun output(path: String, rf: WritableFile): OutputStream {
         val file: RemoteFile = rf
-        val out = file.RemoteFileOutputStream(start, 16)
+        val out = file.RemoteFileOutputStream(0, 16)
         return object : FilterOutputStream(out) {
             // sshj sends each write as one SFTP request; servers reject requests over ~256 KiB.
             override fun write(b: ByteArray, off: Int, len: Int) {
@@ -274,7 +269,7 @@ class SftpSession(private val conn: Connection, internal val client: SSHClient) 
     override fun checkPublish(path: String, expected: Entry, staged: String) =
         run(path) { names.requirePublishable(path, staged) }
 
-    override fun publishNoReplace(from: String, to: String, etag: String?) = run(from) { names.publish(from, to) }
+    override fun publishNoReplace(from: String, to: String, expected: Entry) = run(from) { names.publish(from, to) }
 
     override fun setAside(from: String, to: String, expected: Entry) = run(from) { names.setAside(from, to) }
 
@@ -383,36 +378,6 @@ class SftpSession(private val conn: Connection, internal val client: SSHClient) 
         extended("hardlink@openssh.com", existing, path)
     }
 
-    override fun replaceContents(path: String, write: (OutputStream) -> Unit): Boolean {
-        val parent = RemotePaths.parent(path) ?: throw FsException(FsError.INVALID, "Cannot replace the root folder")
-        val original = run(path) { lstatOrNull(path) }
-        if (original != null) {
-            requireRegular(original)
-            if (!posixRenameSupported) throw FsException(FsError.UNSUPPORTED, "Server cannot safely replace this file")
-        }
-        if (original == null) run(path) { names.requirePublishable(path, null) }
-        val temp = RemotePaths.join(parent, ".fx-${UUID.randomUUID()}.tmp")
-        val stream = run(temp) { createOutput(temp) }
-        try {
-            stream.use(write)
-            if (original != null) run(path) {
-                change(temp, FileAttributes.Flag.MODE) { withPermissions(original.mode.permissionsMask and 0xfff) }
-                requireRegular(sftp.lstat(path), original)
-            }
-        } catch (failure: Throwable) {
-            runCatching { sftp.rm(temp) }.onFailure { failure.addSuppressed(it) }
-            throw failure
-        }
-        // A lost response is ambiguous. Leave the completed upload for reconciliation.
-        try {
-            if (original == null) run(path) { names.publish(temp, path) }
-            else run(path) { extended("posix-rename@openssh.com", temp, path) }
-        } catch (failure: FsException) {
-            throw FsException(failure.error, "Save not confirmed. Check $path and $temp", failure)
-        }
-        return posixRenameSupported
-    }
-
     override fun capabilities() = sftpCapabilities(posixRenameSupported, hardlinkSupported, fsyncSupported)
 
     override fun abort() = cancel.abort()
@@ -430,8 +395,8 @@ class SftpSession(private val conn: Connection, internal val client: SSHClient) 
  * that was published by link.
  */
 internal fun sftpCapabilities(posixRename: Boolean, hardlink: Boolean, fsync: Boolean = true) = Capabilities(
-    write = true, rename = true, chmod = true, chown = true, symlink = true,
-    hardlink = hardlink, setModified = true, atomicReplace = posixRename, nativeMove = true,
+    write = true, chmod = true, chown = true, symlink = true,
+    hardlink = hardlink, setModified = true, nativeMove = true,
     emptyOnlyDelete = true, publishNoReplace = true, recoverableReplace = true, mayOverwrite = true,
     unflushedWrites = !fsync,
     note = buildList {

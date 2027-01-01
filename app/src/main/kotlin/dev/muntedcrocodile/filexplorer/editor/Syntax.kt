@@ -97,8 +97,6 @@ class Syntax(
 
         private const val JS_KW = "async await break case catch class const continue debugger default delete do else export extends finally for from function get if import in instanceof let new of return set static super switch this throw try typeof var void while with yield"
 
-        val all = listOf(PLAIN, C, CPP, JAVA, KOTLIN, PYTHON, SHELL, JS, TS, JSON, YAML, TOML, INI, XML, HTML, CSS, MARKDOWN, GO, RUST, SQL, DOCKERFILE, MAKEFILE)
-
         private val byExtension: Map<String, Syntax> = buildMap {
             fun put(s: Syntax, vararg ext: String) = ext.forEach { put(it, s) }
             put(C, "c", "h")

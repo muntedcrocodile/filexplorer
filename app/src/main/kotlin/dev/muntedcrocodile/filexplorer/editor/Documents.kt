@@ -65,14 +65,6 @@ sealed interface Opened {
     class Binary(override val location: Location, val size: Long?) : Opened
 }
 
-sealed interface ExternalState {
-    data object Unchanged : ExternalState
-    data class Changed(val size: Long?, val modified: Long?) : ExternalState
-    data object Missing : ExternalState
-}
-
-class SaveOutcome(val baseline: Baseline, val atomic: Boolean)
-
 /** Blocking file access for the editor. Call from Dispatchers.IO. */
 object Documents {
     const val SNIFF_BYTES = 8192
@@ -101,7 +93,7 @@ object Documents {
         else when (val decoded = TextCodec.decode(bytes, encoding)) {
             is DecodeResult.Ok -> if (!budget.permits(decoded.text)) Opened.LargeText(location, bytes.size.toLong(), encoding)
                 else Opened.Text(location, decoded.text, decoded.encoding, TextCodec.newlines(decoded.text), baseline)
-            is DecodeResult.Invalid -> if (!budget.permits(TextCodec.decodeForDisplay(bytes, TextEncoding.UTF8)))
+            is DecodeResult.Invalid -> if (!budget.permits(TextCodec.decodeForDisplay(bytes)))
                 Opened.LargeText(location, bytes.size.toLong(), encoding)
                 else Opened.UnknownEncoding(location, bytes, baseline, decoded.message)
         }
@@ -116,8 +108,7 @@ object Documents {
     }
 
     /** The file at the location changed beyond the bytes the editor may read to check it. */
-    class BeyondCheckLimit(val size: Long?, val modified: Long?) :
-        Exception("The file changed elsewhere and is too large to check")
+    class BeyondCheckLimit : Exception("The file changed elsewhere and is too large to check")
 
     /** Stateful charsets such as ISO-2022-JP add escape sequences around a character. The widest
      * installed encoder declares nine bytes per character. The rest covers a byte-order mark. */
@@ -135,9 +126,9 @@ object Documents {
         val entry = fs.statIfPresent(location) ?: return null
         if (entry.type != EntryType.FILE) throw FsException(FsError.UNSUPPORTED, "Only regular files can be replaced")
         val bound = maxOf(limit, expectedSize?.takeIf { it >= 0 } ?: 0L).coerceAtMost(checkCap)
-        if (entry.size != null && entry.size > bound) throw BeyondCheckLimit(entry.size, entry.modified)
+        if (entry.size != null && entry.size > bound) throw BeyondCheckLimit()
         val (size, hash) = fs.openInput(location).use { TextCodec.sha256(it, bound, checkActive) }
-        if (size > bound) throw BeyondCheckLimit(entry.size, entry.modified)
+        if (size > bound) throw BeyondCheckLimit()
         if (entry.size != null && size != entry.size || entry.version() != fs.statIfPresent(location)?.version()) {
             throw FsException(FsError.EXISTS, "File changed while checking it")
         }
@@ -149,26 +140,10 @@ object Documents {
             (expected.modified == null || current.modified == expected.modified) &&
             (expected.entry == null || expected.entry.version() == current.entry?.version())
 
-    fun checkExternal(fs: FileSystem, location: Location, baseline: Baseline): ExternalState {
-        val entry = fs.statIfPresent(location) ?: return ExternalState.Missing
-        // A differing size is a change without re-reading.
-        if (entry.size != null && entry.size != baseline.size) return ExternalState.Changed(entry.size, entry.modified)
-        val observed = try {
-            observe(fs, location, baseline.size)
-        } catch (e: BeyondCheckLimit) {
-            return ExternalState.Changed(e.size, e.modified)
-        } catch (e: FsException) {
-            if (e.error != FsError.UNSUPPORTED) throw e
-            return ExternalState.Changed(entry.size, entry.modified)
-        } ?: return ExternalState.Missing
-        return if (sameVersion(baseline, observed)) ExternalState.Unchanged
-        else ExternalState.Changed(observed.size, observed.modified)
-    }
-
     /** Null approval means the user agreed to recreate a missing file, never overwrite it. */
     internal fun save(
         fs: FileSystem, location: Location, bytes: ByteArray, approved: Baseline?, journal: SaveJournal, draft: Draft,
-    ): SaveOutcome = journal.exclusive(location) {
+    ): Baseline = journal.exclusive(location) {
         if (journal.pending(location)) throw FsException(FsError.IO, "Reopen to reconcile the interrupted save")
         val parent = fs.parent(location) ?: throw FsException(FsError.UNSUPPORTED, "No writable parent")
         val caps = fs.capabilities(parent)
@@ -232,7 +207,7 @@ object Documents {
             verified
         }
         journal.retireCompleted(fs, location)
-        SaveOutcome(Baseline(size, result.modified, hash, result), atomic = false)
+        Baseline(size, result.modified, hash, result)
     }
 
     internal fun saveCopy(
