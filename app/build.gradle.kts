@@ -40,8 +40,8 @@ android {
         minSdk = 35
         targetSdk = 37
         // tools/ci and F-Droid read these two lines as text, so keep them literal.
-        versionCode = 1001000
-        versionName = "1.0.1"
+        versionCode = 1100000
+        versionName = "1.1.0"
         ndk { abiFilters += if (emulatorSmoke) "x86_64" else "arm64-v8a" }
     }
     if (releaseSigningReady) {

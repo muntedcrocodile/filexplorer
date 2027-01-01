@@ -15,8 +15,8 @@ terminal and Linux. It ran Android 17, on a userdebug build of LineageOS, not th
 system. Test servers: OpenSSH, Samba and Apache (WebDAV); for SFTPGo and rclone only connecting and
 opening a file. The update from 0.2.1 was tested with builds signed with a test key. On GrapheneOS
 only the terminal with fish and Linux was tried, with an earlier test build. Not tried: TalkBack and
-other phones. The [notes of 1.0.1](docs/releases/v1.0.1.md) say what was tested again for that
-version.
+other phones. The notes of [1.0.1](docs/releases/v1.0.1.md) and [1.1.0](docs/releases/v1.1.0.md) say
+what was tested again for those versions.
 
 <!--
 Screenshots: remove this comment's markers once the files exist.
@@ -196,7 +196,10 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
     1.0.1 or earlier.
   - The editor can say that a file has changed when you open an unsaved draft.
 - If you choose **Replace** while moving a file from a server or a folder-picker folder, the
-  original is kept. The job's results say so.
+  original is kept. The job's results say so. This also happens when you cancel such a move, start it
+  again and replace the files that are already there.
+- If the app is stopped while it deletes files, for example because Android closes it, the file that it
+  was deleting at that moment can stay after **Resume**. The result names it. Delete it again.
 - Moving a folder that is on a WebDAV server or in a folder-picker folder leaves the source
   folders there. The job can still end as **Completed**, and its results say "Source folder
   kept". Files that were skipped or kept are still in those folders, so delete a folder
@@ -261,6 +264,9 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
 
 **Archives**
 
+- Before you extract an archive from a server, the app may ask to copy it to the phone first. If the app is
+  stopped during that copy, the job cannot go on, and asks you to cancel it and start a new extraction.
+  Once the copy is complete, **Resume** goes on.
 - Archives are read-only once created. RAR is not supported, and new 7z archives cannot
   be created. An encrypted ZIP hides the contents of its files but not their names.
 - Symbolic links are not extracted to shared storage, folder-picker folders or servers. Links
