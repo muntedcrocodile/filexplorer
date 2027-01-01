@@ -183,28 +183,28 @@ object ArchiveFileSystem : FileSystem {
             if (ArchiveErrors.passwordNeeded(e) != null) return false
             throw e
         }
-        opened.use {
-            val idx = opened.index
-            val sample = idx.nodes.values.asSequence().mapNotNull { it.member }
-                .filter { it.encrypted && it.type == EntryType.FILE && !it.hardLink }
-                .minByOrNull { it.size ?: Long.MAX_VALUE } ?: return true
-            return try {
-                opened.reader(container, password).use { r ->
-                    r.open(sample).use { input ->
-                        val buf = ByteArray(64 * 1024)
-                        var total = 0L
-                        // Read the whole (smallest) member so ZipCrypto/AES/7z integrity checks run.
-                        while (total < (16L shl 20)) { val n = input.read(buf); if (n < 0) break; total += n }
-                    }
-                }
-                true
-            } catch (e: FsException) {
-                if (ArchiveErrors.passwordNeeded(e) != null) false else throw e
-            }
-        }
+        return opened.use { decrypts(it, container, password) }
     }
 
-    private fun containerOf(location: Location) = if (location is Location.Archive) location.container else location
+    /** As [checkPassword], for an archive whose listing [password] has opened. */
+    internal fun decrypts(opened: Opened, container: Location, password: CharArray): Boolean {
+        val sample = opened.index.nodes.values.asSequence().mapNotNull { it.member }
+            .filter { it.encrypted && it.type == EntryType.FILE && !it.hardLink }
+            .minByOrNull { it.size ?: Long.MAX_VALUE } ?: return true
+        return try {
+            opened.reader(container, password).use { r ->
+                r.open(sample).use { input ->
+                    val buf = ByteArray(64 * 1024)
+                    var total = 0L
+                    // Read the whole (smallest) member so ZipCrypto/AES/7z integrity checks run.
+                    while (total < (16L shl 20)) { val n = input.read(buf); if (n < 0) break; total += n }
+                }
+            }
+            true
+        } catch (e: FsException) {
+            if (ArchiveErrors.passwordNeeded(e) != null) false else throw e
+        }
+    }
 
     private fun node(location: Location): Pair<ArchiveIndex, Node> {
         val a = arc(location)
@@ -305,39 +305,22 @@ object ArchiveFileSystem : FileSystem {
     override fun openInput(location: Location, offset: Long): InputStream {
         val a = arc(location)
         val opened = open(a.container)
-        return try {
-            openMember(a, offset, opened)
-        } catch (failure: Throwable) {
-            opened.close()
-            throw failure
-        }
-    }
-
-    private fun openMember(a: Location.Archive, offset: Long, opened: Opened): InputStream {
-        val start = opened.index.nodes[a.path] ?: throw FsException(FsError.NOT_FOUND, "Not found in archive: " + a.path)
-        if (start.isDir) throw FsException(FsError.IS_DIRECTORY, "Is a directory: ${a.path}")
-        val node = resolveLink(start, opened.index, a.container)
-            ?: throw FsException(FsError.NOT_FOUND, "The link ${start.path} points outside the archive or to a missing member")
-        if (node.isDir) throw FsException(FsError.IS_DIRECTORY, "Is a directory: ${node.path}")
-        val m = node.member!!
-        if (m.type != EntryType.FILE) throw FsException(FsError.UNSUPPORTED, "${node.path} is a special file and has no content")
-        val password = ArchivePasswords.get(a.container)
-        val reader = try {
-            opened.reader(a.container, password)
-        } catch (e: Throwable) {
-            password?.fill('\u0000')
-            throw e
-        }
-        fun release() {
-            try { reader.close() } finally { opened.close(); password?.fill('\u0000') }
+        var password: CharArray? = null
+        var reader: ArchiveReader? = null
+        fun release(check: Boolean) {
+            try {
+                reader?.close()
+                if (check) opened.source.check()
+            } finally {
+                opened.close()
+                password?.fill('\u0000')
+            }
         }
         try {
-            val stream = GuardedStream(reader.open(m), { it }) {
-                try {
-                    reader.close()
-                    opened.source.check()
-                } finally { opened.close(); password?.fill('\u0000') }
-            }
+            val node = content(a, opened.index)
+            password = ArchivePasswords.get(a.container)
+            reader = opened.reader(a.container, password)
+            val stream = GuardedStream(reader.open(node.member!!), { it }) { release(check = true) }
             opened.source.check()
             var left = offset
             while (left > 0) {
@@ -346,10 +329,21 @@ object ArchiveFileSystem : FileSystem {
                 left -= n
             }
             return stream
-        } catch (e: Throwable) {
-            release()
-            throw e
+        } catch (failure: Throwable) {
+            release(check = false)
+            throw failure
         }
+    }
+
+    /** The regular file that [a] is or links to. */
+    private fun content(a: Location.Archive, index: ArchiveIndex): Node {
+        val start = index.nodes[a.path] ?: throw FsException(FsError.NOT_FOUND, "Not found in archive: " + a.path)
+        if (start.isDir) throw FsException(FsError.IS_DIRECTORY, "Is a directory: ${a.path}")
+        val node = resolveLink(start, index, a.container)
+            ?: throw FsException(FsError.NOT_FOUND, "The link ${start.path} points outside the archive or to a missing member")
+        if (node.isDir) throw FsException(FsError.IS_DIRECTORY, "Is a directory: ${node.path}")
+        if (node.member!!.type != EntryType.FILE) throw FsException(FsError.UNSUPPORTED, "${node.path} is a special file and has no content")
+        return node
     }
 
     private fun readOnly(): Nothing = throw FsException(FsError.UNSUPPORTED, READ_ONLY)

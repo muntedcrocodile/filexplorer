@@ -31,18 +31,17 @@ enum class ArchiveFormat(val label: String, val extension: String, val canCreate
             ".tar" to TAR, ".zip" to ZIP, ".7z" to SEVEN_Z,
         )
 
-        /** Format implied by the file name, or null. */
-        fun byName(name: String): ArchiveFormat? {
+        private fun suffixOf(name: String): Pair<String, ArchiveFormat>? {
             val lower = name.lowercase()
-            return suffixes.firstOrNull { lower.endsWith(it.first) && lower.length > it.first.length }?.second
+            return suffixes.firstOrNull { lower.endsWith(it.first) && lower.length > it.first.length }
         }
 
+        /** Format implied by the file name, or null. */
+        fun byName(name: String): ArchiveFormat? = suffixOf(name)?.second
+
         /** Name without its archive extension ("photos.tar.gz" -> "photos"). */
-        fun baseName(name: String): String {
-            val lower = name.lowercase()
-            val suffix = suffixes.firstOrNull { lower.endsWith(it.first) && lower.length > it.first.length }?.first
-            return if (suffix != null) name.substring(0, name.length - suffix.length) else name.substringBeforeLast('.', name).ifEmpty { name }
-        }
+        fun baseName(name: String): String =
+            suffixOf(name)?.let { name.dropLast(it.first.length) } ?: name.substringBeforeLast('.', name).ifEmpty { name }
 
         /** Memory ceiling for LZMA/XZ decoders, so a crafted header cannot exhaust the heap. */
         const val DECODER_MEMORY_KIB = 256 * 1024
@@ -117,8 +116,7 @@ enum class ArchiveFormat(val label: String, val extension: String, val canCreate
         /** A TAR header has "ustar" at 257 or at least a valid header checksum. */
         fun looksLikeTar(h: ByteArray): Boolean {
             if (h.size < 512) return false
-            if (h[257] == 'u'.code.toByte() && h[258] == 's'.code.toByte() && h[259] == 't'.code.toByte() &&
-                h[260] == 'a'.code.toByte() && h[261] == 'r'.code.toByte()) return true
+            if (String(h, 257, 5, Charsets.ISO_8859_1) == "ustar") return true
             val stored = String(h, 148, 8, Charsets.ISO_8859_1).trim { it <= ' ' || it == '\u0000' }
             val expected = stored.toLongOrNull(8) ?: return false
             var sum = 0L

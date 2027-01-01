@@ -148,7 +148,7 @@ internal class ArchiveDestination(private val root: Location, private val ctx: J
     /** As [existing], in the folder from [at]. A decision based on it needs a walk before it takes effect. */
     fun look(parent: String, name: String): Entry? {
         checkName(name)
-        return DestinationOps.existing(fs, at(parent), name)
+        return entry(at(parent), name)
     }
 
     fun knows(rel: String) = pins.has(rel)
@@ -160,7 +160,7 @@ internal class ArchiveDestination(private val root: Location, private val ctx: J
         val name = ArchivePaths.nameOf(rel)
         checkName(name)
         val dir = ensure(parent, create)
-        val existing = DestinationOps.existing(fs, dir, name)
+        val existing = entry(dir, name)
         if (existing != null && existing.type != EntryType.DIRECTORY) {
             throw FsException(FsError.NOT_DIRECTORY, "Cannot extract through a link or file: " + rel)
         }
@@ -178,7 +178,23 @@ internal class ArchiveDestination(private val root: Location, private val ctx: J
 
     fun existing(parent: String, name: String): Entry? {
         checkName(name)
-        return DestinationOps.existing(fs, directory(parent), name)
+        return entry(directory(parent), name)
+    }
+
+    /** Not following links. Null when there is none. */
+    private fun entry(dir: Location, name: String): Entry? = try {
+        fs.stat(fs.child(dir, name))
+    } catch (e: FsException) {
+        if (e.error == FsError.NOT_FOUND) null else throw e
+    }
+
+    /** "name (1).ext", "name (2).ext", ... — the first name not present in [dir]. Keeps ".tar.gz" in one piece, and dotfiles whole. */
+    fun freeName(dir: Location, name: String): String {
+        val dot = name.lastIndexOf('.')
+        val base = if (ArchiveFormat.byName(name) != null) ArchiveFormat.baseName(name)
+            else if (dot <= 0 || dot == name.length - 1) name else name.substring(0, dot)
+        return (1..9999).asSequence().map { "$base ($it)${name.substring(base.length)}" }.firstOrNull { entry(dir, it) == null }
+            ?: throw FsException(FsError.EXISTS, "No free name for $name")
     }
 
     private fun checkName(name: String) {

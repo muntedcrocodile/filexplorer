@@ -103,8 +103,6 @@ object ExtractJob : JobKind {
         return id
     }
 
-    internal fun containerOf(archive: Location) = if (archive is Location.Archive) archive.container else archive
-
     /** Leaves one member out. Only the user's own choice is [ItemOutcome.SKIPPED]. */
     private class Skip(val reason: String, val outcome: ItemOutcome = ItemOutcome.FAILED) : Exception(reason)
 
@@ -512,7 +510,7 @@ object ExtractJob : JobKind {
             }
             val name = spec.optString("newDirectory")
             val path = if (name.isEmpty() || dest.existing("", name) == null) name
-                else DestinationOps.freeName(fs, destination, name)
+                else dest.freeName(destination, name)
             fun save() {
                 state.put("rootPath", path)
                 ctx.saveState()
@@ -660,7 +658,7 @@ object ExtractJob : JobKind {
             val dir = dest.directory(parent)
             return when (decision.choice) {
                 ConflictChoice.SKIP -> throw Skip(CHOSEN_SKIP, ItemOutcome.SKIPPED)
-                ConflictChoice.KEEP_BOTH -> DestinationOps.freeName(fs, dir, name) to null
+                ConflictChoice.KEEP_BOTH -> dest.freeName(dir, name) to null
                 ConflictChoice.REPLACE -> {
                     if (existing.type == EntryType.DIRECTORY) throw Skip("A directory with this name exists and cannot be replaced by a file")
                     name to existing

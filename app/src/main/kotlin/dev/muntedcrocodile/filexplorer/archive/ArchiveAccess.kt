@@ -31,7 +31,7 @@ object ArchiveAccess {
     /** The archives that have to be read to read [sources], outermost first. */
     private fun containersOf(sources: List<Location>): List<Location> =
         sources.mapNotNull { (it as? Location.Archive)?.container }.distinct()
-            .flatMap { container -> generateSequence(container) { (it as? Location.Archive)?.container }.toList().asReversed() }
+            .flatMap { container -> nesting(container).toList().asReversed() }
             .distinct()
 
     /**
@@ -152,12 +152,13 @@ object ArchiveAccess {
 
     private fun missingPassword(container: Location, paths: List<String>): PasswordNeeded? = try {
         ArchivePasswords.get(container).usePassword { password ->
-            val index = ArchiveFileSystem.open(container, password).use { it.index }
-            when {
-                paths.none { encrypted(index.nodes[it]) } -> null
-                password == null -> PasswordNeeded(container, false)
-                ArchiveFileSystem.checkPassword(archiveRootOf(container), password) -> null
-                else -> PasswordNeeded(container, true)
+            ArchiveFileSystem.open(container, password).use { opened ->
+                when {
+                    paths.none { encrypted(opened.index.nodes[it]) } -> null
+                    password == null -> PasswordNeeded(container, false)
+                    ArchiveFileSystem.decrypts(opened, container, password) -> null
+                    else -> PasswordNeeded(container, true)
+                }
             }
         }
     } catch (e: FsException) {
