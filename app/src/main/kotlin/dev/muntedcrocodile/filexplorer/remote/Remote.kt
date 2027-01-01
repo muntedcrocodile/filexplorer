@@ -105,40 +105,21 @@ object Remote {
     )
 
     /** Credentials typed into the editor (not yet saved); asks for anything missing. */
-    private class FormCredentials(private val secrets: Secrets) : RemoteCredentials {
+    private class FormCredentials(private var secrets: Secrets) : RemoteCredentials {
         var accepted: TrustedHostKey? = null
-        private var password = secrets.password
-        private var key = secrets.privateKey
-        private var passphrase = secrets.passphrase
 
-        private fun ask(make: (Long) -> RemotePrompt): String =
-            RemotePrompts.ask(make(RemotePrompts.nextId())).typed().value
-
-        override fun password(c: Connection, retry: Boolean): String {
-            if (!retry) password?.let { return it }
-            return ask { RemotePrompt.Password(it, c.label, c.address, c.username, retry, canSave = false) }.also { password = it }
-        }
-        override fun privateKey(c: Connection, retry: Boolean): String {
-            if (!retry) key?.let { return it }
-            return ask { RemotePrompt.PrivateKey(it, c.label, c.address, retry, canSave = false) }.also { key = it }
-        }
-        override fun passphrase(c: Connection, retry: Boolean): String {
-            if (!retry) passphrase?.let { return it }
-            return ask { RemotePrompt.KeyPassphrase(it, c.label, c.address, retry, canSave = false) }.also { passphrase = it }
-        }
+        private fun secret(c: Connection, kind: SecretKind, retry: Boolean): String = secrets[kind].takeIf { !retry }
+            ?: RemotePrompts.askSecret(c, kind, retry, canSave = false).typed().value
+                .also { secrets = secrets.merge(Secrets(mapOf(kind to it))) }
+        override fun password(c: Connection, retry: Boolean) = secret(c, SecretKind.PASSWORD, retry)
+        override fun privateKey(c: Connection, retry: Boolean) = secret(c, SecretKind.PRIVATE_KEY, retry)
+        override fun passphrase(c: Connection, retry: Boolean) = secret(c, SecretKind.PASSPHRASE, retry)
         override fun rejected(c: Connection, password: Boolean, privateKey: Boolean, passphrase: Boolean) {
-            if (password) this.password = null
-            if (privateKey) this.key = null
-            if (passphrase) this.passphrase = null
+            secrets = secrets.without(secretKinds(password, privateKey, passphrase))
         }
-        override fun trustNewHostKey(c: Connection, key: TrustedHostKey): Boolean =
-            RemotePrompts.withTrustLock(c) {
-                val a = RemotePrompts.ask(RemotePrompt.TrustHostKey(RemotePrompts.nextId(),
-                    c.label, c.address, key.algorithm, key.fingerprint))
-                if (a != PromptAnswer.Accept) return@withTrustLock false
-                accepted = key
-                true
-            }
+        override fun trustNewHostKey(c: Connection, key: TrustedHostKey): Boolean = RemotePrompts.withTrustLock(c) {
+            (RemotePrompts.askTrust(c, key) == PromptAnswer.Accept).also { if (it) accepted = key }
+        }
     }
 
     /**

@@ -115,7 +115,7 @@ class ConnectionStore(dir: File, secretDir: File, private val cipher: SecretCiph
         val session = (previous?.secrets ?: saved).merge(entered)
         val sameCredentials = previous == null || previous.secrets == session
         if (old != null && sameCredentials && !Remote.needsReconnect(old, conn)) conn.inheritSessions(old)
-        val memoryOnly = if (conn.saveSecrets) previous?.memoryOnly?.without(entered) ?: Secrets() else session
+        val memoryOnly = if (conn.saveSecrets) previous?.memoryOnly?.without(entered.kinds) ?: Secrets() else session
         commit(conn, saved, session, memoryOnly)
         return conn
     }
@@ -141,12 +141,8 @@ class ConnectionStore(dir: File, secretDir: File, private val cipher: SecretCiph
 
     @Synchronized fun remember(id: String, update: Secrets) {
         val c = get(id) ?: return
-        remember(c, update, c.saveSecrets)
-    }
-
-    @Synchronized internal fun remember(c: Connection, update: Secrets, save: Boolean) {
         val now = snapshot(c)
-        accept(c, now.revision, now.edit, update, if (save) update else Secrets())
+        accept(c, now.revision, now.edit, update, if (c.saveSecrets) update else Secrets())
     }
 
     /**
@@ -164,7 +160,7 @@ class ConnectionStore(dir: File, secretDir: File, private val cipher: SecretCiph
         if (old.edit != edit || (old.revision != revision && !known)) throw FsException(FsError.AUTH, "Credentials changed. Sign in again.")
         if (entered.isEmpty || (old.revision != revision && optedIn.isEmpty)) return old
         val session = old.secrets.merge(entered)
-        val memoryOnly = old.memoryOnly.merge(entered).without(optedIn)
+        val memoryOnly = old.memoryOnly.merge(entered).without(optedIn.kinds)
         if (optedIn.isEmpty) {
             RemoteCancellation.commit { memory[c.id] = CredentialSnapshot(session, ++nextRevision, memoryOnly, old.edit) }
         } else {
@@ -173,24 +169,17 @@ class ConnectionStore(dir: File, secretDir: File, private val cipher: SecretCiph
         return memory.getValue(c.id)
     }
 
-    @Synchronized fun forget(id: String, password: Boolean = false, privateKey: Boolean = false, passphrase: Boolean = false) {
-        val c = get(id) ?: return
-        val left = forget(c, snapshot(c).revision, Secrets("".takeIf { password }, "".takeIf { privateKey }, "".takeIf { passphrase }))
-        // Asked for from outside a sign-in, so it counts as an edit.
-        if (left != null) memory[id] = left.copy(edit = ++nextRevision)
-    }
-
     /** An old failure must never erase a newer replacement or an independent saved field. */
-    @Synchronized internal fun forget(c: Connection, revision: Long, mask: Secrets): CredentialSnapshot? {
+    @Synchronized internal fun forget(c: Connection, revision: Long, kinds: Set<SecretKind>): CredentialSnapshot? {
         RemoteCancellation.current?.check()
         val conn = current(c)
         val old = snapshot(conn)
         if (old.revision != revision) return null
-        if (mask.isEmpty) return old
-        val session = old.secrets.without(mask)
-        val memoryOnly = old.memoryOnly.without(mask)
+        if (kinds.isEmpty()) return old
+        val session = old.secrets.without(kinds)
+        val memoryOnly = old.memoryOnly.without(kinds)
         val saved = readSaved(conn)
-        val remaining = saved.without(mask.without(old.memoryOnly))
+        val remaining = saved.without(kinds - old.memoryOnly.kinds)
         if (saved == remaining) {
             RemoteCancellation.commit { memory[c.id] = CredentialSnapshot(session, ++nextRevision, memoryOnly, old.edit) }
         } else commit(conn, remaining, session, memoryOnly, old.edit)
@@ -208,9 +197,6 @@ class ConnectionStore(dir: File, secretDir: File, private val cipher: SecretCiph
         onChanged(expected, updated)
         return true
     }
-
-    @Synchronized fun hasSavedSecrets(id: String): Boolean =
-        get(id)?.let { runCatching { !readSaved(it).isEmpty }.getOrDefault(false) } ?: false
 
     private fun aad(c: Connection) = "filexplorer:2:${c.id.length}:${c.id}:${c.fingerprint}".toByteArray()
 

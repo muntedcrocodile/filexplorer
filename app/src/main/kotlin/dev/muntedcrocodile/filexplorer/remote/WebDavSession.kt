@@ -165,10 +165,8 @@ class WebDavSession internal constructor(
             val tm = trustManager(conn.caCertificatePem)
             val ssl = SSLContext.getInstance("TLS").apply { init(null, arrayOf(tm), null) }
             val base = baseUrl(conn)
-            var attempt = 0
-            while (true) {
-                val pw = login.password(conn, retry = attempt > 0)
-                val auth = HttpAuth(conn.username, pw, base.host, base.port,
+            return login.withPassword(conn) { password ->
+                val auth = HttpAuth(conn.username, password, base.host, base.port,
                     onAuthenticated = { login.authenticated(conn) }, onSending = { login.sendingPassword(conn) })
                 val http = OkHttpClient.Builder()
                     .socketFactory(LocalNetworkSockets)
@@ -180,20 +178,12 @@ class WebDavSession internal constructor(
                 val s = WebDavSession(conn, http, base, auth)
                 val hook = RemoteCancellation.current?.onCancel(s::abort)
                 try {
-                    s.stat("/").also { if (it.type != EntryType.DIRECTORY) throw FsException(FsError.NOT_DIRECTORY, "The server folder ${conn.basePath} is not a WebDAV folder") }
-                    return s
-                } catch (e: FsException) {
-                    s.close()
-                    if (e.error == FsError.AUTH && (e.cause as? HttpStatus)?.code == 401 && auth.rejectedPassword) {
-                        RemoteCancellation.current?.check()
-                        login.rejected(conn, password = true)
-                        if (++attempt < 3) continue
-                        throw FsException(FsError.AUTH, "The server did not accept the user name or password.", e)
-                    }
-                    throw e
+                    if (s.stat("/").type != EntryType.DIRECTORY) throw FsException(FsError.NOT_DIRECTORY, "The server folder ${conn.basePath} is not a WebDAV folder")
+                    s
                 } catch (e: Throwable) {
                     s.close()
-                    throw e
+                    val refused = e is FsException && e.error == FsError.AUTH && (e.cause as? HttpStatus)?.code == 401 && auth.rejectedPassword
+                    throw if (refused) PasswordRejected(e) else e
                 } finally {
                     hook?.close()
                 }

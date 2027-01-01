@@ -24,6 +24,7 @@ import net.schmizz.sshj.sftp.SFTPException
 import net.schmizz.sshj.transport.TransportException
 import net.schmizz.sshj.transport.verification.HostKeyVerifier
 import net.schmizz.sshj.userauth.UserAuthException
+import net.schmizz.sshj.userauth.keyprovider.KeyProvider
 import net.schmizz.sshj.userauth.method.AuthKeyboardInteractive
 import net.schmizz.sshj.userauth.method.AuthNone
 import net.schmizz.sshj.userauth.method.AuthPassword
@@ -260,23 +261,41 @@ object Ssh {
             throw FsException(FsError.AUTH, "The server did not require a password for this account.")
         }
         val methods = listOf("password", "keyboard-interactive")
-        repeat(3) { retry ->
-            if (methods.none { it in auth.allowed }) anotherFactor()
-            val pw = login.password(conn, retry > 0)
+        login.withPassword(conn, before = { if (methods.none { it in auth.allowed }) anotherFactor() }) { pw ->
             var rejected = false
             for (method in methods) {
                 if (method !in auth.allowed) continue
                 val exchange = PasswordExchange(conn.username, pw)
-                if (attempt(method, exchange)) return
+                if (attempt(method, exchange)) return@withPassword
                 if (exchange.submitted) {
                     if (method !in auth.allowed) anotherFactor()
                     rejected = true
                 }
             }
             if (!rejected) anotherFactor()
-            login.rejected(conn, password = true)
+            throw PasswordRejected()
         }
-        throw FsException(FsError.AUTH, "The server did not accept the user name or password.")
+    }
+
+    /** Asks at most three times, for a new key or a new passphrase. */
+    private fun loadKey(client: SSHClient, conn: Connection, login: RemoteCredentials): KeyProvider {
+        var text = login.privateKey(conn, retry = false)
+        var attempt = 0
+        while (true) {
+            var asked = false
+            try {
+                return client.loadKeys(text, null as String?, finder { asked = true; login.passphrase(conn, retry = attempt > 0) })
+                    .also { it.private } // decrypt now so a wrong passphrase is reported here
+            } catch (e: FsException) {
+                throw e
+            } catch (e: Exception) {
+                RemoteCancellation.current?.check()
+                login.rejected(conn, privateKey = !asked, passphrase = asked)
+                if (++attempt == 3) throw FsException(FsError.AUTH, if (asked) "The key passphrase was not correct."
+                    else "The private key could not be read. Use an OpenSSH or PEM private key.", e)
+                if (!asked) text = login.privateKey(conn, retry = true)
+            }
+        }
     }
 
     /**
@@ -344,37 +363,13 @@ object Ssh {
                     }
                 })
                 SftpAuth.KEY -> {
-                    var keyText = login.privateKey(conn, retry = false)
-                    var attempt = 0
-                    while (true) {
-                        var asked = false
-                        val provider = try {
-                            val kp = client.loadKeys(keyText, null as String?, finder { asked = true; login.passphrase(conn, retry = attempt > 0) })
-                            kp.private // decrypt now so a wrong passphrase is reported here
-                            kp
-                        } catch (e: FsException) {
-                            throw e
-                        } catch (e: Exception) {
-                            if (asked) {
-                                RemoteCancellation.current?.check()
-                                login.rejected(conn, passphrase = true)
-                                if (++attempt >= 3) throw FsException(FsError.AUTH, "The key passphrase was not correct.", e)
-                                continue
-                            }
-                            RemoteCancellation.current?.check()
-                            login.rejected(conn, privateKey = true)
-                            if (++attempt >= 3) throw FsException(FsError.AUTH, "The private key could not be read. Use an OpenSSH or PEM private key.", e)
-                            keyText = login.privateKey(conn, retry = true)
-                            continue
-                        }
-                        try {
-                            client.authPublickey(conn.username, provider)
-                            break
-                        } catch (e: UserAuthException) {
-                            checkAuthTransport(e, client.isConnected)
-                            if (client.userAuth.hadPartialSuccess()) anotherFactor()
-                            throw FsException(FsError.AUTH, "The server did not accept this key for user ${conn.username}.", e)
-                        }
+                    val key = loadKey(client, conn, login)
+                    try {
+                        client.authPublickey(conn.username, key)
+                    } catch (e: UserAuthException) {
+                        checkAuthTransport(e, client.isConnected)
+                        if (client.userAuth.hadPartialSuccess()) anotherFactor()
+                        throw FsException(FsError.AUTH, "The server did not accept this key for user ${conn.username}.", e)
                     }
                 }
             }

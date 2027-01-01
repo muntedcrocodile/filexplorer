@@ -81,24 +81,18 @@ class SmbSession private constructor(
                 if (conn.smbRequireEncryption && !connection.negotiatedProtocol.dialect.isSmb3x) {
                     throw FsException(FsError.UNSUPPORTED, "The server does not support encrypted SMB 3 connections")
                 }
-                var attempt = 0
-                var authenticated: Session? = null
-                while (authenticated == null) {
-                    val pw = creds.password(conn, retry = attempt > 0)
+                val session = creds.withPassword(conn) { password ->
                     try {
-                        authenticated = connection.authenticate(AuthenticationContext(conn.username, pw.toCharArray(), conn.domain.ifBlank { null }))
+                        connection.authenticate(AuthenticationContext(conn.username, password.toCharArray(), conn.domain.ifBlank { null }))
                     } catch (e: SMBApiException) {
-                        if (e.status == NtStatus.STATUS_ACCESS_DENIED) {
-                            throw FsException(FsError.AUTH, "The server refused the sign-in for this account. It may require security settings this connection does not meet.", e)
+                        throw when (e.status) {
+                            NtStatus.STATUS_ACCESS_DENIED -> FsException(FsError.AUTH,
+                                "The server refused the sign-in for this account. It may require security settings this connection does not meet.", e)
+                            NtStatus.STATUS_LOGON_FAILURE -> PasswordRejected(e)
+                            else -> e
                         }
-                        if (e.status == NtStatus.STATUS_LOGON_FAILURE) {
-                            RemoteCancellation.current?.check()
-                            creds.rejected(conn, password = true)
-                            if (++attempt >= 3) throw FsException(FsError.AUTH, "The server did not accept the user name or password.", e)
-                        } else throw e
                     }
                 }
-                val session: Session = authenticated
                 if (conn.smbRequireEncryption && !session.shouldEncryptData()) {
                     runCatching { session.close() }
                     throw FsException(FsError.UNSUPPORTED, "The server does not offer encryption, and this connection requires it.")

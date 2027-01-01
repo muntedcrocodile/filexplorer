@@ -145,40 +145,32 @@ data class Connection(
     }
 }
 
+/** What a sign-in can ask for. [key] is its name in an encrypted record. */
+enum class SecretKind(internal val key: String) { PASSWORD("password"), PRIVATE_KEY("privateKey"), PASSPHRASE("passphrase") }
+
 /** Credentials for one connection. Never logged, never part of a Location or job record. */
-data class Secrets(
-    val password: String? = null,
-    val privateKey: String? = null,
-    val passphrase: String? = null,
-) {
-    val isEmpty get() = password == null && privateKey == null && passphrase == null
+data class Secrets(private val values: Map<SecretKind, String>) {
+    constructor(password: String? = null, privateKey: String? = null, passphrase: String? = null) : this(buildMap {
+        password?.let { put(SecretKind.PASSWORD, it) }
+        privateKey?.let { put(SecretKind.PRIVATE_KEY, it) }
+        passphrase?.let { put(SecretKind.PASSPHRASE, it) }
+    })
 
-    internal fun without(mask: Secrets) = Secrets(
-        password.takeIf { mask.password == null },
-        privateKey.takeIf { mask.privateKey == null },
-        passphrase.takeIf { mask.passphrase == null },
-    )
+    operator fun get(kind: SecretKind): String? = values[kind]
+    val password get() = this[SecretKind.PASSWORD]
+    val privateKey get() = this[SecretKind.PRIVATE_KEY]
+    val passphrase get() = this[SecretKind.PASSPHRASE]
+    val kinds get() = values.keys
+    val isEmpty get() = values.isEmpty()
 
-    fun merge(other: Secrets) = Secrets(
-        password = other.password ?: password,
-        privateKey = other.privateKey ?: privateKey,
-        passphrase = other.passphrase ?: passphrase,
-    )
-
-    fun toJson(): JSONObject = JSONObject().apply {
-        password?.let { put("password", it) }
-        privateKey?.let { put("privateKey", it) }
-        passphrase?.let { put("passphrase", it) }
-    }
-
+    internal fun without(kinds: Set<SecretKind>) = Secrets(values - kinds)
+    fun merge(other: Secrets) = Secrets(values + other.values)
+    fun toJson() = JSONObject(values.mapKeys { it.key.key })
     override fun toString() = "Secrets(redacted)"
 
     companion object {
-        fun fromJson(o: JSONObject) = Secrets(
-            password = o.optString("password").takeIf { o.has("password") },
-            privateKey = o.optString("privateKey").takeIf { o.has("privateKey") },
-            passphrase = o.optString("passphrase").takeIf { o.has("passphrase") },
-        )
+        fun fromJson(o: JSONObject) =
+            Secrets(SecretKind.entries.filter { o.has(it.key) }.associateWith { o.getString(it.key) })
     }
 }
 
