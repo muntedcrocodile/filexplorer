@@ -25,7 +25,7 @@ import kotlinx.coroutines.launch
  *   host key, CA, signing or encryption …) calls [reconnect], which stops in-flight reads.
  *
  * Label and other cosmetic edits do nothing. Everything runs on [dispatcher], never Main
- * (`Thumbnails.clearScope` is blocking disk I/O).
+ * (a wipe is blocking disk I/O).
  */
 class RemoteThumbInvalidation(
     private val connections: Flow<List<Connection>>,

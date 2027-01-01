@@ -8,8 +8,7 @@ import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.jobs.JobSnapshot
 import dev.muntedcrocodile.filexplorer.thumbs.FakeCodec
 import dev.muntedcrocodile.filexplorer.thumbs.MemoryThumbCache
-import dev.muntedcrocodile.filexplorer.thumbs.ThumbLoad
-import dev.muntedcrocodile.filexplorer.thumbs.ThumbnailSource
+import dev.muntedcrocodile.filexplorer.thumbs.ThumbLoaders
 import dev.muntedcrocodile.filexplorer.thumbs.ThumbPlans
 import dev.muntedcrocodile.filexplorer.thumbs.ThumbRequest
 import dev.muntedcrocodile.filexplorer.thumbs.ThumbState
@@ -64,18 +63,13 @@ class RemoteSourcePipelineTest {
     private val source by lazy {
         RemoteThumbnailSource(
             RemoteThumbFetcher(borrower, JobPressure(jobs), decoders, PrivateTempFiles(File(tmp.root, "staging"))),
-            RemoteThumbScopes(File(tmp.root, "scopes.json")), { true }, { refreshes.incrementAndGet() },
-        )
+            RemoteThumbScopes(File(tmp.root, "scopes.json")),
+        ) { true }
     }
 
     private val pipeline by lazy {
-        ThumbnailPipeline(MemoryThumbCache(1_000_000, codec::byteCount), null, scope).apply {
-            register(object : ThumbnailSource {
-                override fun owns(location: Location) = location is Location.Local
-                override suspend fun load(load: ThumbLoad) = codec.bitmap()
-            })
-            register(source)
-        }
+        ThumbnailPipeline(MemoryThumbCache(1_000_000, codec::byteCount), null, scope,
+            ThumbLoaders({ codec.bitmap() }, { null }, source::load, onRefresh = { refreshes.incrementAndGet() }))
     }
 
     @After fun stop() = scope.cancel()
@@ -87,7 +81,7 @@ class RemoteSourcePipelineTest {
     @Test fun remoteLoadsWaitingForAJobDoNotHoldUpLocalThumbnails() = runBlocking {
         jobs.value = listOf(jobOn("a"))
         // More waiting remote tiles than the pipeline has load permits.
-        val waiting = (1..ThumbnailPipeline.LOAD_PARALLELISM * 3).map { pipeline.request(remote("r$it.pdf"), 64) }
+        val waiting = (1..ThumbLoaders.LOCAL_PERMITS * 3).map { pipeline.request(remote("r$it.pdf"), 64) }
         assertTrue(pipeline.request(localFile("here.jpg"), 64).settled() is ThumbState.Ready)
         assertTrue(waiting.all { it.state.value == ThumbState.Loading })
         jobs.value = emptyList()

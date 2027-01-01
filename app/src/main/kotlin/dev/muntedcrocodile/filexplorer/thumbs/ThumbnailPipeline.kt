@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.thumbs
 
-import android.graphics.Bitmap
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import kotlinx.coroutines.CancellationException
@@ -16,23 +15,10 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.withContext
-import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Optional marker for sources that bound their own loads (the remote fetch limiter). The core
- * then calls [ThumbnailSource.load] directly instead of queueing it behind the local limiter.
- */
-interface SelfLimitingThumbnailSource : ThumbnailSource
-
-/** Optional hook for sources that hold loads back after a failure (an unreachable host). */
-interface RefreshableThumbnailSource : ThumbnailSource {
-    /** The user pressed Refresh: failed loads are about to be retried. Must not block. */
-    fun onRefresh()
-}
-
-/**
- * Thrown by [ThumbnailSource.load] when nothing could be attempted for now (no usable session
+ * Thrown by a loader when nothing could be attempted for now (no usable session
  * without asking the user). Shown as [ThumbState.Icon], not a failure, but asked again on Refresh.
  */
 class NoThumbnailYet : Exception("No preview for now")
@@ -48,8 +34,7 @@ interface ThumbRequest {
 /**
  * The thumbnail core: serves memory and disk cache hits,
  * shares one load per key among concurrent requesters (reference counted, cancelled when the last
- * one releases), schedules source loads newest-first on a bounded limiter, and remembers failures
- * for the session until [retryFailed].
+ * one releases), and remembers failures for the session until [retryFailed].
  *
  * A cancelled load never populates a cache and never becomes [ThumbState.Failed].
  */
@@ -58,11 +43,9 @@ class ThumbnailPipeline(
     private val disk: DiskThumbCache?,
     /** Runs loads; its dispatcher should allow blocking I/O. */
     private val scope: CoroutineScope,
-    loadParallelism: Int = LOAD_PARALLELISM,
+    private val loaders: ThumbLoaders,
     diskParallelism: Int = DISK_PARALLELISM,
 ) {
-    private val sources = CopyOnWriteArrayList<ThumbnailSource>()
-    private val loadLimiter = LifoLimiter(loadParallelism)
     private val diskLimiter = LifoLimiter(diskParallelism)
     /** Each waiting write keeps its bitmap in memory, outside the memory cache's limit. */
     private val pendingWrites = Semaphore(MAX_PENDING_WRITES)
@@ -84,9 +67,6 @@ class ThumbnailPipeline(
 
     /** Currently requested keys that failed (shown with "!" until Refresh). */
     val failed: StateFlow<Int> = failedCount.asStateFlow()
-
-    /** Adds a source after those already registered; the first source that owns the location loads it. */
-    fun register(source: ThumbnailSource) { sources.add(source) }
 
     fun request(entry: Entry, px: Int): ThumbRequest {
         require(px > 0) { "px must be positive" }
@@ -114,7 +94,7 @@ class ThumbnailPipeline(
 
     /** Forgets session failures and [NoThumbnailYet] icons, and reloads those still on screen (Refresh). */
     fun retryFailed() {
-        sources.forEach { (it as? RefreshableThumbnailSource)?.onRefresh() }
+        loaders.onRefresh()
         synchronized(lock) {
             val again = slots.values.filter { it.state.value is ThumbState.Failed || it.key in notYetKeys }
             failedKeys.clear()
@@ -125,39 +105,26 @@ class ThumbnailPipeline(
     }
 
     /** Wipes memory, disk and remembered outcomes; requested keys reload. Blocking disk I/O. */
-    fun clearAll() {
-        synchronized(lock) {
-            clearEpoch++
-            memory.clear()
-            failedKeys.clear()
-            iconKeys.clear()
-            notYetKeys.clear()
-        }
-        disk?.clearAll()
-        synchronized(lock) {
-            // A load that read a pre-wipe disk file while the wipe ran must not stay cached.
-            clearEpoch++
-            memory.clear()
-            slots.values.forEach(::startLoad)
-            updateCounts()
-        }
-    }
+    fun clearAll() = clear(null) { disk?.clearAll() }
 
     /** Wipes one scope (a remote connection id, or [ThumbKey.SCOPE_LOCAL]/[ThumbKey.SCOPE_DOCUMENT]). Blocking disk I/O. */
-    fun clearScope(scope: String) {
-        synchronized(lock) {
-            scopeEpochs[scope] = (scopeEpochs[scope] ?: 0) + 1
-            memory.removeScope(scope)
-            failedKeys.keys.removeAll { it.scope == scope }
-            iconKeys.keys.removeAll { it.scope == scope }
-            notYetKeys.keys.removeAll { it.scope == scope }
+    fun clearScope(scope: String) = clear(scope) { disk?.clearScope(scope) }
+
+    private fun clear(scope: String?, wipeDisk: () -> Unit) {
+        fun covers(key: ThumbKey) = scope == null || key.scope == scope
+        fun wipeMemory() {
+            if (scope == null) clearEpoch++ else scopeEpochs[scope] = (scopeEpochs[scope] ?: 0) + 1
+            if (scope == null) memory.clear() else memory.removeScope(scope)
         }
-        disk?.clearScope(scope)
+        synchronized(lock) {
+            wipeMemory()
+            for (outcomes in listOf(failedKeys, iconKeys, notYetKeys)) outcomes.keys.removeAll(::covers)
+        }
+        wipeDisk()
         synchronized(lock) {
             // A load that read a pre-wipe disk file while the wipe ran must not stay cached.
-            scopeEpochs[scope] = (scopeEpochs[scope] ?: 0) + 1
-            memory.removeScope(scope)
-            slots.values.filter { it.key.scope == scope }.forEach(::startLoad)
+            wipeMemory()
+            slots.values.filter { covers(it.key) }.forEach(::startLoad)
             updateCounts()
         }
     }
@@ -167,7 +134,6 @@ class ThumbnailPipeline(
 
     private inner class Slot(val load: ThumbLoad) {
         val key get() = load.key
-        val source = sources.first { it.owns(load.location) }
         var refs = 0
         var released = false
         /** Bumped on every (re)start so a superseded load cannot publish. */
@@ -205,9 +171,7 @@ class ThumbnailPipeline(
                 fromDisk = true
                 ThumbState.Ready(cached)
             } else {
-                val bitmap = if (slot.source is SelfLimitingThumbnailSource) slot.source.load(slot.load)
-                else loadLimiter.withPermit { slot.source.load(slot.load) }
-                if (bitmap == null) ThumbState.Icon(ThumbPlans.NO_PREVIEW) else ThumbState.Ready(bitmap)
+                loaders.load(slot.load)?.let { ThumbState.Ready(it) } ?: ThumbState.Icon(ThumbPlans.NO_PREVIEW)
             }
         } catch (e: CancellationException) {
             // Our own cancellation propagates; a source's internal timeout is a failure.
@@ -278,8 +242,6 @@ class ThumbnailPipeline(
     }
 
     companion object {
-        /** Local and document-provider loads at once. */
-        const val LOAD_PARALLELISM = 3
         const val DISK_PARALLELISM = 2
         /** Thumbnails being written to disk or waiting for it, at most. */
         const val MAX_PENDING_WRITES = 32

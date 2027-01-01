@@ -2,11 +2,10 @@
 package dev.muntedcrocodile.filexplorer.thumbs
 
 import android.graphics.Bitmap
-import dev.muntedcrocodile.filexplorer.fs.Location
 
 /*
  * Shared contract for the thumbnail pipeline (ADR-0020). The core owns caching, dedupe,
- * scheduling and cancellation; [thumbPlan] decides and the sources decode.
+ * scheduling and cancellation; [thumbPlan] decides and [ThumbLoaders] decode.
  * The UI only renders [ThumbState].
  */
 
@@ -44,19 +43,4 @@ data class ThumbKey(
         const val SCOPE_LOCAL = "local"
         const val SCOPE_DOCUMENT = "document"
     }
-}
-
-/**
- * Produces thumbnails for some location kinds. Implementations never write, never prompt
- * (credentials, host keys, consent), open only regular files, and bound every read.
- */
-interface ThumbnailSource {
-    fun owns(location: Location): Boolean
-
-    /**
-     * Decodes a thumbnail whose shorter edge is at least the requested px (callers crop to fill) and whose
-     * longer edge is bounded. Cooperatively cancellable. Returns null for "no preview after all"
-     * (becomes [ThumbState.Icon]); throws for failure (becomes [ThumbState.Failed]).
-     */
-    suspend fun load(load: ThumbLoad): Bitmap?
 }

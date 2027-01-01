@@ -12,6 +12,7 @@ import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import dev.muntedcrocodile.filexplorer.thumbs.MemoryThumbCache
+import dev.muntedcrocodile.filexplorer.thumbs.ThumbLoaders
 import dev.muntedcrocodile.filexplorer.thumbs.ThumbState
 import dev.muntedcrocodile.filexplorer.thumbs.ThumbnailPipeline
 import dev.muntedcrocodile.filexplorer.thumbs.loadOf
@@ -180,16 +181,18 @@ class SourcesTest {
         }
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         try {
-            val pipeline = ThumbnailPipeline(MemoryThumbCache(1_000_000) { 1 }, null, scope)
-            pipeline.register(LocalThumbnailSource(FakeDecoders(), { FakeFile(ByteArray(0)) }))
-            pipeline.register(DocumentThumbnailSource(stalled, FakeDecoders()))
+            val pipeline = ThumbnailPipeline(MemoryThumbCache(1_000_000) { 1 }, null, scope, ThumbLoaders(
+                local = LocalThumbnailSource(FakeDecoders(), { FakeFile(ByteArray(0)) })::load,
+                document = DocumentThumbnailSource(stalled, FakeDecoders())::load,
+                remote = { null },
+            ))
             val docs = (1..5).map { pipeline.request(entry(Location.Document(doc.treeUri, "primary:d$it.jpg"), "d$it.jpg"), 96) }
-            withTimeout(5_000) { while (providerCalls.get() < DocumentThumbnailSource.PARALLELISM) delay(10) }
+            withTimeout(5_000) { while (providerCalls.get() < ThumbLoaders.DOCUMENT_PERMITS) delay(10) }
             val locals = (1..6).map { pipeline.request(entry(Location.Local("/d/l$it.jpg"), "l$it.jpg"), 96) }
             withTimeout(5_000) { locals.forEach { r -> r.state.first { it !is ThumbState.Loading } } }
             assertTrue(locals.all { it.state.value is ThumbState.Icon })
             assertTrue(docs.all { it.state.value is ThumbState.Loading })
-            assertEquals(DocumentThumbnailSource.PARALLELISM, providerCalls.get())
+            assertEquals(ThumbLoaders.DOCUMENT_PERMITS, providerCalls.get())
             docs.forEach { it.release() }
             locals.forEach { it.release() }
         } finally {

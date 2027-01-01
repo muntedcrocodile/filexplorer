@@ -65,15 +65,12 @@ internal class FakeCodec : ThumbCodec {
     }
 }
 
-/** Scriptable source that records every load start and cancellation. */
-internal class FakeSource(var loader: suspend (ThumbLoad) -> Bitmap? = { null }) : ThumbnailSource {
+/** Scriptable loader that records every load start and cancellation. */
+internal class FakeSource(var loader: suspend (ThumbLoad) -> Bitmap? = { null }) {
     val started: MutableList<String> = Collections.synchronizedList(ArrayList())
     val cancelled: MutableList<String> = Collections.synchronizedList(ArrayList())
 
-    /** Behind every kind of location. */
-    override fun owns(location: Location) = true
-
-    override suspend fun load(load: ThumbLoad): Bitmap? {
+    suspend fun load(load: ThumbLoad): Bitmap? {
         started += load.location.name
         try {
             return loader(load)
@@ -82,6 +79,9 @@ internal class FakeSource(var loader: suspend (ThumbLoad) -> Bitmap? = { null })
             throw e
         }
     }
+
+    /** The production routing and permits, with this behind every kind of location. */
+    fun loaders(localPermits: Int = ThumbLoaders.LOCAL_PERMITS) = ThumbLoaders(::load, ::load, ::load, localPermits)
 }
 
 internal fun loadOf(entry: Entry, px: Int) = thumbPlan(entry, px) as ThumbLoad
