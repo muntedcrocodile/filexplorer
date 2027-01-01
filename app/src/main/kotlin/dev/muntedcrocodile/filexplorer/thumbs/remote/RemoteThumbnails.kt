@@ -44,7 +44,6 @@ class RemoteThumbnails private constructor(
             val borrower = PoolIdleSessionBorrower(sessions)
             val temp = PrivateTempFiles.under(app.cacheDir)
             val fetcher = RemoteThumbFetcher(
-                policy = RemoteThumbPolicy(),
                 borrower = borrower,
                 pressure = JobPressure(JobManager.jobs),
                 decoders = AndroidRemoteDecoders(app),

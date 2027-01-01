@@ -8,12 +8,10 @@ import android.os.Bundle
 import android.os.CancellationSignal
 import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
-import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.thumbs.LifoLimiter
 import dev.muntedcrocodile.filexplorer.thumbs.SelfLimitingThumbnailSource
-import dev.muntedcrocodile.filexplorer.thumbs.SourcePlan
-import dev.muntedcrocodile.filexplorer.thumbs.ThumbKey
+import dev.muntedcrocodile.filexplorer.thumbs.ThumbLoad
 import java.io.FileDescriptor
 import java.io.FileNotFoundException
 import java.io.IOException
@@ -102,7 +100,7 @@ class ResolverDocumentAccess(private val resolver: ContentResolver) : DocumentAc
 /**
  * Thumbnails for [Location.Document] entries. Media and PDFs ask the provider first (cancelled
  * with the coroutine) and fall back to decoding a verified regular-file descriptor; text heads
- * come from a bounded read; APKs are skipped (package parsing needs a local path).
+ * come from a bounded read.
  *
  * Self-limiting: document loads run under their own small [LifoLimiter], never the core's shared
  * one. A provider descriptor that ignores cancellation (an appfuse proxy blocking in the
@@ -113,49 +111,30 @@ class DocumentThumbnailSource(
     private val decoders: ThumbDecoders,
     private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val newSignal: () -> CancellationSignal = ::CancellationSignal,
-    parallelism: Int = PARALLELISM,
 ) : SelfLimitingThumbnailSource {
-    private val limiter = LifoLimiter(parallelism)
+    private val limiter = LifoLimiter(PARALLELISM)
 
-    override fun plan(entry: Entry): SourcePlan {
-        if (entry.location !is Location.Document) return SourcePlan.NotMine
-        regularFilePlan(entry)?.let { return it }
-        return when (ThumbKinds.classify(entry.name, entry.mimeType)) {
-            null -> SourcePlan.Skip(ThumbKinds.NO_THUMBNAIL)
-            ThumbKind.APK -> SourcePlan.Skip(SkipReasons.APK_ON_PROVIDER)
-            else -> SourcePlan.Try
-        }
-    }
+    override fun owns(location: Location) = location is Location.Document
 
-    override fun keyOf(entry: Entry, px: Int): ThumbKey = keyFor(ThumbKey.SCOPE_DOCUMENT, entry, px)
+    override suspend fun load(load: ThumbLoad): Bitmap? = limiter.withPermit { loadPermitted(load) }
 
-    override suspend fun load(entry: Entry, px: Int): Bitmap? {
-        require(px > 0) { "px must be positive" }
-        if (plan(entry) != SourcePlan.Try) return null
-        val doc = entry.location as Location.Document
-        val kind = ThumbKinds.classify(entry.name, entry.mimeType) ?: return null
-        return limiter.withPermit { loadPermitted(doc, kind, px) }
-    }
-
-    private suspend fun loadPermitted(doc: Location.Document, kind: ThumbKind, px: Int): Bitmap? {
+    private suspend fun loadPermitted(load: ThumbLoad): Bitmap? {
+        val doc = load.location as Location.Document
         val signal = newSignal()
-        if (kind == ThumbKind.TEXT) {
-            return blockingCancellable(dispatcher, signal::cancel) {
-                val lines = TextHead.lines(access.readHead(doc, TextHead.MAX_BYTES, signal))
-                if (lines.all { it.isBlank() }) null else decoders.textTile(lines, px)
-            }
+        if (load.kind == ThumbKind.TEXT) return blockingCancellable(dispatcher, signal::cancel) {
+            decoders.textHead(access.readHead(doc, TextHead.MAX_BYTES, signal), load.px)
         }
         val provided = try {
-            blockingCancellable(dispatcher, signal::cancel) { access.providerThumbnail(doc, px, signal) }
+            blockingCancellable(dispatcher, signal::cancel) { access.providerThumbnail(doc, load.px, signal) }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             currentCoroutineContext().ensureActive()
             null // provider has no thumbnail support, failed or timed out: decode ourselves
         }
-        if (provided != null) return decoders.fit(provided, px)
+        if (provided != null) return decoders.fit(provided, load.px)
         return blockingCancellable(dispatcher, signal::cancel) {
-            access.openRegular(doc, signal)?.use { file -> decoders.decode(kind, file.fd, px) }
+            access.openRegular(doc, signal)?.use { file -> decoders.decode(load.kind, file.fd, load.px) }
         }
     }
 

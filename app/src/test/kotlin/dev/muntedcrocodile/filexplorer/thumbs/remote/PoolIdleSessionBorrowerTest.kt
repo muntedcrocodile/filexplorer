@@ -24,6 +24,7 @@ import dev.muntedcrocodile.filexplorer.remote.httpChain
 import dev.muntedcrocodile.filexplorer.remote.httpReply
 import dev.muntedcrocodile.filexplorer.thumbs.LifoLimiter
 import dev.muntedcrocodile.filexplorer.thumbs.NoThumbnailYet
+import dev.muntedcrocodile.filexplorer.thumbs.loadOf
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -275,8 +276,8 @@ class PoolIdleSessionBorrowerTest {
         override fun pdfPage(file: File, px: Int) = codec.bitmap()
     }
 
-    private fun bitmapFetcher(b: IdleSessionBorrower = borrower()) = RemoteThumbFetcher(RemoteThumbPolicy(), b,
-        JobPressure(jobs), bitmaps, PrivateTempFiles(File(tmp.root, "thumbs-tmp")), limiter = limiter)
+    private fun bitmapFetcher(b: IdleSessionBorrower = borrower()) = RemoteThumbFetcher(b, JobPressure(jobs), bitmaps,
+        PrivateTempFiles(File(tmp.root, "thumbs-tmp")), limiter = limiter)
 
     private val jobs = MutableStateFlow<List<JobSnapshot>>(emptyList())
     private val limiter = LifoLimiter(RemoteThumbFetcher.MAX_PARALLEL)
@@ -288,8 +289,8 @@ class PoolIdleSessionBorrowerTest {
         override fun pdfPage(file: File, px: Int) = "pdf:${file.length()}"
     }
 
-    private fun fetcher(b: IdleSessionBorrower) = RemoteThumbFetcher(RemoteThumbPolicy(), b,
-        JobPressure(jobs), decoders, PrivateTempFiles(File(tmp.root, "thumbs-tmp")), limiter = limiter)
+    private fun fetcher(b: IdleSessionBorrower) = RemoteThumbFetcher(b, JobPressure(jobs), decoders,
+        PrivateTempFiles(File(tmp.root, "thumbs-tmp")), limiter = limiter)
 
     private fun location(path: String, conn: Connection = profile) = Location.Remote(conn.id, path, conn.address, conn.fingerprint)
 
@@ -467,8 +468,8 @@ class PoolIdleSessionBorrowerTest {
 
     @Test fun aTimedOutFetchDropsItsSession() = runBlocking {
         signedIn()
-        val f = RemoteThumbFetcher(RemoteThumbPolicy(), borrower(), JobPressure(jobs),
-            decoders, PrivateTempFiles(File(tmp.root, "thumbs-tmp")), deadlineMillis = 300, limiter = limiter)
+        val f = RemoteThumbFetcher(borrower(), JobPressure(jobs), decoders,
+        PrivateTempFiles(File(tmp.root, "thumbs-tmp")), deadlineMillis = 300, limiter = limiter)
         val slow = entry("slow.pdf", bytes(5000)).also { files.getValue("/m/slow.pdf").dripMillis = 20 }
         try { f.fetch(slow, 64); fail() } catch (e: ThumbFetchTimeout) { /* Failed */ }
         assertEquals("pdf:100", f.fetch(entry("next.pdf", bytes(100)), 64))
@@ -493,11 +494,10 @@ class PoolIdleSessionBorrowerTest {
     @Test fun pipelineRefreshAfterARefusalMakesNoSecondAttempt() = runBlocking {
         signedIn("stale")
         serverPassword = "right"
-        val source = RemoteThumbnailSource(bitmapFetcher())
+        val source = RemoteThumbnailSource(bitmapFetcher(), RemoteThumbScopes(File(tmp.root, "scopes.json")), store::matches)
         val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.IO)
         val pipeline = dev.muntedcrocodile.filexplorer.thumbs.ThumbnailPipeline(
-            dev.muntedcrocodile.filexplorer.thumbs.MemoryThumbCache(1_000_000, codec::byteCount), null, scope)
-        pipeline.register(source)
+            dev.muntedcrocodile.filexplorer.thumbs.MemoryThumbCache(1_000_000, codec::byteCount), null, scope).also { it.register(source) }
         val tiles = (1..6).map { entry("t$it.pdf", bytes(100)) }
         fun showAll() = tiles.map { pipeline.request(it, 64) }
         suspend fun settle(requests: List<dev.muntedcrocodile.filexplorer.thumbs.ThumbRequest>) {
@@ -513,8 +513,8 @@ class PoolIdleSessionBorrowerTest {
         scope.cancel()
     }
 
-    private fun slowFetcher(deadline: Long = 300) = RemoteThumbFetcher(RemoteThumbPolicy(), borrower(signInMillis = deadline),
-        JobPressure(jobs), decoders, PrivateTempFiles(File(tmp.root, "thumbs-tmp")), deadlineMillis = deadline, limiter = limiter)
+    private fun slowFetcher(deadline: Long = 300) = RemoteThumbFetcher(borrower(signInMillis = deadline), JobPressure(jobs), decoders,
+        PrivateTempFiles(File(tmp.root, "thumbs-tmp")), deadlineMillis = deadline, limiter = limiter)
 
     // ---- the deadline covers connect, sign-in and open ----
 
@@ -1341,11 +1341,11 @@ class PoolIdleSessionBorrowerTest {
         val source = RemoteThumbnailSource(bitmapFetcher(), scopes = scopes, matches = store::matches)
         val outdated = profile.copy(host = "old-host")
         // An icon that Refresh may re-ask (the user can re-point the connection back), still without I/O.
-        try { source.load(entry("old.pdf", bytes(10), conn = outdated), 64); fail() } catch (e: NoThumbnailYet) { /* Icon */ }
+        try { source.load(loadOf(entry("old.pdf", bytes(10), conn = outdated), 64)); fail() } catch (e: NoThumbnailYet) { /* Icon */ }
         assertTrue(scopes.recorded().isEmpty())
         assertEquals(0, opened.get())
         val current = entry("new.pdf", bytes(10))
-        assertTrue(source.load(current, 64) != null)
+        assertTrue(source.load(loadOf(current, 64)) != null)
         assertEquals(mapOf(profile.id to setOf(RemoteThumbScopes.hash(profile.fingerprint))), scopes.recorded())
     }
 }

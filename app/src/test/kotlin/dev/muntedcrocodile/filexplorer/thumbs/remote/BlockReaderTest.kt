@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.thumbs.remote
 
+import dev.muntedcrocodile.filexplorer.thumbs.ThumbPlans
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -29,7 +30,7 @@ class BlockReaderTest {
      * 25 MiB budget, though each reopen wastes read-ahead.
      */
     @Test fun seekHeavyVideoKeepsWireBytesWithinTheBudget() {
-        val size = RemoteThumbPolicy.MAX_BYTES.toInt()
+        val size = ThumbPlans.REMOTE_MAX_BYTES.toInt()
         val file = ReadAheadFile(bytes(size))
         val reader = CappedReader({ file.open(it) }, size.toLong())
         val blocks = BlockReader(reader, size.toLong())
@@ -42,7 +43,7 @@ class BlockReaderTest {
         }
         reader.close()
         assertTrue(blocks.failure is ThumbFetchException) // the budget, not the deadline, stopped it
-        assertTrue("wire ${file.wire}", file.wire <= RemoteThumbPolicy.MAX_BYTES)
+        assertTrue("wire ${file.wire}", file.wire <= ThumbPlans.REMOTE_MAX_BYTES)
         assertTrue(file.wire <= reader.wireBytes)
         assertTrue(file.opens > 3)
     }

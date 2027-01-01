@@ -6,6 +6,7 @@ import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.jobs.JobSnapshot
 import dev.muntedcrocodile.filexplorer.thumbs.LifoLimiter
+import dev.muntedcrocodile.filexplorer.thumbs.ThumbPlans
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -74,7 +75,7 @@ class RemoteThumbFetcherTest {
     private val limiter = LifoLimiter(RemoteThumbFetcher.MAX_PARALLEL)
 
     private fun fetcher(deadline: Long = RemoteThumbFetcher.DEADLINE_MILLIS) =
-        RemoteThumbFetcher(RemoteThumbPolicy(), server, JobPressure(jobs), decoders, PrivateTempFiles(File(tmp.root, "thumbs-tmp")), deadline, limiter)
+        RemoteThumbFetcher(server, JobPressure(jobs), decoders, PrivateTempFiles(File(tmp.root, "thumbs-tmp")), deadline, limiter = limiter)
 
     private fun put(conn: String, name: String, data: ByteArray, reported: Long? = data.size.toLong()): Entry {
         server.files["$conn:/m/$name"] = FakeFile(data)
@@ -146,7 +147,7 @@ class RemoteThumbFetcherTest {
     }
 
     @Test fun skippedEntriesAreNeverFetched() = runBlocking {
-        val e = put("c1", "huge.jpg", bytes(10), reported = RemoteThumbPolicy.MAX_BYTES + 1)
+        val e = put("c1", "huge.jpg", bytes(10), reported = ThumbPlans.REMOTE_MAX_BYTES + 1)
         assertNull(fetcher().fetch(e, 128))
         assertEquals(0, server.borrowsOf("c1"))
     }
@@ -175,7 +176,7 @@ class RemoteThumbFetcherTest {
 
     /** With the limiter the app uses: more fetches than two would crowd a phone's link and the servers. */
     @Test fun twoFetchesRunAtOnceAppWide() = runBlocking {
-        val f = RemoteThumbFetcher(RemoteThumbPolicy(), server, JobPressure(jobs), decoders, PrivateTempFiles(File(tmp.root, "thumbs-tmp")))
+        val f = RemoteThumbFetcher(server, JobPressure(jobs), decoders, PrivateTempFiles(File(tmp.root, "thumbs-tmp")))
         val gate = CountDownLatch(1)
         val names = (1..4).map { "c$it" }
         val all = names.map { c ->
@@ -234,7 +235,7 @@ class RemoteThumbFetcherTest {
                 return server.withIdleSession(target, block)
             }
         }
-        val f = RemoteThumbFetcher(RemoteThumbPolicy(), refusing, JobPressure(jobs), decoders, PrivateTempFiles(File(tmp.root, "thumbs-tmp")), limiter = limiter)
+        val f = RemoteThumbFetcher(refusing, JobPressure(jobs), decoders, PrivateTempFiles(File(tmp.root, "thumbs-tmp")), limiter = limiter)
         val e = put("c1", "a.pdf", bytes(100))
         val one = async(Dispatchers.Default) { f.fetch(e, 64) }
         delay(100)

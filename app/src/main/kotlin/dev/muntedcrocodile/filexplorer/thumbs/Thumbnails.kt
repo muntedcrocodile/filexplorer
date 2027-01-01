@@ -50,7 +50,7 @@ object Thumbnails {
 
     /** Current state without starting a load (null when a load would be needed). No I/O. */
     fun peek(entry: Entry, px: Int): ThumbState? {
-        val current = pipeline ?: return ThumbState.Icon(ThumbnailPipeline.NO_PREVIEW)
+        val current = pipeline ?: return ThumbState.Icon(ThumbPlans.NO_PREVIEW)
         return current.peek(entry, px)
     }
 
@@ -73,7 +73,7 @@ object Thumbnails {
     fun usedBytes(): Long = pipeline?.usedBytes() ?: 0
 
     private object Unavailable : ThumbRequest {
-        override val state: StateFlow<ThumbState> = MutableStateFlow<ThumbState>(ThumbState.Icon(ThumbnailPipeline.NO_PREVIEW)).asStateFlow()
+        override val state: StateFlow<ThumbState> = MutableStateFlow<ThumbState>(ThumbState.Icon(ThumbPlans.NO_PREVIEW)).asStateFlow()
         override fun release() = Unit
     }
 }

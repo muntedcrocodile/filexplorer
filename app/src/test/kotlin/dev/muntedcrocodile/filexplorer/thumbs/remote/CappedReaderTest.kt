@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.thumbs.remote
 
+import dev.muntedcrocodile.filexplorer.thumbs.ThumbPlans
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -19,7 +20,7 @@ import java.util.concurrent.TimeUnit
 
 class CappedReaderTest {
     /** No read-ahead slack: these tests check delivered bytes; read-ahead has its own tests below. */
-    private fun reader(file: FakeFile, reported: Long? = file.data.size.toLong(), budget: Long = RemoteThumbPolicy.MAX_BYTES, chunk: Int = 1000) =
+    private fun reader(file: FakeFile, reported: Long? = file.data.size.toLong(), budget: Long = ThumbPlans.REMOTE_MAX_BYTES, chunk: Int = 1000) =
         CappedReader({ file.open(it) }, reported, budget, chunk, readAheadSlack = 0)
 
     // ---- read-ahead: each stream may pull up to the slack past what it delivered ----
@@ -41,7 +42,7 @@ class CappedReaderTest {
     @Test fun anUnderReportingServerCannotPassTheCapThroughReadAhead() {
         val mib = 1024L * 1024
         val chunk = 64 * 1024
-        val cap = RemoteThumbPolicy.MAX_BYTES
+        val cap = ThumbPlans.REMOTE_MAX_BYTES
         val reported = 20 * mib
         val server = ReadAheadFile(bytes((24 * mib).toInt())) // SSHJ-like read-ahead, stopped only by the real end
         val r = CappedReader({ server.open(it) }, reported)
