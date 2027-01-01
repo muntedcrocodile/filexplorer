@@ -50,14 +50,9 @@ internal fun listDirectory(path: String, open: () -> DirectoryReader, entry: (St
             problems.joinToString(". ") else null)
 }
 
-// Linux errno values. Android's OsConstants are zero in host unit tests.
-private const val EPERM = 1
-private const val ENOENT = 2
-private const val EACCES = 13
-
 internal fun listingError(path: String, e: DirectoryReadException) = when (e.code) {
-    EACCES, EPERM -> FsException(FsError.ACCESS_DENIED, "Android does not allow this app to list $path", e)
-    ENOENT -> FsException(FsError.NOT_FOUND, "Not found: $path", e)
+    Errno.EACCES, Errno.EPERM -> FsException(FsError.ACCESS_DENIED, "Android does not allow this app to list $path", e)
+    Errno.ENOENT -> FsException(FsError.NOT_FOUND, "Not found: $path", e)
     else -> FsException(FsError.IO, "Cannot read directory $path", e)
 }
 

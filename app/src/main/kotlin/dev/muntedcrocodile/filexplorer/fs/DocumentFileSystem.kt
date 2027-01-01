@@ -10,7 +10,6 @@ import android.provider.DocumentsContract.Document
 import android.system.ErrnoException
 import android.system.Os
 import android.webkit.MimeTypeMap
-import dev.muntedcrocodile.filexplorer.jobs.SignOfLife
 import dev.muntedcrocodile.filexplorer.ops.externalPath
 import dev.muntedcrocodile.filexplorer.remote.RemoteCancellation
 import java.io.FileNotFoundException
@@ -18,7 +17,6 @@ import java.io.FileOutputStream
 import java.io.FilterOutputStream
 import java.io.InputStream
 import java.io.OutputStream
-import java.security.MessageDigest
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 
@@ -199,9 +197,7 @@ class DocumentFileSystem internal constructor(
     override fun child(dir: Location, name: String): Location {
         val d = doc(dir)
         // Provider ids are opaque: find the child by listing instead of constructing an id.
-        val listing = listFully(dir)
-        if (!listing.complete) throw FsException(FsError.IO, "Incomplete document listing")
-        val matches = listing.entries.filter { it.name == name }
+        val matches = listFully(dir).allEntries().filter { it.name == name }
         if (matches.size > 1) throw FsException(FsError.EXISTS, "Ambiguous document name: $name")
         val match = matches.singleOrNull()
             ?: throw FsException(FsError.NOT_FOUND, "No entry named \"$name\" in \"${label(d)}\"")
@@ -248,26 +244,22 @@ class DocumentFileSystem internal constructor(
     }
 
     private fun flushing(d: Location.Document, out: OutputStream) = documentOutput(out, fsync = {
-        if (out !is FileOutputStream) EINVAL
+        if (out !is FileOutputStream) Errno.EINVAL
         else try { Os.fsync(out.fd); 0 } catch (e: ErrnoException) { e.errno }
     }, onUnsupported = { unflushed.add(d.treeUri) })
 
     override fun createDirectory(dir: Location, name: String) = create(dir, name, Document.MIME_TYPE_DIR)
 
-    override fun createFile(dir: Location, name: String): Location = createFile(dir, name, null)
+    override fun createFile(dir: Location, name: String) = createFile(dir, name, null)
 
-    internal fun createFile(dir: Location, name: String, onCreated: ((Location.Document) -> Unit)?): Location {
-        val ext = name.substringAfterLast('.', "").lowercase()
-        val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
-        return create(dir, name, mime, onCreated)
-    }
+    internal fun createFile(dir: Location, name: String, onCreated: ((Location.Document) -> Unit)?) =
+        create(dir, name, mimeTypeOf(name), onCreated)
 
     private fun create(dir: Location, name: String, mime: String, onCreated: ((Location.Document) -> Unit)? = null): Location {
         validateName(name)
-        val before = listFully(dir)
-        if (!before.complete) throw FsException(FsError.IO, "Incomplete document listing")
-        if (before.entries.any { it.name == name }) throw FsException(FsError.EXISTS, "Already exists: $name")
-        return createChecked(dir, name, mime, onCreated) { id -> before.entries.any { it.location == id } }
+        val before = listFully(dir).allEntries()
+        if (before.any { it.name == name }) throw FsException(FsError.EXISTS, "Already exists: $name")
+        return createChecked(dir, name, mime, onCreated) { id -> before.any { it.location == id } }
     }
 
     internal fun createChecked(
@@ -390,12 +382,6 @@ internal fun documentListing(
     return Listing(entries, totalBlocks = null, complete = !(unread || loading || failed), note = note)
 }
 
-// Linux errno values. OsConstants reads as 0 in host tests.
-private const val EBADF = 9
-private const val EINVAL = 22
-private const val ENOSYS = 38
-private const val EOPNOTSUPP = 95
-
 /**
  * Flushes a document to storage before closing it (ADR-0013). [fsync] returns an errno, or 0.
  * Use Os.fsync for it: FileDescriptor.sync drops the errno, which separates a pipe or proxy
@@ -414,7 +400,7 @@ internal fun documentOutput(out: OutputStream, fsync: () -> Int, onUnsupported: 
                 it.flush()
                 when (val errno = fsync()) {
                     0 -> {}
-                    EBADF, EINVAL, ENOSYS, EOPNOTSUPP -> onUnsupported()
+                    Errno.EBADF, Errno.EINVAL, Errno.ENOSYS, Errno.EOPNOTSUPP -> onUnsupported()
                     else -> {
                         val reason = when (val failure = errnoFailure(errno)) {
                             Failure.FULL, Failure.READ_ONLY, Failure.STORAGE_GONE -> failure
@@ -475,35 +461,12 @@ internal fun FileSystem.publishDocument(
         requireDocumentName(name, created)
         if (child(dir, name) != target) throw FsException(FsError.EXISTS, "Document name conflict: $name")
         onCreated(created)
-        val digest = MessageDigest.getInstance("SHA-256")
-        val count = java.security.DigestInputStream(SignOfLife.reading(openInput(staged)), digest).use { data ->
-            openOutput(target).use { output ->
-                var copied = 0L
-                val buffer = ByteArray(256 * 1024)
-                while (true) {
-                    check()
-                    val n = data.read(buffer)
-                    check()
-                    if (n < 0) break
-                    output.write(buffer, 0, n)
-                    copied += n
-                }
-                copied
-            }
+        val sent = openInput(staged).use { data ->
+            openOutput(target).use { readContent(data, check, it::write) }
         }
         val written = stat(target)
-        val expected = digest.digest()
-        SignOfLife.reading(openInput(target)).use { input ->
-            val buffer = ByteArray(256 * 1024)
-            while (true) {
-                check()
-                val n = input.read(buffer)
-                check()
-                if (n < 0) break
-                digest.update(buffer, 0, n)
-            }
-        }
-        if ((source.size != null && source.size != count) || !expected.contentEquals(digest.digest()) ||
+        val readBack = openInput(target).use { readContent(it, check) }
+        if ((source.size != null && source.size != sent.size) || readBack != sent ||
             written.location != target || stat(target) != written ||
             child(dir, name) != target || stat(staged) != source) {
             throw FsException(FsError.IO, "Could not verify the published document")
@@ -522,6 +485,13 @@ internal fun FileSystem.publishDocument(
             "Publication failed. Check destination $name and stage ${source.name}. ${describe(failure, name)}", failure)
     }
 }
+
+private fun mimeTypeOf(name: String) =
+    MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase()) ?: "application/octet-stream"
+
+/** A name that is missing from a partial listing may still be taken. */
+private fun Listing.allEntries(): List<Entry> =
+    if (complete) entries else throw FsException(FsError.IO, "Incomplete document listing")
 
 internal fun verifyCreatedDocument(name: String, id: String, stat: () -> Entry) {
     val created = try { stat() } catch (failure: Exception) {
@@ -558,9 +528,7 @@ internal class DocumentTransfer(
     private val directories = HashMap<Location, Index>()
 
     private fun index(dir: Location) = directories.getOrPut(dir) {
-        val contents = backend.list(dir)
-        if (!contents.complete) throw FsException(FsError.IO, "Incomplete document listing")
-        Index(contents.entries)
+        Index(backend.list(dir).allEntries())
     }
 
     override fun child(dir: Location, name: String): Location {
@@ -581,9 +549,7 @@ internal class DocumentTransfer(
         if (name in index.names) throw FsException(FsError.EXISTS, "Already exists: $name")
         try {
             val created = if (backend is DocumentFileSystem) {
-                val mime = if (folder) Document.MIME_TYPE_DIR else
-                    MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase())
-                        ?: "application/octet-stream"
+                val mime = if (folder) Document.MIME_TYPE_DIR else mimeTypeOf(name)
                 backend.createChecked(dir, name, mime, occupied = index.ids::contains)
             } else if (folder) backend.createDirectory(dir, name) else backend.createFile(dir, name)
             if (created == dir || backend.stat(created).name != name)

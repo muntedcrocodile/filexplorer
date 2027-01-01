@@ -169,6 +169,7 @@ internal object Errno {
     const val ENOENT = 2
     const val EIO = 5
     const val ENXIO = 6
+    const val EBADF = 9
     const val EACCES = 13
     const val EBUSY = 16
     const val EEXIST = 17
