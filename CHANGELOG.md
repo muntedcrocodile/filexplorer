@@ -8,9 +8,20 @@ from another storage app.
 
 ## [Unreleased]
 
+## [1.1.1] - 2027-01-02
+
+Updating from an earlier version keeps your settings, connections, drafts and home folder. Linux in the
+terminal is the same as in 1.0.0.
+
+### Security
+
+- In 1.1.0 and earlier, an APK file made for that purpose could probably crash the app when a folder showed its
+  icon. An APK whose icon is nested extremely deeply now gets no preview.
+
 ### Changed
 
-- An APK whose icon is nested extremely deeply gets no preview.
+- The app has the complete licence texts of the programs in its terminal. The encryption methods Kalyna and BIKE,
+  which it never used, are no longer in it.
 
 ### Fixed
 
@@ -531,7 +542,8 @@ development builds, never in a released version.
 - SSH terminals do not follow the file list, and Android may end them in the background. The
   local shell does not save its history.
 
-[Unreleased]: https://github.com/muntedcrocodile/filexplorer/compare/v1.1.0...main
+[Unreleased]: https://github.com/muntedcrocodile/filexplorer/compare/v1.1.1...main
+[1.1.1]: https://github.com/muntedcrocodile/filexplorer/releases/tag/v1.1.1
 [1.1.0]: https://github.com/muntedcrocodile/filexplorer/releases/tag/v1.1.0
 [1.0.1]: https://github.com/muntedcrocodile/filexplorer/releases/tag/v1.0.1
 [1.0.0]: https://github.com/muntedcrocodile/filexplorer/releases/tag/v1.0.0
