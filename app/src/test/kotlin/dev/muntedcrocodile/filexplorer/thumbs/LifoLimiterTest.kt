@@ -3,13 +3,19 @@ package dev.muntedcrocodile.filexplorer.thumbs
 
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.job
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Test
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.random.Random
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class LifoLimiterTest {
@@ -67,5 +73,23 @@ class LifoLimiterTest {
         launch { limiter.withPermit { ran = true } }
         advanceUntilIdle()
         assertEquals(true, ran)
+    }
+
+    @Test fun neverExceedsPermitsAcrossThreads() = runBlocking {
+        val limiter = LifoLimiter(2)
+        val now = AtomicInteger()
+        val peak = AtomicInteger()
+        (1..60).map { i ->
+            launch(Dispatchers.Default) {
+                limiter.withPermit {
+                    peak.accumulateAndGet(now.incrementAndGet(), ::maxOf)
+                    delay(Random(i).nextLong(1, 4))
+                    now.decrementAndGet()
+                }
+            }
+        }.joinAll()
+        assertEquals(2, peak.get())
+        assertEquals(0, limiter.running)
+        assertEquals(0, limiter.queued)
     }
 }

@@ -5,10 +5,11 @@ import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.jobs.JobSnapshot
-import dev.muntedcrocodile.filexplorer.jobs.JobStatus
+import dev.muntedcrocodile.filexplorer.thumbs.LifoLimiter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
@@ -68,14 +69,12 @@ class RemoteThumbFetcherTest {
     }
 
     private val jobs = MutableStateFlow<List<JobSnapshot>>(emptyList())
-    // Test jobs name their connection in the title.
-    private val pressure = SnapshotJobPressure(jobs) { setOf(it.title) }
     private val server = Server()
     private val decoders = Decoders()
-    private val limiter = RemoteThumbLimiter()
+    private val limiter = LifoLimiter(RemoteThumbFetcher.MAX_PARALLEL)
 
     private fun fetcher(deadline: Long = RemoteThumbFetcher.DEADLINE_MILLIS) =
-        RemoteThumbFetcher(RemoteThumbPolicy(), server, limiter, pressure, decoders, PrivateTempFiles(File(tmp.root, "thumbs-tmp")), deadline)
+        RemoteThumbFetcher(RemoteThumbPolicy(), server, JobPressure(jobs), decoders, PrivateTempFiles(File(tmp.root, "thumbs-tmp")), deadline, limiter)
 
     private fun put(conn: String, name: String, data: ByteArray, reported: Long? = data.size.toLong()): Entry {
         server.files["$conn:/m/$name"] = FakeFile(data)
@@ -85,7 +84,7 @@ class RemoteThumbFetcherTest {
     private fun file(conn: String, name: String) = server.files.getValue("$conn:/m/$name")
 
     private fun busy(vararg connections: String) {
-        jobs.value = connections.map { JobSnapshot("j-$it", "ops.transfer", it, JobStatus.RUNNING) }
+        jobs.value = connections.map { jobOn(it) }
     }
 
     @Test fun usesTheEmbeddedExifThumbnailFromTheHeadOnly() = runBlocking {
@@ -115,7 +114,7 @@ class RemoteThumbFetcherTest {
         }
         decoders.videoFailure = IllegalArgumentException("setDataSource failed")
         try { fetcher().fetch(put("c1", "v.mp4", bytes(500)), 128); fail() } catch (ex: IllegalArgumentException) { /* Failed */ }
-        assertEquals(0, limiter.active)
+        assertEquals(0, limiter.running)
     }
 
     @Test fun aBrokenEmbeddedThumbnailFallsBackToThePicture() = runBlocking {
@@ -157,7 +156,7 @@ class RemoteThumbFetcherTest {
         val e = put("c1", "p.jpg", bytes(100))
         assertNull(fetcher().fetch(e, 128)) // null = ThumbState.Icon, not Failed
         assertEquals(1, server.borrowsOf("c1"))
-        assertEquals(0, limiter.active)
+        assertEquals(0, limiter.running)
     }
 
     @Test fun jobPressureBlocksNewFetchesOnThatConnectionOnly() = runBlocking {
@@ -169,9 +168,27 @@ class RemoteThumbFetcherTest {
         delay(100)
         assertFalse(one.isCompleted)
         assertEquals(0, server.borrowsOf("c1"))
-        assertEquals(0, limiter.active) // a blocked fetch holds no permit
+        assertEquals(0, limiter.running) // a blocked fetch holds no permit
         jobs.value = emptyList()
         assertEquals("pdf:1000", withTimeout(5000) { one.await() })
+    }
+
+    /** With the limiter the app uses: more fetches than two would crowd a phone's link and the servers. */
+    @Test fun twoFetchesRunAtOnceAppWide() = runBlocking {
+        val f = RemoteThumbFetcher(RemoteThumbPolicy(), server, JobPressure(jobs), decoders, PrivateTempFiles(File(tmp.root, "thumbs-tmp")))
+        val gate = CountDownLatch(1)
+        val names = (1..4).map { "c$it" }
+        val all = names.map { c ->
+            val e = put(c, "a.pdf", bytes(100))
+            file(c, "a.pdf").gate = gate
+            async(Dispatchers.Default) { f.fetch(e, 64) }
+        }
+        fun reading() = names.count { file(it, "a.pdf").reading.count == 0L }
+        withTimeout(5000) { while (reading() < 2) delay(5) }
+        delay(100)
+        assertEquals(2, reading())
+        gate.countDown()
+        assertEquals(List(4) { "pdf:100" }, withTimeout(5000) { all.awaitAll() })
     }
 
     @Test fun jobPressureCancelsInFlightFetchesOnThatConnectionOnly() = runBlocking {
@@ -184,7 +201,7 @@ class RemoteThumbFetcherTest {
         val two = async(Dispatchers.Default) { f.fetch(b, 64) }
         assertTrue(file("c1", "a.pdf").reading.await(5, TimeUnit.SECONDS))
         assertTrue(file("c2", "b.pdf").reading.await(5, TimeUnit.SECONDS))
-        assertEquals(2, limiter.active)
+        assertEquals(2, limiter.running)
 
         busy("c1")
         val first = file("c1", "a.pdf").streams.first()
@@ -192,7 +209,7 @@ class RemoteThumbFetcherTest {
         delay(50)
         // Abandoned, not failed: still loading, permit returned, c2 untouched.
         assertFalse(one.isCompleted)
-        assertEquals(1, limiter.active)
+        assertEquals(1, limiter.running)
         assertFalse(file("c2", "b.pdf").streams.single().closed)
         assertEquals(1, server.borrowsOf("c1"))
 
@@ -204,7 +221,7 @@ class RemoteThumbFetcherTest {
         jobs.value = emptyList()
         assertEquals("pdf:5000", withTimeout(5000) { one.await() })
         assertEquals(2, server.borrowsOf("c1"))
-        assertEquals(0, limiter.active)
+        assertEquals(0, limiter.running)
         assertTrue(File(tmp.root, "thumbs-tmp").listFiles().isNullOrEmpty())
     }
 
@@ -217,7 +234,7 @@ class RemoteThumbFetcherTest {
                 return server.withIdleSession(target, block)
             }
         }
-        val f = RemoteThumbFetcher(RemoteThumbPolicy(), refusing, limiter, pressure, decoders, PrivateTempFiles(File(tmp.root, "thumbs-tmp")))
+        val f = RemoteThumbFetcher(RemoteThumbPolicy(), refusing, JobPressure(jobs), decoders, PrivateTempFiles(File(tmp.root, "thumbs-tmp")), limiter = limiter)
         val e = put("c1", "a.pdf", bytes(100))
         val one = async(Dispatchers.Default) { f.fetch(e, 64) }
         delay(100)
@@ -233,7 +250,7 @@ class RemoteThumbFetcherTest {
         val started = System.nanoTime()
         try { fetcher(deadline = 300).fetch(e, 64); fail() } catch (ex: ThumbFetchTimeout) { /* Failed, not Loading */ }
         assertTrue((System.nanoTime() - started) / 1_000_000 < 5000)
-        assertEquals(0, limiter.active)
+        assertEquals(0, limiter.running)
         assertTrue(file("c1", "slow.pdf").streams.single().closed)
         assertTrue(File(tmp.root, "thumbs-tmp").listFiles().isNullOrEmpty())
     }
@@ -256,7 +273,7 @@ class RemoteThumbFetcherTest {
         one.cancel()
         try { withTimeout(5000) { one.await() }; fail() } catch (ex: CancellationException) { /* expected */ }
         assertTrue(file("c1", "a.pdf").streams.single().closed)
-        assertEquals(0, limiter.active)
+        assertEquals(0, limiter.running)
         assertTrue(File(tmp.root, "thumbs-tmp").listFiles().isNullOrEmpty())
     }
 }

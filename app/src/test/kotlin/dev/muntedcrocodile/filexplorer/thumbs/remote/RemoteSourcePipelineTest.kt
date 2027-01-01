@@ -6,7 +6,6 @@ import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.jobs.JobSnapshot
-import dev.muntedcrocodile.filexplorer.jobs.JobStatus
 import dev.muntedcrocodile.filexplorer.thumbs.FakeCodec
 import dev.muntedcrocodile.filexplorer.thumbs.FakeSource
 import dev.muntedcrocodile.filexplorer.thumbs.MemoryThumbCache
@@ -62,8 +61,7 @@ class RemoteSourcePipelineTest {
     private val refreshes = AtomicInteger()
     private val source by lazy {
         RemoteThumbnailSource(
-            RemoteThumbFetcher(RemoteThumbPolicy(), borrower, RemoteThumbLimiter(),
-                SnapshotJobPressure(jobs) { setOf(it.title) }, decoders, PrivateTempFiles(File(tmp.root, "staging"))),
+            RemoteThumbFetcher(RemoteThumbPolicy(), borrower, JobPressure(jobs), decoders, PrivateTempFiles(File(tmp.root, "staging"))),
             refresh = { refreshes.incrementAndGet() },
         )
     }
@@ -79,7 +77,7 @@ class RemoteSourcePipelineTest {
     @Test fun remoteLoadsWaitingForAJobDoNotHoldUpLocalThumbnails() = runBlocking {
         pipeline.register(FakeSource { _, _ -> codec.bitmap() })
         pipeline.register(source)
-        jobs.value = listOf(JobSnapshot("j", "ops.transfer", "a", JobStatus.RUNNING))
+        jobs.value = listOf(jobOn("a"))
         // More waiting remote tiles than the pipeline has load permits.
         val waiting = (1..ThumbnailPipeline.LOAD_PARALLELISM * 3).map { pipeline.request(remote("r$it.pdf"), 64) }
         assertTrue(pipeline.request(localFile("here.jpg"), 64).settled() is ThumbState.Ready)

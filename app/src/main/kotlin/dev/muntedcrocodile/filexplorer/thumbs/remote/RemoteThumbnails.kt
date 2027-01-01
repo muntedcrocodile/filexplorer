@@ -3,7 +3,6 @@ package dev.muntedcrocodile.filexplorer.thumbs.remote
 
 import android.content.Context
 import dev.muntedcrocodile.filexplorer.jobs.JobManager
-import dev.muntedcrocodile.filexplorer.jobs.JobSnapshot
 import dev.muntedcrocodile.filexplorer.remote.Remote
 import dev.muntedcrocodile.filexplorer.thumbs.ThumbnailSource
 import kotlinx.coroutines.CoroutineScope
@@ -38,16 +37,7 @@ class RemoteThumbnails private constructor(
     }
 
     companion object {
-        /**
-         * [connectionsOf] names the remote connections a job touches; the default (unknown) lets any
-         * queued or running job pause all remote thumbnails. To pause only the connections a job
-         * uses, pass
-         * `connectionsOf = JobConnections.fromBindings { it.remoteBindings }`.
-         */
-        fun create(
-            context: Context,
-            connectionsOf: (JobSnapshot) -> Set<String>? = { null },
-        ): RemoteThumbnails {
+        fun create(context: Context): RemoteThumbnails {
             val app = context.applicationContext
             val store = Remote.store
             val sessions = PoolThumbSessions.create(store)
@@ -56,8 +46,7 @@ class RemoteThumbnails private constructor(
             val fetcher = RemoteThumbFetcher(
                 policy = RemoteThumbPolicy(),
                 borrower = borrower,
-                limiter = RemoteThumbLimiter(),
-                pressure = SnapshotJobPressure(JobManager.jobs, connectionsOf),
+                pressure = JobPressure(JobManager.jobs),
                 decoders = AndroidRemoteDecoders(app),
                 temp = temp,
             )

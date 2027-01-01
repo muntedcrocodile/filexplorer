@@ -32,7 +32,7 @@ import dev.muntedcrocodile.filexplorer.remote.SmbSession
 import dev.muntedcrocodile.filexplorer.remote.TrustedHostKey
 import dev.muntedcrocodile.filexplorer.remote.WebDavCollections
 import dev.muntedcrocodile.filexplorer.remote.sftpCapabilities
-import dev.muntedcrocodile.filexplorer.thumbs.remote.SnapshotJobPressure
+import dev.muntedcrocodile.filexplorer.thumbs.remote.JobPressure
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
@@ -619,7 +619,7 @@ class JobCancelTest {
             assertTrue(stuck.cancelling)
             // It neither runs for the user nor holds a connection that thumbnails must wait for.
             assertNull(jobNotices(listOf(stuck)).progress)
-            assertFalse(SnapshotJobPressure(MutableStateFlow(listOf(stuck))).isPressured(server.dir.connectionId))
+            assertFalse(JobPressure(MutableStateFlow(listOf(stuck))).isPressured(server.dir.connectionId))
             val saved = temp.newFolder().also { dir.copyRecursively(it, overwrite = true) }
             val job = restarted(saved, status = JobStatus.CANCELLED)
             val backup = server.names.hidden(".fx-backup-").single()
