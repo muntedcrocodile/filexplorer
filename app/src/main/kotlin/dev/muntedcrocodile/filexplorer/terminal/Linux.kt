@@ -62,19 +62,15 @@ internal object Linux : ShellSystem {
         ShellFiles.writeOnce(File(home, INSTALL_SCRIPT), context.assets.open("filexplorer-terminal/$INSTALL_SCRIPT").use { it.readBytes() }, context.cacheDir)
 
         val shared = listOf(home, File(context.filesDir, "fish"), File(context.filesDir, "terminfo"), libraries, File("/storage"), temporary) +
-            (ANDROID_FOLDERS + listOf("/dev", "/proc", "/sys")).map(::File).filter { it.isDirectory }
-        val paths = LinuxPaths(root, shared, mapOf("/sdcard" to SDCARD, "/tmp" to temporary.path))
-        val argv = mutableListOf(proot.path, "-0", "--link2symlink", "--kill-on-exit", "-r", root.path)
-        for (folder in shared) argv += listOf("-b", folder.path)
-        if (File(LINKER_CONFIG).isFile) argv += listOf("-b", LINKER_CONFIG)
-        argv += listOf("-b", "$SDCARD:/sdcard", "-b", "${names.path}:/etc/resolv.conf", "-b", "${memory.path}:/dev/shm", "-b", "${temporary.path}:/tmp")
-        argv += listOf("-b", "${zone.path}:/etc/localtime")
+            (ANDROID_FOLDERS + listOf("/dev", "/proc", "/sys")).map(::File).filter { it.isDirectory } +
+            listOf(File(LINKER_CONFIG)).filter { it.isFile }
+        val paths = LinuxPaths(root, shared.map { Bind(it.path) } + listOf(
+            Bind(SDCARD, "/sdcard"), Bind(names.path, "/etc/resolv.conf"), Bind(memory.path, "/dev/shm"),
+            Bind(temporary.path, "/tmp"), Bind(zone.path, "/etc/localtime"),
+        ))
+        val argv = listOf(proot.path, "-0", "--link2symlink", "--kill-on-exit", "-r", root.path) + paths.arguments
 
-        val env = LinkedHashMap<String, String>()
-        for (line in android.environment) {
-            val (key, value) = line.split('=', limit = 2)
-            if (key in KEPT) env[key] = value
-        }
+        val env = android.variables.filterKeys { it in KEPT }.toMutableMap()
         // Programs of the app that make sense only in Linux.
         val tools = ShellFiles.dir(File(context.filesDir, "fish/linux-bin"))
         for (name in listOf("restore-programs", INSTALL_SCRIPT)) {

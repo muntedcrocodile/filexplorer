@@ -15,7 +15,7 @@ import java.nio.file.LinkOption
 internal class ShellEnvironment(
     val executable: File,
     val argv: List<String>,
-    variables: Map<String, String>,
+    val variables: Map<String, String>,
     /** Where the shell looks for directory requests. Null if it has no folder sync. */
     val requestFile: File? = null,
     /** Set if the shell sees other paths than the app. */
@@ -24,13 +24,8 @@ internal class ShellEnvironment(
     private val command: List<String> = emptyList(),
 ) {
     /** The arguments for a shell that starts in [dir], a folder of the phone. */
-    fun argv(dir: String): List<String> {
-        if (paths == null) return argv
-        val home = environment.first { it.startsWith("HOME=") }.removePrefix("HOME=")
-        return argv + listOf("-w", paths.inside(dir) ?: home) + command
-    }
-
-    val environment: List<String> = variables.map { (k, v) -> "$k=$v" }
+    fun argv(dir: String): List<String> =
+        if (paths == null) argv else argv + listOf("-w", paths.inside(dir) ?: variables.getValue("HOME")) + command
 }
 
 /** Files and variables that every local shell needs. */

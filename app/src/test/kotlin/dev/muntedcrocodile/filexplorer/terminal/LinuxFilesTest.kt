@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.terminal
 
+import dev.muntedcrocodile.filexplorer.fs.deleteTree
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
-import java.nio.file.Paths
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
@@ -269,12 +269,12 @@ class LinuxFilesTest {
             try { files.prepare(); fail(name) } catch (_: IOException) { }
             assertFalse(name, files.ready)
             assertEquals(name, 1, File(temp.root, "bad").list()!!.size)
-            TarFiles.deleteTree(Paths.get(base.path))
+            assertTrue(deleteTree(base))
         }
     }
 
     @Test fun pathsAreTranslatedBothWays() {
-        val paths = LinuxPaths(File("/data/app/linux/v1"), listOf(File("/data/app/home"), File("/storage")), mapOf("/sdcard" to "/storage/emulated/0"))
+        val paths = LinuxPaths(File("/data/app/linux/v1"), listOf(Bind("/data/app/home"), Bind("/storage"), Bind("/storage/emulated/0", "/sdcard")))
         for ((outside, inside) in mapOf(
             "/data/app/home" to "/data/app/home", "/data/app/home/a b" to "/data/app/home/a b", "/storage/emulated/0/x" to "/storage/emulated/0/x",
             "/data/app/linux/v1" to "/", "/data/app/linux/v1/etc" to "/etc",
@@ -286,9 +286,15 @@ class LinuxFilesTest {
         assertEquals("/data/app/linux/v1/sdcardx", paths.outside("/sdcardx"))
         for (hidden in listOf("/", "/data/app/homework", "/data/app/linux/v10", "/system")) assertNull(hidden, paths.inside(hidden))
         // As for the temporary folder: the app's folder keeps its own path too, and "/tmp" is another name of it.
-        val temporary = LinuxPaths(File("/data/app/linux/v1"), listOf(File("/data/cache/t")), mapOf("/tmp" to "/data/cache/t"))
+        val temporary = LinuxPaths(File("/data/app/linux/v1"), listOf(Bind("/data/cache/t"), Bind("/data/cache/t", "/tmp")))
+        assertEquals(listOf("-b", "/data/cache/t", "-b", "/data/cache/t:/tmp"), temporary.arguments)
         assertEquals("/data/cache/t/a", temporary.outside("/tmp/a"))
         assertEquals("/data/cache/t/a", temporary.inside("/data/cache/t/a"))
+        // A bind inside another one wins, as for PRoot.
+        val nested = LinuxPaths(File("/data/app/linux/v1"), listOf(Bind("/dev"), Bind("/data/cache/shm", "/dev/shm")))
+        assertEquals("/data/cache/shm/a", nested.outside("/dev/shm/a"))
+        assertEquals("/dev/shm/a", nested.inside("/data/cache/shm/a"))
+        assertEquals("/dev/shmx", nested.outside("/dev/shmx"))
         val id = ShellProtocol.Message.CdOk(3, "/etc")
         assertEquals(ShellProtocol.Message.CdOk(3, "/data/app/linux/v1/etc"), paths.outside(id))
     }

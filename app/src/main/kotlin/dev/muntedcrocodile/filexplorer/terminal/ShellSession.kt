@@ -186,8 +186,7 @@ internal open class LocalShellSession(
 
     protected open fun connect(env: ShellEnvironment, dir: String, onReport: (ShellProtocol.Message) -> Unit) =
         LocalPtyTransport(
-            env.executable.absolutePath, env.argv(dir), env.environment, dir, withSideChannel = env.requestFile != null,
-            requestFile = env.requestFile,
+            env.executable.absolutePath, env.argv(dir), env.variables, dir, env.requestFile,
             onReport = onReport,
             onSyncLost = directory::unavailable,
             onRequestFailed = { directory.resolve(it, "Could not deliver directory request") },
