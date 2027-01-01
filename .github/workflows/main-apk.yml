@@ -197,11 +197,15 @@ jobs:
           disable-animations: true
           script: |
             adb logcat -G 16M
-            ./gradlew --no-daemon --dependency-verification strict -Porg.gradle.dependency.verification.console=verbose -PfilexplorerSmoke=true :app:connectedSmokeAndroidTest; result=$?; adb logcat -d -b main,system,events,crash > app/build/outputs/smoke-device.log; exit $result
+            ./gradlew --no-daemon --dependency-verification strict -Porg.gradle.dependency.verification.console=verbose -PfilexplorerSmoke=true :app:connectedSmokeAndroidTest; result=$?; adb logcat -d -b main,system,events,crash > app/build/outputs/smoke-device.log || rm -f app/build/outputs/smoke-device.log; exit $result
       - name: Prepare emulator retry
         # Retry only when no test result exists, so real test failures are never retried.
         if: steps.emulator.outcome == 'failure' && hashFiles('app/build/outputs/androidTest-results/connected/**/*.xml') == ''
         run: |
+          # A hang or crash of the app is no reason to retry, and the retry would replace this log.
+          log=app/build/outputs/smoke-device.log
+          if test -s "$log"; then python3 tools/ci/require_no_app_failure.py "$log"; fi
+          rm -f "$log"
           echo '::warning::The emulator attempt failed before any test ran; retrying once.'
           adb -s emulator-5554 emu kill || true
           rm -rf -- "$HOME/.android/avd/test.avd" "$HOME/.android/avd/test.ini"
@@ -218,7 +222,7 @@ jobs:
           disable-animations: true
           script: |
             adb logcat -G 16M
-            ./gradlew --no-daemon --dependency-verification strict -Porg.gradle.dependency.verification.console=verbose -PfilexplorerSmoke=true :app:connectedSmokeAndroidTest; result=$?; adb logcat -d -b main,system,events,crash > app/build/outputs/smoke-device.log; exit $result
+            ./gradlew --no-daemon --dependency-verification strict -Porg.gradle.dependency.verification.console=verbose -PfilexplorerSmoke=true :app:connectedSmokeAndroidTest; result=$?; adb logcat -d -b main,system,events,crash > app/build/outputs/smoke-device.log || rm -f app/build/outputs/smoke-device.log; exit $result
       - name: Require a passing emulator attempt
         env:
           FIRST: ${{ steps.emulator.outcome }}
