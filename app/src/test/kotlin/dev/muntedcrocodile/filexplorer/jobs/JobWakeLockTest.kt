@@ -9,6 +9,7 @@ import dev.muntedcrocodile.filexplorer.archive.JavaIoFileSystem
 import dev.muntedcrocodile.filexplorer.archive.loc
 import dev.muntedcrocodile.filexplorer.fs.Capabilities
 import dev.muntedcrocodile.filexplorer.fs.Entry
+import dev.muntedcrocodile.filexplorer.fs.Failure
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FileSystem
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
@@ -179,13 +180,21 @@ class JobWakeLockTest {
         lock.assertReleased(1)
     }
 
-    @Test fun aJobThatLosesItsServerFailsInPlainWords() = test {
-        val q = queue { _, _ -> throw TransportException("Broken transport; encountered EOF") }
+    private fun failsWith(text: String, failure: Throwable) = test {
+        val q = queue { _, _ -> throw failure }
         val id = q.submit()
         q.await(id, JobStatus.FAILED)
-        assertEquals("The connection to the server was lost. Check your network, then start again.",
-            q.jobs.value.single { it.id == id }.error)
+        assertEquals(text, q.jobs.value.single { it.id == id }.error)
     }
+
+    @Test fun aJobThatLosesItsServerFailsInPlainWords() = failsWith(
+        "The connection to the server was lost. Check your network, then start again.",
+        TransportException("Broken transport; encountered EOF"))
+    /** A failed job has no Retry, so it doesn't say "Retry" as the text elsewhere does. */
+    @Test fun aJobWhoseServerIsSilentSaysToStartAgain() = failsWith(
+        "The server did not answer in time. Check that it is running, then start again.",
+        FsException(Failure.TIMEOUT, "nas", null, "nas"))
+    @Test fun aJobKeepsTheTextOfAnotherFailure() = failsWith("Read failed", FsException(FsError.IO, "Read failed"))
 
     @Test fun aFailedCheckpointWriteReleases() = test {
         val journal = object : JobJournal(temp.root) {

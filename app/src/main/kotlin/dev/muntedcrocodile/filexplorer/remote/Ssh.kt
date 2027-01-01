@@ -403,8 +403,10 @@ object Ssh {
      * any more. Null when it ended for another reason. A failed job has no Retry, so the text says to start again.
      */
     internal fun lostText(e: Throwable): String? {
-        if (causes(e).any { it is FsException }) return null
+        val known = causes(e).firstNotNullOfOrNull { it as? FsException }
         val failure = when {
+            // A text for one particular situation stays.
+            known != null -> known.failure?.takeIf { it == Failure.LOST || it == Failure.TIMEOUT } ?: return null
             timedOut(e) -> Failure.TIMEOUT
             causes(e).any { it is TransportException || it is ConnectionException } -> Failure.LOST
             else -> failureOf(e)?.takeIf { it.error == FsError.DISCONNECTED } ?: return null
