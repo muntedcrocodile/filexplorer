@@ -13,7 +13,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.unit.sp
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.fs.visibleName
-import dev.muntedcrocodile.filexplorer.terminal.ShellSession
+import dev.muntedcrocodile.filexplorer.terminal.LocalShellSession
 import dev.muntedcrocodile.filexplorer.terminal.SshSession
 import dev.muntedcrocodile.filexplorer.terminal.SshSessions
 import dev.muntedcrocodile.filexplorer.terminal.TerminalRegistry
@@ -25,7 +25,7 @@ import dev.muntedcrocodile.filexplorer.workspace.Workspace
  */
 internal data class LiveShells(val local: Boolean, val ssh: Boolean)
 
-internal fun liveShells(local: ShellSession?, ssh: SshSession?) =
+internal fun liveShells(local: LocalShellSession?, ssh: SshSession?) =
     LiveShells(local = local?.terminal?.isRunning == true, ssh = ssh?.isLive == true)
 
 internal fun liveShells(tabId: String) = liveShells(null, SshSessions.get(tabId)).copy(local = TerminalRegistry.isRunning(tabId))
