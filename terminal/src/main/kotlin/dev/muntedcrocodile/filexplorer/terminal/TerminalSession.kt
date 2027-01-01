@@ -44,17 +44,16 @@ class TerminalSession(columns: Int = 80, rows: Int = 24, private val transcriptR
     internal var post: (Runnable) -> Unit = { main.post(it) }
     internal var clock: () -> Long = { SystemClock.uptimeMillis() }
     private val listeners = CopyOnWriteArrayList<Listener>()
-    private var transport: TerminalTransport? = null
-    private var output: OutputQueue? = null
+    private var program: Program? = null
 
     /** Exit status of the last transport, or null while one is running / before the first start. */
     var exitCode: Int? = null
         private set
-    val isRunning: Boolean get() = transport != null
+    val isRunning: Boolean get() = program != null
 
     private val terminalOutput = object : TerminalOutput() {
         override fun write(data: ByteArray, offset: Int, count: Int) {
-            transport?.write(data, offset, count)
+            program?.transport?.write(data, offset, count)
         }
         override fun titleChanged(oldTitle: String?, newTitle: String?) { listeners.forEach { it.onTitleChanged(newTitle) } }
         override fun onCopyTextToClipboard(text: String) { listeners.forEach { it.onCopyToClipboard(text) } }
@@ -79,69 +78,17 @@ class TerminalSession(columns: Int = 80, rows: Int = 24, private val transcriptR
 
     /** Starts [newTransport] behind this screen. The previous transport must have exited. */
     fun attach(newTransport: TerminalTransport) {
-        check(transport == null) { "a transport is still attached" }
+        check(program == null) { "a transport is still attached" }
         if (exitCode != null) {
             val old = emulator
             emulator = newEmulator(old.mColumns, old.mRows).also { it.restoreScrollback(old) }
             if (old.title != null) listeners.forEach { it.onTitleChanged(null) }
         }
-        val queue = OutputQueue()
-        transport = newTransport
-        output = queue
+        val started = Program(newTransport)
+        program = started
         exitCode = null
-        val scheduled = AtomicBoolean()
-        val drain = object : Runnable {
-            override fun run() {
-                scheduled.set(false)
-                if (output !== queue) return
-                if (feed(queue)) {
-                    // Budget exhausted with output remaining: yield to input/rendering first.
-                    if (scheduled.compareAndSet(false, true)) post(this)
-                }
-            }
-        }
         listeners.forEach { it.onStarted() }
-        newTransport.start(
-            emulator.mColumns, emulator.mRows,
-            onOutput = { bytes, length ->
-                queue.put(bytes, length)
-                if (scheduled.compareAndSet(false, true)) post(drain)
-            },
-            onExit = { code ->
-                queue.finish()
-                post(object : Runnable {
-                    override fun run() {
-                        if (transport !== newTransport) return
-                        // Show everything before reporting, but keep yielding to input and rendering.
-                        if (feed(queue)) {
-                            post(this)
-                            return
-                        }
-                        transport = null
-                        output = null
-                        exitCode = code
-                        emulator.promptEnded() // Nobody draws it again.
-                        listeners.forEach { it.onExit(code) }
-                    }
-                })
-            },
-        )
-    }
-
-    /** Feeds queued output into the emulator; returns true if more remains. */
-    private fun feed(queue: OutputQueue): Boolean {
-        val deadline = clock() + FEED_BUDGET_MS
-        var any = false
-        var more = true
-        while (more) {
-            val n = queue.take(slice)
-            if (n <= 0) { more = false; break }
-            append(slice, n)
-            any = true
-            if (clock() >= deadline) break
-        }
-        if (any) listeners.forEach { it.onScreenUpdated() }
-        return more && queue.available() > 0
+        newTransport.start(emulator.mColumns, emulator.mRows, onOutput = started::put, onExit = started::finish)
     }
 
     /** Tiny, because the budget is checked between slices and three bytes can redraw a whole screen. */
@@ -184,11 +131,11 @@ class TerminalSession(columns: Int = 80, rows: Int = 24, private val transcriptR
     }
 
     /** Sends [text] to the running program. */
-    fun write(text: String) { transport?.write(text.toByteArray(Charsets.UTF_8)) }
+    fun write(text: String) { program?.transport?.write(text.toByteArray(Charsets.UTF_8)) }
 
     /** Pastes text: strips ESC/C1 controls, maps newlines to CR, brackets it if the program enabled bracketed paste. */
     fun paste(text: String) {
-        if (transport != null) emulator.paste(text)
+        if (isRunning) emulator.paste(text)
     }
 
     /** Resizes the emulator and the program's window. */
@@ -197,7 +144,7 @@ class TerminalSession(columns: Int = 80, rows: Int = 24, private val transcriptR
         val r = rows.coerceAtLeast(MIN_ROWS)
         if (c == emulator.mColumns && r == emulator.mRows) return
         emulator.resize(c, r)
-        transport?.resize(c, r)
+        program?.transport?.resize(c, r)
         listeners.forEach { it.onScreenUpdated() }
     }
 
@@ -213,32 +160,33 @@ class TerminalSession(columns: Int = 80, rows: Int = 24, private val transcriptR
      * is not shown yet is dropped: it can take the main thread much longer than anyone would wait.
      */
     fun close() {
-        output?.discard() // also releases any reader blocked on main-thread back-pressure
-        transport?.close()
+        val running = program ?: return
+        running.discard() // also releases any reader blocked on main-thread back-pressure
+        running.transport.close()
     }
 
     /**
-     * Single-producer/single-consumer byte queue between the transport reader thread and
-     * the main thread. [put] blocks while full, which back-pressures a flooding program.
+     * One program behind this screen: first all its output in order, then its end.
+     *
+     * The transport's thread calls [put], which blocks while the buffer is full and so slows down a
+     * flooding program. The main thread feeds the emulator in turns of [FEED_BUDGET_MS], so that
+     * input and drawing come in between.
      */
-    private class OutputQueue(capacity: Int = 256 * 1024) {
-        private val buffer = ByteArray(capacity)
+    private inner class Program(val transport: TerminalTransport) : Runnable {
+        private val lock = Object()
+        private val buffer = ByteArray(256 * 1024)
         private var head = 0
         private var size = 0
-        private var finished = false
-        private val lock = Object()
-
-        // Taken from [buffer] but not fed yet. Only the main thread uses these.
-        private val batch = ByteArray(16 * 1024)
-        private var batchHead = 0
-        private var batchSize = 0
+        private var closed = false
+        private var exit: Int? = null
+        private val scheduled = AtomicBoolean()
 
         fun put(src: ByteArray, length: Int) {
             var off = 0
             synchronized(lock) {
                 while (off < length) {
-                    while (size == buffer.size && !finished) lock.wait()
-                    if (finished) return
+                    while (size == buffer.size && !closed) lock.wait()
+                    if (closed) return
                     val tail = (head + size) % buffer.size
                     val n = minOf(length - off, buffer.size - size, buffer.size - tail)
                     System.arraycopy(src, off, buffer, tail, n)
@@ -246,39 +194,61 @@ class TerminalSession(columns: Int = 80, rows: Int = 24, private val transcriptR
                     off += n
                 }
             }
+            schedule()
         }
 
-        /** Takes a whole batch from the producer at a time, so that small reads do not wake it each time. */
-        fun take(dst: ByteArray): Int {
-            if (batchHead == batchSize) {
-                batchSize = takeBatch()
-                batchHead = 0
+        /** No more input is accepted, but what is queued is still shown before the end is reported. */
+        fun finish(code: Int) {
+            synchronized(lock) {
+                exit = exit ?: code
+                closed = true
+                lock.notifyAll()
             }
-            val n = minOf(dst.size, batchSize - batchHead)
-            System.arraycopy(batch, batchHead, dst, 0, n)
-            batchHead += n
-            return n
+            schedule()
         }
 
-        private fun takeBatch(): Int = synchronized(lock) {
-            if (size == 0) return 0
-            val n = minOf(batch.size, size, buffer.size - head)
-            System.arraycopy(buffer, head, batch, 0, n)
+        /** No more input is accepted, and what is queued is dropped. */
+        fun discard() = synchronized(lock) {
+            size = 0
+            closed = true
+            lock.notifyAll()
+        }
+
+        private fun schedule() {
+            if (scheduled.compareAndSet(false, true)) post(this)
+        }
+
+        /** Fills [slice]. A blocked producer is woken for a good piece of free space, not for each slice. */
+        private fun take(): Int = synchronized(lock) {
+            val n = minOf(slice.size, size, buffer.size - head)
+            System.arraycopy(buffer, head, slice, 0, n)
             head = (head + n) % buffer.size
             size -= n
-            lock.notifyAll()
+            if (buffer.size - size >= WAKE_BYTES) lock.notifyAll()
             n
         }
 
-        fun available(): Int = batchSize - batchHead + synchronized(lock) { size }
-
-        /** No more input is accepted, but what is queued stays readable. */
-        fun finish() = synchronized(lock) { finished = true; lock.notifyAll() }
-
-        /** No more input is accepted, and what is queued is dropped. Main thread only. */
-        fun discard() {
-            batchHead = batchSize
-            synchronized(lock) { size = 0; finish() }
+        override fun run() {
+            scheduled.set(false)
+            if (program !== this) return
+            val deadline = clock() + FEED_BUDGET_MS
+            var n = take()
+            val any = n > 0
+            while (n > 0) {
+                append(slice, n)
+                n = if (clock() < deadline) take() else 0
+            }
+            if (any) listeners.forEach { it.onScreenUpdated() }
+            // Looked at together: output that came just before the end must not be lost.
+            val (left, code) = synchronized(lock) { size to exit }
+            if (left > 0) {
+                schedule()
+            } else if (code != null) {
+                program = null
+                exitCode = code
+                emulator.promptEnded() // Nobody draws it again.
+                listeners.forEach { it.onExit(code) }
+            }
         }
     }
 
@@ -287,6 +257,7 @@ class TerminalSession(columns: Int = 80, rows: Int = 24, private val transcriptR
         const val MIN_COLUMNS = 4
         const val MIN_ROWS = 2
         private const val FEED_BUDGET_MS = 12L
+        private const val WAKE_BYTES = 16 * 1024
         private const val RESET_NOTICE = "[Terminal reset: some output could not be shown]\r\n"
         private const val TAG = "FXTerminal"
     }
