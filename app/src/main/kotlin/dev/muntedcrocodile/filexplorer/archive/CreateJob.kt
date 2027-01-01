@@ -16,7 +16,7 @@ import dev.muntedcrocodile.filexplorer.jobs.JobContext
 import dev.muntedcrocodile.filexplorer.jobs.JobKind
 import dev.muntedcrocodile.filexplorer.jobs.JobManager
 import dev.muntedcrocodile.filexplorer.jobs.Transfer
-import dev.muntedcrocodile.filexplorer.remote.signInGivenUp
+import dev.muntedcrocodile.filexplorer.remote.waitsForUser
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
@@ -210,7 +210,7 @@ object CreateJob : JobKind {
                             FileSystems.of(item.location).openInput(item.location)
                         } catch (x: FsException) {
                             // The first attempt may have stored it. Don't finish an archive that lost it.
-                            if (retry || x.signInGivenUp()) throw x
+                            if (retry || x.waitsForUser()) throw x
                             leftOut.add(item)
                             problem = x.userMessage; null
                         }

@@ -100,8 +100,8 @@ internal object Leftovers {
     fun aside(name: String?, old: String, new: String?): String =
         if (new == null) "The old file may still be $old. It is hidden. To see it, $SHOW." +
             if (name == null) "" else " If $name is missing, rename it to $name."
-        else "The old file may be $old, the new one $new. Both are hidden. To see them, $SHOW. " +
-            "If $name is missing, rename one of them to $name."
+        else "The old file may be $old, the new one $new. Both are hidden. To see them, $SHOW." +
+            if (name == null) "" else " If $name is missing, rename one of them to $name."
 
     /** For a new file that was never published, so the old one still has its own name. */
     fun unpublished(name: String): String =

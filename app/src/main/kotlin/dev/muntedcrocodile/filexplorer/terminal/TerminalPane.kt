@@ -19,11 +19,17 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.absolutePadding
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.systemGestures
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -31,17 +37,18 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -50,6 +57,7 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -63,6 +71,7 @@ import dev.muntedcrocodile.filexplorer.NotificationPermission
 import dev.muntedcrocodile.filexplorer.fs.visibleName
 import dev.muntedcrocodile.filexplorer.ui.AppState
 import dev.muntedcrocodile.filexplorer.ui.Fx
+import dev.muntedcrocodile.filexplorer.ui.onItsSide
 import kotlin.math.roundToInt
 import kotlinx.coroutines.flow.filterNotNull
 
@@ -127,7 +136,7 @@ fun TerminalPane(tabId: String, startDir: String, onCwdChanged: (String) -> Unit
             )
         }
         val bound = session
-        TerminalArea(Modifier.weight(1f).fillMaxWidth(), kind.takeIf { low }, menu = { ShellMenu(tabId, startDir, low) }) { workspace ->
+        TerminalArea(Modifier.weight(1f).fillMaxWidth(), low, kind.takeIf { low }, menu = { ShellMenu(tabId, startDir, low) }) { workspace ->
             workspace.bind(bound.terminal)
             workspace.terminal.doOnLayout {
                 if (workspace.terminal.session === bound.terminal) bound.startIfNeeded()
@@ -136,23 +145,50 @@ fun TerminalPane(tabId: String, startDir: String, onCwdChanged: (String) -> Unit
     }
 }
 
-/** The terminal and its keys, with as many rows of keys as the height allows. */
+/** What a [TerminalWorkspace] shows: [rows] of keys below the text, or the keys on a [side] of it. */
+private data class KeysShown(val low: Boolean, val rows: Int, val side: KeySide?)
+
+/**
+ * The terminal and its keys. With [low] on a phone on its side the keys stand beside the text if there is room for
+ * that, otherwise below it, with as many rows as the height allows. [corner] has a key for its menu then.
+ */
 @Composable
 internal fun TerminalArea(
-    modifier: Modifier, corner: ShellKind? = null, menu: @Composable () -> Unit = {}, update: (TerminalWorkspace) -> Unit,
+    modifier: Modifier, low: Boolean = false, corner: ShellKind? = null, menu: @Composable () -> Unit = {}, update: (TerminalWorkspace) -> Unit,
 ) = BoxWithConstraints(modifier) {
+    val width = constraints.maxWidth
     val height = constraints.maxHeight
     val density = LocalDensity.current
-    var rows by remember { mutableIntStateOf(0) }
-    val room = when { corner == null -> 0.dp; rows > 0 -> 36.dp; else -> 76.dp }
+    val context = LocalContext.current
+    val chosenSide = remember { KeySideSetting.get(context) }
+    val side = chosenSide.takeIf { low && onItsSide(LocalWindowInfo.current.containerSize) }
+    val gestures = WindowInsets.systemGestures
+    val safe = WindowInsets.systemBars.union(WindowInsets.displayCutout)
+    fun WindowInsets.atKeys() = if (side == KeySide.LEFT) getLeft(density, LayoutDirection.Ltr) else getRight(density, LayoutDirection.Ltr)
+    val margin = if (side == null) 0 else keysMargin(gestures.atKeys(), safe.atKeys(), with(density) { 4.dp.roundToPx() })
+    var shown by remember { mutableStateOf<KeysShown?>(null) }
     AndroidView(factory = { TerminalWorkspace(it) }, update = {
-        it.onRows = { count -> rows = count }
-        it.keepFree(with(density) { room.roundToPx() })
+        // The room at the end of the text follows at once: a frame later, the shell's size would change twice.
+        it.onKeys = { rows, beside ->
+            shown = KeysShown(corner != null, rows, beside)
+            val room = when { corner == null || beside != null -> 0.dp; rows > 0 -> 36.dp; else -> 76.dp }
+            it.keepFree(with(density) { room.roundToPx() })
+        }
         it.keys.showMenuKey(corner?.let { kind -> menuKeyLabel(kind) }, (corner ?: ShellKind.ANDROID).keyTint.toArgb()) { AppState.shellMenu = true }
-        it.fit(height)
+        it.fit(width, height, side, margin)
         update(it)
     }, modifier = Modifier.fillMaxSize())
     if (corner == null) return@BoxWithConstraints
+    val keys = shown?.takeIf { it.low } ?: return@BoxWithConstraints
+    if (keys.side != null) {
+        // The menu opens at its key: the second one of the lower row on the right, the last one on the left.
+        val before = with(density) { margin.toDp() }
+        val key = ExtraKeysView.SIDE_KEY_DP.dp
+        Box(if (keys.side == KeySide.RIGHT) Modifier.align(AbsoluteAlignment.BottomRight).absolutePadding(right = before + key * 3).size(key)
+            else Modifier.align(AbsoluteAlignment.BottomLeft).absolutePadding(left = before + key * 4).size(key)) { menu() }
+        return@BoxWithConstraints
+    }
+    val rows = keys.rows
     Row(Modifier.align(Alignment.TopEnd)) {
         ShellSign(corner, if (rows > 0) Modifier.size(36.dp, 28.dp) else Modifier.size(28.dp, 48.dp))
         if (rows == 0) Box(
@@ -169,10 +205,13 @@ internal fun TerminalArea(
 
 private fun menuKeyLabel(kind: ShellKind) = "Shell: ${kind.label}"
 
-/** Rows of keys that fit into [height] beside the text. Reading the terminal comes first. */
-internal fun keyRows(height: Int, textHeight: (lines: Int) -> Int, keysHeight: (rows: Int) -> Int): Int = when {
+/**
+ * Rows of keys that fit into [height] below the text. Reading the terminal comes first: one row needs [least] lines of
+ * text above it.
+ */
+internal fun keyRows(height: Int, textHeight: (lines: Int) -> Int, keysHeight: (rows: Int) -> Int, least: Int = 3): Int = when {
     height - keysHeight(2) >= textHeight(5) -> 2
-    height - keysHeight(1) >= textHeight(3) -> 1
+    height - keysHeight(1) >= textHeight(least) -> 1
     else -> 0
 }
 
@@ -216,7 +255,7 @@ internal fun clipboardNotice(changes: Int) =
     if (changes == 1) "A program in the terminal changed the clipboard"
     else "Programs in the terminal changed the clipboard $changes times"
 
-/** TerminalView above the extra-key strip, wired together. */
+/** TerminalView above or beside its extra keys, wired together. */
 internal class TerminalWorkspace(context: Context) : LinearLayout(context) {
     val terminal = TerminalView(context)
     val keys = ExtraKeysView(context)
@@ -227,22 +266,54 @@ internal class TerminalWorkspace(context: Context) : LinearLayout(context) {
         addView(keys, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         keys.terminalView = terminal
         terminal.onProgramCopy = { AppState.show(clipboardNotice(it)) }
-        terminal.onTextSize = { fit(fitted) }
+        terminal.onTextSize = { fit(fitWidth, fitHeight, fitSide, fitMargin) }
     }
 
     fun bind(session: TerminalSession) {
         terminal.attach(session)
     }
 
-    /** Hears how many rows of keys show. */
-    var onRows: (Int) -> Unit = {}
+    /** Hears how many rows of keys show, or on which side they stand. */
+    var onKeys: (rows: Int, side: KeySide?) -> Unit = { _, _ -> }
 
-    private var fitted = 0
+    private var fitWidth = 0
+    private var fitHeight = 0
+    private var fitSide: KeySide? = null
+    private var fitMargin = 0
 
-    fun fit(height: Int) {
-        fitted = height
-        keys.rows = keyRows(height, terminal::heightOf, keys::heightOf)
-        onRows(keys.rows)
+    /** Places the keys for [width] by [height]: on [side] with [margin] to the edge if it is given and they fit, else below. */
+    fun fit(width: Int, height: Int, side: KeySide?, margin: Int) {
+        fitWidth = width
+        fitHeight = height
+        fitSide = side
+        fitMargin = margin
+        val (beside, rows) = placeKeys(
+            side, width, height, keys.widthBeside(margin), keys.leastHeightBeside, terminal::columnsIn, terminal::heightOf, keys::heightOf,
+        )
+        place(beside, margin)
+        keys.standBeside(beside, margin, height)
+        if (beside == null) keys.rows = rows
+        onKeys(keys.rows, beside)
+    }
+
+    /** Never takes the terminal out of the window: that would close the keyboard and end a selection. */
+    private fun place(side: KeySide?, margin: Int) {
+        layoutDirection = directionBeside(side)
+        val terminalAt = terminalIndex(side)
+        if (indexOfChild(terminal) != terminalAt) {
+            removeView(keys)
+            addView(keys, 1 - terminalAt)
+        }
+        if (side != keys.side) {
+            orientation = if (side == null) VERTICAL else HORIZONTAL
+            isBaselineAligned = side == null
+            val end = (terminal.layoutParams as LayoutParams).marginEnd
+            terminal.layoutParams = (if (side == null) LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f) else LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
+                .apply { marginEnd = end }
+        }
+        val wide = if (side == null) LayoutParams.MATCH_PARENT else keys.widthBeside(margin)
+        val high = if (side == null) LayoutParams.WRAP_CONTENT else LayoutParams.MATCH_PARENT
+        if (keys.layoutParams.width != wide || keys.layoutParams.height != high) keys.layoutParams = LayoutParams(wide, high)
     }
 
     /** Leaves [width] pixels at the end of the text free. */
@@ -256,7 +327,7 @@ internal class TerminalWorkspace(context: Context) : LinearLayout(context) {
     /** The key for the menu also takes touches in the free space just above it, up to 48 dp. Keys and text keep their own. */
     override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
         super.onLayout(changed, l, t, r, b)
-        val key = keys.menuKey?.takeIf { keys.rows == 1 && it.isVisible }
+        val key = keys.menuKey?.takeIf { keys.side == null && keys.rows == 1 && it.isVisible }
         reach.setEmpty()
         if (key != null) {
             key.getDrawingRect(reach)
@@ -280,7 +351,7 @@ internal class TerminalWorkspace(context: Context) : LinearLayout(context) {
      */
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val height = MeasureSpec.getSize(heightMeasureSpec)
-        val least = keys.heightOf(keys.rows) + terminal.heightOf(1)
+        val least = (if (keys.side == null) keys.heightOf(keys.rows) else 0) + terminal.heightOf(1)
         super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(maxOf(height, least), MeasureSpec.EXACTLY))
         setMeasuredDimension(measuredWidth, height)
     }

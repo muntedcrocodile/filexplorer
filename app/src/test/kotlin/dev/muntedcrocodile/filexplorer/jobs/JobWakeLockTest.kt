@@ -533,6 +533,8 @@ class JobWakeLockTest {
             override fun stat(name: String) = JavaIoFileSystem.stat(Location.Local(name))
             override fun noReplace(from: String, to: String) = 38 // ENOSYS
             override fun link(from: String, to: String) = 1 // EPERM
+            override fun names(dir: String): Set<String> = error("Unexpected listing")
+            override fun ignoresCase(dir: String) = false
             override fun fail(path: String, code: Int): Nothing = throw FsException(FsError.IO, "$path: $code")
             override fun reserve(name: String, directory: Boolean): Reservation = error("Unexpected reservation")
             override fun writeExclusive(name: String, restore: RollbackMetadata?, write: (Reservation, OutputStream) -> Unit) {
