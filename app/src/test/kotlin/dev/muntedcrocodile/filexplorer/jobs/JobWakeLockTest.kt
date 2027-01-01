@@ -9,8 +9,8 @@ import dev.muntedcrocodile.filexplorer.archive.JavaIoFileSystem
 import dev.muntedcrocodile.filexplorer.archive.loc
 import dev.muntedcrocodile.filexplorer.fs.Capabilities
 import dev.muntedcrocodile.filexplorer.fs.Entry
-import dev.muntedcrocodile.filexplorer.fs.Failure
 import dev.muntedcrocodile.filexplorer.fs.EntryType
+import dev.muntedcrocodile.filexplorer.fs.Failure
 import dev.muntedcrocodile.filexplorer.fs.FileSystem
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.FsError

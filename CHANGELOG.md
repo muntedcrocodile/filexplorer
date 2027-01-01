@@ -8,6 +8,10 @@ from another storage app.
 
 ## [Unreleased]
 
+### Changed
+
+- An APK whose icon is nested extremely deeply gets no preview.
+
 ### Fixed
 
 - A job that loses its server while it copies an archive says that the connection was lost and to start again, not

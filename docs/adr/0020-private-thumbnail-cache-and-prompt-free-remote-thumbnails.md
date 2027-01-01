@@ -59,7 +59,9 @@ as the root of the icon's own file. Vector drawables are outside the pixel
 budget: each may cache a bitmap of its bounds, up to 2048 × 2048 (16 MiB), and
 a hostile icon can enlarge those bounds. An icon may therefore hold at most 4
 vectors, so they add up to 64 MiB at worst. Elements that name a drawable class
-are refused, because they could hide a vector from that count.
+are refused, because they could hide a vector from that count. So are XML
+files whose elements are nested more than 50 deep, because the framework handles
+each level in a call of its own.
 
 ## Remote thumbnails
 

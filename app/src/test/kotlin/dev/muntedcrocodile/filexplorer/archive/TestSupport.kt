@@ -153,11 +153,15 @@ class FakeJobContext(
 
 object TestEnv {
     private var done = false
+    private val roots = ArrayList<Path>()
+
+    /** A new folder for one test. It is deleted when the tests of this process are over. */
     @Synchronized
     fun init(): Path {
-        val root = Files.createTempDirectory("fx-archive-test")
+        val root = Files.createTempDirectory("fx-archive-test").also(roots::add)
         if (!done) {
             done = true
+            Runtime.getRuntime().addShutdownHook(Thread { synchronized(this) { roots.forEach(::delete) } })
             FileSystems.register(JavaIoFileSystem)
             FileSystems.register(FakeProviderFileSystem)
             FileSystems.register(ArchiveFileSystem)
@@ -167,6 +171,17 @@ object TestEnv {
         ArchiveStaging.resumableJobs = { emptySet() }
         ArchiveStaging.init(root.resolve("staging").toFile())
         return root
+    }
+
+    /** Deletes [path] with all in it, also in folders that a test locked. Links are not followed. */
+    private fun delete(path: Path) {
+        runCatching {
+            if (Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) {
+                path.toFile().run { setReadable(true); setWritable(true); setExecutable(true) }
+                Files.newDirectoryStream(path).use { it.toList() }.forEach(::delete)
+            }
+            Files.deleteIfExists(path)
+        }
     }
 }
 
