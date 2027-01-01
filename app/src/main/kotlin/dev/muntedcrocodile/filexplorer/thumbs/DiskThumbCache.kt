@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
@@ -130,12 +131,24 @@ class DiskThumbCache(
         loaded = true
     }
 
-    /** Deletes the thumbnails of one scope (one remote connection, or local/document). */
+    /** Deletes the thumbnails of one scope (one remote connection, or local/document). Throws when files are left. */
     @Synchronized fun clearScope(scope: String) {
         ensureLoaded()
-        val prefix = sha256(scope) + "/"
-        index.keys.filter { it.startsWith(prefix) }.forEach { total -= index.remove(it)?.size ?: 0 }
-        File(root, sha256(scope)).deleteRecursively()
+        clearDirectory(sha256(scope))
+    }
+
+    /** As [clearScope] for every scope but [kept], including ones that nobody can name any more. */
+    @Synchronized fun clearAllBut(kept: Set<String>) {
+        ensureLoaded()
+        val names = kept.map(::sha256)
+        root.list().orEmpty().filter { it !in names }.forEach(::clearDirectory)
+    }
+
+    private fun clearDirectory(name: String) {
+        index.keys.filter { it.startsWith("$name/") }.forEach { total -= index.remove(it)?.size ?: 0 }
+        val dir = File(root, name)
+        dir.deleteRecursively()
+        if (dir.exists()) throw IOException("Thumbnail cache scope could not be deleted")
     }
 
     /** Relative paths in eviction order (least recently used first); for tests and diagnostics. */

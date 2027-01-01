@@ -112,8 +112,14 @@ class ThumbnailPipeline(
     /** Wipes memory, disk and remembered outcomes; requested keys reload. Blocking disk I/O. */
     fun clearAll() = clear(null) { disk?.clearAll() }
 
-    /** Wipes one scope (a remote connection id, or [ThumbKey.SCOPE_LOCAL]/[ThumbKey.SCOPE_DOCUMENT]). Blocking disk I/O. */
+    /** Wipes one scope (a remote connection id, or [ThumbKey.SCOPE_LOCAL]/[ThumbKey.SCOPE_DOCUMENT]). Throws when files are left. Blocking disk I/O. */
     fun clearScope(scope: String) = clear(scope) { disk?.clearScope(scope) }
+
+    /** Wipes every remote scope: [connections], and on disk also connections that are not known any more. As [clearScope]. */
+    fun clearRemote(connections: Set<String>) {
+        connections.forEach(::clearScope)
+        disk?.clearAllBut(setOf(ThumbKey.SCOPE_LOCAL, ThumbKey.SCOPE_DOCUMENT))
+    }
 
     private fun clear(scope: String?, wipeDisk: () -> Unit) {
         fun covers(key: ThumbKey) = scope == null || key.scope == scope
@@ -125,12 +131,15 @@ class ThumbnailPipeline(
             wipeMemory()
             remembered.keys.removeAll(::covers)
         }
-        wipeDisk()
-        synchronized(lock) {
-            // A load that read a pre-wipe disk file while the wipe ran must not stay cached.
-            wipeMemory()
-            slots.values.filter { covers(it.key) }.forEach(::startLoad)
-            updateCounts()
+        try {
+            wipeDisk()
+        } finally {
+            synchronized(lock) {
+                // A load that read a pre-wipe disk file while the wipe ran must not stay cached.
+                wipeMemory()
+                slots.values.filter { covers(it.key) }.forEach(::startLoad)
+                updateCounts()
+            }
         }
     }
 
