@@ -22,11 +22,19 @@ import dev.muntedcrocodile.filexplorer.remote.Ssh
 import dev.muntedcrocodile.filexplorer.remote.TrustedHostKey
 import dev.muntedcrocodile.filexplorer.remote.httpChain
 import dev.muntedcrocodile.filexplorer.remote.httpReply
+import dev.muntedcrocodile.filexplorer.thumbs.DiskThumbCache
+import dev.muntedcrocodile.filexplorer.thumbs.FakeCodec
+import dev.muntedcrocodile.filexplorer.thumbs.FakeSource
 import dev.muntedcrocodile.filexplorer.thumbs.LifoLimiter
+import dev.muntedcrocodile.filexplorer.thumbs.MemoryThumbCache
 import dev.muntedcrocodile.filexplorer.thumbs.NoThumbnailYet
+import dev.muntedcrocodile.filexplorer.thumbs.ThumbLoaders
+import dev.muntedcrocodile.filexplorer.thumbs.ThumbnailPipeline
 import dev.muntedcrocodile.filexplorer.thumbs.loadOf
+import dev.muntedcrocodile.filexplorer.thumbs.remoteFile
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.async
@@ -497,7 +505,7 @@ class PoolIdleSessionBorrowerTest {
         val source = RemoteThumbnailSource(bitmapFetcher(), RemoteThumbScopes(File(tmp.root, "scopes.json")), store::matches)
         val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.IO)
         val pipeline = dev.muntedcrocodile.filexplorer.thumbs.ThumbnailPipeline(
-            dev.muntedcrocodile.filexplorer.thumbs.MemoryThumbCache(1_000_000, codec::byteCount), null, scope).also { it.register(source) }
+            dev.muntedcrocodile.filexplorer.thumbs.MemoryThumbCache(1_000_000, codec::byteCount), null, scope, ThumbLoaders({ null }, { null }, source::load))
         val tiles = (1..6).map { entry("t$it.pdf", bytes(100)) }
         fun showAll() = tiles.map { pipeline.request(it, 64) }
         suspend fun settle(requests: List<dev.muntedcrocodile.filexplorer.thumbs.ThumbRequest>) {
@@ -1474,11 +1482,34 @@ class RemoteThumbInvalidationTest {
         job.cancel()
     }
 
-    // ---- the start-up wipe deletes files even before the pipeline exists ----
+    // ---- the wipe of the files and of the running pipeline ----
 
-    @Test fun aWipeBeforeThePipelineExistsStillDeletesTheScope() = runBlocking {
+    /** A picture of the old server in memory would stay on screen if the wipe only deleted files. */
+    @Test fun aRepointedConnectionAlsoLosesThePicturesInMemory() = runBlocking {
+        val codec = FakeCodec()
         val root = tmp.newFolder("thumbs")
-        val disk = RemoteThumbDiskScopes(root, clearPipeline = {}) // Thumbnails not initialised: clearScope is a no-op
+        val source = FakeSource { codec.bitmap() }
+        val pipeline = ThumbnailPipeline(MemoryThumbCache(1_000_000, codec::byteCount), DiskThumbCache(root, 1_000_000, codec),
+            CoroutineScope(Dispatchers.Unconfined), source.loaders())
+        fun show(connection: String) = pipeline.request(remoteFile(connection, "x.jpg"), 64).release()
+        val disk = RemoteThumbDiskScopes(root, pipeline::clearScope)
+        val connections = MutableStateFlow(listOf(a, b))
+        val job = RemoteThumbInvalidation(connections, trusted(), wipe = disk::wipe, wipeAll = disk::wipeAll,
+            dispatcher = Dispatchers.Unconfined).start(this)
+        show("a"); show("b"); show("a"); show("b")
+        assertEquals(2, source.started.size) // the second time from memory
+        connections.value = listOf(a.copy(host = "moved"), b)
+        yield()
+        show("b")
+        assertEquals(2, source.started.size)
+        show("a")
+        assertEquals(3, source.started.size)
+        job.cancel()
+    }
+
+    @Test fun aWipeOfAScopeThePipelineNeverUsedDeletesItsFiles() = runBlocking {
+        val root = tmp.newFolder("thumbs")
+        val disk = RemoteThumbDiskScopes(root, clearPipeline = {})
         fun dir(scope: String) = File(root, dev.muntedcrocodile.filexplorer.thumbs.DiskThumbCache.sha256(scope)).apply { mkdirs(); File(this, "t.webp").writeText("x") }
         val gone = dir("gone")
         val recorded = trusted()

@@ -48,7 +48,7 @@ class ThumbnailPipelineTest {
         mem: MemoryThumbCache = memory,
         // Not backgroundScope: advanceUntilIdle() ignores background-only work.
         scope: CoroutineScope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler)),
-    ) = ThumbnailPipeline(mem, disk, scope, parallelism).also { it.register(source) }
+    ) = ThumbnailPipeline(mem, disk, scope, source.loaders(parallelism))
 
     private fun ready(state: ThumbState) = (state as ThumbState.Ready).bitmap
 
@@ -131,7 +131,7 @@ class ThumbnailPipelineTest {
         val source = FakeSource(loader = { loaded.await(); codec.bitmap(diskBytes = 100) })
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         try {
-            val p = ThumbnailPipeline(memory, disk, scope, loadParallelism = 100).also { it.register(source) }
+            val p = ThumbnailPipeline(memory, disk, scope, source.loaders(localPermits = 100))
             val requests = (1..100).map { p.request(localFile("p$it.jpg"), 96) }
             suspend fun unfinished(count: Int) = withTimeout(5000) { while (scope.coroutineContext.job.children.count() != count) delay(5) }
             withTimeout(5000) { while (source.started.size < 100) delay(5) }

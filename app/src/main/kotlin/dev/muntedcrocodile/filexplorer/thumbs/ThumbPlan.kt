@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.thumbs
 
+import android.graphics.Bitmap
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.Location
@@ -79,5 +80,37 @@ fun thumbPlan(entry: Entry, px: Int): ThumbPlan {
             }
         }
         else -> ThumbState.Icon(ThumbPlans.NO_PREVIEW)
+    }
+}
+
+/**
+ * One loader per location kind. They never write to the location, never prompt, open only regular files and bound
+ * every read. Each decodes a thumbnail whose shorter edge is at least the requested px (callers crop to fill) and
+ * whose longer edge is bounded. Null means "no preview after all" (an icon), an exception a failure.
+ *
+ * Local and document files have separate permits, so a provider that ignores cancellation (an appfuse proxy blocking
+ * in its read callback) holds up only its own tiles. [remote] bounds itself: a fetch waiting for its connection or
+ * for a user job must hold no permit.
+ */
+class ThumbLoaders(
+    private val local: suspend (ThumbLoad) -> Bitmap?,
+    private val document: suspend (ThumbLoad) -> Bitmap?,
+    private val remote: suspend (ThumbLoad) -> Bitmap?,
+    localPermits: Int = LOCAL_PERMITS,
+    /** The user pressed Refresh: failed loads are about to be retried. Must not block. */
+    val onRefresh: () -> Unit = {},
+) {
+    private val localLimiter = LifoLimiter(localPermits)
+    private val documentLimiter = LifoLimiter(DOCUMENT_PERMITS)
+
+    suspend fun load(load: ThumbLoad): Bitmap? = when (load.location) {
+        is Location.Local -> localLimiter.withPermit { local(load) }
+        is Location.Document -> documentLimiter.withPermit { document(load) }
+        else -> remote(load)
+    }
+
+    companion object {
+        const val LOCAL_PERMITS = 3
+        const val DOCUMENT_PERMITS = 2
     }
 }

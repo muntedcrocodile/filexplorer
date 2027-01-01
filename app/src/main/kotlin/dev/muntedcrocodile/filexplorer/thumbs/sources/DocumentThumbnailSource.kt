@@ -9,8 +9,6 @@ import android.os.CancellationSignal
 import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import dev.muntedcrocodile.filexplorer.fs.Location
-import dev.muntedcrocodile.filexplorer.thumbs.LifoLimiter
-import dev.muntedcrocodile.filexplorer.thumbs.SelfLimitingThumbnailSource
 import dev.muntedcrocodile.filexplorer.thumbs.ThumbLoad
 import java.io.FileDescriptor
 import java.io.FileNotFoundException
@@ -101,24 +99,14 @@ class ResolverDocumentAccess(private val resolver: ContentResolver) : DocumentAc
  * Thumbnails for [Location.Document] entries. Media and PDFs ask the provider first (cancelled
  * with the coroutine) and fall back to decoding a verified regular-file descriptor; text heads
  * come from a bounded read.
- *
- * Self-limiting: document loads run under their own small [LifoLimiter], never the core's shared
- * one. A provider descriptor that ignores cancellation (an appfuse proxy blocking in the
- * provider's read callback) can then hold up only other document tiles, never local ones.
  */
 class DocumentThumbnailSource(
     private val access: DocumentAccess,
     private val decoders: ThumbDecoders,
     private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val newSignal: () -> CancellationSignal = ::CancellationSignal,
-) : SelfLimitingThumbnailSource {
-    private val limiter = LifoLimiter(PARALLELISM)
-
-    override fun owns(location: Location) = location is Location.Document
-
-    override suspend fun load(load: ThumbLoad): Bitmap? = limiter.withPermit { loadPermitted(load) }
-
-    private suspend fun loadPermitted(load: ThumbLoad): Bitmap? {
+) {
+    suspend fun load(load: ThumbLoad): Bitmap? {
         val doc = load.location as Location.Document
         val signal = newSignal()
         if (load.kind == ThumbKind.TEXT) return blockingCancellable(dispatcher, signal::cancel) {
@@ -136,10 +124,5 @@ class DocumentThumbnailSource(
         return blockingCancellable(dispatcher, signal::cancel) {
             access.openRegular(doc, signal)?.use { file -> decoders.decode(load.kind, file.fd, load.px) }
         }
-    }
-
-    companion object {
-        /** Document loads at once, separate from the core's shared local limiter. */
-        const val PARALLELISM = 2
     }
 }

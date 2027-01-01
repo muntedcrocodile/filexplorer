@@ -10,11 +10,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.io.File
-import java.util.concurrent.CopyOnWriteArrayList
 
 /**
- * Process-wide thumbnail pipeline used by grid tiles and list rows. Call [init] at app start and
- * [register] each source in priority order. Thumbnails live only in app-private cache storage
+ * Process-wide thumbnail pipeline used by grid tiles and list rows, set up by [ThumbnailStartup].
+ * Thumbnails live only in app-private cache storage
  * (`cacheDir/thumbs`); nothing is logged with names or paths.
  */
 object Thumbnails {
@@ -22,27 +21,19 @@ object Thumbnails {
     const val DIR = "thumbs"
 
     @Volatile private var pipeline: ThumbnailPipeline? = null
-    private val pending = CopyOnWriteArrayList<ThumbnailSource>()
     private val idle = MutableStateFlow(0).asStateFlow()
 
     /** Idempotent. Sizes the memory cache from the heap and opens the disk cache. */
-    @Synchronized fun init(context: Context) {
-        if (pipeline != null) return
+    @Synchronized fun init(context: Context, loaders: ThumbLoaders): ThumbnailPipeline {
+        pipeline?.let { return it }
         val root = File(context.applicationContext.cacheDir, DIR)
         val codec = AndroidThumbCodec
-        val created = ThumbnailPipeline(
+        return ThumbnailPipeline(
             memory = MemoryThumbCache(MemoryThumbCache.budget(Runtime.getRuntime().maxMemory()), codec::byteCount),
             disk = DiskThumbCache(root, DiskThumbCache.CAP_BYTES, codec),
             scope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
-        )
-        pending.forEach(created::register)
-        pending.clear()
-        pipeline = created
-    }
-
-    /** Adds [source] after earlier ones; the first source whose plan is not NotMine wins. */
-    @Synchronized fun register(source: ThumbnailSource) {
-        pipeline?.register(source) ?: pending.add(source)
+            loaders = loaders,
+        ).also { pipeline = it }
     }
 
     /** Requests a thumbnail for [entry] at [px]; release the request when it leaves the screen. */
@@ -65,9 +56,6 @@ object Thumbnails {
 
     /** Clear cache in Settings: memory, disk and remembered failures. Blocking disk I/O. */
     fun clearAll() { pipeline?.clearAll() }
-
-    /** Wipes one connection's thumbnails (identity change or delete). Blocking disk I/O. */
-    fun clearScope(scope: String) { pipeline?.clearScope(scope) }
 
     /** Disk bytes used by thumbnails, for the View screen's Clear cache line. Blocking disk I/O. */
     fun usedBytes(): Long = pipeline?.usedBytes() ?: 0

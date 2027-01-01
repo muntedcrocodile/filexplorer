@@ -50,7 +50,7 @@ class ThumbnailScaleTest {
         for (n in listOf(10_000, 50_000)) {
             val entries = files(n)
             PerfProbe.measure("fling, loads never finish, per tile n=$n", per = entries.size, warmup = 3, runs = 5) {
-                val p = ThumbnailPipeline(MemoryThumbCache(1, { 1 }), null, CoroutineScope(SupervisorJob() + Stalled)).also { it.register(FakeSource()) }
+                val p = ThumbnailPipeline(MemoryThumbCache(1, { 1 }), null, CoroutineScope(SupervisorJob() + Stalled), FakeSource().loaders())
                 fling(p, entries)
                 assertEquals(0, p.loading.value)
             }
@@ -73,7 +73,7 @@ class ThumbnailScaleTest {
         for (n in listOf(10_000, 50_000)) {
             val entries = files(n)
             val source = FakeSource()
-            val p = ThumbnailPipeline(MemoryThumbCache(1, { 1 }), null, CoroutineScope(SupervisorJob() + Stalled)).also { it.register(source) }
+            val p = ThumbnailPipeline(MemoryThumbCache(1, { 1 }), null, CoroutineScope(SupervisorJob() + Stalled), source.loaders())
             var most = 0
             fling(p, entries) { most = maxOf(most, p.loading.value) }
             assertEquals(window, most)
@@ -95,7 +95,7 @@ class ThumbnailScaleTest {
                 val codec = SizedCodec()
                 val memory = MemoryThumbCache(budget, codec::byteCount)
                 val source = FakeSource(loader = { codec.bitmap(bytes) })
-                val p = ThumbnailPipeline(memory, null, CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)).also { it.register(source) }
+                val p = ThumbnailPipeline(memory, null, CoroutineScope(SupervisorJob() + Dispatchers.Unconfined), source.loaders())
                 var peak = 0L
                 var cachePeak = 0L
                 val entries = files(10_000)

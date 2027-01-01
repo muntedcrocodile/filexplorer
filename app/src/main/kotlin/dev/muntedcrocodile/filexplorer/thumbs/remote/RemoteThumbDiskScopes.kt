@@ -3,20 +3,17 @@ package dev.muntedcrocodile.filexplorer.thumbs.remote
 
 import dev.muntedcrocodile.filexplorer.thumbs.DiskThumbCache
 import dev.muntedcrocodile.filexplorer.thumbs.ThumbKey
-import dev.muntedcrocodile.filexplorer.thumbs.Thumbnails
 import java.io.File
 import java.io.IOException
 
 /**
- * Deletes remote thumbnail scopes from the disk cache whether or not the pipeline is running yet.
- * `Thumbnails.clearScope` is a no-op before `Thumbnails.init`, so a start-up wipe that relied on
- * it alone would report success with the files still there. Layout: `<root>/<sha256(scope)>/…`
- * ([DiskThumbCache]). Blocking disk I/O.
+ * Deletes remote thumbnail scopes from the disk cache and the running pipeline, and checks that the
+ * files are gone. Layout: `<root>/<sha256(scope)>/…` ([DiskThumbCache]). Blocking disk I/O.
  */
 class RemoteThumbDiskScopes(
     private val root: File,
-    /** Drops the scope from a running pipeline (memory, index, epochs); no-op when there is none. */
-    private val clearPipeline: (scope: String) -> Unit = Thumbnails::clearScope,
+    /** Drops the scope from a running pipeline (memory, index, epochs). */
+    private val clearPipeline: (scope: String) -> Unit,
 ) {
     /** Wipes [connectionId]'s thumbnails. Throws when files are left, so the record is kept. */
     fun wipe(connectionId: String) {
@@ -40,7 +37,5 @@ class RemoteThumbDiskScopes(
 
     companion object {
         private val KEEP = setOf(ThumbKey.SCOPE_LOCAL, ThumbKey.SCOPE_DOCUMENT).map(DiskThumbCache::sha256).toSet()
-
-        fun under(cacheDir: File) = RemoteThumbDiskScopes(File(cacheDir, Thumbnails.DIR))
     }
 }
