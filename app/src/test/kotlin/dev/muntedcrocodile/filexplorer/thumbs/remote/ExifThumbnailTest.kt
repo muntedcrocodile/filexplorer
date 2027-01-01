@@ -59,11 +59,10 @@ class ExifThumbnailTest {
         val file = Jpeg.file()
         for (n in 0..file.size.coerceAtMost(700)) {
             val r = ExifThumbnail.find(file.copyOf(n))
-            // A cut inside the Exif block asks for one bounded range, never before the cut.
-            assertTrue("cut at $n: $r", r !is Result.NeedRange || r.offset >= n && r.length in 1..0x10000)
-            if (r is Result.NeedRange) {
-                val extra = file.copyOfRange(r.offset.toInt(), r.offset.toInt() + r.length)
-                assertArrayEquals("cut at $n", Jpeg.THUMB, (ExifThumbnail.complete(file.copyOf(n), r.offset, extra) as Result.Found).jpeg)
+            // A cut inside the Exif block asks for a bounded number of bytes more.
+            assertTrue("cut at $n: $r", r !is Result.NeedMore || r.size - n in 1..0x10000)
+            if (r is Result.NeedMore) {
+                assertArrayEquals("cut at $n", Jpeg.THUMB, (ExifThumbnail.find(file.copyOf(r.size), last = true) as Result.Found).jpeg)
             }
         }
         val random = Random(15)
@@ -71,40 +70,34 @@ class ExifThumbnailTest {
             val bad = file.copyOf()
             repeat(1 + random.nextInt(6)) { bad[random.nextInt(minOf(bad.size, 600))] = random.nextInt(256).toByte() }
             when (val r = ExifThumbnail.find(bad)) {
-                is Result.NeedRange -> assertTrue(r.offset >= 0 && r.length in 1..0x10000)
+                is Result.NeedMore -> assertTrue(r.size - bad.size in 1..0x10000)
                 is Result.Found -> assertTrue(r.jpeg.size <= 0x10000)
                 Result.None -> Unit
             }
         }
     }
 
-    @Test fun thumbnailBeyondTheHeadNeedsOneExactRange() {
+    @Test fun aThumbnailAcrossTheHeadNeedsTheBytesUpToItsEnd() {
         // APP2 padding pushes APP1 to ~60 KB; the 8 KB thumbnail crosses the 64 KiB head.
         val thumb = byteArrayOf(0xFF.toByte(), 0xD8.toByte()) + bytes(8000) + byteArrayOf(0xFF.toByte(), 0xD9.toByte())
         val file = Jpeg.file(Jpeg.tiff(thumb = thumb), padding = 60_000)
         val start = file.indexOfSubsequence(thumb)
         assertTrue(start < head && start + thumb.size > head)
-        val need = ExifThumbnail.find(headOf(file)) as Result.NeedRange
-        assertEquals(head.toLong(), need.offset)
-        assertEquals(start + thumb.size - head, need.length)
-        val extra = file.copyOfRange(need.offset.toInt(), need.offset.toInt() + need.length)
-        val found = ExifThumbnail.complete(headOf(file), need.offset, extra) as Result.Found
+        assertEquals(Result.NeedMore(start + thumb.size), ExifThumbnail.find(headOf(file)))
+        val found = ExifThumbnail.find(file.copyOf(start + thumb.size), last = true) as Result.Found
         assertArrayEquals(thumb, found.jpeg)
     }
 
     @Test fun structureBeyondTheHeadNeedsTheRestOfTheSegment() {
         val file = Jpeg.file(Jpeg.tiff(), padding = 65_490)
-        val need = ExifThumbnail.find(headOf(file)) as Result.NeedRange
-        assertEquals(head.toLong(), need.offset)
-        assertTrue(need.length in 1..0x10000)
-        val extra = file.copyOfRange(head, head + need.length)
-        assertArrayEquals(Jpeg.THUMB, (ExifThumbnail.complete(headOf(file), need.offset, extra) as Result.Found).jpeg)
+        val need = ExifThumbnail.find(headOf(file)) as Result.NeedMore
+        assertEquals(file.indexOfSubsequence(Jpeg.THUMB) + Jpeg.THUMB.size, need.size) // the end of the segment
+        assertArrayEquals(Jpeg.THUMB, (ExifThumbnail.find(file.copyOf(need.size), last = true) as Result.Found).jpeg)
     }
 
-    @Test fun completeNeverAsksAgain() {
+    @Test fun theSecondLookNeverAsksAgain() {
         val file = Jpeg.file(Jpeg.tiff(), padding = 65_490)
-        assertEquals(Result.None, ExifThumbnail.complete(headOf(file), head.toLong(), ByteArray(10)))
-        assertEquals(Result.None, ExifThumbnail.complete(headOf(file), -5, ByteArray(10)))
+        assertEquals(Result.None, ExifThumbnail.find(file.copyOf(head + 10), last = true))
     }
 
     private fun ByteArray.indexOfSubsequence(sub: ByteArray): Int {
