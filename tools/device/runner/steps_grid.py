@@ -9,11 +9,11 @@ from painted import numbered
 from phone import SHOWN_WORK, WORK
 from settings import screen_size, width_in_dp
 from steps_archives import SEVEN
-from steps_connections import connection, ensure
+from steps_connections import ensure, open_server
 from steps_find import Search
 from steps_terminal import on_phone
 from steps_thumbnails import loaded, status_line
-from steps_transfers import hashes, judge, put
+from steps_transfers import judge, put
 from world import StepFailed
 
 COLUMNS, GAP = 4, 2             # the grid's own measures: columns, and dp between tiles and around them
@@ -67,8 +67,7 @@ def layout(run, grid, notes):
 def sizes(run, grid):
     app = run.app
     with run.step("G1-layout", "The grid has four columns of equal tiles, 2 dp apart") as notes:
-        app.tab(1)
-        app.go_phone(f"{BASE}/pics")
+        app.on_phone(f"{BASE}/pics")
         grid.show()
         layout(run, grid, notes)
         loaded(run, "numbered pictures", 0)
@@ -120,10 +119,7 @@ def presets(run, grid):
         shows(TO_GRID, "the preset")
         app.settings("View")
         beside("Delete")
-        d.wait(f'Delete preset "{PRESET}"?')
-        d.pause(1)
-        d.tap("Delete", which=-1)
-        d.gone(f'Delete preset "{PRESET}"?')
+        d.answer(f'Delete preset "{PRESET}"?', "Delete", which=-1)
     with run.step("G1-reset", "\"Reset tab to defaults\" brings the list back, also when the grid is the tab's only change"):
         app.tab(1)
         grid.show_list()
@@ -135,8 +131,7 @@ def presets(run, grid):
         app.page("Explore")
         grid.show()
         app.settings("View")
-        d.seek("Reset tab to defaults")
-        d.tap("Reset tab to defaults")
+        d.seek_tap("Reset tab to defaults")
         d.pause(1)
         shows(TO_GRID, "Reset")
 
@@ -145,8 +140,7 @@ def list_rows(run, grid):
     app, d = run.app, run.device
     with run.step("G1-rows", "The rows of the list stay where they are while their thumbnails load") as notes:
         clear_kept(run)
-        app.tab(1)
-        app.go_phone(BASE)
+        app.on_phone(BASE)
         grid.show_list()
         app.enter(BASE, "pics")
         places, seen = [], 0
@@ -177,8 +171,7 @@ def clear_kept(run):
 def thumbnails(run, grid):
     app, d, shell = run.app, run.device, on_phone(run)
     with run.step("G2-types", "Pictures, documents, video, sound, app and text as tiles, and the count of broken ones") as notes:
-        app.tab(1)
-        app.go_phone(f"{BASE}/types")
+        app.on_phone(f"{BASE}/types")
         grid.show()
         notes.append(loaded(run, "each type of file"))
         for part in ("top", "bottom"):
@@ -243,8 +236,7 @@ def details(run, grid, name):
 def selecting(run, grid):
     app, hand = run.app, grid.hand
     with run.step("G3-tap", "A hold selects a tile, taps change others, and check boxes are there only meanwhile"):
-        app.tab(1)
-        app.go_phone(f"{BASE}/pics")
+        app.on_phone(f"{BASE}/pics")
         grid.show()
         hand.top()
         if grid.boxes():
@@ -304,8 +296,7 @@ def jobs(run, grid):
         app.clear_jobs()
         app.tab(2)
         app.go_phone(f"{BASE}/copied")
-        app.tab(1)
-        app.go_phone(f"{BASE}/pics")
+        app.on_phone(f"{BASE}/pics")
         grid.show()
         grid.hand.top()
         for name in five:
@@ -336,9 +327,7 @@ def during(run, grid, notes):
 
     def begin():
         app.clear_jobs()
-        app.tab(2)
-        app.open_connection(connection("sftp"), server)
-        app.enter(server.address, "stall-src")
+        open_server(run, "sftp", "stall-src")
         app.select([name])
         title, start = app.transfer([name], f"{BASE}/pics"), d.clock()
         app.tab(1)
@@ -393,8 +382,7 @@ def across(run, node, label):
 def places(run, grid):
     app, d = run.app, run.device
     with run.step("G4-messages", "Parent row, top of the phone, empty folder, refused folder and locked archive: each over the full width") as notes:
-        app.tab(1)
-        app.go_phone(BASE)
+        app.on_phone(BASE)
         grid.show()
 
         def message(label, name):

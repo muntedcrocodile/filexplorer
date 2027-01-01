@@ -6,7 +6,7 @@ from checks import Unclear, in_sh, quote
 from gestures import Hand
 from phone import SHOWN_WORK, WORK
 from settings import turned
-from steps_connections import connection, ensure, server_folder
+from steps_connections import ensure, open_server, server_folder
 from steps_release import terminal_line
 from steps_thumbnails import process
 from steps_transfers import put
@@ -163,8 +163,7 @@ def terminal(run):
         run.world.expected["sftp"] = run.server_tree("sftp")
 
     def local():
-        app.tab(1)
-        app.go_phone(folder)
+        app.on_phone(folder)
         phone.open()
         output(run, phone, "phone", folder)
         following(run, phone, folder)
@@ -172,8 +171,7 @@ def terminal(run):
         ending(run, phone, "phone", 7, "Shell exited with status 7", "Restart")
 
     def remote():
-        app.tab(2)
-        app.open_connection(connection("sftp"), sftp)
+        open_server(run, "sftp")
         server.open()
         output(run, server, "server", far)
         hostile(run, server, "server")

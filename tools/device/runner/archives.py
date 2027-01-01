@@ -135,8 +135,7 @@ class Archives:
         """Go down inside an open archive. [address] is the archive's own, or its end."""
         path = f"{address}!/"
         for name in names:
-            self.device.seek(f"{name}/")
-            self.device.tap(f"{name}/")
+            self.device.seek_tap(f"{name}/")
             path += name
             self.device.until(lambda screen: self.located(screen, path), f"the folder {name} in the archive")
             path += "/"
@@ -153,8 +152,7 @@ class Archives:
     def unlock(self, name, member, password):
         """Give the tab the password by opening a file of the archive [name], and go back to the list."""
         d = self.device
-        d.seek(member)
-        d.tap(member)
+        d.seek_tap(member)
         d.wait(f"Password for {name}")
         self.enter_password("Open", password)
         d.gone(f"Password for {name}")
@@ -253,8 +251,7 @@ class Archives:
         """The button Clear in Settings, under Cache. Gives the app's answer, which only shows for a moment."""
         d = self.device
         self.app.settings("Cache")
-        d.seek("Clear")
-        d.tap("Clear")
+        d.seek_tap("Clear")
         try:
             return d.until(lambda screen: screen.matching(r"(Nothing to clear yet\.|Cleared .*|Could not .*)"), "an answer to Clear", 10)[0][0]
         except ScreenError:

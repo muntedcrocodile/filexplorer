@@ -9,7 +9,7 @@ from editor import settled_words, words
 from phone import SHOWN_WORK, WORK
 from screen import ScreenError
 from steps_archives import SFTP_HOME, server_write
-from steps_connections import ACCESS_SWITCH, add, connection, ensure, open_access, server_folder, to_access
+from steps_connections import ACCESS_SWITCH, add_anew, connection, ensure, key_question, open_access, server_folder, to_access
 from steps_transfers import BIG, Side, hashes, in_the_middle, moving, only_new, put
 from world import FilesLost, StepFailed
 
@@ -72,8 +72,7 @@ def said(d, before):
 def not_listed(run):
     app, d = run.app, run.device
     with run.step("C7-empty", "Only a folder without files is called an empty folder"):
-        app.tab(1)
-        app.go_phone(f"{SHOWN_WORK}/folders/nothing")
+        app.on_phone(f"{SHOWN_WORK}/folders/nothing")
         d.wait(EMPTY)
     with run.step("C7-server", "A folder on a server that may not be listed gives a reason and Retry, and Retry lists it later") as notes:
         server_write(run, "auto/folders/closed/inside.txt", b"inside\n")
@@ -118,8 +117,7 @@ def error_texts(run):
             run.checker.ssh(f"chmod 644 {quote(base)}/texts/secret.txt")
     with run.step("Q3-gone", "A folder that was deleted meanwhile: the exact words, and a way to the folder above") as notes:
         put(run, "folders/gone", {"x.txt": b"x\n"})
-        app.tab(1)
-        app.go_phone(f"{SHOWN_WORK}/folders/gone")
+        app.on_phone(f"{SHOWN_WORK}/folders/gone")
         run.phone.remove(f"{WORK}/folders/gone")
         run.world.drop("phone", "folders/gone")
         notes.append(after(lambda: d.tap("Refresh"), "a folder that no longer exists", "folders-gone"))
@@ -129,20 +127,12 @@ def error_texts(run):
         run.world.check("the deleted folder")
     with run.step("Q3-password", "A wrong password: the exact words, after one attempt") as notes:
         name, right = connection("wrong"), app.secrets
-        app.connections()
-        if d.look().has(f"Delete {name}"):
-            app.delete_connection(name)
         app.secrets = {**right, "password": "wrong-on-purpose"}
         try:
-            add(run, "wrong", sftp)
+            add_anew(run, "wrong", sftp)
         finally:
             app.secrets = right
-        app.fingerprints = run.checker.fingerprints(sftp.port)
-        d.seek(f"Edit {name}")
-        d.tap(name)
-        d.wait("Trust and connect", 30)
-        if not any(d.last.containing(each) for each in app.fingerprints):
-            raise StepFailed("the fingerprint on the screen is not the server's")
+        key_question(run, "wrong", sftp)
         d.pause(1)
         before = words(d.last)
         d.tap("Trust and connect")
@@ -151,9 +141,7 @@ def error_texts(run):
         notes.append(text)
         run.words("a wrong password", text, "folders-password")
         app.restart()
-        app.connections()
-        app.delete_connection(name)
-        app.to_files()
+        app.remove_connection(name)
 
 
 # Files that Android hides
@@ -177,8 +165,7 @@ def hidden_files(run):
                 notes.append(f"{name}: {one_hidden(run, name, goal, move, home, shown)}")
                 app.restart()
         listing, done = f"{WORK}/hidden/home.txt", f"{WORK}/hidden/home-done.txt"
-        app.tab(1)
-        app.go_phone(shown)
+        app.on_phone(shown)
         app.page("Terminal")
         d.pause(5)
         type_command(run, "cd ~ && " + in_sh(f"find auto-copy auto-home -type f -exec sha256sum {{}} \\; > {listing} 2>/dev/null; rm -rf auto-copy auto-home") + f"; echo done > {done}", done, 60)
@@ -208,8 +195,7 @@ def one_hidden(run, name, goal, move, home, shown):
     if goal:
         app.tab(2)
         app.go_phone(home if goal == "home" else f"{shown}/target")
-    app.tab(1)
-    app.go_phone(shown)
+    app.on_phone(shown)
     if not d.look().has(f"{name}/"):
         return "the app does not show the folder"
     app.select([f"{name}/"])
@@ -294,8 +280,7 @@ def no_access(run):
     with run.step("C7-access", "Without all-files access a folder with hidden files is not called empty, and the page offers the permission"):
         put(run, "folders/full", {"b.txt": b"text\n"})
         with without_access(run):
-            app.tab(1)
-            app.go_phone(f"{SHOWN_WORK}/folders/full")
+            app.on_phone(f"{SHOWN_WORK}/folders/full")
             says(run, "Nothing is visible without all-files access.", "Grant")
             run.picture("folders-no-access", "A folder without visible files, with the note that all-files access is off and a button to grant it")
         run.world.check("the time without all-files access")

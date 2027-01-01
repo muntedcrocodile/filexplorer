@@ -98,8 +98,7 @@ def compare(listed, copied, errors):
 def type_command(run, command, finished, seconds=900):
     """Run [command] in the app's terminal, and wait until it has written the file [finished]. Gives that file's text."""
     d = run.device
-    d.run("type", command)
-    d.run("keyboard", "enter")
+    d.type_line(command)
     end = d.clock() + seconds
     while d.clock() < end:
         d.pause(1)
@@ -114,9 +113,7 @@ def local_terminal(run):
     app.restart()
     app.new_tab()
     app.go_phone("/storage/emulated/0")
-    app.page("Terminal")
-    d.pause(5)
-    app.allow_notifications()
+    app.terminal()
 
 
 def data_copy(run):

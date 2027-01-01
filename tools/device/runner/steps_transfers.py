@@ -9,7 +9,7 @@ import re
 
 from checks import DIR, Unclear, below, differences, job_problems, leftovers, without
 from phone import SHOWN_WORK, WORK
-from steps_connections import connection, ensure, server_folder
+from steps_connections import connection, ensure, open_server, server_folder
 from world import FilesLost, StepFailed, after_transfer
 
 PATHS = {"a.txt": 900, "b.bin": 3 * 1024 * 1024, "empty.txt": 0, "café 雪.txt": 1200,
@@ -292,8 +292,7 @@ def delete_auto(run, name, notes):
     ensure(run, name)
     before = run.checker.tree(server)
     app.clear_jobs()
-    app.tab(2)
-    app.open_connection(connection(name), server)
+    open_server(run, name)
     delete_again(run, name, "auto", lambda: app.finish(app.delete(["auto"], server.address), seconds=900), notes,
                  lambda: (app.tab(2), app.open_connection(connection(name), server)))
     if wrong := differences(without(before, "auto"), run.checker.tree(server)):

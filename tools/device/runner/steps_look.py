@@ -20,8 +20,7 @@ APP_NAME = "FileXplorer"
 def line_numbers(run):
     app, d = run.app, run.device
     with run.step("Q5-numbers", "Line numbers in the editor around 10, 100 and 1000 (pictures for a person)"):
-        app.tab(1)
-        app.go_phone(f"{SHOWN_WORK}/look")
+        app.on_phone(f"{SHOWN_WORK}/look")
         open_text(run, "lines.txt")
         for number in (10, 100, 1000):
             d.tap("More", which=0)
@@ -45,8 +44,7 @@ def other_apps(run):
     for name, button, title in (("open", "Open with…", f"Open {SPOKEN} with"), ("share", "Share…", f"Share {SPOKEN}")):
         with run.step(f"N4-{name}", f"The page of \"{button}\" for a name with a hidden direction character (a picture for a person)", alone=True) as notes:
             app.restart()
-            app.tab(1)
-            app.go_phone(f"{SHOWN_WORK}/look")
+            app.on_phone(f"{SHOWN_WORK}/look")
             d.tap(f"Details and actions for {SPOKEN}")
             d.seek(button)
             d.tap(button, leaves=True)

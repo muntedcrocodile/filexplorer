@@ -10,7 +10,7 @@ from checks import Unclear
 from editor import open_text, save_question, words, write
 from phone import SHOWN_WORK, WORK
 from screen import Node, ScreenError
-from steps_connections import connection, ensure
+from steps_connections import ensure, open_server
 from steps_transfers import Side, hashes, judge, put
 from world import FilesLost, StepFailed
 
@@ -259,8 +259,7 @@ def idle(run, kinds=KINDS):
     with run.step("I-start", "Files on the phone and on WebDAV, made with long pauses"):
         ensure(run, "webdav")
         run.phone.make_folder(WORK)
-        app.tab(2)
-        app.open_connection(connection("webdav"), server)
+        open_server(run, "webdav")
         if not run.checker.exists(server, "auto"):
             d.tap("New file or folder")
             d.set_check("Folder", True)

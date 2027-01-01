@@ -4,8 +4,7 @@ from app import ALL_CONFLICTS
 from editor import CONFLICT as CHANGED, DRAFT, agree, open_text, save, save_question, words, write
 from gestures import Hand
 from phone import SHOWN_WORK, WORK
-from screen import ScreenError
-from steps_connections import add, connection
+from steps_connections import add_anew, connection, key_question
 from steps_release import to_drafts
 from steps_transfers import Side, hashes, judge, put
 from world import StepFailed
@@ -36,8 +35,7 @@ def delete(run):
     app, address, name = run.app, f"{SHOWN_WORK}/{LIST}", NAMES[4]
     with run.step("C4-delete", "Two quick taps on Delete permanently: one job, one file, and nothing behind it opened") as notes:
         app.clear_jobs()
-        app.tab(1)
-        app.go_phone(address)
+        app.on_phone(address)
         app.select([name])
         title = app.delete([name], address, final=lambda label: notes.append(Hand(run).twice(label)))
         only_the_list(run, address)
@@ -49,8 +47,7 @@ def delete(run):
 def discard(run):
     app, d, address = run.app, run.device, f"{SHOWN_WORK}/{LIST}"
     with run.step("C4-discard", "Two quick taps on Discard: the editor closes, the file is as before, and nothing behind it opened") as notes:
-        app.tab(1)
-        app.go_phone(address)
+        app.on_phone(address)
         open_text(run, NAMES[5])
         write(d, "not to be saved")
         d.tap("Close")
@@ -74,8 +71,7 @@ def overwrite(run):
         d.wait(CHANGED)
         d.pause(1)
     with run.step("Q5-overwrite", "A file that changed elsewhere: Save asks. Cancel and Reload keep the other text, two quick taps on Overwrite answer one question only, and the next one saves") as notes:
-        app.tab(1)
-        app.go_phone(address)
+        app.on_phone(address)
         open_text(run, name)
         write(d, "my first text")
         elsewhere(b"another text\n")
@@ -115,23 +111,13 @@ def trust(run):
     app, d, server = run.app, run.device, run.servers["sftp"]
     name = connection("twice")
     with run.step("C4-trust", "Two quick taps on Trust and connect: the server's folder, and nothing in it opened") as notes:
-        app.connections()
-        if d.look().has(f"Delete {name}"):
-            app.delete_connection(name)
-        add(run, "twice", server)
-        app.fingerprints = run.checker.fingerprints(server.port)
-        d.seek(f"Edit {name}")
-        d.tap(name)
-        d.wait("Trust and connect", 30)
-        if not any(d.last.containing(each) for each in app.fingerprints):
-            raise ScreenError("the fingerprint on the screen is not the server's")
+        add_anew(run, "twice", server)
+        key_question(run, "twice", server)
         d.pause(1)
         notes.append(Hand(run).twice("Trust and connect"))
         app.at(server.address)
         only_the_list(run, server.address)
-        app.connections()
-        app.delete_connection(name)
-        app.to_files()
+        app.remove_connection(name)
 
 
 def paste(run):
@@ -209,18 +195,13 @@ def drafts(run):
 
     def reopen(name, answer):
         app.go_phone(folder)
-        d.seek(name)
-        d.tap(name)
-        d.wait(DRAFT)
-        d.pause(1)
-        d.tap(answer)
-        d.gone(DRAFT)
+        d.seek_tap(name)
+        d.answer(DRAFT, answer)
     with run.step("P1", "Unsaved text survives a force-stop; Not now keeps it, Discard removes only that one, Restore brings it back") as notes:
         put(run, "answers/drafts", {name: f"{name} as saved\n".encode() for name in texts})
         for name, text in texts.items():
             app.start()
-            app.tab(1)
-            app.go_phone(folder)
+            app.on_phone(folder)
             open_text(run, name)
             write(d, text)
             d.pause(15)

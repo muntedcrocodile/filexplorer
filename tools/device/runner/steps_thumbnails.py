@@ -7,7 +7,7 @@ from gestures import Hand
 from phone import SHOWN_WORK, WORK
 from screen import ScreenError
 from steps_archives import received
-from steps_connections import PASSWORD_SERVERS, connection, ensure
+from steps_connections import PASSWORD_SERVERS, ensure, open_server
 from steps_transfers import put
 from world import StepFailed
 
@@ -55,9 +55,7 @@ def loaded(run, what, broken=BROKEN, seconds=120):
 def broken(run, name):
     app, server = run.app, run.servers[name]
     with run.step(f"C2-{name}", f"Broken pictures on {name} are counted, and not fetched again and again") as notes:
-        app.tab(1)
-        app.open_connection(connection(name), server)
-        app.enter(server.address, "types")
+        open_server(run, name, "types", tab=1)
         show_as(run, LIST)
         notes.append(loaded(run, "at first"))
         run.picture(f"thumbnails-types-{name}", f"A grid with a file of each type on {name}: two broken ones with an exclamation mark, "
@@ -157,8 +155,7 @@ def many(run):
         notes.append(d.last.matching(r"Thumbnails: .*")[0][0])
         app.page("Explore")
     with run.step("C3", f"Scroll through {MANY} files as a list and twice as a grid: no crash, and below {PEAK} MB") as notes:
-        app.tab(1)
-        app.go_phone(SHOWN_WORK)
+        app.on_phone(SHOWN_WORK)
         memory, pid = Memory(run), process(run)
         try:
             memory.read("before")

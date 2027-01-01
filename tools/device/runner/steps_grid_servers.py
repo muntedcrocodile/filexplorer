@@ -8,7 +8,7 @@ from checks import Unclear
 from gestures import Grid
 from phone import SHOWN_WORK, WORK
 from screen import ScreenError
-from steps_connections import add, connection, ensure, open_first_time
+from steps_connections import add, connection, ensure, open_first_time, open_server
 from steps_grid import clear_kept, kept_files
 from steps_terminal import on_phone
 from steps_thumbnails import loaded, status_line
@@ -29,9 +29,7 @@ def loading(screen):
 def folder(run, name, inside):
     """The folder [inside] on a server, in the second tab, as a grid."""
     app, server = run.app, run.servers[name]
-    app.tab(2)
-    app.open_connection(connection(name), server)
-    app.enter(server.address, inside)
+    open_server(run, name, inside)
 
 
 def unfinished(screen):
@@ -177,9 +175,7 @@ def nothing_saved(run, grid):
         notes.append("the folder asked once, and was cancelled")
         app.tab(2)
         app.go_phone(SHOWN_WORK)
-        app.connections()
-        app.delete_connection(name)
-        app.to_files()
+        app.remove_connection(name)
 
 
 def forgotten_key(run, grid):
@@ -189,8 +185,7 @@ def forgotten_key(run, grid):
         grid.show()
 
         def forget():
-            d.seek("Forget this server key")
-            d.tap("Forget this server key")
+            d.seek_tap("Forget this server key")
             app.trusted.discard(connection("sftp"))
         app.edit_connection(connection("sftp"), forget)
         with calm(run):
@@ -231,8 +226,7 @@ def gone_with_it(run, grid):
         places.pop(name)
     with run.step("R3-start", "Three connections with kept thumbnails, each in a folder of its own"):
         clear_kept(run)
-        app.tab(1)
-        app.go_phone(SHOWN_WORK)
+        app.on_phone(SHOWN_WORK)
         for name in ("sftp", "smb", "webdav"):
             before = set(places.values()) | scopes()
             folder(run, name, "thumbs")
@@ -250,9 +244,7 @@ def gone_with_it(run, grid):
         app.to_files()
         check("sftp", "another user name")
     with run.step("R3-delete", "Deleting a connection removes its thumbnails"):
-        app.connections()
-        app.delete_connection(connection("smb"))
-        app.to_files()
+        app.remove_connection(connection("smb"))
         check("smb", "a deleted connection")
     with run.step("R3-stop", "Deleting a connection with a force-stop straight after it removes them too"):
         app.connections()
@@ -262,9 +254,7 @@ def gone_with_it(run, grid):
         d.pause(5)
         check("webdav", "deleted, then a force-stop")
     with run.step("R3-end", "The connection with the changed name is gone too; other sections make their own again"):
-        app.connections()
-        app.delete_connection(connection("sftp"))
-        app.to_files()
+        app.remove_connection(connection("sftp"))
 
 
 def grid_servers(run):

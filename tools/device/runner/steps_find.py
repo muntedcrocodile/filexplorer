@@ -86,8 +86,7 @@ def editor(run):
     folder, _, name = FILE.rpartition("/")
     with run.step("C5-find", "Find in the editor counts the right matches, and refuses two bad patterns soon and in words") as notes:
         put(run, folder, {name: TEXT.encode()})
-        app.tab(1)
-        app.go_phone(f"{SHOWN_WORK}/{folder}")
+        app.on_phone(f"{SHOWN_WORK}/{folder}")
         open_text(run, name)
         bar = FindBar(run)
 
@@ -226,8 +225,7 @@ def names(run):
         files["b/nx.txt"] = f"{LATE}\n".encode()
         files["big.txt"] = b"Nothing of interest here.\n" * (9 * 1024 * 1024 // 26) + LATE.encode() + b"\n"
         put(run, "search", files | {"a": None, "b": None, "b/deep": None})
-        app.tab(1)
-        app.go_phone(base)
+        app.on_phone(base)
         search = Search(run, base)
         for pattern, mode, wanted in ((GLOB, "Glob (*, ?)", by_shell(run, "search", glob=GLOB)), (REGEX, "Regex", by_shell(run, "search", regex=REGEX))):
             search.expect(f"{mode} {pattern}", search.start(pattern, mode), wanted)
@@ -236,8 +234,7 @@ def names(run):
         search.close()
     with run.step("C6-limit", "The search says that it read only the first 8 MiB of a large file") as notes:
         app.restart()
-        app.tab(1)
-        app.go_phone(base)
+        app.on_phone(base)
         search = Search(run, base)
         status = search.start(content=LATE)
         search.expect("the text after 8 MiB", status, ["b/nx.txt"])
@@ -247,8 +244,7 @@ def names(run):
         search.close()
     with run.step("C6-size", "A size that is none is refused in words"):
         app.restart()
-        app.tab(1)
-        app.go_phone(base)
+        app.on_phone(base)
         search = Search(run, base)
         d.fill("Min size", "abc")
         screen = d.until(lambda screen: screen.containing(SIZE_HINT) and screen, "the reason why abc is no size", 5)
@@ -263,8 +259,7 @@ def names(run):
 def unreadable(run):
     app, d, base = run.app, run.device, None
     with run.step("C6-locked", "The search goes on after a folder that cannot be read, finds the rest, and lists that folder") as notes:
-        app.tab(1)
-        app.go_phone(SHOWN_WORK)
+        app.on_phone(SHOWN_WORK)
         shell(run, in_sh(f"mkdir -p ~/{HOME}/open ~/{HOME}/locked; for f in open/here last locked/inside; do echo x > ~/{HOME}/$f.txt; done; chmod 000 ~/{HOME}/locked"))
         app.place("App home (shell home)")
         home = f"/data/user/0/{run.phone.package}/files/home"
@@ -285,8 +280,7 @@ def unreadable(run):
         d.tap("Close", which=-1)
         d.gone(f"{base}/locked")
     with run.step("C6-back", "After a result was opened, the page Search still has all results") as notes:
-        d.seek("here.txt")
-        d.tap("here.txt")
+        d.seek_tap("here.txt")
         app.at(f"{base}/open")
         d.wait("here.txt")
         d.evidence(run.folder / "result-opened")
@@ -318,8 +312,7 @@ def shell(run, command):
 
 def remove_home(run):
     with run.step("C6-clean", "The test folder is gone from the app's home"):
-        run.app.tab(1)
-        run.app.go_phone(SHOWN_WORK)
+        run.app.on_phone(SHOWN_WORK)
         shell(run, f"chmod 700 ~/{HOME}/locked; rm -rf ~/{HOME}; ls -d ~/{HOME} > {WORK}/left.txt 2>&1; echo end >> {WORK}/left.txt")
         left = run.phone.shell(f"cat {WORK}/left.txt", check=False).strip().splitlines()
         run.phone.remove(f"{WORK}/left.txt")

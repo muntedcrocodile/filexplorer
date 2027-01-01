@@ -64,8 +64,7 @@ def one_dialog(run, name):
     app, d = run.app, run.device
     button, parts = DIALOGS[name]
     with run.step(f"C1-{name}", f"With text at twice its size, all of the question {button!r} can be brought onto the screen") as notes:
-        app.tab(1)
-        app.go_phone(f"{SHOWN_WORK}/{FROM}")
+        app.on_phone(f"{SHOWN_WORK}/{FROM}")
         if name != "new":
             app.select(["one.txt"])
         if name in ("rename", "permissions"):
@@ -165,8 +164,7 @@ def give_up(d):
     with contextlib.suppress(ScreenError, Unclear):
         if d.look().matching(r'"(.+)" already exists'):
             d.pause(1)
-            d.seek("Cancel job")
-            d.tap("Cancel job")
+            d.seek_tap("Cancel job")
 
 
 def dialogs(run):

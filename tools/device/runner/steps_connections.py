@@ -113,6 +113,34 @@ def add(run, name, server=None, picture=None, **more):
     run.app.add_connection(connection(name), server, run.ports, picture, picker(run), **more)
 
 
+def add_anew(run, name, server, **more):
+    """Add a connection for one step. One that an earlier run left goes first."""
+    run.app.connections()
+    if run.device.look().has(f"Delete {connection(name)}"):
+        run.app.delete_connection(connection(name))
+    add(run, name, server, **more)
+
+
+def key_question(run, name, server):
+    """Open a new connection to an SFTP server, up to the question about its key. That must be the right one."""
+    d, title = run.device, connection(name)
+    run.app.fingerprints = run.checker.fingerprints(server.port)
+    d.seek(f"Edit {title}")
+    d.tap(title)
+    d.wait("Trust and connect", 30)
+    if not any(d.last.containing(each) for each in run.app.fingerprints):
+        raise StepFailed("the fingerprint on the screen is not the server's")
+
+
+def open_server(run, name, folder=None, tab=2):
+    """Show a server, or a [folder] on it, in a tab."""
+    server = run.servers[name]
+    run.app.tab(tab)
+    run.app.open_connection(connection(name), server)
+    if folder:
+        run.app.enter(server.address, folder)
+
+
 def open_first_time(run, name, server=None):
     """Connect for the first time. An SFTP server's key must be asked about, and be the right one."""
     server = server or run.servers[name]
@@ -200,9 +228,7 @@ def connections(run):
         add(run, "key", locked)
         d.back()
         open_first_time(run, "key", locked)
-        app.connections()
-        app.delete_connection(connection("key"))
-        app.to_files()
+        app.remove_connection(connection("key"))
         d.wait(REMOVED)
 
     if "sftp" in run.connected:
@@ -227,19 +253,15 @@ def terminal(run, notes):
     app.restart()
     app.tab(1)
     app.open_connection(connection("sftp"), server)
-    app.page("Terminal")
-    d.pause(5)
-    app.allow_notifications()
-    d.run("type", f"echo {mark} > {path}")
-    d.run("keyboard", "enter")
+    app.terminal()
+    d.type_line(f"echo {mark} > {path}")
     d.pause(3)
     try:
         found = run.checker.ssh(f"cat /check/{server.key}/phone-test/auto-terminal.txt", check=False).strip()
         if found != mark:
             raise StepFailed("the command typed in the terminal did not write its file")
     finally:
-        d.run("type", f"rm -f {path}; exit")
-        d.run("keyboard", "enter")
+        d.type_line(f"rm -f {path}; exit")
         d.pause(3)
     if run.checker.exists(server, "auto-terminal.txt"):
         raise StepFailed("the file is still there after rm in the terminal")

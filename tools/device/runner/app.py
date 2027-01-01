@@ -140,9 +140,7 @@ class App:
                 answer, what = "Cancel job", f"cancelled a job that waited for the password of {name}"
             else:
                 answer, what = "Cancel", f"asked for the password of {shown}: cancelled"
-            d.pause(1)            # the question ignores taps at first
-            d.tap(answer, leaves=pattern == questions[3])
-            d.gone(question)
+            d.answer(question, answer, leaves=pattern == questions[3])
             if pattern == questions[3]:
                 d.run("open", d.package)      # the question was all that was left of the app
             self.tidy(what)
@@ -177,6 +175,12 @@ class App:
         if self.device.look().has("Allow") and self.device.last.containing("notifications"):
             self.device.tap("Allow", leaves=True)
             self.device.gone("Allow")
+
+    def terminal(self):
+        """Show the page Terminal, with a shell that had time to start."""
+        self.page("Terminal")
+        self.device.pause(5)
+        self.allow_notifications()
 
     @staticmethod
     def tab_count(screen):
@@ -222,8 +226,7 @@ class App:
     def new_tab(self):
         """One more tab, at the folder of the active one."""
         self.drawer()
-        self.device.seek("+ New tab")
-        self.device.tap("+ New tab")
+        self.device.seek_tap("+ New tab")
         self.number = None
         self.closed_drawer()
 
@@ -331,6 +334,11 @@ class App:
             return self.at(path)
         d.until(lambda screen: self.names(screen, path) and screen.has(NOT_LISTED), f"{path} and that it cannot be listed", 30)
 
+    def on_phone(self, path):
+        """Show a folder on the phone in the first tab."""
+        self.tab(1)
+        self.go_phone(path)
+
     def leave_gone(self):
         """A tab whose connection is gone, and that was nowhere before, cannot go anywhere else.
         So close it, and give its number to a tab that can."""
@@ -370,8 +378,7 @@ class App:
 
     def enter(self, address, name):
         row = f"{name}, folder" if self.device.look().has("Switch to list view") else f"{name}/"       # the grid of a tab stays from folder to folder
-        self.device.seek(row)
-        self.device.tap(row)
+        self.device.seek_tap(row)
         self.at(f"{address}/{name}")
 
     def refresh(self):
@@ -393,8 +400,7 @@ class App:
         if self.on_connections(self.device.look()):
             return
         self.settings("Remote")
-        self.device.seek("Connections (SFTP, SMB, WebDAV)…")
-        self.device.tap("Connections (SFTP, SMB, WebDAV)…")
+        self.device.seek_tap("Connections (SFTP, SMB, WebDAV)…")
         self.device.wait("Add")
 
     @staticmethod
@@ -440,8 +446,7 @@ class App:
         """Change a saved connection. [act] fills the form in."""
         d = self.device
         self.connections()
-        d.seek(f"Edit {name}")
-        d.tap(f"Edit {name}")
+        d.seek_tap(f"Edit {name}")
         d.wait("Server address")
         act()
         d.tap("Save")
@@ -450,14 +455,15 @@ class App:
 
     def delete_connection(self, name):
         d = self.device
-        d.seek(f"Delete {name}")
-        d.tap(f"Delete {name}")
-        d.wait(f'Delete "{name}"?')
-        d.pause(1)
-        d.tap("Delete", which=-1)
-        d.gone(f'Delete "{name}"?')
+        d.seek_tap(f"Delete {name}")
+        d.answer(f'Delete "{name}"?', "Delete", which=-1)
         d.gone(f"Edit {name}")
         self.trusted.discard(name)
+
+    def remove_connection(self, name):
+        self.connections()
+        self.delete_connection(name)
+        self.to_files()
 
     def open_connection(self, name, server, expect_question=None):
         """Open a saved connection in the active tab. Gives True if it asked about the server's key."""
@@ -531,9 +537,7 @@ class App:
             d.tap("Clear finished")
             d.pause(1)
             if d.look().has("Clear finished jobs?"):
-                d.pause(1)
-                d.tap("Clear")
-                d.gone("Clear finished jobs?")
+                d.answer("Clear finished jobs?", "Clear")
         self.page("Explore")
 
     def cancel_left(self):
@@ -630,9 +634,7 @@ class App:
         """Close the message that nothing was pasted. Gives its words."""
         top = screen.find(NOT_PASTED, which=0).box[1]
         reason = " / ".join(node.label for node in screen.nodes if node.kind == "text" and node.box[1] > top and node.label not in ("Close", "OK"))
-        self.device.pause(1)
-        self.device.tap("Close" if screen.has("Close") else "OK")
-        self.device.gone(NOT_PASTED)
+        self.device.answer(NOT_PASTED, "Close" if screen.has("Close") else "OK")
         return reason
 
     def drop_waiting(self):
@@ -783,6 +785,12 @@ class App:
     def until_status(self, title, status, seconds=60):
         return self.device.until(lambda screen: (line := self.job(screen, title)) and line.startswith(status) and line,
                                  f"{status} for {title!r}", seconds, look=0.1)
+
+    def resume(self, title):
+        """Tap Resume of this job. Another one can be paused too."""
+        screen = self.device.look()
+        top = min(node.box[1] for node in screen.all(title))
+        self.device.press_at(*screen.find("Resume", which=0, below=top).middle)
 
     def results(self):
         """The text of every result of the newest job, which is the first on the page."""

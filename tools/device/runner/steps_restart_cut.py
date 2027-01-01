@@ -90,18 +90,12 @@ def pause_while_aside(run, new, notes):
             return {"folder": folder, "title": title, "old": old, "new": new, "before": told("before the restart", files, old, new)}
         notes.append(f"try {number} missed the moment: {line}, {', '.join(sorted(files))}")
         if line.startswith("Paused"):
-            resume_top(run, title)
+            run.app.resume(title)
             app.finish(title, seconds=900)
         if tree(run, folder).get(NAME) != new:
             raise StepFailed("the Replace ended without the new file under its name")
         run.phone.remove(f"{WORK}/{folder}")
     raise Unclear(f"not tested: the moment was missed {TRIES} times")
-
-
-def resume_top(run, title):
-    d = run.device
-    screen = d.look()
-    d.press_at(*screen.find("Resume", which=0, below=min(node.box[1] for node in screen.all(title))).middle)
 
 
 def last_before_restart(run, new):
