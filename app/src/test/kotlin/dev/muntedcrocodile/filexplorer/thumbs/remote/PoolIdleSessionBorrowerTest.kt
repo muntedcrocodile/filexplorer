@@ -32,6 +32,7 @@ import dev.muntedcrocodile.filexplorer.thumbs.ThumbLoaders
 import dev.muntedcrocodile.filexplorer.thumbs.ThumbnailPipeline
 import dev.muntedcrocodile.filexplorer.thumbs.loadOf
 import dev.muntedcrocodile.filexplorer.thumbs.remoteFile
+import dev.muntedcrocodile.filexplorer.thumbs.sources.ThumbKind
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -279,9 +280,8 @@ class PoolIdleSessionBorrowerTest {
     private val bitmaps = object : RemoteDecoders<android.graphics.Bitmap> {
         override fun imageSize(bytes: ByteArray): Pair<Int, Int>? = null
         override fun decodeImage(bytes: ByteArray, px: Int, orientation: Int) = codec.bitmap()
-        override fun decodeImageFile(file: File, px: Int) = codec.bitmap()
+        override fun decodeFile(kind: ThumbKind, file: File, px: Int) = codec.bitmap()
         override fun videoFrame(source: BlockReader, px: Int) = codec.bitmap()
-        override fun pdfPage(file: File, px: Int) = codec.bitmap()
     }
 
     private fun bitmapFetcher(b: IdleSessionBorrower = borrower()) = RemoteThumbFetcher(b, JobPressure(jobs), bitmaps,
@@ -292,9 +292,8 @@ class PoolIdleSessionBorrowerTest {
     private val decoders = object : RemoteDecoders<String> {
         override fun imageSize(bytes: ByteArray): Pair<Int, Int>? = null
         override fun decodeImage(bytes: ByteArray, px: Int, orientation: Int) = "image:${bytes.size}"
-        override fun decodeImageFile(file: File, px: Int) = "file:${file.length()}"
+        override fun decodeFile(kind: ThumbKind, file: File, px: Int) = "${kind.name.lowercase()}:${file.length()}"
         override fun videoFrame(source: BlockReader, px: Int): String? = null
-        override fun pdfPage(file: File, px: Int) = "pdf:${file.length()}"
     }
 
     private fun fetcher(b: IdleSessionBorrower) = RemoteThumbFetcher(b, JobPressure(jobs), decoders,

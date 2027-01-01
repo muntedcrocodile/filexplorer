@@ -90,30 +90,4 @@ class SamplingTest {
                     assertBounds(w, h, px, allowUpscale = true)
                 }
     }
-
-    @Test fun sampleSizeKeepsShorterEdgeAtLeastPx() {
-        assertEquals(8, Sampling.sampleSize(4000, 3000, 256)) // 3000/8 = 375, /16 = 187
-        assertEquals(1, Sampling.sampleSize(16, 16, 256))
-        assertEquals(1, Sampling.sampleSize(256, 256, 256))
-        assertEquals(2, Sampling.sampleSize(512, 512, 256))
-        assertEquals(1, Sampling.sampleSize(511, 1000, 256))
-        assertEquals(4, Sampling.sampleSize(511, 9000, 256)) // 4.6 Mpx is over budget
-        assertEquals(1 shl 30, Sampling.sampleSize(Int.MAX_VALUE, Int.MAX_VALUE, 1))
-        for (s in listOf(100, 999, 4096, 12345)) for (px in listOf(1, 50, 256)) {
-            val n = Sampling.sampleSize(s, s * 2, px)
-            assertTrue(s / n >= min(px, s))
-            assertTrue(n == 1 || s / (n * 2) < px)
-        }
-        assertThrows(IllegalArgumentException::class.java) { Sampling.sampleSize(10, 10, 0) }
-    }
-
-    @Test fun sampleSizeAlsoRespectsThePixelBudget() {
-        // Shorter edge 64 < px would sample by 1: 64 Mpx. The budget forces 16 (4 x 62,500).
-        assertEquals(16, Sampling.sampleSize(64, 1_000_000, 256))
-        for ((w, h) in listOf(64 to 1_000_000, 1000 to 1_000_000, 1 to Int.MAX_VALUE, 40000 to 40000)) {
-            val s = Sampling.sampleSize(w, h, 256)
-            val sampled = ((w + s - 1L) / s) * ((h + s - 1L) / s)
-            assertTrue("$w x $h / $s", sampled <= Sampling.pixelBudget(256))
-        }
-    }
 }

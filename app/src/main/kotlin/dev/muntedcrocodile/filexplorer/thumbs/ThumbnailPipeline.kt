@@ -31,6 +31,12 @@ interface ThumbRequest {
     fun release()
 }
 
+/** A request that is answered already. */
+internal class FixedRequest(value: ThumbState) : ThumbRequest {
+    override val state: StateFlow<ThumbState> = MutableStateFlow(value).asStateFlow()
+    override fun release() = Unit
+}
+
 /**
  * The thumbnail core: serves memory and disk cache hits,
  * shares one load per key among concurrent requesters (reference counted, cancelled when the last
@@ -52,10 +58,10 @@ class ThumbnailPipeline(
 
     private val lock = Any()
     private val slots = HashMap<ThumbKey, Slot>()
-    private val failedKeys = boundedMap<String>(REMEMBERED_OUTCOMES)
-    private val iconKeys = boundedMap<String>(REMEMBERED_OUTCOMES)
-    /** Icons from [NoThumbnailYet]: kept like [iconKeys] so scrolling never re-asks, but Refresh does. */
-    private val notYetKeys = boundedMap<String>(REMEMBERED_OUTCOMES)
+    /** What loads came to when it was no picture, so that scrolling back does not ask again. */
+    private val remembered = object : LinkedHashMap<ThumbKey, Outcome>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<ThumbKey, Outcome>?) = size > REMEMBERED_OUTCOMES
+    }
     private var clearEpoch = 0L
     private val scopeEpochs = HashMap<String, Long>()
 
@@ -88,7 +94,7 @@ class ThumbnailPipeline(
     fun peek(entry: Entry, px: Int): ThumbState? = when (val plan = thumbPlan(entry, px)) {
         is ThumbState.Icon -> plan
         is ThumbLoad -> synchronized(lock) {
-            slots[plan.key]?.state?.value ?: remembered(plan.key) ?: memory.peek(plan.key)?.let { ThumbState.Ready(it) }
+            slots[plan.key]?.state?.value ?: remembered[plan.key]?.state ?: memory.peek(plan.key)?.let { ThumbState.Ready(it) }
         }
     }
 
@@ -96,9 +102,8 @@ class ThumbnailPipeline(
     fun retryFailed() {
         loaders.onRefresh()
         synchronized(lock) {
-            val again = slots.values.filter { it.state.value is ThumbState.Failed || it.key in notYetKeys }
-            failedKeys.clear()
-            notYetKeys.clear()
+            val again = slots.values.filter { it.state.value is ThumbState.Failed || remembered[it.key]?.refreshable == true }
+            remembered.values.removeAll { it.refreshable }
             again.forEach(::startLoad)
             updateCounts()
         }
@@ -118,7 +123,7 @@ class ThumbnailPipeline(
         }
         synchronized(lock) {
             wipeMemory()
-            for (outcomes in listOf(failedKeys, iconKeys, notYetKeys)) outcomes.keys.removeAll(::covers)
+            remembered.keys.removeAll(::covers)
         }
         wipeDisk()
         synchronized(lock) {
@@ -132,6 +137,9 @@ class ThumbnailPipeline(
     /** Disk bytes used by thumbnails. Blocking disk I/O. */
     fun usedBytes(): Long = disk?.usedBytes() ?: 0
 
+    /** [refreshable]: Refresh asks again. */
+    private class Outcome(val state: ThumbState, val refreshable: Boolean)
+
     private inner class Slot(val load: ThumbLoad) {
         val key get() = load.key
         var refs = 0
@@ -144,13 +152,10 @@ class ThumbnailPipeline(
 
     private fun newSlot(load: ThumbLoad): Slot {
         val slot = Slot(load)
-        val known = remembered(load.key) ?: memory.get(load.key)?.let { ThumbState.Ready(it) }
+        val known = remembered[load.key]?.state ?: memory.get(load.key)?.let { ThumbState.Ready(it) }
         if (known != null) slot.state.value = known else startLoad(slot)
         return slot
     }
-
-    private fun remembered(key: ThumbKey): ThumbState? =
-        failedKeys[key]?.let { ThumbState.Failed(it) } ?: (iconKeys[key] ?: notYetKeys[key])?.let { ThumbState.Icon(it) }
 
     /** Caller holds [lock]. */
     private fun startLoad(slot: Slot) {
@@ -191,8 +196,8 @@ class ThumbnailPipeline(
             val current = epochOf(slot.key.scope) == epoch
             if (current) when (outcome) {
                 is ThumbState.Ready -> memory.put(slot.key, outcome.bitmap)
-                is ThumbState.Icon -> (if (notYet) notYetKeys else iconKeys)[slot.key] = outcome.reason
-                is ThumbState.Failed -> failedKeys[slot.key] = outcome.reason
+                is ThumbState.Icon -> remembered[slot.key] = Outcome(outcome, refreshable = notYet)
+                is ThumbState.Failed -> remembered[slot.key] = Outcome(outcome, refreshable = true)
                 ThumbState.Loading -> Unit
             }
             slot.job = null
@@ -236,17 +241,12 @@ class ThumbnailPipeline(
         override fun release() { if (done.compareAndSet(false, true)) release(slot) }
     }
 
-    private class FixedRequest(value: ThumbState) : ThumbRequest {
-        override val state: StateFlow<ThumbState> = MutableStateFlow(value).asStateFlow()
-        override fun release() = Unit
-    }
-
     companion object {
         const val DISK_PARALLELISM = 2
         /** Thumbnails being written to disk or waiting for it, at most. */
         const val MAX_PENDING_WRITES = 32
         /** Session memory of failed and "no preview" keys. */
-        const val REMEMBERED_OUTCOMES = 4096
+        const val REMEMBERED_OUTCOMES = 3 * 4096
 
         const val LOAD_FAILED = "Preview failed"
         const val TIMED_OUT = "Preview timed out"
@@ -258,9 +258,5 @@ class ThumbnailPipeline(
          * across restarts, so such keys stay in memory only.
          */
         fun persistable(key: ThumbKey): Boolean = key.modified != null || key.version != null
-
-        private fun <V> boundedMap(max: Int) = object : LinkedHashMap<ThumbKey, V>(64, 0.75f, true) {
-            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<ThumbKey, V>?) = size > max
-        }
     }
 }

@@ -16,16 +16,6 @@ object TextHead {
     private const val MAX_ODD = 8
 
     /**
-     * Reads at most [max] bytes. [read] fills `buf[off, off+len)` and returns the count,
-     * -1 at end of input, or 0 when nothing is available yet (the caller's reader waits).
-     * [read] is never asked for more than the remaining budget.
-     */
-    fun readBounded(max: Int = MAX_BYTES, read: (buf: ByteArray, off: Int, len: Int) -> Int): ByteArray {
-        require(max in 0..MAX_BYTES) { "Head reads are capped at $MAX_BYTES bytes" }
-        return Bounded.readUpTo(max, read)
-    }
-
-    /**
      * Up to [maxLines] display lines from the head bytes: lenient UTF-8 (malformed input becomes
      * U+FFFD; a multi-byte character cut by the read cap is dropped), LF / CRLF / CR line ends,
      * tabs expanded, other control characters shown as "·", each line cut at [maxColumns].

@@ -10,7 +10,6 @@ import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.thumbs.ThumbLoad
-import java.io.FileDescriptor
 import java.io.FileNotFoundException
 import java.io.IOException
 import java.nio.ByteBuffer
@@ -61,15 +60,13 @@ class ResolverDocumentAccess(private val resolver: ContentResolver) : DocumentAc
                 }
                 else -> null
             }
-            decoded?.let { Sampling.rotate(it, orientation) }
+            decoded?.let { Sampling.turn(it, orientation) }
         }
     }
 
     override fun openRegular(doc: Location.Document, signal: CancellationSignal): OpenedFile? {
         val pfd = open(doc, signal)
-        val regular = closingOnFailure(pfd) { FdIo.isRegular(pfd.fileDescriptor) }
-        if (!regular) { pfd.close(); return null }
-        return PfdFile(pfd, signal)
+        return FdIo.regularOnly(FdFile(pfd.fileDescriptor, pfd::close))
     }
 
     override fun readHead(doc: Location.Document, max: Int, signal: CancellationSignal): ByteArray = open(doc, signal).use { pfd ->
@@ -82,12 +79,6 @@ class ResolverDocumentAccess(private val resolver: ContentResolver) : DocumentAc
     private fun open(doc: Location.Document, signal: CancellationSignal): ParcelFileDescriptor =
         resolver.openFileDescriptor(doc.documentUri(), "r", signal)
             ?: throw IOException("The provider returned no descriptor")
-
-    private class PfdFile(private val pfd: ParcelFileDescriptor, private val signal: CancellationSignal) : OpenedFile {
-        override val fd: FileDescriptor get() = pfd.fileDescriptor
-        override fun readHead(max: Int): ByteArray = FdIo.readHead(fd, max) { signal.isCanceled }
-        override fun close() = pfd.close()
-    }
 
     companion object {
         /** A provider thumbnail stream longer than this is not a thumbnail; it is dropped. */
