@@ -233,15 +233,15 @@ class DialogsTest {
     private val anything = object : SaverScope { override fun canBeSaved(value: Any) = true }
 
     private fun <T : Any> saved(opening: String, value: T): Any =
-        with(inputSaver<T>(opening)) { anything.save(mutableStateOf(value)) }!!
+        with(savedFor<T>(opening)) { anything.save(mutableStateOf(value)) }!!
 
     @Test fun inputComesBackOnlyToTheDialogItWasTypedIn() {
-        assertEquals("0777", inputSaver<String>("a").restore(saved("a", "0777"))?.value)
-        assertEquals(false, inputSaver<Boolean>("a").restore(saved("a", false))?.value)
-        assertNull(inputSaver<String>("b").restore(saved("a", "0777")))
+        assertEquals("0777", savedFor<String>("a").restore(saved("a", "0777"))?.value)
+        assertEquals(false, savedFor<Boolean>("a").restore(saved("a", false))?.value)
+        assertNull(savedFor<String>("b").restore(saved("a", "0777")))
         // Saved by a version that did not name the dialog.
-        assertNull(inputSaver<String>("a").restore(mutableStateOf("0777")))
-        assertNull(inputSaver<String>("a").restore("0777"))
+        assertNull(savedFor<String>("a").restore(mutableStateOf("0777")))
+        assertNull(savedFor<String>("a").restore("0777"))
     }
 
     @Test fun eachOpeningIsItsOwnEvenForTheSameItem() {

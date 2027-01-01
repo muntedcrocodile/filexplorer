@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.ops.Operations
 
 // What can be done with listed entries, and what each action is called.
 
@@ -32,4 +36,25 @@ internal fun moreActions(dir: Location, items: List<Entry>): List<DetailAction> 
         DetailAction.HARD_LINK -> items.size == 1 && !items[0].isDirectory
         else -> true
     }
+}
+
+/** Runs what Details and the More menu both offer on [items]. */
+internal fun startAction(action: DetailAction, items: List<Entry>, tabId: String, context: Context) {
+    val single = items.singleOrNull()
+    fun checksum(algorithm: String) = startFileJob("Checksum") { Operations.checksum(items.map { it.location }, algorithm, tabId) }
+    when (action) {
+        DetailAction.RENAME -> single?.let { AppState.dialog = DialogRequest.Rename(it, tabId) }
+        DetailAction.SHA256 -> checksum("SHA-256")
+        DetailAction.SHA512 -> checksum("SHA-512")
+        DetailAction.CHMOD -> AppState.dialog = DialogRequest.Chmod(items, tabId)
+        DetailAction.CHOWN -> AppState.dialog = DialogRequest.Chown(items, tabId)
+        DetailAction.SYMLINK, DetailAction.HARD_LINK -> single?.let { AppState.dialog = DialogRequest.Link(it, action == DetailAction.HARD_LINK, tabId) }
+        DetailAction.SHARE -> Integration.share(context, items, tabId)
+        else -> Unit // Not in [moreActions]. Details does these itself.
+    }
+}
+
+internal fun copyAddress(context: Context, location: Location) {
+    context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("address", location.display))
+    AppState.show("Address copied")
 }

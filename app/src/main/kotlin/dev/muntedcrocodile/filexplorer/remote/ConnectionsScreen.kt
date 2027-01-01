@@ -64,14 +64,13 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
-import dev.muntedcrocodile.filexplorer.ui.AppDialog
+import dev.muntedcrocodile.filexplorer.ui.PanelDialog
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.fs.visibleName
 import dev.muntedcrocodile.filexplorer.fs.visibleText
 import dev.muntedcrocodile.filexplorer.ui.CheckRow
-import dev.muntedcrocodile.filexplorer.ui.DialogBody
 import dev.muntedcrocodile.filexplorer.ui.Fx
 import dev.muntedcrocodile.filexplorer.ui.Overlay
 import dev.muntedcrocodile.filexplorer.ui.PromptGuard
@@ -328,12 +327,8 @@ fun ConnectionsScreen(screen: Overlay.Connections, onOpen: (Location.Remote) -> 
 
     deleting?.let { c ->
         val answers = remember { PromptGuard<Connection>() }
-        AppDialog(
-            onDismissRequest = { deleting = null },
-            title = { ReadInFront(answers, c); Text("Delete \"${c.label}\"?", style = MaterialTheme.typography.titleMedium) },
-            text = { DialogBody { Text("This removes the saved connection and any password or key saved for it on this device. Files on the server are not touched.",
-                style = MaterialTheme.typography.bodyMedium) } },
-            confirmButton = { TextButton(onClick = { answers.answer(c) {
+        PanelDialog("Delete \"${c.label}\"?", onDismiss = { deleting = null },
+            confirm = { TextButton(onClick = { answers.answer(c) {
                 deleting = null
                 if (problem?.retryId == c.id) problem = null
                 scope.launch {
@@ -341,9 +336,11 @@ fun ConnectionsScreen(screen: Overlay.Connections, onOpen: (Location.Remote) -> 
                         .onFailure { problem = ConnectionProblem("Could not delete the saved connection. Check device storage.") }
                 }
             } }) { Text("Delete", color = Fx.danger) } },
-            dismissButton = { TextButton(onClick = { deleting = null }) { Text("Cancel") } },
-            containerColor = Fx.panel,
-        )
+            dismiss = { TextButton(onClick = { deleting = null }) { Text("Cancel") } },
+        ) {
+            ReadInFront(answers, c)
+            Text("This removes the saved connection and any password or key saved for it on this device. Files on the server are not touched.")
+        }
     }
 }
 
@@ -660,19 +657,13 @@ private fun ConnectionEditor(editor: ConnectionForm, onDone: () -> Unit) {
         // A sign-in prompt of a running test can close above this question.
         val question = remember { Any() }
         val answers = remember { PromptGuard<Any>() }
-        AppDialog(
-            onDismissRequest = { discarding = false },
-            title = { ReadInFront(answers, question); Text("Discard changes?", style = MaterialTheme.typography.titleMedium) },
-            text = {
-                DialogBody {
-                    Text(if (isNew) "This connection has not been saved." else "Your changes to this connection have not been saved.",
-                        style = MaterialTheme.typography.bodyMedium)
-                }
-            },
-            confirmButton = { TextButton(onClick = { answers.answer(question) { leave() } }) { Text("Discard", color = Fx.danger) } },
-            dismissButton = { TextButton(onClick = { discarding = false }) { Text("Keep editing") } },
-            containerColor = Fx.panel,
-        )
+        PanelDialog("Discard changes?", onDismiss = { discarding = false },
+            confirm = { TextButton(onClick = { answers.answer(question) { leave() } }) { Text("Discard", color = Fx.danger) } },
+            dismiss = { TextButton(onClick = { discarding = false }) { Text("Keep editing") } },
+        ) {
+            ReadInFront(answers, question)
+            Text(if (isNew) "This connection has not been saved." else "Your changes to this connection have not been saved.")
+        }
     }
 }
 

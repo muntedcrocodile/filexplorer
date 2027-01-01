@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.ui
 
-import android.content.ClipData
-import android.content.ClipboardManager
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -419,8 +417,7 @@ private fun PathBar(tabId: String, location: Location, bookmarked: Boolean, canB
                     else DropdownMenuItem(text = { Text("Split view") }, onClick = { menu = false; Workspace.openSplit() })
                     DropdownMenuItem(text = { Text("Copy address") }, onClick = {
                         menu = false
-                        context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("address", location.display))
-                        AppState.show("Address copied")
+                        copyAddress(context, location)
                     })
                     DropdownMenuItem(text = { Text("Select all") }, onClick = {
                         menu = false

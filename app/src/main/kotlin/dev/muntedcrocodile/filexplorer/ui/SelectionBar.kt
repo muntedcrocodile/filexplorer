@@ -65,7 +65,6 @@ import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.ops.Noted
 import dev.muntedcrocodile.filexplorer.ops.NotedItems
-import dev.muntedcrocodile.filexplorer.ops.Operations
 import dev.muntedcrocodile.filexplorer.remote.Remote
 import dev.muntedcrocodile.filexplorer.workspace.DirState
 import dev.muntedcrocodile.filexplorer.workspace.Tab
@@ -281,20 +280,6 @@ private fun Number(number: Int, enabled: Boolean) {
 private fun MoreMenu(open: Boolean, close: () -> Unit, tab: Tab, content: PaneContent, act: ((List<Entry>) -> Unit) -> Unit) {
     val context = LocalContext.current
     val folder = tab.location
-    fun run(action: DetailAction) = act { now ->
-        val single = now.singleOrNull()
-        when (action) {
-            DetailAction.RENAME -> single?.let { AppState.dialog = DialogRequest.Rename(it, tab.id) }
-            DetailAction.SHA256 -> startFileJob("Checksum") { Operations.checksum(now.map { it.location }, "SHA-256", tab.id) }
-            DetailAction.SHA512 -> startFileJob("Checksum") { Operations.checksum(now.map { it.location }, "SHA-512", tab.id) }
-            DetailAction.CHMOD -> AppState.dialog = DialogRequest.Chmod(now, tab.id)
-            DetailAction.CHOWN -> AppState.dialog = DialogRequest.Chown(now, tab.id)
-            DetailAction.SYMLINK -> single?.let { AppState.dialog = DialogRequest.Link(it, false, tab.id) }
-            DetailAction.HARD_LINK -> single?.let { AppState.dialog = DialogRequest.Link(it, true, tab.id) }
-            DetailAction.SHARE -> Integration.share(context, now, tab.id)
-            else -> Unit // Not in [moreActions].
-        }
-    }
     DropdownMenu(open, onDismissRequest = close) {
         val item = @Composable { label: String, action: () -> Unit -> DropdownMenuItem(text = { Text(label) }, onClick = { close(); action() }) }
         val items = remember { effectiveSelection(content.at(folder), AppState.selected(tab.id)) }
@@ -307,7 +292,7 @@ private fun MoreMenu(open: Boolean, close: () -> Unit, tab: Tab, content: PaneCo
         moreActions(folder, items).forEach { action ->
             if (action == DetailAction.SHARE && folder !is Location.Archive)
                 item("Create archive…") { act { AppState.dialog = DialogRequest.Compress(it, folder, tab.id) } }
-            item(action.label) { run(action) }
+            item(action.label) { act { startAction(action, it, tab.id, context) } }
         }
         item("Select all") { AppState.select(tab.id, content.at(folder).mapTo(mutableSetOf()) { it.location }) }
     }

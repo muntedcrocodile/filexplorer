@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.ui
 
-import androidx.compose.foundation.layout.Column
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -12,7 +10,6 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.sp
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.fs.visibleName
@@ -33,16 +30,15 @@ internal fun liveShells(local: ShellSession?, ssh: SshSession?) =
 
 internal fun liveShells(tabId: String) = liveShells(null, SshSessions.get(tabId)).copy(local = TerminalRegistry.isRunning(tabId))
 
-internal data class EndShellQuestion(val title: String, val text: String)
-
 private const val TMUX_NOTE = " Programs in tmux on the server keep running."
 
+private fun closeTab(title: String, text: String) = Confirmation(title, text, "Close tab")
+
 /** What to ask before closing a tab, or null when nothing would be lost. */
-internal fun closeTabQuestion(shells: LiveShells): EndShellQuestion? = when {
-    shells.local && shells.ssh -> EndShellQuestion("Close tab and end its shells?",
-        "Anything still running in these shells will stop.$TMUX_NOTE")
-    shells.ssh -> EndShellQuestion("Close tab and end its shell?", "Anything still running in this shell will stop.$TMUX_NOTE")
-    shells.local -> EndShellQuestion("Close tab and end its shell?", "Anything still running in this shell will stop.")
+internal fun closeTabQuestion(shells: LiveShells): Confirmation? = when {
+    shells.local && shells.ssh -> closeTab("Close tab and end its shells?", "Anything still running in these shells will stop.$TMUX_NOTE")
+    shells.ssh -> closeTab("Close tab and end its shell?", "Anything still running in this shell will stop.$TMUX_NOTE")
+    shells.local -> closeTab("Close tab and end its shell?", "Anything still running in this shell will stop.")
     else -> null
 }
 
@@ -75,8 +71,8 @@ internal fun CloseTabHost() {
     // A shell can connect or exit while the question is open. Reading these states asks again then.
     TerminalRegistry.all(tab.id).forEach { key(it) { it.exitCode.collectAsState().value } }
     SshSessions.get(tab.id)?.let { ssh -> ssh.connected.collectAsState().value; ssh.exitCode.collectAsState().value }
-    val question = closeTabQuestion(liveShells(tab.id)) ?: EndShellQuestion("Close tab?", "Its shell has ended.")
-    EndShellDialog(question, tab.location.display, "Close tab", onCancel = { CloseTab.answer(false) }) { CloseTab.answer(true) }
+    val question = closeTabQuestion(liveShells(tab.id)) ?: closeTab("Close tab?", "Its shell has ended.")
+    EndShellDialog(question, tab.location.display, onCancel = { CloseTab.answer(false) }) { CloseTab.answer(true) }
 }
 
 /**
@@ -85,24 +81,14 @@ internal fun CloseTabHost() {
  */
 @Composable
 internal fun ReplaceSshShellDialog(location: Location.Remote, onCancel: () -> Unit, onConfirm: () -> Unit) =
-    EndShellDialog(EndShellQuestion("End this tab's other SSH shell?",
-        "This tab has a shell on another connection and can hold only one. Anything still running in it will stop.$TMUX_NOTE"),
-        "New terminal: ${location.label}", "End and connect", onCancel, onConfirm)
+    EndShellDialog(Confirmation("End this tab's other SSH shell?",
+        "This tab has a shell on another connection and can hold only one. Anything still running in it will stop.$TMUX_NOTE", "End and connect"),
+        "New terminal: ${location.label}", onCancel, onConfirm)
 
+/** Another shell can start or end meanwhile, and then the question says something else. */
 @Composable
-private fun EndShellDialog(question: EndShellQuestion, detail: String, confirm: String, onCancel: () -> Unit, onConfirm: () -> Unit) {
-    // Another shell can start or end meanwhile, and then the question says something else.
-    val asked = remember(question, detail) { Any() }
-    val answers = remember { PromptGuard<Any>() }
-    val cancel: () -> Unit = { answers.answer(asked, onCancel) }
-    AppDialog(onDismissRequest = cancel,
-        title = { ReadInFront(answers, asked); Text(question.title, fontSize = 14.sp) },
-        text = {
-            Column(Modifier.dialogScroll()) {
-                Text(visibleName(detail), color = Fx.muted, fontSize = 10.sp)
-                Text(question.text, fontSize = 12.sp)
-            }
-        },
-        confirmButton = { TextButton({ answers.answer(asked, onConfirm) }) { Text(confirm) } },
-        dismissButton = { TextButton(cancel) { Text("Cancel") } })
-}
+private fun EndShellDialog(question: Confirmation, detail: String, onCancel: () -> Unit, onConfirm: () -> Unit) =
+    QuestionDialog(question, onCancel, onConfirm, asked = remember(question, detail) { Any() }) {
+        Text(visibleName(detail), color = Fx.muted, fontSize = 10.sp)
+        Text(question.text.orEmpty(), fontSize = 12.sp)
+    }

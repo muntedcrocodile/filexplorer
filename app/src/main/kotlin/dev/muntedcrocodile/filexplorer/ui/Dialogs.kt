@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.ui
 
-import android.content.ClipData
-import android.content.ClipboardManager
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -18,11 +16,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -37,7 +33,6 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -46,7 +41,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalAccessibilityManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.LiveRegionMode
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
@@ -55,6 +49,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogProperties
@@ -180,20 +175,13 @@ internal fun openingId(req: DialogRequest): String = opening(req).id
 internal fun continueOpening(req: DialogRequest, id: String) { latestOpening = DialogOpening(req, id) }
 
 /**
- * Saves an input with the [opening] of the dialog it was typed in. Compose keeps saved values that
- * nothing asked for and gives them to the next dialog in the same place in the code. After process
- * death that dialog can be for another item, so values from any other opening are dropped.
+ * The only way a dialog here keeps input through activity recreation. Never use rememberSaveable directly: Compose
+ * keeps saved values that nothing asked for and gives them to the next dialog in the same place in the code. After
+ * process death that dialog can be for another item, so values from any other opening are dropped.
  */
-@Suppress("UNCHECKED_CAST")
-internal fun <T : Any> inputSaver(opening: String): Saver<MutableState<T>, Any> = Saver(
-    save = { arrayListOf(opening, it.value) },
-    restore = { saved -> (saved as? List<*>)?.takeIf { it.size == 2 && it[0] == opening }?.get(1)?.let { mutableStateOf(it as T) } },
-)
-
-/** The only way a dialog here keeps input through activity recreation. Never use rememberSaveable directly. */
 @Composable
 private fun <T : Any> rememberInput(req: DialogRequest, initial: () -> T): MutableState<T> =
-    rememberSaveable(saver = inputSaver<T>(openingId(req))) { mutableStateOf(initial()) }
+    rememberSaveable(saver = savedFor<T>(openingId(req))) { mutableStateOf(initial()) }
 
 /** Runs [change] on IO, then refreshes the tabs showing [dir] (all tabs when null), also after a failure. */
 private suspend fun <T> changeIn(dir: Location?, change: () -> T): T =
@@ -302,12 +290,42 @@ private fun confirmOnDone(enabled: Boolean, confirm: () -> Unit) =
     KeyboardActions(onDone = { if (enabled) confirm() else defaultKeyboardAction(ImeAction.Done) })
 
 private val doneKey = KeyboardOptions(imeAction = ImeAction.Done)
+private val numberKeys = KeyboardOptions(keyboardType = KeyboardType.Number)
 
-/** Leaves the dialog. A running action is not cancelled, so the button must not say so. */
-@Composable
-private fun LeaveButton(action: DialogAction, close: () -> Unit) {
-    TextButton(close) { Text(if (action.running) "Close" else "Cancel") }
+/** What the fields of a [FormDialog] have in common: they lock while the [action] runs, and Done confirms if the form is [ready]. */
+private class Form(val action: DialogAction, val ready: Boolean, val confirm: () -> Unit) {
+    @Composable
+    fun Field(label: String, value: String, keyboard: KeyboardOptions = doneKey, change: (String) -> Unit) =
+        OutlinedTextField(value, { change(it); action.edited() }, singleLine = true, readOnly = action.running, label = { Text(label) },
+            keyboardOptions = keyboard, keyboardActions = if (keyboard === doneKey) confirmOnDone(ready, confirm) else KeyboardActions.Default)
+
+    @Composable
+    fun Outcome(inputProblem: String?) = DialogStatus(actionStatus(action, inputProblem))
 }
+
+/** A dialog that the user fills in. While it is [valid], [submit] runs [confirm], which can use the action of [req]. */
+@Composable
+private fun FormDialog(
+    req: DialogRequest, title: String, submit: String, valid: Boolean, close: () -> Unit, confirm: DialogAction.() -> Unit,
+    content: @Composable Form.() -> Unit,
+) {
+    val action = remember(req) { actionOf(req) }
+    val form = Form(action, valid && !action.running) { action.confirm() }
+    val shown = rememberTitle(title)
+    AppDialog(onDismissRequest = close, title = { TitleText(shown) }, text = { DialogBody(shown) { form.content() } },
+        confirmButton = { TextButton(form.confirm, enabled = form.ready) { Text(submit) } },
+        // A running action is not cancelled, so the button must not say so.
+        dismissButton = { TextButton(close) { Text(if (action.running) "Close" else "Cancel") } })
+}
+
+/** What the backend of [location] can do, or null until that is known. */
+@Composable
+private fun rememberCapabilities(location: Location): Result<Capabilities>? = produceState<Result<Capabilities>?>(null) {
+    value = fileIo { runCatching { FileSystems.of(location).capabilities(location) } }
+}.value
+
+@Composable
+private fun Hint(text: String, size: TextUnit = 10.sp) = Text(text, fontSize = size, color = Fx.muted)
 
 @Composable
 fun DialogHost() {
@@ -480,20 +498,12 @@ private fun DetailsDialog(req: DialogRequest.Details, close: () -> Unit) {
                 else AppState.show(if (entryParent == null) "Resolving parent folder…" else "Parent folder unavailable")
             }
             DetailAction.NEW_TAB -> { close(); Workspace.openTab(e.location) }
-            DetailAction.RENAME -> AppState.dialog = DialogRequest.Rename(e, req.tabId)
             DetailAction.COPY, DetailAction.CUT -> folder?.let { close(); noteItems(action == DetailAction.CUT, listOf(e), it, req.tabId) }
             DetailAction.DELETE -> AppState.dialog = DialogRequest.Delete(listOf(e), req.tabId)
-            DetailAction.SHA256 -> { close(); startFileJob("Checksum") { Operations.checksum(listOf(e.location), "SHA-256", req.tabId) } }
-            DetailAction.SHA512 -> { close(); startFileJob("Checksum") { Operations.checksum(listOf(e.location), "SHA-512", req.tabId) } }
-            DetailAction.CHMOD -> AppState.dialog = DialogRequest.Chmod(listOf(e), req.tabId)
-            DetailAction.CHOWN -> AppState.dialog = DialogRequest.Chown(listOf(e), req.tabId)
-            DetailAction.SYMLINK -> AppState.dialog = DialogRequest.Link(e, false, req.tabId)
-            DetailAction.HARD_LINK -> AppState.dialog = DialogRequest.Link(e, true, req.tabId)
-            DetailAction.SHARE -> { close(); Integration.share(context, listOf(e), req.tabId) }
-            DetailAction.COPY_ADDRESS -> {
-                context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("address", e.location.display))
-                AppState.show("Address copied")
-            }
+            DetailAction.COPY_ADDRESS -> copyAddress(context, e.location)
+            DetailAction.SHA256, DetailAction.SHA512, DetailAction.SHARE -> { close(); startAction(action, listOf(e), req.tabId, context) }
+            // These open their own dialog in place of this one.
+            else -> startAction(action, listOf(e), req.tabId, context)
         }
     }
     val title = rememberTitle(visibleName(e.name))
@@ -517,66 +527,42 @@ private fun DetailsDialog(req: DialogRequest.Details, close: () -> Unit) {
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun CreateDialog(req: DialogRequest.Create, close: () -> Unit) {
-    val action = remember(req) { actionOf(req) }
     var name by rememberInput(req) { "" }
     var folder by rememberInput(req) { true }
-    val ready = name.isNotEmpty() && nameProblem(name) == null && !action.running
-    fun confirm() {
+    FormDialog(req, "New in ${visibleName(req.dir.name)}", "Create", name.isNotEmpty() && nameProblem(name) == null, close, confirm = {
         val (newName, asFolder) = name to folder
-        action.run("Created \"${visibleName(newName)}\"", "Could not create \"${visibleName(newName)}\"", close) {
+        run("Created \"${visibleName(newName)}\"", "Could not create \"${visibleName(newName)}\"", close) {
             changeIn(req.dir) {
                 val fs = FileSystems.of(req.dir)
                 if (asFolder) fs.createDirectory(req.dir, newName) else fs.createFile(req.dir, newName)
             }
             null
         }
+    }) {
+        FlowRow(Modifier.selectableGroup()) {
+            ChoiceRow("Folder", folder, enabled = !action.running) { folder = true; action.edited() }
+            ChoiceRow("Empty file", !folder, enabled = !action.running) { folder = false; action.edited() }
+        }
+        Field("Name", name) { name = it }
+        Outcome(nameProblem(name))
     }
-    val title = rememberTitle("New in ${visibleName(req.dir.name)}")
-    AppDialog(onDismissRequest = close,
-        title = { TitleText(title) },
-        text = {
-            DialogBody(title) {
-                FlowRow(Modifier.selectableGroup()) {
-                    ChoiceRow("Folder", folder, enabled = !action.running) { folder = true; action.edited() }
-                    ChoiceRow("Empty file", !folder, enabled = !action.running) { folder = false; action.edited() }
-                }
-                OutlinedTextField(name, { name = it; action.edited() }, singleLine = true, readOnly = action.running, label = { Text("Name") },
-                    keyboardOptions = doneKey, keyboardActions = confirmOnDone(ready, ::confirm))
-                DialogStatus(actionStatus(action, nameProblem(name)))
-            }
-        },
-        confirmButton = {
-            TextButton(::confirm, enabled = ready) { Text("Create") }
-        },
-        dismissButton = { LeaveButton(action, close) })
 }
 
 @Composable
 private fun RenameDialog(req: DialogRequest.Rename, close: () -> Unit) {
-    val action = remember(req) { actionOf(req) }
     var name by rememberInput(req) { req.entry.name }
     val parent = rememberParent(req.entry.location)?.location
-    val ready = name.isNotEmpty() && name != req.entry.name && nameProblem(name) == null && !action.running
-    fun confirm() {
+    FormDialog(req, "Rename", "Rename", name.isNotEmpty() && name != req.entry.name && nameProblem(name) == null, close, confirm = {
         val newName = name
-        action.run("Renamed to \"${visibleName(newName)}\"", "Could not rename \"${visibleName(req.entry.name)}\"",
+        run("Renamed to \"${visibleName(newName)}\"", "Could not rename \"${visibleName(req.entry.name)}\"",
             { close(); AppState.clearSelection(req.tabId) }) {
             changeIn(parent) { FileSystems.of(req.entry.location).rename(req.entry.location, newName) }
             null
         }
+    }) {
+        Field("New name", name) { name = it }
+        Outcome(nameProblem(name))
     }
-    AppDialog(onDismissRequest = close, title = { Text("Rename", fontSize = 14.sp) },
-        text = {
-            DialogBody {
-                OutlinedTextField(name, { name = it; action.edited() }, singleLine = true, readOnly = action.running, label = { Text("New name") },
-                    keyboardOptions = doneKey, keyboardActions = confirmOnDone(ready, ::confirm))
-                DialogStatus(actionStatus(action, nameProblem(name)))
-            }
-        },
-        confirmButton = {
-            TextButton(::confirm, enabled = ready) { Text("Rename") }
-        },
-        dismissButton = { LeaveButton(action, close) })
 }
 
 /**
@@ -658,9 +644,7 @@ private fun rememberParent(
 /** One permission bit: a short [label] to see and the full meaning to hear. */
 @Composable
 private fun ModeBox(label: String, spoken: String, checked: Boolean, enabled: Boolean, onChange: (Boolean) -> Unit) {
-    Row(Modifier.heightIn(min = 48.dp).toggleable(checked, enabled = enabled, role = Role.Checkbox, onValueChange = onChange)
-        .semantics { contentDescription = spoken }, verticalAlignment = Alignment.CenterVertically) {
-        Checkbox(checked, null, enabled = enabled, modifier = Modifier.padding(horizontal = 12.dp))
+    CheckRow(checked, onChange, Modifier.semantics { contentDescription = spoken }, enabled) {
         Text(label, fontSize = 11.sp, modifier = Modifier.clearAndSetSemantics {})
     }
 }
@@ -668,94 +652,69 @@ private fun ModeBox(label: String, spoken: String, checked: Boolean, enabled: Bo
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ChmodDialog(req: DialogRequest.Chmod, close: () -> Unit) {
-    val action = remember(req) { actionOf(req) }
     val first = req.items.first()
     var mode by rememberInput(req) { first.mode ?: 0x1a4 } // 0644
     var text by rememberInput(req) { Format.octal(mode) }
-    val caps by produceState<Capabilities?>(null) {
-        value = fileIo { runCatching { FileSystems.of(first.location).capabilities(first.location) }.getOrNull() }
-    }
+    val caps = rememberCapabilities(first.location)?.getOrNull()
     val bits = listOf("Owner" to listOf(0x100, 0x80, 0x40), "Group" to listOf(0x20, 0x10, 0x8), "Others" to listOf(0x4, 0x2, 0x1))
-    val title = rememberTitle("Permissions: ${visibleName(Operations.describe(req.items.map { it.location }))}")
-    AppDialog(onDismissRequest = close, title = { TitleText(title) },
-        text = {
-            DialogBody(title) {
-                DialogStatus(if (caps?.chmod == false) warning("This location does not support changing permissions. ${caps?.note ?: ""}") else null)
-                if (req.items.size > 1) Text("Starting from the mode of \"${visibleName(first.name)}\". All ${req.items.size} items get the mode below.",
-                    fontSize = 11.sp, color = Fx.muted)
-                if (first.mode == null) Text("The present mode was not reported, so this starts from ${Format.octal(0x1a4)}.", fontSize = 11.sp, color = Fx.muted)
-                fun set(bit: Int, on: Boolean) { mode = if (on) mode or bit else mode and bit.inv(); text = Format.octal(mode); action.edited() }
-                bits.forEach { (who, b) ->
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(who, fontSize = 11.sp, modifier = Modifier.weight(1f).clearAndSetSemantics {})
-                        listOf("r" to "read", "w" to "write", "x" to "execute").forEachIndexed { i, (letter, word) ->
-                            ModeBox(letter, "$who $word", mode and b[i] != 0, !action.running) { set(b[i], it) }
-                        }
-                    }
-                }
-                FlowRow {
-                    listOf(Triple("setuid", "Set user ID", 0x800), Triple("setgid", "Set group ID", 0x400), Triple("sticky", "Sticky", 0x200)).forEach { (label, spoken, b) ->
-                        ModeBox(label, spoken, mode and b != 0, !action.running) { set(b, it) }
-                    }
-                }
-                OutlinedTextField(text, { t -> text = t; octalMode(t)?.let { mode = it }; action.edited() }, singleLine = true, readOnly = action.running,
-                    label = { Text("Octal") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
-                if (octalMode(text) != null) Text(Format.mode(first.type, mode), fontSize = 12.sp, color = Fx.accent)
-                DialogStatus(actionStatus(action,
-                    if (text.isNotEmpty() && octalMode(text) == null) "Enter an octal mode from 0000 to 7777." else null))
+    FormDialog(req, "Permissions: ${visibleName(Operations.describe(req.items.map { it.location }))}", "Apply",
+        caps?.chmod != false && octalMode(text) != null, close, confirm = {
+            val newMode = mode
+            run("Permissions changed", "Could not change permissions", close) {
+                changeIn(null) { changeEach(req.items, "Permissions") { FileSystems.of(it.location).setMode(it.location, newMode) } }
             }
-        },
-        confirmButton = {
-            TextButton(onClick = {
-                val newMode = mode
-                action.run("Permissions changed", "Could not change permissions", close) {
-                    changeIn(null) { changeEach(req.items, "Permissions") { FileSystems.of(it.location).setMode(it.location, newMode) } }
+        }) {
+        DialogStatus(if (caps?.chmod == false) warning("This location does not support changing permissions. ${caps.note ?: ""}") else null)
+        if (req.items.size > 1) Hint("Starting from the mode of \"${visibleName(first.name)}\". All ${req.items.size} items get the mode below.", 11.sp)
+        if (first.mode == null) Hint("The present mode was not reported, so this starts from ${Format.octal(0x1a4)}.", 11.sp)
+        fun set(bit: Int, on: Boolean) { mode = if (on) mode or bit else mode and bit.inv(); text = Format.octal(mode); action.edited() }
+        bits.forEach { (who, b) ->
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(who, fontSize = 11.sp, modifier = Modifier.weight(1f).clearAndSetSemantics {})
+                listOf("r" to "read", "w" to "write", "x" to "execute").forEachIndexed { i, (letter, word) ->
+                    ModeBox(letter, "$who $word", mode and b[i] != 0, !action.running) { set(b[i], it) }
                 }
-            }, enabled = caps?.chmod != false && octalMode(text) != null && !action.running) { Text("Apply") }
-        },
-        dismissButton = { LeaveButton(action, close) })
+            }
+        }
+        FlowRow {
+            listOf(Triple("setuid", "Set user ID", 0x800), Triple("setgid", "Set group ID", 0x400), Triple("sticky", "Sticky", 0x200)).forEach { (label, spoken, b) ->
+                ModeBox(label, spoken, mode and b != 0, !action.running) { set(b, it) }
+            }
+        }
+        Field("Octal", text, numberKeys) { t -> text = t; octalMode(t)?.let { mode = it } }
+        if (octalMode(text) != null) Text(Format.mode(first.type, mode), fontSize = 12.sp, color = Fx.accent)
+        Outcome(if (text.isNotEmpty() && octalMode(text) == null) "Enter an octal mode from 0000 to 7777." else null)
+    }
 }
 
 @Composable
 private fun ChownDialog(req: DialogRequest.Chown, close: () -> Unit) {
-    val action = remember(req) { actionOf(req) }
     val first = req.items.first()
     var uid by rememberInput(req) { first.uid?.toString() ?: "" }
     var gid by rememberInput(req) { first.gid?.toString() ?: "" }
-    val caps by produceState<Capabilities?>(null) {
-        value = fileIo { runCatching { FileSystems.of(first.location).capabilities(first.location) } }
-            .getOrElse { Capabilities(note = failureText(it)) }
+    val caps = rememberCapabilities(first.location)?.getOrElse { Capabilities(note = failureText(it)) }
+    val valid = validId(uid) && validId(gid)
+    FormDialog(req, "Owner and group", "Apply", caps?.chown == true && (uid + gid).isNotEmpty() && valid, close, confirm = {
+        val (newUid, newGid) = uid.toIntOrNull() to gid.toIntOrNull()
+        run("Ownership changed", "Could not change ownership", close) {
+            changeIn(null) { changeEach(req.items, "Ownership") { FileSystems.of(it.location).setOwner(it.location, newUid, newGid) } }
+        }
+    }) {
+        DialogStatus(when (caps?.chown) {
+            null -> notice("Checking what this location allows…")
+            false -> warning("Changing ownership is not available here. ${caps.note ?: ""}")
+            true -> null
+        })
+        if (req.items.size > 1) Hint("Starting from the owner and group of \"${visibleName(first.name)}\". All ${req.items.size} items get the ids below.", 11.sp)
+        Hint("Numeric ids; leave blank to keep.")
+        Field("Owner uid", uid, numberKeys) { uid = it.filter(Char::isDigit) }
+        Field("Group gid", gid, numberKeys) { gid = it.filter(Char::isDigit) }
+        Outcome(if (valid) null else "An id cannot be larger than ${Int.MAX_VALUE}.")
     }
-    AppDialog(onDismissRequest = close, title = { Text("Owner and group", fontSize = 14.sp) },
-        text = {
-            DialogBody {
-                DialogStatus(when (caps?.chown) {
-                    null -> notice("Checking what this location allows…")
-                    false -> warning("Changing ownership is not available here. ${caps?.note ?: ""}")
-                    true -> null
-                })
-                if (req.items.size > 1) Text("Starting from the owner and group of \"${visibleName(first.name)}\". All ${req.items.size} items get the ids below.",
-                    fontSize = 11.sp, color = Fx.muted)
-                Text("Numeric ids; leave blank to keep.", fontSize = 10.sp, color = Fx.muted)
-                OutlinedTextField(uid, { uid = it.filter(Char::isDigit); action.edited() }, singleLine = true, readOnly = action.running, label = { Text("Owner uid") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
-                OutlinedTextField(gid, { gid = it.filter(Char::isDigit); action.edited() }, singleLine = true, readOnly = action.running, label = { Text("Group gid") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
-                DialogStatus(actionStatus(action, if (validId(uid) && validId(gid)) null else "An id cannot be larger than ${Int.MAX_VALUE}."))
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = {
-                val (newUid, newGid) = uid.toIntOrNull() to gid.toIntOrNull()
-                action.run("Ownership changed", "Could not change ownership", close) {
-                    changeIn(null) { changeEach(req.items, "Ownership") { FileSystems.of(it.location).setOwner(it.location, newUid, newGid) } }
-                }
-            }, enabled = caps?.chown == true && (uid + gid).isNotEmpty() && validId(uid) && validId(gid) && !action.running) { Text("Apply") }
-        },
-        dismissButton = { LeaveButton(action, close) })
 }
 
 @Composable
 private fun LinkDialog(req: DialogRequest.Link, close: () -> Unit) {
-    val action = remember(req) { actionOf(req) }
     val lookup = rememberParent(req.target.location)
     val dir = lookup?.location
     if (dir == null) {
@@ -769,33 +728,25 @@ private fun LinkDialog(req: DialogRequest.Link, close: () -> Unit) {
     }
     var name by rememberInput(req) { req.target.name + if (req.hard) ".link" else ".symlink" }
     var target by rememberInput(req) { (req.target.location as? Location.Local)?.path ?: req.target.name }
-    val caps by produceState<Capabilities?>(null) {
-        value = fileIo { runCatching { FileSystems.of(dir).capabilities(dir) }.getOrNull() }
-    }
+    val caps = rememberCapabilities(dir)?.getOrNull()
+    val kind = if (req.hard) "hard" else "symbolic"
     val supported = caps?.let { if (req.hard) it.hardlink else it.symlink } != false
-    AppDialog(onDismissRequest = close, title = { Text(if (req.hard) "Create hard link" else "Create symbolic link", fontSize = 14.sp) },
-        text = {
-            DialogBody {
-                DialogStatus(if (supported) null else warning("This location cannot store ${if (req.hard) "hard" else "symbolic"} links. ${caps?.note ?: ""}"))
-                Text("In ${visibleName(dir.display)}", fontSize = 10.sp, color = Fx.muted)
-                OutlinedTextField(name, { name = it; action.edited() }, singleLine = true, readOnly = action.running, label = { Text("Link name") })
-                if (!req.hard) OutlinedTextField(target, { target = it; action.edited() }, singleLine = true, readOnly = action.running, label = { Text("Target (stored as typed)") })
-                DialogStatus(actionStatus(action, nameProblem(name)))
+    FormDialog(req, "Create $kind link", "Create", name.isNotEmpty() && nameProblem(name) == null && supported, close, confirm = {
+        val (newName, linkTarget) = name to target
+        run("Link created", "Could not create the link \"${visibleName(newName)}\"", close) {
+            changeIn(dir) {
+                val fs = FileSystems.of(dir)
+                if (req.hard) fs.createHardLink(dir, newName, req.target.location) else fs.createSymlink(dir, newName, linkTarget)
             }
-        },
-        confirmButton = {
-            TextButton(onClick = {
-                val (newName, linkTarget) = name to target
-                action.run("Link created", "Could not create the link \"${visibleName(newName)}\"", close) {
-                    changeIn(dir) {
-                        val fs = FileSystems.of(dir)
-                        if (req.hard) fs.createHardLink(dir, newName, req.target.location) else fs.createSymlink(dir, newName, linkTarget)
-                    }
-                    null
-                }
-            }, enabled = name.isNotEmpty() && nameProblem(name) == null && supported && !action.running) { Text("Create") }
-        },
-        dismissButton = { LeaveButton(action, close) })
+            null
+        }
+    }) {
+        DialogStatus(if (supported) null else warning("This location cannot store $kind links. ${caps?.note ?: ""}"))
+        Hint("In ${visibleName(dir.display)}")
+        Field("Link name", name, KeyboardOptions.Default) { name = it }
+        if (!req.hard) Field("Target (stored as typed)", target, KeyboardOptions.Default) { target = it }
+        Outcome(nameProblem(name))
+    }
 }
 
 @Composable
@@ -803,33 +754,21 @@ private fun GoToPathDialog(req: DialogRequest.GoToPath, close: () -> Unit) {
     val current = Workspace.state.collectAsState().value.tab(req.tabId)?.location
     var path by rememberInput(req) { (current as? Location.Local)?.path ?: "/" }
     val target = normalizeLocalPath(path)
-    fun confirm() { if (target != null) { close(); Workspace.navigate(req.tabId, Location.Local(target)) } }
-    AppDialog(onDismissRequest = close, title = { Text("Go to local path", fontSize = 14.sp) },
-        text = {
-            DialogBody {
-                if (current?.remoteOrigin() != null) Text("This opens a folder on the phone, not on the server.", fontSize = 10.sp, color = Fx.muted)
-                OutlinedTextField(path, { path = it }, singleLine = true, label = { Text("Absolute path") },
-                    keyboardOptions = doneKey, keyboardActions = confirmOnDone(target != null, ::confirm))
-            }
-        },
-        confirmButton = { TextButton(::confirm, enabled = target != null) { Text("Go") } },
-        dismissButton = { TextButton(close) { Text("Cancel") } })
+    FormDialog(req, "Go to local path", "Go", target != null, close, confirm = {
+        if (target != null) { close(); Workspace.navigate(req.tabId, Location.Local(target)) }
+    }) {
+        if (current?.remoteOrigin() != null) Hint("This opens a folder on the phone, not on the server.")
+        Field("Absolute path", path) { path = it }
+    }
 }
 
 @Composable
 private fun BookmarkDialog(req: DialogRequest.Bookmark, close: () -> Unit) {
     var name by rememberInput(req) { req.location.name }
-    fun confirm() { close(); Workspace.addBookmark(name, req.location) }
-    AppDialog(onDismissRequest = close, title = { Text("Bookmark", fontSize = 14.sp) },
-        text = {
-            DialogBody {
-                Text(visibleName(req.location.display), fontSize = 10.sp, color = Fx.muted)
-                OutlinedTextField(name, { name = it }, singleLine = true, label = { Text("Name") },
-                    keyboardOptions = doneKey, keyboardActions = confirmOnDone(name.isNotBlank(), ::confirm))
-            }
-        },
-        confirmButton = { TextButton(::confirm, enabled = name.isNotBlank()) { Text("Save") } },
-        dismissButton = { TextButton(close) { Text("Cancel") } })
+    FormDialog(req, "Bookmark", "Save", name.isNotBlank(), close, confirm = { close(); Workspace.addBookmark(name, req.location) }) {
+        Hint(visibleName(req.location.display))
+        Field("Name", name) { name = it }
+    }
 }
 
 /** Questions put off with "Decide later". Hiding one never answers it: its job keeps waiting. */

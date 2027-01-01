@@ -17,6 +17,7 @@ import dev.muntedcrocodile.filexplorer.remote.ConnectionForm
 import dev.muntedcrocodile.filexplorer.remote.Remote
 import dev.muntedcrocodile.filexplorer.workspace.Workspace
 import dev.muntedcrocodile.filexplorer.workspace.remoteOrigin
+import dev.muntedcrocodile.filexplorer.ui.grid.ScrollMemory
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -134,20 +135,15 @@ object AppState {
     }
 
     // Keep offsets only, never a LazyListState retaining a disposed pane or its entries.
-    private val scroll = mutableMapOf<String, LinkedHashMap<Location, Pair<Int, Int>>>()
-    fun restoreScroll(id: String, location: Location): LazyListState {
-        val position = scroll[id]?.get(location)
-        return LazyListState(position?.first ?: 0, position?.second ?: 0)
-    }
+    private val listScroll = ScrollMemory()
+    fun restoreScroll(id: String, location: Location): LazyListState =
+        listScroll.get(id, location).let { LazyListState(it?.first ?: 0, it?.second ?: 0) }
     fun saveScroll(id: String, location: Location, state: LazyListState) {
         if (Workspace.state.value.tab(id) == null) return
-        val positions = scroll.getOrPut(id) { linkedMapOf() }
-        positions.remove(location)
-        positions[location] = state.firstVisibleItemIndex to state.firstVisibleItemScrollOffset
-        if (positions.size > 50) positions.remove(positions.keys.first())
+        listScroll.put(id, location, state.firstVisibleItemIndex, state.firstVisibleItemScrollOffset)
     }
     // Grid positions are kept apart from list ones: a grid index starts a row of four.
-    private val gridScroll = dev.muntedcrocodile.filexplorer.ui.grid.ScrollMemory()
+    private val gridScroll = ScrollMemory()
     fun restoreGridScroll(id: String, location: Location): LazyGridState =
         gridScroll.get(id, location).let { LazyGridState(it?.first ?: 0, it?.second ?: 0) }
     fun saveGridScroll(id: String, location: Location, state: LazyGridState) {
@@ -156,7 +152,7 @@ object AppState {
     }
     fun closed(id: String) {
         clearSelection(id)
-        scroll.remove(id)
+        listScroll.forget(id)
         gridScroll.forget(id)
         searches.forget(id)
     }

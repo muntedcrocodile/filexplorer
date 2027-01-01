@@ -67,7 +67,7 @@ class CloseTabTest {
         assertEquals("Close tab and end its shell?", local.title)
         assertEquals("Anything still running in this shell will stop.", local.text)
         val ssh = closeTabQuestion(LiveShells(local = false, ssh = true))!!
-        assertTrue(ssh.text.contains("tmux"))
+        assertTrue(ssh.text!!.contains("tmux"))
         val both = closeTabQuestion(LiveShells(local = true, ssh = true))!!
         assertEquals("Close tab and end its shells?", both.title)
     }
