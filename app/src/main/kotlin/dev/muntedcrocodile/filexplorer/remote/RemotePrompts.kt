@@ -58,6 +58,7 @@ internal fun PromptAnswer.typed(): PromptAnswer.Text = when (this) {
 }
 
 internal const val SIGN_IN_UNANSWERED = "Sign-in was not answered in time. Try again."
+internal const val KEY_NOT_TRUSTED = "You did not trust the server's identity, so the connection was not made."
 
 /** Marks a sign-in that the user cancelled in the dialog. It carries nothing about the connection. */
 internal class SignInCancelled : Exception()
@@ -318,7 +319,7 @@ class InteractiveCredentials(private val store: ConnectionStore) : RemoteCredent
             val current = store.get(c.id) ?: return@withTrustLock false
             if (current !== c) return@withTrustLock current.fingerprint == c.fingerprint && current.hostKey == key
             if (c.hostKey != null) return@withTrustLock c.hostKey == key
-            if (gate.declined == key) throw givenUp(c, "You did not trust the server's identity, so the connection was not made.", cancelled = false)
+            if (gate.declined == key) throw givenUp(c, KEY_NOT_TRUSTED, cancelled = false)
             checkMayAsk(c)
             val answer = RemotePrompts.ask(RemotePrompt.TrustHostKey(RemotePrompts.nextId(),
                 c.label, c.address, key.algorithm, key.fingerprint))

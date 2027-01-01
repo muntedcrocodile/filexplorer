@@ -5,6 +5,7 @@ import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.thumbs.SourcePlan
+import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
@@ -19,7 +20,6 @@ class RemoteThumbPolicyTest {
 
     @Test fun capIsTwentyFiveMebibytes() {
         assertEquals(25L * 1024 * 1024, cap)
-        assertEquals(2, RemoteThumbPolicy.MAX_PARALLEL)
     }
 
     @Test fun planTable() {
@@ -56,7 +56,7 @@ class RemoteThumbPolicyTest {
 
     @Test fun keyUsesConnectionScopeAndVersionSeam() {
         val source = RemoteThumbnailSource(
-            RemoteThumbFetcher(policy, NoSession, RemoteThumbLimiter(), NoPressure, NoDecoders, PrivateTempFiles(java.io.File("unused"))),
+            RemoteThumbFetcher(policy, NoSession, JobPressure(MutableStateFlow(emptyList())), NoDecoders, PrivateTempFiles(java.io.File("unused"))),
         )
         val e = Entry(Location.Remote("c9", "/x/a.jpg", "Box", "fp-1"), "a.jpg", EntryType.FILE, size = 5, modified = 7, etag = "\"e1\"")
         val key = source.keyOf(e, 96)
@@ -74,10 +74,6 @@ class RemoteThumbPolicyTest {
 
 internal object NoSession : IdleSessionBorrower {
     override suspend fun <T> withIdleSession(target: Location.Remote, block: suspend (RemoteReader) -> T): T? = null
-}
-
-internal object NoPressure : JobPressure {
-    override fun pressure(connectionId: String) = kotlinx.coroutines.flow.flowOf(false)
 }
 
 internal object NoDecoders : RemoteDecoders<android.graphics.Bitmap> {

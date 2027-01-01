@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.thumbs.remote
 
+import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.jobs.JobSnapshot
+import dev.muntedcrocodile.filexplorer.jobs.JobStatus
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
@@ -133,3 +136,9 @@ internal object Jpeg {
         return out.toByteArray()
     }
 }
+
+/** A job bound to these connections. */
+internal fun jobOn(vararg connections: String, status: JobStatus = JobStatus.RUNNING) = JobSnapshot(
+    "j-$status-${connections.joinToString()}", "ops.transfer", "Copy", status,
+    remoteBindings = connections.map { Location.Remote(it, "/x", it, "f-$it") },
+)

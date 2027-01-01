@@ -8,7 +8,6 @@ import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.jobs.JobSnapshot
-import dev.muntedcrocodile.filexplorer.jobs.JobStatus
 import dev.muntedcrocodile.filexplorer.remote.Connection
 import dev.muntedcrocodile.filexplorer.remote.ConnectionStore
 import dev.muntedcrocodile.filexplorer.remote.HttpAuth
@@ -23,6 +22,7 @@ import dev.muntedcrocodile.filexplorer.remote.Ssh
 import dev.muntedcrocodile.filexplorer.remote.TrustedHostKey
 import dev.muntedcrocodile.filexplorer.remote.httpChain
 import dev.muntedcrocodile.filexplorer.remote.httpReply
+import dev.muntedcrocodile.filexplorer.thumbs.LifoLimiter
 import dev.muntedcrocodile.filexplorer.thumbs.NoThumbnailYet
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -275,11 +275,11 @@ class PoolIdleSessionBorrowerTest {
         override fun pdfPage(file: File, px: Int) = codec.bitmap()
     }
 
-    private fun bitmapFetcher(b: IdleSessionBorrower = borrower()) = RemoteThumbFetcher(RemoteThumbPolicy(), b, limiter,
-        SnapshotJobPressure(jobs) { setOf(it.title) }, bitmaps, PrivateTempFiles(File(tmp.root, "thumbs-tmp")))
+    private fun bitmapFetcher(b: IdleSessionBorrower = borrower()) = RemoteThumbFetcher(RemoteThumbPolicy(), b,
+        JobPressure(jobs), bitmaps, PrivateTempFiles(File(tmp.root, "thumbs-tmp")), limiter = limiter)
 
     private val jobs = MutableStateFlow<List<JobSnapshot>>(emptyList())
-    private val limiter = RemoteThumbLimiter()
+    private val limiter = LifoLimiter(RemoteThumbFetcher.MAX_PARALLEL)
     private val decoders = object : RemoteDecoders<String> {
         override fun imageSize(bytes: ByteArray): Pair<Int, Int>? = null
         override fun decodeImage(bytes: ByteArray, px: Int, orientation: Int) = "image:${bytes.size}"
@@ -288,8 +288,8 @@ class PoolIdleSessionBorrowerTest {
         override fun pdfPage(file: File, px: Int) = "pdf:${file.length()}"
     }
 
-    private fun fetcher(b: IdleSessionBorrower) = RemoteThumbFetcher(RemoteThumbPolicy(), b, limiter,
-        SnapshotJobPressure(jobs) { setOf(it.title) }, decoders, PrivateTempFiles(File(tmp.root, "thumbs-tmp")))
+    private fun fetcher(b: IdleSessionBorrower) = RemoteThumbFetcher(RemoteThumbPolicy(), b,
+        JobPressure(jobs), decoders, PrivateTempFiles(File(tmp.root, "thumbs-tmp")), limiter = limiter)
 
     private fun location(path: String, conn: Connection = profile) = Location.Remote(conn.id, path, conn.address, conn.fingerprint)
 
@@ -399,7 +399,7 @@ class PoolIdleSessionBorrowerTest {
         store.save(other, Secrets(password = "pw"))
         assertEquals("pdf:500", withTimeout(5000) { f.fetch(entry("c.pdf", bytes(500), conn = other), 64) })
         assertFalse(two.isCompleted) // waits for its connection, not an icon
-        assertEquals(1, limiter.active)
+        assertEquals(1, limiter.running)
         gate.countDown()
         assertEquals("pdf:3000", withTimeout(5000) { one.await() })
         assertEquals("pdf:4000", withTimeout(5000) { two.await() })
@@ -413,9 +413,9 @@ class PoolIdleSessionBorrowerTest {
         val gate = CountDownLatch(1).also { files.getValue("/m/a.pdf").gate = it }
         val one = async(Dispatchers.Default) { f.fetch(a, 64) }
         assertTrue(files.getValue("/m/a.pdf").reading.await(5, TimeUnit.SECONDS))
-        jobs.value = listOf(JobSnapshot("j", "ops.transfer", profile.id, JobStatus.RUNNING))
+        jobs.value = listOf(jobOn(profile.id))
         until("the session to be aborted") { sessions.first().aborted }
-        until("the slot to be released") { limiter.active == 0 }
+        until("the slot to be released") { limiter.running == 0 }
         assertFalse(one.isCompleted) // Loading, not Failed
         gate.countDown()
         jobs.value = emptyList()
@@ -462,13 +462,13 @@ class PoolIdleSessionBorrowerTest {
         one.cancel()
         try { withTimeout(5000) { one.await() }; fail() } catch (e: CancellationException) { /* expected */ }
         assertTrue(sessions.single().aborted)
-        assertEquals(0, limiter.active)
+        assertEquals(0, limiter.running)
     }
 
     @Test fun aTimedOutFetchDropsItsSession() = runBlocking {
         signedIn()
-        val f = RemoteThumbFetcher(RemoteThumbPolicy(), borrower(), limiter, SnapshotJobPressure(jobs) { setOf(it.title) },
-            decoders, PrivateTempFiles(File(tmp.root, "thumbs-tmp")), deadlineMillis = 300)
+        val f = RemoteThumbFetcher(RemoteThumbPolicy(), borrower(), JobPressure(jobs),
+            decoders, PrivateTempFiles(File(tmp.root, "thumbs-tmp")), deadlineMillis = 300, limiter = limiter)
         val slow = entry("slow.pdf", bytes(5000)).also { files.getValue("/m/slow.pdf").dripMillis = 20 }
         try { f.fetch(slow, 64); fail() } catch (e: ThumbFetchTimeout) { /* Failed */ }
         assertEquals("pdf:100", f.fetch(entry("next.pdf", bytes(100)), 64))
@@ -513,8 +513,8 @@ class PoolIdleSessionBorrowerTest {
         scope.cancel()
     }
 
-    private fun slowFetcher(deadline: Long = 300) = RemoteThumbFetcher(RemoteThumbPolicy(), borrower(signInMillis = deadline), limiter,
-        SnapshotJobPressure(jobs) { setOf(it.title) }, decoders, PrivateTempFiles(File(tmp.root, "thumbs-tmp")), deadlineMillis = deadline)
+    private fun slowFetcher(deadline: Long = 300) = RemoteThumbFetcher(RemoteThumbPolicy(), borrower(signInMillis = deadline),
+        JobPressure(jobs), decoders, PrivateTempFiles(File(tmp.root, "thumbs-tmp")), deadlineMillis = deadline, limiter = limiter)
 
     // ---- the deadline covers connect, sign-in and open ----
 
@@ -555,7 +555,7 @@ class PoolIdleSessionBorrowerTest {
             override fun open(offset: Long): FakeStream { stall(CountDownLatch(1)); error("unreachable") }
         }
         try { withTimeout(5000) { f.fetch(stalled, 64) }; fail() } catch (e: ThumbFetchTimeout) { /* Failed */ }
-        assertEquals(0, limiter.active)
+        assertEquals(0, limiter.running)
         assertTrue(sessions.single().aborted)
         // Signed in fine, so this is not a refusal: the next tile gets a fresh session.
         assertEquals("pdf:100", withTimeout(5000) { f.fetch(entry("next.pdf", bytes(100)), 64) })
@@ -727,10 +727,10 @@ class PoolIdleSessionBorrowerTest {
         val tiles = others.zip(names).map { (c, name) -> entry(name, bytes(1000), conn = c).also { files.getValue("/m/$name").gate = gate } }
         val fetches = tiles.map { t -> async(Dispatchers.Default) { f.fetch(t, 64) } }
         until("two other connections to be reading") { names.count(::reading) == 2 }
-        assertEquals(2, limiter.active) // both slots serve other connections while a's sign-in stalls
+        assertEquals(2, limiter.running) // both slots serve other connections while a's sign-in stalls
         delay(200)
         assertEquals(2, names.count(::reading)) // the 2-fetch cap still holds: the third waits
-        assertEquals(2, limiter.active)
+        assertEquals(2, limiter.running)
         assertTrue(profile.id in signingInIds)
         assertFalse(stalled.isCompleted)
         gate.countDown()
@@ -889,7 +889,7 @@ class PoolIdleSessionBorrowerTest {
         val f = fetcher(borrower())
         val tile = async(Dispatchers.Default) { f.fetch(davEntry("a.pdf"), 64) }
         assertTrue(sent.await(5, TimeUnit.SECONDS))
-        jobs.value = listOf(JobSnapshot("j", "ops.transfer", davConn.id, JobStatus.RUNNING))
+        jobs.value = listOf(jobOn(davConn.id))
         delay(50)
         answer.countDown()
         jobs.value = emptyList()
@@ -1035,7 +1035,7 @@ class PoolIdleSessionBorrowerTest {
         val opening = CountDownLatch(1)
         val tile = async(Dispatchers.Default) { f.fetch(stallingOpen("a.pdf", opening), 64) }
         assertTrue(opening.await(5, TimeUnit.SECONDS))
-        jobs.value = listOf(JobSnapshot("j", "ops.transfer", davConn.id, JobStatus.RUNNING))
+        jobs.value = listOf(jobOn(davConn.id))
         until("the session to be aborted") { sessions.first().aborted }
         files["/m/a.pdf"] = FakeFile(bytes(100))
         jobs.value = emptyList()

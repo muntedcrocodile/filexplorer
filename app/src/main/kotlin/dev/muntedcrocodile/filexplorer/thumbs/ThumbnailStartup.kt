@@ -2,8 +2,6 @@
 package dev.muntedcrocodile.filexplorer.thumbs
 
 import android.content.Context
-import dev.muntedcrocodile.filexplorer.jobs.JobSnapshot
-import dev.muntedcrocodile.filexplorer.thumbs.remote.JobConnections
 import dev.muntedcrocodile.filexplorer.thumbs.remote.RemoteThumbnails
 import dev.muntedcrocodile.filexplorer.thumbs.sources.ThumbnailSources
 import kotlinx.coroutines.CoroutineScope
@@ -30,8 +28,8 @@ object ThumbnailStartup {
             register = Thumbnails::register,
             local = { ThumbnailSources.local(context) },
             document = { ThumbnailSources.document(context) },
-            remote = { connectionsOf ->
-                val created = RemoteThumbnails.create(context, connectionsOf)
+            remote = {
+                val created = RemoteThumbnails.create(context)
                 Remote(created.source) { created.startInvalidation(scope) }
             },
         )
@@ -41,17 +39,17 @@ object ThumbnailStartup {
 
     /**
      * Registers the sources in priority order (the first whose plan is not NotMine wins), then
-     * starts the invalidation watcher. Remote fetches pause only for jobs bound to their own connection.
+     * starts the invalidation watcher.
      */
     internal fun wire(
         register: (ThumbnailSource) -> Unit,
         local: () -> ThumbnailSource,
         document: () -> ThumbnailSource,
-        remote: (connectionsOf: (JobSnapshot) -> Set<String>?) -> Remote,
+        remote: () -> Remote,
     ) {
         register(local())
         register(document())
-        val created = remote(JobConnections.fromBindings { it.remoteBindings })
+        val created = remote()
         register(created.source)
         created.startInvalidation()
     }

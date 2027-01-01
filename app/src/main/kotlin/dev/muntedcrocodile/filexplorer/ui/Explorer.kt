@@ -228,7 +228,7 @@ internal fun ExplorerPane(tabId: String, content: PaneContent, modifier: Modifie
             val parent = path.parent ?: path.containerParent
             fun help(way: ListingHelp) {
                 when (way) {
-                    ListingHelp.RETRY -> Workspace.refresh(tabId)
+                    ListingHelp.RETRY -> Workspace.refresh(tabId, tapped = true)
                     ListingHelp.ACCESS -> {
                         Workspace.activate(tabId) // Settings opens a granted folder in the active tab.
                         way.settings?.let(AppState::openSettings)

@@ -5,10 +5,13 @@ import android.content.Context
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.remote.LocalNetwork
 import dev.muntedcrocodile.filexplorer.remote.Remote
 import dev.muntedcrocodile.filexplorer.remote.RemoteCancellation
 import dev.muntedcrocodile.filexplorer.remote.withRemoteCancellation
 import dev.muntedcrocodile.filexplorer.workspace.Workspace
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.coroutines.EmptyCoroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -25,6 +28,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -206,6 +210,8 @@ interface JobKind {
     suspend fun run(spec: JSONObject, ctx: JobContext)
     /** A completed copy can still leave a move unfinished. Read only the saved state. */
     fun hasIncompleteItems(state: JSONObject): Boolean = false
+    /** What a job says after a restart, or when Android stops it, if it can't go on any more, or null. Read only what is saved on the device. */
+    fun deadEnd(id: String, spec: JSONObject, state: JSONObject): String? = null
     /** Release job-scoped resources after the final worker exits, including cancellation before launch. */
     fun onTerminal(spec: JSONObject) = Unit
     /** As [onTerminal], for resources held under the job's own [id]. */
@@ -247,6 +253,14 @@ object JobManager {
         queue.submit(kind, title, spec, id)
     fun pause(id: String) = queue.pause(id)
     fun resume(id: String) = queue.resume(id)
+
+    /** The user tapped Resume. Asks for access to the local network first if [job] waits for it. */
+    fun resumeTapped(job: JobSnapshot) {
+        val servers = job.remoteBindings.mapNotNull { Remote.store.get(it.connectionId) }
+        if (servers.isEmpty() || !LocalNetwork.missing()) return resume(job.id)
+        taps.launch { if (LocalNetwork.mayResume(job.current, servers)) resume(job.id) }
+    }
+    private val taps = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     fun cancel(id: String) = queue.cancel(id)
     fun clearFinished() = queue.clearFinished()
     fun remove(id: String) = queue.remove(id)
@@ -303,6 +317,9 @@ internal class JobQueue(
 ) {
     private val journal by lazy(journalFactory)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    /** Jobs that wait in [ContextImpl.hold]. Each keeps one of the app's threads. Further ones start over from their checkpoint. */
+    private val held = AtomicInteger()
+    internal var maxHolds = 16
     // The UI can register intent while the owner is blocked in an unrelated fsync.
     // Only registration and final admission share a lock, never journal IO.
     private val cancelling = ConcurrentHashMap<String, MutableStateFlow<CancelStatus>>()
@@ -402,7 +419,8 @@ internal class JobQueue(
             val confirmation = if (task.bindings.all(matches)) restart else withRemoteNote(restart)
             val paused = confirmation != null || s.status == JobStatus.PAUSED
             record.snapshot = s.copy(status = if (paused) JobStatus.PAUSED else JobStatus.QUEUED,
-                recovered = false, pausedOnLoad = paused && s.status != JobStatus.PAUSED, current = confirmation ?: s.current)
+                recovered = false, pausedOnLoad = paused && s.status != JobStatus.PAUSED,
+                current = confirmation ?: (if (paused) kinds[s.kind]?.deadEnd(s.id, record.spec, record.state) else null) ?: s.current)
         }
         schedule()
         publish()
@@ -764,7 +782,8 @@ internal class JobQueue(
             task.interrupted = task.worker != null
             if (task.interrupted) task.resumeFromCheckpoint = true
             task.worker?.cancel()
-            commit(task, s.copy(status = JobStatus.PAUSED, current = reason, recovered = false))
+            val deadEnd = kinds[s.kind]?.deadEnd(s.id, task.record.spec, task.record.state)
+            commit(task, s.copy(status = JobStatus.PAUSED, current = deadEnd ?: reason, recovered = false))
         }
     }
 
@@ -772,6 +791,7 @@ internal class JobQueue(
         val ctx = ContextImpl(task)
         val remote = RemoteCancellation(job = true)
         task.remote = remote
+        remote.hold = ctx::hold
         task.leftoversReported = false
         task.leftNames = null
         val worker = scope.async(SignOfLife.reportingTo { signOfLife(task) }, CoroutineStart.LAZY) {
@@ -920,6 +940,33 @@ internal class JobQueue(
                 // The owner may be busy. Start unwinding now, so that it cannot later abort the cleanup.
                 task.remote?.unwind()
                 throw CancellationException("Cancellation requested")
+            }
+        }
+
+        /**
+         * Pauses the job with [prompt] and keeps the calling thread until Resume, so that the worker
+         * goes on exactly where it was. False if too many jobs wait like this already.
+         */
+        fun hold(prompt: String): Boolean {
+            if (held.incrementAndGet() > maxHolds) {
+                held.decrementAndGet()
+                return false
+            }
+            try {
+                flushProgress()
+                onActive {
+                    task.runnable.value = false
+                    task.slot = false
+                    task.admission = null
+                    save(task.snapshot.copy(status = JobStatus.PAUSED, current = prompt))
+                    schedule()
+                    publish()
+                }
+                // As a child of the worker, so that Cancel ends the wait.
+                runBlocking(task.worker ?: EmptyCoroutineContext) { checkpoint() }
+                return true
+            } finally {
+                held.decrementAndGet()
             }
         }
 

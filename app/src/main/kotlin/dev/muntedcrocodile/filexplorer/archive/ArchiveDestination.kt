@@ -151,7 +151,10 @@ internal class ArchiveDestination(private val root: Location, private val ctx: J
         return DestinationOps.existing(fs, at(parent), name)
     }
 
-    fun ensure(rel: String, create: Boolean = true, exclusive: Boolean = false): Location {
+    fun knows(rel: String) = pins.has(rel)
+
+    /** [onCreated] runs right after this made the folder, before anything else is asked about it. */
+    fun ensure(rel: String, create: Boolean = true, exclusive: Boolean = false, onCreated: () -> Unit = {}): Location {
         if (pins.has(rel)) return directory(rel)
         val parent = ArchivePaths.parentOf(rel).orEmpty()
         val name = ArchivePaths.nameOf(rel)
@@ -163,7 +166,7 @@ internal class ArchiveDestination(private val root: Location, private val ctx: J
         }
         if (existing != null && exclusive) conflict("Directory already exists: " + name)
         if (existing == null && !create) conflict("Link target changed: " + rel)
-        val made = if (existing == null) mutate(parent) { fs.createDirectory(it, name) } else null
+        val made = if (existing == null) mutate(parent) { fs.createDirectory(it, name) }.also { onCreated() } else null
         val current = fs.stat(fs.child(at(parent), name))
         if (made is Location.Document && made != current.location) conflict("Provider changed the destination directory")
         if (existing != null && existing.location !is Location.Remote && !existing.receipt().identifies(current)) {
