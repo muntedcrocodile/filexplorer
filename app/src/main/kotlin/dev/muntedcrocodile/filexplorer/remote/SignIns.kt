@@ -4,7 +4,6 @@ package dev.muntedcrocodile.filexplorer.remote
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.jobs.InvalidCheckpoint
-import java.util.concurrent.CancellationException
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.atomic.AtomicLong
@@ -112,4 +111,23 @@ internal fun <T> RemoteCredentials.signIn(c: Connection, login: (RemoteCredentia
     } finally {
         attempt.ended(c, failure)
     }
+}
+
+/** The server refused the password itself, so another one may be tried. */
+internal class PasswordRejected(cause: Throwable? = null) : Exception(cause)
+
+/** Calls [login] with the password, and with a new answer for each [PasswordRejected]. Three in all, because more can lock an account. */
+internal fun <T> RemoteCredentials.withPassword(c: Connection, before: () -> Unit = {}, login: (String) -> T): T {
+    var refusal: PasswordRejected? = null
+    repeat(3) { attempt ->
+        before()
+        try {
+            return login(password(c, retry = attempt > 0))
+        } catch (e: PasswordRejected) {
+            RemoteCancellation.current?.check()
+            rejected(c, password = true)
+            refusal = e
+        }
+    }
+    throw FsException(FsError.AUTH, "The server did not accept the user name or password.", refusal?.cause)
 }

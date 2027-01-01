@@ -20,19 +20,9 @@ sealed class RemotePrompt {
     abstract val connectionName: String
     abstract val address: String
 
-    data class Password(
+    data class Secret(
         override val id: Long, override val connectionName: String, override val address: String,
-        val username: String, val retry: Boolean, val canSave: Boolean,
-    ) : RemotePrompt()
-
-    data class KeyPassphrase(
-        override val id: Long, override val connectionName: String, override val address: String,
-        val retry: Boolean, val canSave: Boolean,
-    ) : RemotePrompt()
-
-    data class PrivateKey(
-        override val id: Long, override val connectionName: String, override val address: String,
-        val retry: Boolean, val canSave: Boolean,
+        val kind: SecretKind, val username: String, val retry: Boolean, val canSave: Boolean,
     ) : RemotePrompt()
 
     data class TrustHostKey(
@@ -113,6 +103,12 @@ object RemotePrompts {
 
     fun nextId() = ids.incrementAndGet()
 
+    internal fun askSecret(c: Connection, kind: SecretKind, retry: Boolean, canSave: Boolean): PromptAnswer =
+        ask(RemotePrompt.Secret(nextId(), c.label, c.address, kind, c.username, retry, canSave))
+
+    internal fun askTrust(c: Connection, key: TrustedHostKey): PromptAnswer =
+        ask(RemotePrompt.TrustHostKey(nextId(), c.label, c.address, key.algorithm, key.fingerprint))
+
     fun ask(prompt: RemotePrompt, timeoutMinutes: Long = 10): PromptAnswer {
         val main = Looper.getMainLooper()
         check(main == null || main.thread !== Thread.currentThread()) { "Remote prompts cannot block the main thread" }
@@ -166,6 +162,10 @@ interface RemoteCredentials {
     /** Unknown server key: ask the user. True = trusted (and remembered). */
     fun trustNewHostKey(c: Connection, key: TrustedHostKey): Boolean
 }
+
+internal fun secretKinds(password: Boolean, privateKey: Boolean, passphrase: Boolean): Set<SecretKind> =
+    setOfNotNull(SecretKind.PASSWORD.takeIf { password }, SecretKind.PRIVATE_KEY.takeIf { privateKey },
+        SecretKind.PASSPHRASE.takeIf { passphrase })
 
 /** Uses session/saved credentials first, then asks through [RemotePrompts]. */
 class InteractiveCredentials(private val store: ConnectionStore) : RemoteCredentials {
@@ -246,11 +246,6 @@ class InteractiveCredentials(private val store: ConnectionStore) : RemoteCredent
         return current
     }
 
-    private fun stage(value: Secrets, save: Boolean) {
-        entered = entered.merge(value)
-        optedIn = if (save) optedIn.merge(value) else optedIn.without(value)
-    }
-
     override fun authenticated(c: Connection) {
         val began = original ?: return
         val accepted = store.accept(c, began.revision, began.edit, entered, optedIn)
@@ -259,8 +254,24 @@ class InteractiveCredentials(private val store: ConnectionStore) : RemoteCredent
         turn = null
     }
 
-    private fun askText(c: Connection, make: (Long) -> RemotePrompt): PromptAnswer.Text {
-        val answer = RemotePrompts.ask(make(RemotePrompts.nextId()))
+    override fun password(c: Connection, retry: Boolean) = secret(c, SecretKind.PASSWORD, retry)
+    override fun privateKey(c: Connection, retry: Boolean) = secret(c, SecretKind.PRIVATE_KEY, retry)
+    override fun passphrase(c: Connection, retry: Boolean) = secret(c, SecretKind.PASSPHRASE, retry)
+
+    /** The stored secret, or the user's answer. Has the turn whenever the stored one is not known to be right. */
+    private fun secret(c: Connection, kind: SecretKind, retry: Boolean): String {
+        if (!proven) takeTurn(c)
+        snapshot(c).secrets[kind]?.takeIf { !retry }?.let { return it }
+        checkMayAsk(c)
+        takeTurn(c)
+        val answer = typed(c, RemotePrompts.askSecret(c, kind, retry, canSave = true))
+        val value = Secrets(mapOf(kind to answer.value))
+        entered = entered.merge(value)
+        optedIn = if (answer.save) optedIn.merge(value) else optedIn.without(value.kinds)
+        return answer.value
+    }
+
+    private fun typed(c: Connection, answer: PromptAnswer): PromptAnswer.Text {
         if (Thread.currentThread().isInterrupted) interrupted = true
         try {
             return answer.typed()
@@ -271,47 +282,15 @@ class InteractiveCredentials(private val store: ConnectionStore) : RemoteCredent
         }
     }
 
-    /** The stored secret, or null to ask. Has the turn whenever the answer is not known to be right. */
-    private fun known(c: Connection, retry: Boolean, pick: (Secrets) -> String?): String? {
-        if (!proven) takeTurn(c)
-        val stored = pick(snapshot(c).secrets).takeIf { !retry }
-        if (stored == null) {
-            checkMayAsk(c)
-            takeTurn(c)
-        }
-        return stored
-    }
-
-    override fun password(c: Connection, retry: Boolean): String {
-        known(c, retry) { it.password }?.let { return it }
-        val v = askText(c) { RemotePrompt.Password(it, c.label, c.address, c.username, retry, canSave = true) }
-        stage(Secrets(password = v.value), v.save)
-        return v.value
-    }
-
-    override fun privateKey(c: Connection, retry: Boolean): String {
-        known(c, retry) { it.privateKey }?.let { return it }
-        val v = askText(c) { RemotePrompt.PrivateKey(it, c.label, c.address, retry, canSave = true) }
-        stage(Secrets(privateKey = v.value), v.save)
-        return v.value
-    }
-
-    override fun passphrase(c: Connection, retry: Boolean): String {
-        known(c, retry) { it.passphrase }?.let { return it }
-        val v = askText(c) { RemotePrompt.KeyPassphrase(it, c.label, c.address, retry, canSave = true) }
-        stage(Secrets(passphrase = v.value), v.save)
-        return v.value
-    }
-
     override fun rejected(c: Connection, password: Boolean, privateKey: Boolean, passphrase: Boolean) {
         RemoteCancellation.current?.check()
         val used = original ?: return
-        val mask = Secrets("".takeIf { password }, "".takeIf { privateKey }, "".takeIf { passphrase })
+        val kinds = secretKinds(password, privateKey, passphrase)
         // Failed prompt answers never reached the store.
-        original = store.forget(c, used.revision, mask.without(entered))?.let(::Mark)
+        original = store.forget(c, used.revision, kinds - entered.kinds)?.let(::Mark)
             ?: throw FsException(FsError.AUTH, "Credentials changed. Sign in again.")
-        entered = entered.without(mask)
-        optedIn = optedIn.without(mask)
+        entered = entered.without(kinds)
+        optedIn = optedIn.without(kinds)
     }
 
     override fun trustNewHostKey(c: Connection, key: TrustedHostKey): Boolean =
@@ -321,8 +300,7 @@ class InteractiveCredentials(private val store: ConnectionStore) : RemoteCredent
             if (c.hostKey != null) return@withTrustLock c.hostKey == key
             if (gate.declined == key) throw givenUp(c, KEY_NOT_TRUSTED, cancelled = false)
             checkMayAsk(c)
-            val answer = RemotePrompts.ask(RemotePrompt.TrustHostKey(RemotePrompts.nextId(),
-                c.label, c.address, key.algorithm, key.fingerprint))
+            val answer = RemotePrompts.askTrust(c, key)
             if (answer == PromptAnswer.Cancel && !Thread.currentThread().isInterrupted) gate.declined = key
             answer == PromptAnswer.Accept && store.trust(c, key)
         }

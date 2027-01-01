@@ -43,45 +43,31 @@ fun RemotePromptHost() {
     val prompt = pending.firstOrNull() ?: return
     when (prompt) {
         is RemotePrompt.TrustHostKey -> TrustDialog(prompt)
-        is RemotePrompt.Password -> SecretDialog(
-            prompt,
-            title = "Password for ${prompt.connectionName}",
-            body = (if (prompt.retry) "The server did not accept that password. Try again.\n" else "") +
-                "Sign in to ${visibleName(prompt.address)} as ${prompt.username}.",
-            label = "Password", multiline = false,
-        )
-        is RemotePrompt.KeyPassphrase -> SecretDialog(
-            prompt,
-            title = "Key passphrase for ${prompt.connectionName}",
-            body = (if (prompt.retry) "That passphrase did not unlock the key. Try again.\n" else "") +
-                "Your private key is protected by a passphrase.",
-            label = "Passphrase", multiline = false,
-        )
-        is RemotePrompt.PrivateKey -> SecretDialog(
-            prompt,
-            title = "Private key for ${prompt.connectionName}",
-            body = (if (prompt.retry) "That key could not be used. Paste an OpenSSH or PEM private key.\n" else "") +
-                "Paste the private key used to sign in to ${visibleName(prompt.address)}.",
-            label = "Private key", multiline = true,
-        )
+        is RemotePrompt.Secret -> SecretDialog(prompt)
     }
 }
 
 @Composable
-private fun SecretDialog(prompt: RemotePrompt, title: String, body: String, label: String, multiline: Boolean) {
+private fun SecretDialog(prompt: RemotePrompt.Secret) {
+    val multiline = prompt.kind == SecretKind.PRIVATE_KEY
+    val address = visibleName(prompt.address)
+    val (title, label, refused) = when (prompt.kind) {
+        SecretKind.PASSWORD -> Triple("Password", "Password", "The server did not accept that password. Try again.")
+        SecretKind.PASSPHRASE -> Triple("Key passphrase", "Passphrase", "That passphrase did not unlock the key. Try again.")
+        SecretKind.PRIVATE_KEY -> Triple("Private key", "Private key", "That key could not be used. Paste an OpenSSH or PEM private key.")
+    }
+    val request = when (prompt.kind) {
+        SecretKind.PASSWORD -> "Sign in to $address as ${prompt.username}."
+        SecretKind.PASSPHRASE -> "Your private key is protected by a passphrase."
+        SecretKind.PRIVATE_KEY -> "Paste the private key used to sign in to $address."
+    }
     var value by remember(prompt.id) { mutableStateOf("") }
     var save by remember(prompt.id) { mutableStateOf(false) }
-    val canSave = when (prompt) {
-        is RemotePrompt.Password -> prompt.canSave
-        is RemotePrompt.KeyPassphrase -> prompt.canSave
-        is RemotePrompt.PrivateKey -> prompt.canSave
-        else -> false
-    }
     val answers = remember { RemoteAnswers() }
     PanelDialog(
         onDismiss = { answers.answer(prompt, PromptAnswer.Cancel) },
         properties = DialogProperties(dismissOnClickOutside = false),
-        title = title,
+        title = "$title for ${prompt.connectionName}",
         confirm = {
             TextButton(enabled = value.isNotEmpty(), onClick = { answers.answer(prompt, PromptAnswer.Text(value, save)) }) { Text("Sign in") }
         },
@@ -89,7 +75,7 @@ private fun SecretDialog(prompt: RemotePrompt, title: String, body: String, labe
     ) {
         ReadInFront(answers, prompt)
         // After a refused answer the body says why the question is back.
-        Text(body, style = MaterialTheme.typography.bodyMedium, color = Fx.muted,
+        Text(if (prompt.retry) "$refused\n$request" else request, style = MaterialTheme.typography.bodyMedium, color = Fx.muted,
             modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
         OutlinedTextField(
             value = value, onValueChange = { value = it }, label = { Text(label) },
@@ -99,7 +85,7 @@ private fun SecretDialog(prompt: RemotePrompt, title: String, body: String, labe
             modifier = Modifier.fillMaxWidth().then(if (multiline) Modifier.heightIn(min = 120.dp) else Modifier),
             textStyle = MaterialTheme.typography.bodyMedium,
         )
-        if (canSave) {
+        if (prompt.canSave) {
             CheckRow("Remember on this device (encrypted)", save, Modifier.fillMaxWidth()) { if (answers.readable(prompt)) save = it }
             if (!save) Text("Otherwise it is kept only until the app closes.", style = MaterialTheme.typography.bodySmall, color = Fx.muted)
         }

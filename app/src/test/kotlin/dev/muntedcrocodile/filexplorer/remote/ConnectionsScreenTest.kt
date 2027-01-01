@@ -147,7 +147,7 @@ class ConnectionsScreenTest {
     }
 
     @Test fun unansweredQuestionIsNotTheUsersCancel() {
-        val prompt = RemotePrompt.Password(RemotePrompts.nextId(), "Home", saved.address, "me", retry = false, canSave = true)
+        val prompt = RemotePrompt.Secret(RemotePrompts.nextId(), "Home", saved.address, SecretKind.PASSWORD, "me", retry = false, canSave = true)
         assertEquals(PromptAnswer.TimedOut, RemotePrompts.ask(prompt, timeoutMinutes = 0))
         assertTrue(RemotePrompts.pending.value.isEmpty())
     }

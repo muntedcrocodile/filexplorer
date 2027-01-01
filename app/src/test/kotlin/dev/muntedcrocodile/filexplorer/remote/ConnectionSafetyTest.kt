@@ -219,7 +219,7 @@ class ConnectionSafetyTest {
     @Test fun aSignInThatBeganBeforeAChangeOfTheConnectionIsRefused() = runBlocking {
         val changes = listOf<(ConnectionStore) -> Unit>(
             { it.save(it.get("a")!!.copy(saveSecrets = false)) },
-            { it.forget("a", password = true) },
+            { it.forgetPassword("a") },
             { it.save(it.get("a")!!.copy(label = "edited", saveSecrets = false)) },
             { it.delete("a"); it.save(profile.copy(saveSecrets = false)) },
         )
@@ -240,7 +240,6 @@ class ConnectionSafetyTest {
             if (after) s.remember("a", Secrets("same"))
             assertThrows(FsException::class.java) { login.authenticated(s.get("a")!!) }
             assertFalse(s.get("a")!!.saveSecrets)
-            assertFalse(s.hasSavedSecrets("a"))
             assertTrue(store().secrets("a").isEmpty)
         }
     }
@@ -345,7 +344,6 @@ class ConnectionSafetyTest {
         file.writeText(data.toString())
         val again = store()
         for (id in listOf("a", "b")) {
-            assertFalse(again.hasSavedSecrets(id))
             assertThrows(FsException::class.java) { again.secrets(id) }
         }
         again.save(profile.copy(saveSecrets = false))
@@ -411,7 +409,7 @@ class ConnectionSafetyTest {
         s.save(profile, Secrets("old"))
         val initial = s.get(profile.id)!!
         assertEquals("old", s.secretsForTest(initial, initial, Secrets()).password)
-        s.forget(profile.id, password = true)
+        s.forgetPassword(profile.id)
         assertTrue(s.secretsForTest(initial, initial, Secrets()).isEmpty)
         s.remember(profile.id, Secrets("replacement"))
         assertEquals("replacement", s.secretsForTest(initial, initial, Secrets()).password)

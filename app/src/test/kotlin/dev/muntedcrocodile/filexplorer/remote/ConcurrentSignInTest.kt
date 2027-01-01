@@ -61,14 +61,10 @@ class ConcurrentSignInTest {
         open.incrementAndGet()
         try {
             if (c.hostKey != serverKey) throw FsException(FsError.AUTH, "The server's identity has changed")
-            var attempt = 0
-            while (true) {
-                val password = login.password(c, retry = attempt > 0)
+            login.withPassword(c) { password ->
                 sent += password
                 afterPassword()
-                if (password == "right") break
-                login.rejected(c, password = true)
-                if (++attempt == 3) throw FsException(FsError.AUTH, "Not accepted")
+                if (password != "right") throw PasswordRejected()
             }
             login.authenticated(c)
         } finally {
@@ -127,7 +123,7 @@ class ConcurrentSignInTest {
     @Test fun aWrongPasswordIsSentOnce() {
         val all = together(2)
         type("wrong")
-        assertTrue((question() as RemotePrompt.Password).retry)
+        assertTrue((question() as RemotePrompt.Secret).retry)
         seen.clear()
         type("right")
         all.forEach { it.succeeds() }
@@ -138,7 +134,7 @@ class ConcurrentSignInTest {
     @Test fun whenTheFirstGivesUpTheOthersEndWithItsReason() {
         val all = together(2)
         repeat(3) { type("wrong") }
-        for (one in all) assertEquals("Not accepted", one.failure()?.message)
+        for (one in all) assertEquals("The server did not accept the user name or password.", one.failure()?.message)
         assertEquals(3, sent.size)
         noMoreQuestions(3)
         assertTrue(store.secrets("a").isEmpty)
@@ -269,7 +265,7 @@ class ConcurrentSignInTest {
         for (end in ways) {
             arrived.set(0)
             seen.clear()
-            store.forget("a", password = true)
+            store.forgetPassword("a")
             val all = together(3)
             seen += RemotePrompts.pending.value.single().id.takeIf { end === ways[0] || end === ways[1] } ?: -1
             end(all[0])
@@ -336,7 +332,7 @@ class ConcurrentSignInTest {
         }
         val both = List(2) { signIn() }
         await("both started") { waiting.get() == 2 }
-        assertTrue(question() is RemotePrompt.PrivateKey)
+        assertEquals(SecretKind.PRIVATE_KEY, (question() as RemotePrompt.Secret).kind)
         RemotePrompts.answer(RemotePrompts.pending.value.single().id, PromptAnswer.Text("key", false))
         type("phrase")
         for (one in both) assertEquals("key" to "phrase", one.get(10, TimeUnit.SECONDS))
@@ -374,7 +370,7 @@ class ConcurrentSignInTest {
         store.accept(current, began.revision, began.edit, Secrets("same"), Secrets())
         assertEquals(stored, store.snapshot(current))
         assertThrows(FsException::class.java) { store.accept(current, began.revision, began.edit, Secrets("other"), Secrets()) }
-        store.forget("a", password = true)
+        store.forgetPassword("a")
         assertThrows(FsException::class.java) { store.accept(current, began.revision, began.edit, Secrets("same"), Secrets()) }
         assertNull(store.secrets("a").password)
     }
@@ -410,7 +406,7 @@ class ConcurrentSignInTest {
             ends(id, JobStatus.COMPLETED)
 
             // Pausing a job that waits leaves the question of the tab alone.
-            store.forget("a", password = true)
+            store.forgetPassword("a")
             arrived.set(0)
             val other = SignIn()
             await("no question") { RemotePrompts.pending.value.isNotEmpty() }
