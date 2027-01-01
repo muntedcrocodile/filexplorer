@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.terminal
 
-import com.termux.terminal.TerminalEmulator
-import com.termux.terminal.TerminalSessionClient
 import com.termux.terminal.TerminalTestCase.MockTerminalOutput
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -46,7 +44,7 @@ class PtyInputQueueTest {
                     writes += q.input(data, offset, count)
                 }
             }
-            val emu = TerminalEmulator(output, 40, 8, 200, object : TerminalSessionClient {})
+            val emu = newEmulator(output = output)
             emu.doDecSetOrReset(true, 2004)
             emu.paste("a\nb")
             assertEquals(listOf(remaining == frame.length), writes)

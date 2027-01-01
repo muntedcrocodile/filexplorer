@@ -2,9 +2,6 @@
 package dev.muntedcrocodile.filexplorer.terminal
 
 import android.view.accessibility.AccessibilityNodeInfo
-import com.termux.terminal.TerminalEmulator
-import com.termux.terminal.TerminalSessionClient
-import com.termux.terminal.TerminalTestCase.MockTerminalOutput
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -12,49 +9,42 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ScreenTextTest {
-    private fun screen(columns: Int, rows: Int, output: String): TerminalEmulator {
-        val emulator = TerminalEmulator(MockTerminalOutput(), columns, rows, 200, object : TerminalSessionClient {})
-        val bytes = output.toByteArray()
-        emulator.append(bytes, bytes.size)
-        return emulator
-    }
-
     @Test fun trailingBlanksGoAndBlankLinesBetweenTextStay() {
-        assertEquals("a\n\nb", screen(10, 6, "a  \r\n\r\nb  \r\n").visibleText(0))
-        assertEquals("", screen(10, 6, "").visibleText(0))
+        assertEquals("a\n\nb", newEmulator(10, 6, "a  \r\n\r\nb  \r\n").visibleText(0))
+        assertEquals("", newEmulator(10, 6, "").visibleText(0))
     }
 
     @Test fun wrappedRowsAreOneLine() {
-        assertEquals("abcdefghijkl\nnext", screen(5, 6, "abcdefghijkl\r\nnext").visibleText(0))
-        assertEquals("abcd efgh", screen(5, 6, "abcd efgh").visibleText(0))
+        assertEquals("abcdefghijkl\nnext", newEmulator(5, 6, "abcdefghijkl\r\nnext").visibleText(0))
+        assertEquals("abcd efgh", newEmulator(5, 6, "abcd efgh").visibleText(0))
     }
 
     @Test fun fullRowEndedByANewlineIsNotJoined() {
-        assertEquals("abcde\nfgh", screen(5, 6, "abcde\r\nfgh").visibleText(0))
+        assertEquals("abcde\nfgh", newEmulator(5, 6, "abcde\r\nfgh").visibleText(0))
     }
 
     @Test fun wrapFlagLeftOnAnErasedRowIsIgnored() {
-        assertEquals("one\ntwo", screen(5, 6, "abcdefg\u001b[H\u001b[2Jone\r\ntwo").visibleText(0))
+        assertEquals("one\ntwo", newEmulator(5, 6, "abcdefg\u001b[H\u001b[2Jone\r\ntwo").visibleText(0))
     }
 
     @Test fun wideAndCombiningCharactersStayWhole() {
-        assertEquals("e\u0301 漢字 \uD83D\uDE00.", screen(20, 3, "e\u0301 漢字 \uD83D\uDE00.").visibleText(0))
+        assertEquals("e\u0301 漢字 \uD83D\uDE00.", newEmulator(20, 3, "e\u0301 漢字 \uD83D\uDE00.").visibleText(0))
         // The second wide character does not fit in the last cell of the first row.
-        assertEquals("ab漢字x", screen(5, 3, "ab漢字x").visibleText(0))
+        assertEquals("ab漢字x", newEmulator(5, 3, "ab漢字x").visibleText(0))
     }
 
     @Test fun concealedTextIsBlank() {
-        assertEquals("pin       ok", screen(20, 3, "pin \u001b[8m12漢\u001b[0m  ok").visibleText(0))
+        assertEquals("pin       ok", newEmulator(20, 3, "pin \u001b[8m12漢\u001b[0m  ok").visibleText(0))
     }
 
     @Test fun scrolledViewShowsTheTranscript() {
-        val emulator = screen(10, 3, "l1\r\nl2\r\nl3\r\nl4\r\nl5\r\nl6")
+        val emulator = newEmulator(10, 3, "l1\r\nl2\r\nl3\r\nl4\r\nl5\r\nl6")
         assertEquals("l4\nl5\nl6", emulator.visibleText(0))
         assertEquals("l2\nl3\nl4", emulator.visibleText(-2))
     }
 
     @Test fun lineStartFindsTheFirstWrappedRow() {
-        val emulator = screen(5, 6, "one\r\nabcdefghijkl")
+        val emulator = newEmulator(5, 6, "one\r\nabcdefghijkl")
         assertEquals(1, emulator.lineStart(3))
         val line = emulator.lineAt(1)
         assertEquals("abcdefghijkl", line.text)
@@ -62,7 +52,7 @@ class ScreenTextTest {
     }
 
     @Test fun fullScreenProgramReplacesTheText() {
-        val emulator = screen(10, 3, "shell\u001b[?1049h\u001b[Heditor")
+        val emulator = newEmulator(10, 3, "shell\u001b[?1049h\u001b[Heditor")
         assertEquals("editor", emulator.visibleText(0))
     }
 

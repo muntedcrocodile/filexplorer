@@ -7,19 +7,6 @@ import org.junit.Test
 
 /** The last resort when the emulator throws. A listener that throws on BEL stands in for the unknown defect. */
 class TerminalRecoveryTest {
-    private class FakeTransport : TerminalTransport {
-        private lateinit var onOutput: (ByteArray, Int) -> Unit
-        lateinit var exit: (Int) -> Unit
-        override fun start(cols: Int, rows: Int, onOutput: (bytes: ByteArray, length: Int) -> Unit, onExit: (code: Int) -> Unit) {
-            this.onOutput = onOutput
-            exit = onExit
-        }
-        override fun write(bytes: ByteArray, offset: Int, length: Int) {}
-        override fun resize(cols: Int, rows: Int) {}
-        override fun close() {}
-        fun output(text: String) = text.toByteArray().let { onOutput(it, it.size) }
-    }
-
     private val program = FakeTransport()
     private val session = TerminalSession(60, 10).apply {
         post = { it.run() }

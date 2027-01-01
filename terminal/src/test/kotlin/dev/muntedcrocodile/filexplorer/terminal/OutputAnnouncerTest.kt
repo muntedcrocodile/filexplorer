@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.terminal
 
-import com.termux.terminal.TerminalEmulator
-import com.termux.terminal.TerminalSessionClient
-import com.termux.terminal.TerminalTestCase.MockTerminalOutput
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -16,12 +13,11 @@ class OutputAnnouncerTest {
     }
 
     private class Terminal(columns: Int = 20, rows: Int = 6, history: Int = 1000) {
-        val emulator = TerminalEmulator(MockTerminalOutput(), columns, rows, history, object : TerminalSessionClient {})
+        val emulator = newEmulator(columns, rows, history = history)
         val announcer = OutputAnnouncer().apply { start(emulator) }
 
         fun print(output: String) {
-            val bytes = output.toByteArray()
-            emulator.append(bytes, bytes.size)
+            emulator.show(output)
             announcer.onOutput(emulator, emulator.scrollCounter)
             emulator.clearScrollCounter()
         }
