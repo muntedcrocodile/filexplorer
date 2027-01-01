@@ -129,7 +129,7 @@ internal class DraftTransition(private val freeze: (Boolean) -> Unit) {
 }
 
 /** Editing state for one open file. Everything here runs on the main thread; file work hops to IO. */
-private class EditSession(
+internal class EditSession(
     val context: Context, val location: Location, val editLimit: Long, val tabId: String?, val onReplaced: (Opened) -> Unit,
 ) {
     val fs by lazy { sourceFs(location, tabId) }

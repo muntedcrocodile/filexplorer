@@ -28,7 +28,7 @@ import java.io.InputStream
 import java.io.OutputStream
 
 /** In-memory remote-like backend with coarse or missing timestamps. */
-private class MemoryFs : FileSystem {
+internal class MemoryFs : FileSystem {
     val files = HashMap<String, ByteArray>()
     val times = HashMap<String, Long?>()
     var writes = 0
