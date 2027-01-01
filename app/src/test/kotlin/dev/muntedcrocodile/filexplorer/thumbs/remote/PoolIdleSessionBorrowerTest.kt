@@ -303,13 +303,14 @@ class PoolIdleSessionBorrowerTest {
     @After fun stop() = background.cancel()
 
     /** PDF tiles of one connection, each of a new [FakeFile] under that name. Null for a file that is gone. */
-    private inner class Tiles(val fetcher: RemoteThumbFetcher<String>, private val conn: Connection = profile) {
-        fun on(other: Connection) = Tiles(fetcher, other)
+    private inner class Tiles(val fetcher: RemoteThumbFetcher<String>, private val conn: Connection = profile, private val px: Int = 64) {
+        fun on(other: Connection) = Tiles(fetcher, other, px)
+        fun at(px: Int) = Tiles(fetcher, conn, px)
 
         private suspend fun fetch(name: String, file: FakeFile?): String? {
             val tile = entry(name, file?.data ?: bytes(100), conn = conn)
             if (file == null) files.remove("/m/$name") else files["/m/$name"] = file
-            return fetcher.fetch(tile, 64)
+            return fetcher.fetch(tile, px)
         }
 
         /** Starts a tile that the test holds up or cancels. */
@@ -406,8 +407,8 @@ class PoolIdleSessionBorrowerTest {
         for (i in 1..25) f.icon("t$i.pdf")
         assertEquals(1, opened.get())
         assertEquals(2, submissions.get())
-        // Rescrolling, revisiting and Refresh-driven reloads still never sign in again.
-        for (i in 1..25) f.icon("t$i.pdf")
+        // Rescrolling, revisiting and Refresh-driven reloads still never sign in again. Nor does another size.
+        for (i in 1..25) f.at(128).icon("t$i.pdf")
         assertEquals(1, opened.get())
         assertNoPrompts()
         assertEquals("stale", store.secrets(profile.id).password) // thumbnails never forget a secret
