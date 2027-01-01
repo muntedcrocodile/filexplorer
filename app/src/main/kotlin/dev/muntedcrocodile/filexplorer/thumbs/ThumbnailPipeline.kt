@@ -31,6 +31,12 @@ interface ThumbRequest {
     fun release()
 }
 
+/** A request that is answered already. */
+internal class FixedRequest(value: ThumbState) : ThumbRequest {
+    override val state: StateFlow<ThumbState> = MutableStateFlow(value).asStateFlow()
+    override fun release() = Unit
+}
+
 /**
  * The thumbnail core: serves memory and disk cache hits,
  * shares one load per key among concurrent requesters (reference counted, cancelled when the last
@@ -234,11 +240,6 @@ class ThumbnailPipeline(
         private val done = AtomicBoolean()
         override val state: StateFlow<ThumbState> = slot.state.asStateFlow()
         override fun release() { if (done.compareAndSet(false, true)) release(slot) }
-    }
-
-    private class FixedRequest(value: ThumbState) : ThumbRequest {
-        override val state: StateFlow<ThumbState> = MutableStateFlow(value).asStateFlow()
-        override fun release() = Unit
     }
 
     companion object {

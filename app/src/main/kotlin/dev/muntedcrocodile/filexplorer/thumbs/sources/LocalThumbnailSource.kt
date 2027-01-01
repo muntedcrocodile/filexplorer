@@ -6,6 +6,7 @@ import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.thumbs.ThumbLoad
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runInterruptible
 
 /**
  * Thumbnails for [Location.Local] entries: images, video frames, PDF first pages, APK icons,
@@ -18,7 +19,7 @@ class LocalThumbnailSource(
     private val files: LocalFiles = FdIo.local,
     private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
-    suspend fun load(load: ThumbLoad): Bitmap? = blockingCancellable(dispatcher) {
+    suspend fun load(load: ThumbLoad): Bitmap? = runInterruptible(dispatcher) {
         files.openRegular((load.location as Location.Local).path)?.use { file ->
             if (load.kind == ThumbKind.TEXT) decoders.textHead(file.readHead(TextHead.MAX_BYTES), load.px)
             else decoders.decode(load.kind, file.fd, load.px)

@@ -22,6 +22,7 @@ object Thumbnails {
 
     @Volatile private var pipeline: ThumbnailPipeline? = null
     private val idle = MutableStateFlow(0).asStateFlow()
+    private val unavailable = ThumbState.Icon(ThumbPlans.NO_PREVIEW)
 
     /** Idempotent. Sizes the memory cache from the heap and opens the disk cache. */
     @Synchronized fun init(context: Context, loaders: ThumbLoaders): ThumbnailPipeline {
@@ -37,13 +38,10 @@ object Thumbnails {
     }
 
     /** Requests a thumbnail for [entry] at [px]; release the request when it leaves the screen. */
-    fun request(entry: Entry, px: Int): ThumbRequest = pipeline?.request(entry, px) ?: Unavailable
+    fun request(entry: Entry, px: Int): ThumbRequest = pipeline?.request(entry, px) ?: FixedRequest(unavailable)
 
     /** Current state without starting a load (null when a load would be needed). No I/O. */
-    fun peek(entry: Entry, px: Int): ThumbState? {
-        val current = pipeline ?: return ThumbState.Icon(ThumbPlans.NO_PREVIEW)
-        return current.peek(entry, px)
-    }
+    fun peek(entry: Entry, px: Int): ThumbState? = pipeline.let { if (it == null) unavailable else it.peek(entry, px) }
 
     /** Requested keys still loading (status line). */
     val loading: StateFlow<Int> get() = pipeline?.loading ?: idle
@@ -59,9 +57,4 @@ object Thumbnails {
 
     /** Disk bytes used by thumbnails, for the View screen's Clear cache line. Blocking disk I/O. */
     fun usedBytes(): Long = pipeline?.usedBytes() ?: 0
-
-    private object Unavailable : ThumbRequest {
-        override val state: StateFlow<ThumbState> = MutableStateFlow<ThumbState>(ThumbState.Icon(ThumbPlans.NO_PREVIEW)).asStateFlow()
-        override fun release() = Unit
-    }
 }

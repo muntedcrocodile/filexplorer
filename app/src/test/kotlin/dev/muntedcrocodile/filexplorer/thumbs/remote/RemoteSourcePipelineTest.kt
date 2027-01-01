@@ -14,6 +14,7 @@ import dev.muntedcrocodile.filexplorer.thumbs.ThumbRequest
 import dev.muntedcrocodile.filexplorer.thumbs.ThumbState
 import dev.muntedcrocodile.filexplorer.thumbs.ThumbnailPipeline
 import dev.muntedcrocodile.filexplorer.thumbs.localFile
+import dev.muntedcrocodile.filexplorer.thumbs.sources.ThumbKind
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -54,9 +55,8 @@ class RemoteSourcePipelineTest {
     private val decoders = object : RemoteDecoders<Bitmap> {
         override fun imageSize(bytes: ByteArray): Pair<Int, Int>? = null
         override fun decodeImage(bytes: ByteArray, px: Int, orientation: Int) = codec.bitmap()
-        override fun decodeImageFile(file: File, px: Int) = codec.bitmap()
         override fun videoFrame(source: BlockReader, px: Int): Bitmap? = null
-        override fun pdfPage(file: File, px: Int): Bitmap? = if (renders) codec.bitmap() else null
+        override fun decodeFile(kind: ThumbKind, file: File, px: Int): Bitmap? = if (renders) codec.bitmap() else null
     }
 
     private val refreshes = AtomicInteger()

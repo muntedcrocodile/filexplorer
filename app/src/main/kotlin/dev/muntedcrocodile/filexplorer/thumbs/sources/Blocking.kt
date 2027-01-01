@@ -10,14 +10,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
 
 /**
- * Runs blocking decode work on [dispatcher]. Coroutine cancellation interrupts the worker thread
- * (bounded reads check it) and calls [onCancel] (e.g. `CancellationSignal.cancel()` for
- * provider calls) so the platform call can stop early. [onCancel] is not called when the work
+ * Runs blocking provider work on [dispatcher]. Coroutine cancellation interrupts the worker thread
+ * (bounded reads check it) and calls [onCancel] (`CancellationSignal.cancel()`) so the platform call can stop early. [onCancel] is not called when the work
  * finishes normally.
  */
 internal suspend fun <T> blockingCancellable(
     dispatcher: CoroutineDispatcher,
-    onCancel: () -> Unit = {},
+    onCancel: () -> Unit,
     block: () -> T,
 ): T = coroutineScope {
     val done = AtomicBoolean(false)

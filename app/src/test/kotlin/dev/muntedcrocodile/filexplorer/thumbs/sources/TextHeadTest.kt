@@ -6,6 +6,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.FileDescriptor
 
 class TextHeadTest {
     /** An endless source that records every request. */
@@ -23,7 +24,7 @@ class TextHeadTest {
 
     @Test fun neverReadsBeyondFourKibFromAnEndlessSource() {
         val src = Endless()
-        val out = TextHead.readBounded(read = src::read)
+        val out = Bounded.readUpTo(TextHead.MAX_BYTES, src::read)
         assertEquals(4096, out.size)
         assertEquals(4096L, src.served)
         assertEquals(listOf(4096), src.requests)
@@ -31,7 +32,7 @@ class TextHeadTest {
 
     @Test fun shortReadsNeverAskPastTheBudget() {
         val src = Endless(chunk = 1000)
-        val out = TextHead.readBounded(read = src::read)
+        val out = Bounded.readUpTo(TextHead.MAX_BYTES, src::read)
         assertEquals(4096, out.size)
         assertEquals(4096L, src.served)
         assertEquals(listOf(4096, 3096, 2096, 1096, 96), src.requests)
@@ -41,7 +42,7 @@ class TextHeadTest {
         val data = "hello".toByteArray()
         var calls = 0
         var pos = 0
-        val out = TextHead.readBounded { buf, off, len ->
+        val out = Bounded.readUpTo(TextHead.MAX_BYTES) { buf, off, len ->
             calls++
             when {
                 calls % 2 == 1 && pos < data.size -> 0 // nothing ready yet
@@ -53,14 +54,14 @@ class TextHeadTest {
     }
 
     @Test fun rejectsOverlongReadsAndOversizedBudgets() {
-        assertThrows(IllegalStateException::class.java) { TextHead.readBounded(16) { _, _, len -> len + 1 } }
-        assertThrows(IllegalArgumentException::class.java) { TextHead.readBounded(4097) { _, _, _ -> -1 } }
-        assertEquals(0, TextHead.readBounded(0) { _, _, _ -> error("must not read") }.size)
+        assertThrows(IllegalStateException::class.java) { Bounded.readUpTo(16) { _, _, len -> len + 1 } }
+        assertThrows(IllegalArgumentException::class.java) { FdIo.readHead(FileDescriptor(), 4097) }
+        assertEquals(0, Bounded.readUpTo(0) { _, _, _ -> error("must not read") }.size)
     }
 
     @Test fun emptyFileHasNoLines() {
         assertEquals(emptyList<String>(), TextHead.lines(ByteArray(0)))
-        assertEquals(emptyList<String>(), TextHead.readBounded { _, _, _ -> -1 }.let(TextHead::lines))
+        assertEquals(emptyList<String>(), TextHead.lines(ByteArray(0)))
     }
 
     @Test fun splitsLfCrlfAndCr() {

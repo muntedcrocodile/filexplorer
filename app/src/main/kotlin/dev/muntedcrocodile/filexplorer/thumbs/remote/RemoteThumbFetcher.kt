@@ -140,7 +140,7 @@ class RemoteThumbFetcher<B : Any>(
             ThumbKind.PDF -> capped.cancellable { r ->
                 temp.use { file ->
                     file.outputStream().use { r.copyTo(it) }
-                    decoders.pdfPage(file, px)
+                    decoders.decodeFile(load.kind, file, px)
                 }
             }
             else -> null // thumbPlan skips remote files of other kinds
@@ -167,7 +167,7 @@ class RemoteThumbFetcher<B : Any>(
                 out.write(known)
                 r.copyTo(out, from = known.size.toLong())
             }
-            decoders.decodeImageFile(file, px) ?: throw ThumbFetchException(BROKEN)
+            decoders.decodeFile(ThumbKind.IMAGE, file, px) ?: throw ThumbFetchException(BROKEN)
         }
     }
 

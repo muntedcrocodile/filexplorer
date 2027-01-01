@@ -7,6 +7,7 @@ import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.jobs.JobSnapshot
 import dev.muntedcrocodile.filexplorer.thumbs.LifoLimiter
 import dev.muntedcrocodile.filexplorer.thumbs.ThumbPlans
+import dev.muntedcrocodile.filexplorer.thumbs.sources.ThumbKind
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -57,16 +58,15 @@ class RemoteThumbFetcherTest {
         var videoFailure: RuntimeException? = null
         override fun decodeImage(bytes: ByteArray, px: Int, orientation: Int) =
             if (bytes.size <= brokenUpTo) null else "image:${bytes.size}:o$orientation"
-        override fun decodeImageFile(file: File, px: Int): String? {
+        override fun decodeFile(kind: ThumbKind, file: File, px: Int): String? {
             staged += file
-            return if (file.length() <= brokenUpTo) null else "file:${file.length()}"
+            return if (kind == ThumbKind.IMAGE && file.length() <= brokenUpTo) null else "${kind.name.lowercase()}:${file.length()}"
         }
         override fun videoFrame(source: BlockReader, px: Int): String? {
             videoFailure?.let { throw it }
             val buf = ByteArray(100)
             return if (source.readAt(source.size - 100, buf, 0, 100) == 100) "video:${buf.last()}" else null
         }
-        override fun pdfPage(file: File, px: Int): String { staged += file; return "pdf:${file.length()}" }
     }
 
     private val jobs = MutableStateFlow<List<JobSnapshot>>(emptyList())
@@ -99,7 +99,7 @@ class RemoteThumbFetcherTest {
         decoders.exifSize = 160 to 120
         val data = Jpeg.file(tail = 200_000)
         val e = put("c1", "p.jpg", data)
-        assertEquals("file:${data.size}", fetcher().fetch(e, 256))
+        assertEquals("image:${data.size}", fetcher().fetch(e, 256))
         // The head stream is continued, not re-read.
         assertEquals(listOf(0L), file("c1", "p.jpg").opened)
         assertTrue(decoders.staged.none { it.exists() })
@@ -122,7 +122,7 @@ class RemoteThumbFetcherTest {
         decoders.exifSize = 200 to 150
         decoders.brokenUpTo = Jpeg.THUMB.size
         val data = Jpeg.file(tail = 200_000)
-        assertEquals("file:${data.size}", fetcher().fetch(put("c1", "p.jpg", data), 128))
+        assertEquals("image:${data.size}", fetcher().fetch(put("c1", "p.jpg", data), 128))
     }
 
     @Test fun serverSendingMoreThanReportedFails() = runBlocking {
@@ -260,7 +260,7 @@ class RemoteThumbFetcherTest {
         decoders.exifSize = 10 to 10 // too small: whole file needed
         val data = Jpeg.file(Jpeg.tiff(), padding = 65_490, tail = 100_000)
         val e = put("c1", "p.jpg", data)
-        assertEquals("file:${data.size}", fetcher().fetch(e, 256))
+        assertEquals("image:${data.size}", fetcher().fetch(e, 256))
         // Head, then the follow-up range, then the rest: one stream, read straight through.
         assertEquals(listOf(0L), file("c1", "p.jpg").opened)
     }
