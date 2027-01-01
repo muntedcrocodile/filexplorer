@@ -5,10 +5,10 @@ import org.json.JSONObject
 import java.security.MessageDigest
 import java.util.Base64
 
-enum class Protocol(val title: String, val defaultPort: Int, val scheme: String) {
-    SFTP("SFTP (SSH)", 22, "sftp"),
-    SMB("SMB (Windows file share)", 445, "smb"),
-    WEBDAV("WebDAV (HTTPS)", 443, "https"),
+enum class Protocol(val title: String, val defaultPort: Int) {
+    SFTP("SFTP (SSH)", 22),
+    SMB("SMB (Windows file share)", 445),
+    WEBDAV("WebDAV (HTTPS)", 443),
 }
 
 enum class SftpAuth { PASSWORD, KEY }

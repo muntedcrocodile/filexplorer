@@ -88,12 +88,13 @@ object Remote {
         if (conn.protocol == Protocol.SMB) SmbSession.smbPath(conn.startPath)
         // The user is waiting here, so connect now if Android has to ask first. The listing never asks.
         if (LocalNetwork.missing()) LocalNetwork.asking { pool.use(root) {} }
-        val path = when {
-            conn.startPath.isNotBlank() -> RemotePaths.normalize(conn.startPath)
-            conn.protocol == Protocol.SFTP -> pool.use(root) { (it as SftpSession).home() }
-            else -> "/"
-        }
-        return root.copy(path = path)
+        return root.copy(path = startFolder(conn) { pool.use(root) { (it as SftpSession).home() } })
+    }
+
+    private inline fun startFolder(conn: Connection, home: () -> String): String = when {
+        conn.startPath.isNotBlank() -> RemotePaths.normalize(conn.startPath)
+        conn.protocol == Protocol.SFTP -> home()
+        else -> "/"
     }
 
     data class TestReport(
@@ -134,11 +135,7 @@ object Remote {
             LocalNetwork.asking { pool.openSession(conn, creds) }.use { s ->
                 RemoteCancellation.current?.onCancel(s::abort).use {
                     lines += "Signed in to ${conn.address}"
-                    val start = when {
-                        conn.startPath.isNotBlank() -> RemotePaths.normalize(conn.startPath)
-                        s is SftpSession -> s.home()
-                        else -> "/"
-                    }
+                    val start = startFolder(conn) { (s as SftpSession).home() }
                     val st = s.stat(start)
                     if (st.type != EntryType.DIRECTORY && st.targetType != EntryType.DIRECTORY) throw FsException(FsError.NOT_DIRECTORY, "The start folder $start is not a folder")
                     lines += openStart(s, start)

@@ -143,8 +143,9 @@ class WebDavSession internal constructor(
             // Android builds even the platform trust manager on a BKS store, which only "BC" supplies.
             // Wait for an SSH or SMB session that is replacing that provider, or replace it now.
             Ssh.ensureCrypto()
-            val system = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
-                .apply { init(null as KeyStore?) }.trustManagers.filterIsInstance<X509TrustManager>().first()
+            fun trusting(store: KeyStore?) = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
+                .apply { init(store) }.trustManagers.filterIsInstance<X509TrustManager>().first()
+            val system = trusting(null)
             if (caPem.isBlank()) return system
             val certs = try {
                 CertificateFactory.getInstance("X.509").generateCertificates(ByteArrayInputStream(normalizeCa(caPem).toByteArray())).filterIsInstance<X509Certificate>()
@@ -154,9 +155,7 @@ class WebDavSession internal constructor(
             if (certs.isEmpty()) throw FsException(FsError.INVALID, "No certificate was found in the private certificate authority field.")
             val ks = KeyStore.getInstance(KeyStore.getDefaultType()).apply { load(null, null) }
             certs.forEachIndexed { i, c -> ks.setCertificateEntry("private-ca-$i", c) }
-            val own = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
-                .apply { init(ks) }.trustManagers.filterIsInstance<X509TrustManager>().first()
-            return CertificateProblem.EitherTrustManager(system, own)
+            return CertificateProblem.EitherTrustManager(system, trusting(ks))
         }
 
         fun open(conn: Connection, creds: RemoteCredentials): WebDavSession = creds.signIn(conn) { signIn(conn, it) }

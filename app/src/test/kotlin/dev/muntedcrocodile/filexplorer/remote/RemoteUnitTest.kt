@@ -188,8 +188,9 @@ class WebDavXmlTest {
     }
 
     @Test fun httpDates() {
-        assertEquals(784111777000L, WebDavXml.parseHttpDate("Sun, 06 Nov 1994 08:49:37 GMT"))
-        assertNull(WebDavXml.parseHttpDate("not a date"))
+        for (text in listOf("Sun, 06 Nov 1994 08:49:37 GMT", "Sunday, 06-Nov-94 08:49:37 GMT", "Sun Nov  6 08:49:37 1994",
+            "1994-11-06T08:49:37Z")) assertEquals(text, 784111777000L, WebDavXml.parseHttpDate(text))
+        for (text in listOf("not a date", "", "Sun, 06 Nov 1994 é")) assertNull(text, WebDavXml.parseHttpDate(text))
     }
 }
 
