@@ -9,6 +9,7 @@ import dev.muntedcrocodile.filexplorer.thumbs.LifoLimiter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
@@ -170,6 +171,24 @@ class RemoteThumbFetcherTest {
         assertEquals(0, limiter.running) // a blocked fetch holds no permit
         jobs.value = emptyList()
         assertEquals("pdf:1000", withTimeout(5000) { one.await() })
+    }
+
+    /** With the limiter the app uses: more fetches than two would crowd a phone's link and the servers. */
+    @Test fun twoFetchesRunAtOnceAppWide() = runBlocking {
+        val f = RemoteThumbFetcher(RemoteThumbPolicy(), server, JobPressure(jobs), decoders, PrivateTempFiles(File(tmp.root, "thumbs-tmp")))
+        val gate = CountDownLatch(1)
+        val names = (1..4).map { "c$it" }
+        val all = names.map { c ->
+            val e = put(c, "a.pdf", bytes(100))
+            file(c, "a.pdf").gate = gate
+            async(Dispatchers.Default) { f.fetch(e, 64) }
+        }
+        fun reading() = names.count { file(it, "a.pdf").reading.count == 0L }
+        withTimeout(5000) { while (reading() < 2) delay(5) }
+        delay(100)
+        assertEquals(2, reading())
+        gate.countDown()
+        assertEquals(List(4) { "pdf:100" }, withTimeout(5000) { all.awaitAll() })
     }
 
     @Test fun jobPressureCancelsInFlightFetchesOnThatConnectionOnly() = runBlocking {
