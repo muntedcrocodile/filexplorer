@@ -17,7 +17,7 @@ terminal is the same as in 1.0.0.
 
 - In 1.0.1 and earlier, a file or link whose name ends with a backslash was put into a new ZIP archive with a
   password without encryption. Such names can come from servers or from the app's home folder. Check such
-  archives, and make them again if they hold a name like that.
+  archives. If one holds a name like that, rename the file or link first, then make the archive again.
 
 ### Added
 
