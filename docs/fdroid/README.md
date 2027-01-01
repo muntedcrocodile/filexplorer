@@ -73,6 +73,9 @@ service. F-Droid lists permissions to users, and reviewers may ask about them:
   another app. The reason is declared in the
   [manifest](../../app/src/main/AndroidManifest.xml).
 - `FOREGROUND_SERVICE_DATA_SYNC`: file jobs.
+- `ACCESS_LOCAL_NETWORK`: servers on the user's own network, on Android 17 and later. The app
+  asks only after a tap that needs it: opening or testing such a connection, its bookmark, Retry
+  in its tab, or Resume on a job that waits for it.
 - `WAKE_LOCK`: keeps the processor awake while a file job is working.
 
 ### Anti-features
@@ -166,7 +169,7 @@ workflow builds the same way and signs in a separate job.
 ## Versions
 
 The version code and name are literals in [`app/build.gradle.kts`](../../app/build.gradle.kts), and
-the current release is 1.0.0 with code `1000000`. A release starts with a manual run on `main`.
+the current release is 1.1.0 with code `1100000`. A release starts with a manual run on `main`.
 Publishing the result creates the tag `vX.Y.Z` on the commit that was built. The recipe follows those tags, and F-Droid is expected to read
 the version from the tagged source without help. Both numbers go up with every release.
 [ADR 0024](../adr/0024-commit-the-release-version.md) gives the reasons.

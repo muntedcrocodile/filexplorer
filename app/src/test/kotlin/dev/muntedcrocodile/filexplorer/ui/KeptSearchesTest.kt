@@ -7,10 +7,14 @@ import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.search.SearchEvent
 import dev.muntedcrocodile.filexplorer.search.SearchQuery
 import dev.muntedcrocodile.filexplorer.workspace.ViewSettings
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.job
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
@@ -24,12 +28,19 @@ class KeptSearchesTest {
     private val data = Location.Local("/data")
     private val server = Location.Remote("nas", "/", "sftp://nas", "f1")
 
+    private val started = ArrayList<SearchSession>()
+
     @Before fun setUp() = Dispatchers.setMain(UnconfinedTestDispatcher())
     @After fun reset() {
         AppState.overlays.clear()
         listOf("a", "b").forEach(AppState::closed)
+        // A search that was only cancelled can still use the main dispatcher from its own thread.
+        runBlocking { started.forEach { it.close(); it.scope().coroutineContext.job.cancelAndJoin() } }
         Dispatchers.resetMain()
     }
+
+    private fun SearchSession.scope() =
+        javaClass.getDeclaredField("scope").apply { isAccessible = true }.get(this) as CoroutineScope
 
     private fun matches(count: Int) = List(count) { i ->
         Location.Local("/data/$i").let { SearchEvent.Match(Entry(it, it.name, EntryType.FILE), it.name, data) }
@@ -38,6 +49,7 @@ class KeptSearchesTest {
     /** A search in [root] that has found [count] entries and goes on until it is stopped. */
     private fun search(root: Location = data, count: Int = 3, form: SearchForm = SearchForm("x")): SearchSession {
         val session = SearchSession { flow { matches(count).forEach { emit(it) }; emit(SearchEvent.Progress(count, "end", count)); awaitCancellation() } }
+            .also(started::add)
         session.start(SearchQuery(root, form.pattern), ViewSettings(), form)
         val end = System.nanoTime() + 5_000_000_000
         while (session.status?.endsWith("end") != true && System.nanoTime() < end) Thread.sleep(1)

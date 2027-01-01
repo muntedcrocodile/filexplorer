@@ -30,11 +30,13 @@ class ConnectionStore(dir: File, secretDir: File, private val cipher: SecretCiph
     private val legacySecrets = File(secretDir, "remote-secrets.json")
     /** [edit] is the revision of the last change that was not a sign-in, such as an edit. */
     internal data class CredentialSnapshot(val secrets: Secrets, val revision: Long, val memoryOnly: Secrets, val edit: Long = revision)
+    /** Equal only to itself. A flow keeps its old value if the new one is equal, but each edit must put its own profile in place. */
+    private class Saved(list: List<Connection>) : List<Connection> by list
     internal val signIns = SignIns()
     private val memory = mutableMapOf<String, CredentialSnapshot>()
     private var nextRevision = 0L
     private var blobs = emptyMap<String, String>()
-    private val _connections = MutableStateFlow<List<Connection>>(emptyList())
+    private val _connections = MutableStateFlow<List<Connection>>(Saved(emptyList()))
     val connections: StateFlow<List<Connection>> = _connections
     private val _problem = MutableStateFlow<String?>(null)
     val problem: StateFlow<String?> = _problem
@@ -103,7 +105,6 @@ class ConnectionStore(dir: File, secretDir: File, private val cipher: SecretCiph
         // Give each edit a fresh snapshot for outstanding trust prompts, even if the
         // caller supplies a previously saved Connection instance again.
         val conn = input.copy(caCertificatePem = input.normalizedCa)
-        if (old != null && !Remote.needsReconnect(old, conn)) conn.inheritSessions(old)
         val id = conn.id
         val same = old != null && old.sharesCredentialsWith(conn)
         val entered = typed ?: Secrets()
@@ -114,6 +115,8 @@ class ConnectionStore(dir: File, secretDir: File, private val cipher: SecretCiph
         }
         val previous = memory[id]?.takeIf { same }
         val session = (previous?.secrets ?: saved).merge(entered)
+        val sameCredentials = previous == null || previous.secrets == session
+        if (old != null && sameCredentials && !Remote.needsReconnect(old, conn)) conn.inheritSessions(old)
         val memoryOnly = if (conn.saveSecrets) previous?.memoryOnly?.without(entered) ?: Secrets() else session
         commit(conn, saved, session, memoryOnly)
         return conn
@@ -167,7 +170,9 @@ class ConnectionStore(dir: File, secretDir: File, private val cipher: SecretCiph
         if (optedIn.isEmpty) {
             RemoteCancellation.commit { memory[c.id] = CredentialSnapshot(session, ++nextRevision, memoryOnly, old.edit) }
         } else {
-            commit(conn.copy(saveSecrets = true).inheritSessions(conn), readSaved(conn).merge(optedIn), session, memoryOnly, old.edit)
+            // A sign-in is no edit, so an open form for this connection can still be saved.
+            val profile = if (conn.saveSecrets) conn else conn.copy(saveSecrets = true).inheritSessions(conn)
+            commit(profile, readSaved(conn).merge(optedIn), session, memoryOnly, old.edit)
         }
         return memory.getValue(c.id)
     }
@@ -283,10 +288,10 @@ class ConnectionStore(dir: File, secretDir: File, private val cipher: SecretCiph
                 c.copy(caCertificatePem = pem)
             }
             write(sanitized, migrated)
-            _connections.value = sanitized
+            _connections.value = Saved(sanitized)
         } else {
             if (migrated != encrypted) write(list, migrated)
-            _connections.value = list
+            _connections.value = Saved(list)
         }
         blobs = migrated
         // A crash after the snapshot rename can leave these behind. Never import them twice.
@@ -299,7 +304,7 @@ class ConnectionStore(dir: File, secretDir: File, private val cipher: SecretCiph
         check(writable) { problem.value ?: "Storage unavailable" }
         write(list, records)
         blobs = records
-        _connections.value = list
+        _connections.value = Saved(list)
     }
 
     private fun write(list: List<Connection>, records: Map<String, String>) {

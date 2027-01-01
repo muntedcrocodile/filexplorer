@@ -1,0 +1,10 @@
+Ready for Android 17, and repairs known problems of 1.0.1.
+
+• Asks for permission to reach servers on your own network (Android 17)
+• Terminal on its side: larger keys beside the text while you type
+• Asks once for a password that you don't save
+• Jobs say more about what was left out and why
+• Renaming only upper and lower case works
+• A security fix for ZIP archives with a password: see the release notes
+
+An update keeps your data. Keep backups: there is no trash, and deleting is permanent.

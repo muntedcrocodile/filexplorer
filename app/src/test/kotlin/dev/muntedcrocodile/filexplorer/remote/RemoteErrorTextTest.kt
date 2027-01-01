@@ -5,6 +5,7 @@ import com.hierynomus.mserref.NtStatus
 import com.hierynomus.mssmb.SMB1NotSupportedException
 import com.hierynomus.mssmb2.SMB2MessageCommandCode
 import com.hierynomus.mssmb2.SMBApiException
+import dev.muntedcrocodile.filexplorer.fs.Failure
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import net.schmizz.sshj.Config
@@ -131,6 +132,24 @@ class RemoteErrorTextTest {
             assertEquals(silent, e.userMessage)
         }
         assertTrue("lost" in Ssh.sftpError("/x", IOException("reset")).userMessage)
+    }
+
+    @Test fun aJobThatLostItsServerSaysToStartAgain() {
+        val lost = "The connection to the server was lost. Check your network, then start again."
+        val silent = "The server did not answer in time. Check that it is running, then start again."
+        assertEquals(lost, Ssh.lostText(TransportException("Broken transport; encountered EOF")))
+        assertEquals(lost, Ssh.lostText(ConnectionException("Request failed")))
+        assertEquals(lost, Ssh.lostText(IOException(SocketException("Connection reset"))))
+        assertEquals(lost, Ssh.lostText(SmbTransportException(SocketException("reset"))))
+        assertEquals(silent, Ssh.lostText(TransportException(TimeoutException("Timeout expired"))))
+        assertEquals(silent, Ssh.lostText(SocketTimeoutException("Read timed out")))
+        assertEquals(silent, Ssh.lostText(FsException(Failure.TIMEOUT, "nas", null, "nas")))
+        assertEquals(lost, Ssh.lostText(IOException(FsException(Failure.LOST, "nas", null, "nas"))))
+        // Other failures keep the text that the app has for them.
+        assertNull(Ssh.lostText(FsException(Failure.GONE, "a.zip", null, "nas")))
+        assertNull(Ssh.lostText(FsException(FsError.DISCONNECTED, "The connection was lost while working on /a.", SocketException())))
+        assertNull(Ssh.lostText(IOException("The archive is damaged")))
+        assertNull(Ssh.lostText(TransportException(FsException(FsError.AUTH, "You did not trust the server's identity."))))
     }
 
     @Test fun terminalFailuresHideSshjText() {
