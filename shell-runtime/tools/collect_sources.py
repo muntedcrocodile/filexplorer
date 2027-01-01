@@ -6,7 +6,8 @@
 
 The file holds the pinned original archives, the files of Alpine's package recipes that the build uses and
 checks, every Rust crate for Android that the lock files of fish and atuin name, the source of Rust's
-standard library, and shell-runtime with our patches and build scripts, as it is in the commit that is
+standard library, Mozilla's certificate file with the script that makes our list of certificates from it,
+and shell-runtime with our patches and build scripts, as it is in the commit that is
 checked out. Two runs give the same bytes. The Android SDK is not needed.
 The compilers are not in it: they are tools, pinned in fetch_rust.py and by the version of the Android NDK.
 The helper functions that clang adds to C programs (compiler-rt) come with the NDK. Their licence, Apache
@@ -19,6 +20,19 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import build_fish, build_image, build_linux, fetch_rust  # noqa: E401,E402
 import common as base  # noqa: E402
+
+# The Linux system has the certificates as curl converts them. These are what they are made from:
+#   perl mk-ca-bundle.pl -n FILE.pem     beside certdata.txt. Only the date at the top differs.
+# Its first lines name the SHA-256 of certdata.txt and the version of the script. Change all three together.
+CERTIFICATES = {
+    f'certdata-{build_image.CERTIFICATES}.txt': (
+        ('https://raw.githubusercontent.com/mozilla-firefox/firefox/6fa1b15d2bfca8e1bef7516890dec7ae48f4c756/'
+         'security/nss/lib/ckfw/builtins/certdata.txt',),
+        '6d177e33ab54b338edfee24dc3868585833636716a320a725137ab4a15927292'),
+    'mk-ca-bundle-1.35.pl': (
+        ('https://raw.githubusercontent.com/curl/curl/cd47e92fdbfb09515fc6c0c1a0f8ad42a1b9e4f4/scripts/mk-ca-bundle.pl',),
+        '47e4d1ecaf71c6737cdd16c4aa967644e3de1e29a0a9c005b60ba4dd9dd51e0c'),
+}
 
 
 def committed(root, folder):
@@ -60,7 +74,10 @@ def main(target):
     own = committed(base.ROOT, 'shell-runtime')
     build_image.fetch_all()
     files = {}
-    for archives in (base.ARCHIVES, build_fish.ARCHIVES, fetch_rust.SOURCES, build_image.ARCHIVES, build_linux.ARCHIVES):
+    pem = base.fetch(f'cacert-{build_image.CERTIFICATES}.pem', build_image.ARCHIVES).read_text()
+    if f'## SHA256: {CERTIFICATES[f"certdata-{build_image.CERTIFICATES}.txt"][1]}\n' not in pem:
+        raise SystemExit('The certificates are made from another certdata.txt. Update CERTIFICATES.')
+    for archives in (base.ARCHIVES, CERTIFICATES, build_fish.ARCHIVES, fetch_rust.SOURCES, build_image.ARCHIVES, build_linux.ARCHIVES):
         for name in archives:
             if name != build_linux.HOST_IMAGE:  # only for tests
                 files[f'archives/{name}'] = base.fetch(name, archives)

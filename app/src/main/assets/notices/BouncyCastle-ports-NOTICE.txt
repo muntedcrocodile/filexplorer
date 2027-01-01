@@ -1,9 +1,14 @@
-FileXplorer contains a modified Bouncy Castle 1.86. On 2026-12-25 FileXplorer
-left these six parts out of its provider library:
+FileXplorer contains a modified Bouncy Castle 1.86. On 2026-12-25 and
+2026-12-31 FileXplorer left these eight parts out of its provider library:
 
 - PhotonBeetle, Elephant, GIFT-COFB, Kupyna (DSTU 7564) and Streebog
   (GOST R 34.11-2012). We found no licence for the code that they follow.
 - ZUC. The code that it follows has no licence that we can use.
+- Kalyna (DSTU 7624). The code that it names as its source has no licence. An
+  empty class of FileXplorer has the name of its engine, because the rest of
+  Bouncy Castle asks for that name.
+- BIKE. It is not clear whether its licence permits every use. An empty class
+  of FileXplorer has the name of its engine here too.
 
 The library's signature is left out too, because it no longer matches. Everything
 else in Bouncy Castle is unchanged.
@@ -47,7 +52,8 @@ SQIsign
 
   The file COPYING.LGPL named above is notices/LGPL-3.0.txt here. That licence
   adds permissions to the GNU General Public License, version 3, which is in
-  notices/GPL-3.0.txt. Dpe.java follows the DPE Library. Its source is in the
+  notices/GPL-3.0.txt. The header of the DPE Library itself says "either version 3 of
+  the License, or (at your option) any later version". Dpe.java follows the DPE Library. Its source is in the
   Bouncy Castle source: https://github.com/bcgit/bc-java
 
 MAYO
@@ -130,11 +136,6 @@ BearSSL AES code, by way of the SPHINCS+ reference code
   Original:  https://bearssl.org/
   Copyright (c) 2016 Thomas Pornin <pornin@bolet.org>
 
-Kalyna (DSTU 7624)
-  Java code: org.bouncycastle.crypto.engines.DSTU7624Engine
-  Original:  https://github.com/rkiyanchuk/kalyna
-  Copyright (c) 2019 Ruslan Kiyanchuk, Ruslan Mordvinov, Roman Oliynykov
-
 Romulus
   Java code: org.bouncycastle.crypto.engines.RomulusEngine and
              org.bouncycastle.crypto.digests.RomulusDigest
@@ -164,47 +165,6 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
-============================================================================
-BIKE licence
-============================================================================
-
-BIKE
-  Java code: org.bouncycastle.pqc.legacy.bike
-  Original:  the BIKE round 4 submission to NIST
-  The contact addresses are left out here.
-
-BIKE -- Bit Flipping Key Encapsulation
-
-Copyright (c) 2021 Nir Drucker, Shay Gueron, Rafael Misoczki, Tobias Oder,
-Tim Gueneysu, Jan Richter-Brockmann.
-
-Permission to use this code for BIKE is granted.
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions are met:
-
-* Redistributions of source code must retain the above copyright notice,
-  this list of conditions and the following disclaimer.
-
-* Redistributions in binary form must reproduce the above copyright
-  notice, this list of conditions and the following disclaimer in the
-  documentation and/or other materials provided with the distribution.
-
-* The names of the contributors may not be used to endorse or promote
-  products derived from this software without specific prior written
-  permission.
-
-THIS SOFTWARE IS PROVIDED BY THE AUTHORS ""AS IS"" AND ANY
-EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
-PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE AUTHORS CORPORATION OR
-CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
-EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
-PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
-PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
-LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
-NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
-SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ============================================================================
 GNU General Public License, version 3

@@ -53,6 +53,12 @@ same file by hand:
 python3 shell-runtime/tools/collect_sources.py filexplorer-terminal-sources.tar
 ```
 
+The build collects most licence texts itself. Some are inside a source file or a folder that it does
+not look at. Those are in `app/src/main/assets/notices/`: `fish-*`, `atuin-*`, `apk-tools-*`, `busybox-*`,
+`musl-*` and `netbase-*`. Compare them with the new source when you update a program. They are kept outside
+`shell-runtime`, because a change of its scripts builds the programs again, and a new Linux system
+replaces the one that people have installed.
+
 ### Programs in CI
 
 The setup action in `tools/ci/setup` runs the same scripts and keeps the results in a cache. The key
@@ -82,11 +88,37 @@ APK. Release verification checks the finished APK, and you can check any APK you
 python3 tools/ci/verify_sora_numbers.py app/build/outputs/apk/debug/app-debug.apk
 ```
 
+## Licences of packages
+
+Everything that is part of the app must be compatible with GPL 3.0. The build stops when a library has no
+entry in [index.json](../app/src/main/assets/notices/index.json), or when a licence does not fit. The second
+check is [check_licences.py](../tools/ci/check_licences.py). It also covers the Rust crates in fish and
+atuin, and the packages in the Linux system. A program and all libraries that it loads must fit together:
+either all fit GPL 3.0, or all fit GPL 2.0 only. The licences that fit are in
+[licences.json](../tools/ci/licences.json).
+
+When you add a package:
+
+1. Read the licence in its source, also in the headers of single files. The metadata can be wrong. Look for
+   code that was copied from elsewhere.
+2. Add an entry to `index.json`. `licence` is an [SPDX expression](https://spdx.org/licenses/) for everything
+   in the package. For terms without an SPDX name, write `LicenseRef-` and a name, and add it to
+   `licences.json`. `separate` is only for programs that the app starts, never for a library.
+   For a package of the Linux system, add what its own metadata leaves out to `licences.json`.
+3. Add the licence texts and notices that it asks for, and name them in the entry.
+
+If the licence does not fit, use another package or leave the part out. The exceptions in `licences.json` are
+decisions of the maintainer: for a program with a library that it loads, or for one licence inside one package.
+The build also stops when one of them is no longer needed.
+
 ## The modified Bouncy Castle
 
-FileXplorer leaves six parts out of Bouncy Castle's provider library, `bcprov`. The app uses none of
+FileXplorer leaves eight parts out of Bouncy Castle's provider library, `bcprov`. The app uses none of
 them. For PhotonBeetle, Elephant, GIFT-COFB, Kupyna and Streebog we found no licence for the code
-that they follow. The code that ZUC follows has no licence that we can use. The classes of each part are
+that they follow. The code that ZUC follows has no licence that we can use. Kalyna names a source
+without a licence. One of its authors published a similar version under the MIT licence later, but we
+could not show that it covers this code. The licence of BIKE, a post-quantum method, permits its use "for
+BIKE", and it is not clear whether that is a limit. The classes of each part are
 listed in [bouncy-castle-removed.txt](../buildSrc/src/main/resources/bouncy-castle-removed.txt).
 
 After Gradle has verified the downloaded library, `StripBouncyCastle` in `buildSrc` removes the classes
@@ -99,13 +131,21 @@ Some names stay behind. None of the app's code reaches them:
 - `BcDefaultDigestProvider` in `bcpkix` can still create the two Streebog digests, which gives
   `NoClassDefFoundError`. Its helper classes stay, because without them none of its other digests would
   work. R8 has a `-dontwarn` rule for exactly these two digests, so it reports any other use.
+- Bouncy Castle asks whether a cipher is a `DSTU7624Engine`, Kalyna's class, before it uses AES in CTR,
+  GCM or CCM mode. So the app has
+  [an empty class with that name](../app/src/main/java/org/bouncycastle/crypto/engines/DSTU7624Engine.java).
+  The question is always answered with no. Without the class, SSH connections would fail.
+- The provider lists the key types of all post-quantum methods when it starts. For BIKE that needs a few
+  small classes of Bouncy Castle's own, which hold sizes and keys. They stay. They create a `BIKEEngine`,
+  so there is [an empty class with that name](../app/src/main/java/org/bouncycastle/pqc/legacy/bike/BIKEEngine.java) too.
 - `ecgost12/KeyFactorySpi` has to stay: the provider creates it when it starts.
 
 `assemble` also runs `verify<Variant>BouncyCastle`, which searches the finished APK. It looks for the
-names of the six parts in any package, and for the number tables that their code needs, which stay
-the same when a class gets another name. Kupyna and GIFT-COFB share their tables with ciphers that we
-do ship, so only names can find those two. Release verification runs the same check, and you can check
-any APK yourself:
+names of the eight parts in any package, and for the number tables that their code needs, which stay
+the same when a class gets another name. GIFT-COFB shares its tables with Romulus, which we do ship, and BIKE
+has no tables, so only names can find them. Kupyna and Kalyna share theirs too, so if you put one of them back, only names
+can find the other. The check also makes sure that the classes with the names of Kalyna and BIKE are ours. Release
+verification runs the same check, and you can check any APK yourself:
 
 ```bash
 python3 tools/ci/verify_bouncy_castle.py app/build/outputs/apk/debug/app-debug.apk
@@ -113,7 +153,7 @@ python3 tools/ci/verify_bouncy_castle.py app/build/outputs/apk/debug/app-debug.a
 
 The build fails if the downloaded library is not the reviewed one. After a Bouncy Castle update:
 
-1. Look for the six parts under new names or in new places, also in `bcpkix` and `bcutil`. Compare the
+1. Look for the eight parts under new names or in new places, also in `bcpkix` and `bcutil`. Compare the
    list of classes with the old version, and correct `bouncy-castle-removed.txt`.
 2. Look for new code that follows a source outside Bouncy Castle, and check its licence. Add a notice to
    [BouncyCastle-ports-NOTICE.txt](../app/src/main/assets/notices/BouncyCastle-ports-NOTICE.txt), or add
@@ -124,12 +164,12 @@ The build fails if the downloaded library is not the reviewed one. After a Bounc
    the server and emulator tests. `MinifiedCryptoTest` starts the provider in the minified app.
 
 To put a part back, delete its section from the list and correct the notices. For Streebog, delete the
-two `-dontwarn` rules as well. These tests expect the part to be missing, so they then fail. Take the
+two `-dontwarn` rules as well, and for Kalyna and BIKE our class. These tests expect the part to be missing, so they then fail. Take the
 part out of them and correct the number of classes:
 
-- `BouncyCastleTest`, a unit test: `removedClassesAreGone` for every part. For Kupyna, ZUC and Streebog
-  also `removedAlgorithmsAreRefused` and `onlyStreebogIsRegisteredWithoutItsClass`.
-- `MinifiedCryptoTest`, on the emulator: for Kupyna, ZUC and Streebog.
+- `BouncyCastleTest`, a unit test: `removedClassesAreGone` for every part. For Kupyna, ZUC,
+  Streebog, Kalyna and BIKE also `removedAlgorithmsAreRefused` and `onlyStreebogIsRegisteredWithoutItsClass`.
+- `MinifiedCryptoTest`, on the emulator: for Kupyna, ZUC, Streebog, Kalyna and BIKE.
 - `tools/ci/test_verify_bouncy_castle.py`: for every part. Delete the part from `PARTS` in
   `verify_bouncy_castle.py` too.
 
