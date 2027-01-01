@@ -14,22 +14,15 @@ import io.github.rosemoe.sora.widget.pasteConnection
 import java.util.concurrent.CancellationException
 import java.util.concurrent.atomic.AtomicBoolean
 import io.github.rosemoe.sora.lang.EmptyLanguage
-import io.github.rosemoe.sora.lang.Language
 import io.github.rosemoe.sora.lang.analysis.AnalyzeManager
 import io.github.rosemoe.sora.lang.analysis.AsyncIncrementalAnalyzeManager
 import io.github.rosemoe.sora.lang.analysis.IncrementalAnalyzeManager.LineTokenizeResult
-import io.github.rosemoe.sora.lang.completion.CompletionPublisher
-import io.github.rosemoe.sora.lang.format.Formatter
-import io.github.rosemoe.sora.lang.smartEnter.NewlineHandler
 import io.github.rosemoe.sora.lang.styling.CodeBlock
 import io.github.rosemoe.sora.lang.styling.Span
 import io.github.rosemoe.sora.lang.styling.SpanFactory
 import io.github.rosemoe.sora.lang.styling.TextStyle
-import io.github.rosemoe.sora.text.CharPosition
 import io.github.rosemoe.sora.text.Content
-import io.github.rosemoe.sora.text.ContentReference
 import io.github.rosemoe.sora.widget.CodeEditor
-import io.github.rosemoe.sora.widget.SymbolPairMatch
 import io.github.rosemoe.sora.widget.component.EditorAutoCompletion
 import io.github.rosemoe.sora.widget.schemes.EditorColorScheme
 
@@ -61,17 +54,10 @@ internal class HighlightSession(
 }
 
 /** Connects the line lexer in [Syntax] to sora-editor's incremental, background highlighter. */
-internal class SyntaxLanguage(private val syntax: Syntax) : Language {
+internal class SyntaxLanguage(syntax: Syntax) : EmptyLanguage() {
     private val manager = Analyzer(syntax)
 
     override fun getAnalyzeManager(): AnalyzeManager = manager
-    override fun getInterruptionLevel() = Language.INTERRUPTION_LEVEL_STRONG
-    override fun requireAutoComplete(content: ContentReference, position: CharPosition, publisher: CompletionPublisher, extraArguments: Bundle) = Unit
-    override fun getIndentAdvance(content: ContentReference, line: Int, column: Int) = 0
-    override fun useTab() = false
-    override fun getFormatter(): Formatter = EmptyLanguage.EmptyFormatter.INSTANCE
-    override fun getSymbolPairs(): SymbolPairMatch = EmptyLanguage.EMPTY_SYMBOL_PAIRS
-    override fun getNewlineHandlers(): Array<NewlineHandler> = emptyArray()
     override fun destroy() = manager.destroy()
 
     private class Analyzer(private val syntax: Syntax) : AsyncIncrementalAnalyzeManager<Int, Token>() {
@@ -97,20 +83,21 @@ internal class SyntaxLanguage(private val syntax: Syntax) : Language {
     }
 
     companion object {
-        private fun styleOf(kind: Tok): Long = when (kind) {
-            Tok.PLAIN -> TextStyle.makeStyle(EditorColorScheme.TEXT_NORMAL)
-            Tok.KEYWORD -> TextStyle.makeStyle(EditorColorScheme.KEYWORD, 0, true, false, false)
-            Tok.TYPE -> TextStyle.makeStyle(EditorColorScheme.IDENTIFIER_NAME)
-            Tok.LITERAL, Tok.NUMBER -> TextStyle.makeStyle(EditorColorScheme.LITERAL)
-            Tok.STRING -> TextStyle.makeStyle(EditorColorScheme.ATTRIBUTE_VALUE)
-            Tok.COMMENT -> TextStyle.makeStyle(EditorColorScheme.COMMENT, 0, false, true, false)
-            Tok.META -> TextStyle.makeStyle(EditorColorScheme.ANNOTATION)
-            Tok.FUNCTION -> TextStyle.makeStyle(EditorColorScheme.FUNCTION_NAME)
-            Tok.TAG -> TextStyle.makeStyle(EditorColorScheme.HTML_TAG)
-            Tok.ATTR -> TextStyle.makeStyle(EditorColorScheme.ATTRIBUTE_NAME)
-            Tok.KEY -> TextStyle.makeStyle(EditorColorScheme.IDENTIFIER_VAR)
-            Tok.HEADING -> TextStyle.makeStyle(EditorColorScheme.KEYWORD, 0, true, false, false)
-            Tok.VARIABLE -> TextStyle.makeStyle(EditorColorScheme.ANNOTATION)
+        private fun styleOf(kind: Tok): Long {
+            val colour = when (kind) {
+                Tok.PLAIN -> EditorColorScheme.TEXT_NORMAL
+                Tok.KEYWORD, Tok.HEADING -> EditorColorScheme.KEYWORD
+                Tok.TYPE -> EditorColorScheme.IDENTIFIER_NAME
+                Tok.LITERAL, Tok.NUMBER -> EditorColorScheme.LITERAL
+                Tok.STRING -> EditorColorScheme.ATTRIBUTE_VALUE
+                Tok.COMMENT -> EditorColorScheme.COMMENT
+                Tok.META, Tok.VARIABLE -> EditorColorScheme.ANNOTATION
+                Tok.FUNCTION -> EditorColorScheme.FUNCTION_NAME
+                Tok.TAG -> EditorColorScheme.HTML_TAG
+                Tok.ATTR -> EditorColorScheme.ATTRIBUTE_NAME
+                Tok.KEY -> EditorColorScheme.IDENTIFIER_VAR
+            }
+            return TextStyle.makeStyle(colour, 0, kind == Tok.KEYWORD || kind == Tok.HEADING, kind == Tok.COMMENT, false)
         }
     }
 }
