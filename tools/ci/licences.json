@@ -1,0 +1,33 @@
+{
+  "part of the app, or of a program under GPL 3.0": [
+    "0BSD", "AGPL-3.0-or-later", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "Brian-Gladman-2-Clause",
+    "BSD-2-Clause", "BSD-3-Clause", "BSD-4-Clause-UC", "BSL-1.0", "bzip2-1.0.6", "CC0-1.0", "GPL-2.0-or-later",
+    "GPL-3.0-only", "GPL-3.0-or-later", "HPND-Markus-Kuhn", "ISC", "LGPL-2.0-or-later", "LGPL-2.1-or-later",
+    "LGPL-3.0-or-later", "LicenseRef-BIKE", "LicenseRef-Crypt-Blowfish", "LicenseRef-Cryptix",
+    "LicenseRef-MIT-1997", "LicenseRef-Netcat", "LicenseRef-Serpent-S-boxes", "LicenseRef-Steagall-UTF8", "MIT",
+    "MPL-2.0", "NCSA", "NTP", "PSF-2.0", "SunPro", "Unicode-3.0", "Unlicense", "X11", "Zlib"
+  ],
+  "part of a program under GPL 2.0 only": [
+    "0BSD", "BSD-2-Clause", "BSD-3-Clause", "BSD-4-Clause-UC", "BSL-1.0", "bzip2-1.0.6", "CC0-1.0", "GPL-2.0-only",
+    "GPL-2.0-or-later", "ISC", "LGPL-2.0-or-later", "LGPL-2.1-or-later", "LicenseRef-Crypt-Blowfish",
+    "LicenseRef-MIT-1997", "LicenseRef-Netcat", "MIT", "MPL-2.0", "NTP", "PSF-2.0", "SunPro", "Unicode-3.0",
+    "Unlicense", "X11", "Zlib"
+  ],
+  "also inside a package of the Linux system": {
+    "busybox": "LGPL-2.1-or-later AND MIT AND ISC AND NTP AND BSD-3-Clause AND BSD-4-Clause-UC AND bzip2-1.0.6 AND LicenseRef-Netcat AND LicenseRef-Traceroute",
+    "libapk": "BSD-3-Clause AND LicenseRef-MIT-1997",
+    "musl": "BSD-2-Clause AND BSD-3-Clause AND ISC AND SunPro AND LicenseRef-Crypt-Blowfish"
+  },
+  "accepted in the Linux system": [
+    {
+      "packages": ["apk-tools", "libapk", "ssl_client"],
+      "with": ["libcrypto3", "libssl3"],
+      "reason": "GPL 2.0 only and OpenSSL 3 under Apache 2.0, which the Free Software Foundation considers incompatible. Alpine Linux ships the same combination. The maintainer decided on 2026-12-31 to leave it like Alpine, and to change it if somebody objects."
+    },
+    {
+      "packages": ["busybox"],
+      "licences": ["LicenseRef-Traceroute"],
+      "reason": "BusyBox is under GPL 2.0 only. Its traceroute contains code whose terms ask for a sentence in advertising that names the Lawrence Berkeley Laboratory. The GPL does not allow such a condition. The University of California dropped it from its own licences in 1999, but it is not clear that this covers the laboratory. Alpine Linux ships the same program. The maintainer decided on 2027-01-01 to leave it like Alpine."
+    }
+  ]
+}

@@ -2,6 +2,7 @@
   {
     "name": "FileXplorer",
     "summary": "AGPL 3.0 or later",
+    "licence": "AGPL-3.0-or-later",
     "files": [
       "notices/AGPL-3.0.txt"
     ],
@@ -10,6 +11,8 @@
   {
     "name": "Alpine Linux 3.25.1",
     "summary": "GPL 2.0, MIT, BSD, Apache 2.0, MPL 2.0 and zlib • each package under its own licence",
+    "licence": "GPL-2.0-only AND LGPL-2.1-or-later AND MIT AND ISC AND NTP AND SunPro AND BSD-2-Clause AND BSD-3-Clause AND BSD-4-Clause-UC AND bzip2-1.0.6 AND LicenseRef-Crypt-Blowfish AND LicenseRef-MIT-1997 AND LicenseRef-Netcat AND LicenseRef-Traceroute AND Apache-2.0 AND MPL-2.0 AND Zlib AND X11",
+    "separate": "packages",
     "files": [
       "filexplorer-linux/notices/SOURCES.txt",
       "filexplorer-linux/notices/system-licences.txt",
@@ -26,6 +29,7 @@
   {
     "name": "AndroidX",
     "summary": "Apache 2.0",
+    "licence": "Apache-2.0",
     "files": [
       "terminal-notices/Apache-2.0.txt"
     ],
@@ -76,6 +80,7 @@
   {
     "name": "Apache Commons Codec",
     "summary": "Apache 2.0 • Intel CRC32C code (BSD)",
+    "licence": "Apache-2.0 AND BSD-3-Clause",
     "files": [
       "notices/commons-codec-NOTICE.txt",
       "notices/commons-codec-CRC32C-NOTICE.txt",
@@ -88,6 +93,7 @@
   {
     "name": "Apache Commons Compress",
     "summary": "Apache 2.0",
+    "licence": "Apache-2.0",
     "files": [
       "notices/commons-compress-NOTICE.txt",
       "terminal-notices/Apache-2.0.txt"
@@ -99,6 +105,7 @@
   {
     "name": "Apache Commons IO",
     "summary": "Apache 2.0",
+    "licence": "Apache-2.0",
     "files": [
       "notices/commons-io-NOTICE.txt",
       "terminal-notices/Apache-2.0.txt"
@@ -110,6 +117,7 @@
   {
     "name": "Apache Commons Lang",
     "summary": "Apache 2.0",
+    "licence": "Apache-2.0",
     "files": [
       "notices/commons-lang3-NOTICE.txt",
       "terminal-notices/Apache-2.0.txt"
@@ -121,6 +129,7 @@
   {
     "name": "ASN One",
     "summary": "Apache 2.0",
+    "licence": "Apache-2.0",
     "files": [
       "terminal-notices/Apache-2.0.txt"
     ],
@@ -131,6 +140,8 @@
   {
     "name": "atuin 18.29.0, changed",
     "summary": "MIT • SQLite (public domain) • Rust crates under their own licences",
+    "licence": "MIT AND Apache-2.0",
+    "separate": true,
     "files": [
       "filexplorer-atuin/notices/atuin-licence.txt",
       "notices/atuin-bash-preexec-LICENSE.txt",
@@ -144,6 +155,7 @@
   {
     "name": "Bouncy Castle",
     "summary": "MIT • modified • third-party notices",
+    "licence": "MIT AND Apache-2.0 AND GPL-3.0-only AND LGPL-3.0-or-later AND Brian-Gladman-2-Clause AND LicenseRef-BIKE AND LicenseRef-Cryptix AND LicenseRef-Serpent-S-boxes AND LicenseRef-Steagall-UTF8",
     "files": [
       "notices/BouncyCastle-LICENSE.txt",
       "notices/BouncyCastle-Serpent-NOTICE.txt",
@@ -161,6 +173,7 @@
   {
     "name": "FileXplorer terminfo",
     "summary": "Apache 2.0",
+    "licence": "Apache-2.0",
     "files": [
       "terminal-notices/PROVENANCE.md",
       "terminal-notices/Apache-2.0.txt"
@@ -170,6 +183,8 @@
   {
     "name": "fish 4.10.0, changed",
     "summary": "GPL 2.0, LGPL 2.0, MIT and BSD • Rust crates under their own licences",
+    "licence": "GPL-2.0-only AND LGPL-2.0-or-later AND MIT AND BSD-2-Clause AND BSD-3-Clause AND PSF-2.0 AND Unicode-3.0",
+    "separate": true,
     "files": [
       "filexplorer-fish/notices/fish-licence.txt",
       "notices/fish-LICENSES.txt",
@@ -182,6 +197,7 @@
   {
     "name": "Guava ListenableFuture",
     "summary": "Apache 2.0",
+    "licence": "Apache-2.0",
     "files": [
       "terminal-notices/Apache-2.0.txt"
     ],
@@ -192,6 +208,7 @@
   {
     "name": "JetBrains annotations",
     "summary": "Apache 2.0",
+    "licence": "Apache-2.0",
     "files": [
       "terminal-notices/Apache-2.0.txt"
     ],
@@ -202,6 +219,7 @@
   {
     "name": "Jetpack Compose",
     "summary": "Apache 2.0",
+    "licence": "Apache-2.0",
     "files": [
       "terminal-notices/Apache-2.0.txt"
     ],
@@ -229,6 +247,7 @@
   {
     "name": "JSpecify",
     "summary": "Apache 2.0",
+    "licence": "Apache-2.0",
     "files": [
       "terminal-notices/Apache-2.0.txt"
     ],
@@ -239,6 +258,7 @@
   {
     "name": "Kotlin coroutines",
     "summary": "Apache 2.0",
+    "licence": "Apache-2.0",
     "files": [
       "notices/kotlinx-coroutines-NOTICE.txt",
       "terminal-notices/Apache-2.0.txt"
@@ -251,6 +271,7 @@
   {
     "name": "Kotlin serialization",
     "summary": "Apache 2.0",
+    "licence": "Apache-2.0",
     "files": [
       "notices/kotlinx-serialization-NOTICE.txt",
       "terminal-notices/Apache-2.0.txt"
@@ -262,6 +283,7 @@
   {
     "name": "Kotlin standard library",
     "summary": "Apache 2.0 and third-party notices",
+    "licence": "Apache-2.0 AND BSD-3-Clause AND BSL-1.0",
     "files": [
       "notices/kotlin-NOTICES.txt",
       "terminal-notices/Apache-2.0.txt"
@@ -273,6 +295,7 @@
   {
     "name": "MBassador",
     "summary": "MIT",
+    "licence": "MIT",
     "files": [
       "notices/MBassador-LICENSE.txt"
     ],
@@ -283,6 +306,7 @@
   {
     "name": "OkHttp",
     "summary": "Apache 2.0 • Public Suffix List (MPL 2.0)",
+    "licence": "Apache-2.0 AND MPL-2.0",
     "files": [
       "notices/PublicSuffixList-MPL-2.0.txt",
       "terminal-notices/Apache-2.0.txt"
@@ -294,6 +318,7 @@
   {
     "name": "Okio",
     "summary": "Apache 2.0",
+    "licence": "Apache-2.0",
     "files": [
       "terminal-notices/Apache-2.0.txt"
     ],
@@ -304,6 +329,8 @@
   {
     "name": "PRoot 5.1.107.105, changed, with talloc 2.6.0",
     "summary": "GPL 2.0 or later • LGPL 3.0 or later",
+    "licence": "GPL-2.0-or-later AND LGPL-3.0-or-later",
+    "separate": true,
     "files": [
       "filexplorer-linux/notices/proot-COPYING.txt",
       "filexplorer-linux/notices/talloc-LICENSE.txt",
@@ -315,6 +342,7 @@
   {
     "name": "RE2/J",
     "summary": "Go licence (BSD 3-Clause)",
+    "licence": "BSD-3-Clause",
     "files": [
       "notices/RE2J-LICENSE.txt"
     ],
@@ -325,6 +353,7 @@
   {
     "name": "Shell icons",
     "summary": "Android robot (Apache 2.0, CC BY 3.0) • Tux (after CC0 work)",
+    "licence": "Apache-2.0 AND CC0-1.0",
     "files": [
       "notices/shell-icons-NOTICE.txt",
       "terminal-notices/Apache-2.0.txt"
@@ -334,6 +363,7 @@
   {
     "name": "SLF4J",
     "summary": "MIT",
+    "licence": "MIT",
     "files": [
       "notices/SLF4J-LICENSE.txt"
     ],
@@ -345,6 +375,7 @@
   {
     "name": "SMBJ",
     "summary": "Apache 2.0",
+    "licence": "Apache-2.0",
     "files": [
       "notices/smbj-LICENSE_HEADER.txt",
       "terminal-notices/Apache-2.0.txt"
@@ -356,6 +387,7 @@
   {
     "name": "Sora Editor",
     "summary": "LGPL 2.1 or later • modified • third-party notices",
+    "licence": "LGPL-2.1-or-later AND Apache-2.0 AND MIT",
     "files": [
       "notices/sora-editor-NOTICE.txt",
       "notices/sora-editor-LGPL-2.1.txt",
@@ -369,6 +401,7 @@
   {
     "name": "SSHJ",
     "summary": "Apache 2.0 • jBCrypt (ISC)",
+    "licence": "Apache-2.0 AND BSD-3-Clause AND MIT AND ISC",
     "files": [
       "notices/sshj-NOTICE.txt",
       "notices/sshj-BCrypt-LICENSE.txt",
@@ -381,6 +414,7 @@
   {
     "name": "Termux terminal emulator and renderer",
     "summary": "Apache 2.0",
+    "licence": "Apache-2.0",
     "files": [
       "terminal-notices/termux-LICENSE.txt",
       "terminal-notices/PROVENANCE.md",
@@ -391,6 +425,7 @@
   {
     "name": "wcwidth",
     "summary": "MIT and Markus Kuhn permission notice",
+    "licence": "MIT AND HPND-Markus-Kuhn",
     "files": [
       "terminal-notices/wcwidth-LICENSE.txt"
     ],
@@ -399,6 +434,7 @@
   {
     "name": "XZ for Java",
     "summary": "0BSD",
+    "licence": "0BSD",
     "files": [
       "notices/XZ-COPYING.txt"
     ],
@@ -409,6 +445,7 @@
   {
     "name": "zip4j",
     "summary": "Apache 2.0 • PBKDF2 code (LGPL 2.1 or later)",
+    "licence": "Apache-2.0 AND LGPL-2.1-or-later",
     "files": [
       "notices/zip4j-NOTICE.txt",
       "terminal-notices/Apache-2.0.txt",
