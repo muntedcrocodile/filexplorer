@@ -12,11 +12,11 @@ names alone would miss a class that a library update or R8 renamed. So this sear
 - tables: the constants that the algorithms calculate with. D8 and R8 store them as plain bytes. This
   finds the code of a part whatever everything in it is called, also in another library.
 
-GIFT-COFB shares its tables with Romulus, a cipher that stays, so only names can find it. To show that
+GIFT-COFB shares its tables with Romulus, a cipher that stays, and BIKE has none, so only names can find them. To show that
 both searches work on this APK, they must find Romulus.
 
-An empty class of FileXplorer has the name of Kalyna's engine, because Bouncy Castle asks for that name.
-It has a marker field, and nothing else may be in it.
+Empty classes of FileXplorer have the names of the engines of Kalyna and BIKE, because Bouncy Castle needs
+those names. They have a marker field, and nothing else may be in them.
 """
 import re
 import sys
@@ -74,11 +74,17 @@ PARTS = {
         r'DSTU7624|dstu7624[a-z]+_\d+|dstu7624Engine|Nb = 4 is recommended by DSTU7624 but .*'
         r'|DSTU7624Engine\.java|Lorg/bouncycastle/crypto/engines/DSTU7624Engine;',
         KALYNA_TABLES),
+    # Bouncy Castle's own classes for the sizes and keys stay, because the provider creates them when it starts.
+    # Google's icons have bikes too, so this names the removed classes and the registered algorithms.
+    'BIKE': Part(
+        r'bike.?(engine|ring|utils|kemgen|kemext|keypairgen|keygen|cipherspi)|[./]bike(;|\$|$)',
+        r'bikeEngine|BIKEEngine\.java|Lorg/bouncycastle/pqc/legacy/bike/BIKEEngine;'),
 }
 # Hashes that D8 and R8 write into names and notes, where any letters can meet by chance.
 GENERATED = re.compile(r'\$r8\$lambda\$[\w-]{27}$|~~~\{')
 # Classes on the list whose name FileXplorer uses again, with every member of the new class.
-REPLACED = {'org/bouncycastle/crypto/engines/DSTU7624Engine': ['<init>()V', 'FILEXPLORER_REPLACEMENT:Z']}
+REPLACED = {'org/bouncycastle/crypto/engines/DSTU7624Engine': ['<init>()V', 'FILEXPLORER_REPLACEMENT:Z'],
+            'org/bouncycastle/pqc/legacy/bike/BIKEEngine': ['<init>(IIIIII)V', 'FILEXPLORER_REPLACEMENT:Z']}
 ROMULUS = 'Lorg/bouncycastle/crypto/engines/RomulusEngine;'
 ROMULUS_TABLE = (1, '654c6a424b63436b55755a7a')
 

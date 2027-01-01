@@ -155,7 +155,7 @@
   {
     "name": "Bouncy Castle",
     "summary": "MIT • modified • third-party notices",
-    "licence": "MIT AND Apache-2.0 AND GPL-3.0-only AND LGPL-3.0-or-later AND Brian-Gladman-2-Clause AND LicenseRef-BIKE AND LicenseRef-Cryptix AND LicenseRef-Serpent-S-boxes AND LicenseRef-Steagall-UTF8",
+    "licence": "MIT AND Apache-2.0 AND GPL-3.0-only AND LGPL-3.0-or-later AND Brian-Gladman-2-Clause AND LicenseRef-Cryptix AND LicenseRef-Serpent-S-boxes AND LicenseRef-Steagall-UTF8",
     "files": [
       "notices/BouncyCastle-LICENSE.txt",
       "notices/BouncyCastle-Serpent-NOTICE.txt",

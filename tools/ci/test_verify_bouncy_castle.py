@@ -11,13 +11,14 @@ from verify_bouncy_castle import PARTS, REMOVED, REPLACED, ROMULUS, ROMULUS_TABL
 
 ROMULUS_CODE = bytes.fromhex(ROMULUS_TABLE[1])
 ENGINE = 'Lorg/bouncycastle/crypto/engines/DSTU7624Engine;'
-EMPTY = {ENGINE: REPLACED[ENGINE[1:-1]]}
+EMPTY = {f'L{name};': members for name, members in REPLACED.items()}
 # Names that stay in the real app.
 LEFT = ['DSTU7564:I', 'dstu7564mac_256:I', 'Zuc:I', 'GOST3411-2012-256:I',
-        'a(Lorg/bouncycastle/crypto/digests/GOST3411_2012_256Digest;)V', 'DSTU7624:I', 'dstu7624kw_128:I']
+        'a(Lorg/bouncycastle/crypto/digests/GOST3411_2012_256Digest;)V', 'DSTU7624:I', 'dstu7624kw_128:I',
+        'bike128:I', 'Lorg/bouncycastle/pqc/legacy/bike/BIKEParameters;:I', 'BikeScooterKt:I']
 # What the DEX files of the real app contain of each part once every class has another name.
 RENAMED = {'PhotonBeetle': 'Photon-Beetle AEAD', 'Elephant': 'Elephant 160 AEAD', 'GIFT-COFB': 'GIFT-COFB AEAD',
-           'Kupyna': 'DSTU7564Mac', 'ZUC': 'Zuc-128', 'Streebog': 'STREEBOG-256', 'Kalyna': 'DSTU7624WrapEngine'}
+           'Kupyna': 'DSTU7564Mac', 'ZUC': 'Zuc-128', 'Streebog': 'STREEBOG-256', 'Kalyna': 'DSTU7624WrapEngine', 'BIKE': 'BIKECipherSpi'}
 
 
 class VerifyBouncyCastleTest(unittest.TestCase):
@@ -32,15 +33,16 @@ class VerifyBouncyCastleTest(unittest.TestCase):
 
     def test_rejects_every_listed_class(self):
         parts = removed_parts(REMOVED.read_text())
-        self.assertEqual(113, sum(map(len, parts.values())))
+        self.assertEqual(129, sum(map(len, parts.values())))
         self.assertEqual(list(PARTS), list(parts))
         for part, classes in parts.items():
             for name in classes:
                 self.assert_rejected(f'{part}: class', {f'L{name};': ['a:I']})
 
-    def test_rejects_kalynas_engine_in_place_of_the_empty_class(self):
-        self.assert_rejected('not FileXplorer', {ENGINE: ['a:I']})
-        self.assert_rejected('not FileXplorer', {ENGINE: [*EMPTY[ENGINE], 'processBlock(II)I']})
+    def test_rejects_the_real_engine_in_place_of_an_empty_class(self):
+        for engine, members in EMPTY.items():
+            self.assert_rejected('not FileXplorer', {engine: ['a:I']})
+            self.assert_rejected('not FileXplorer', {engine: [*members, 'processBlock(II)I']})
         with self.assertRaisesRegex(ValueError, 'not FileXplorer'):
             verify(apk(dex({ROMULUS: ['a:I']}) + ROMULUS_CODE))
 
@@ -77,7 +79,7 @@ class VerifyBouncyCastleTest(unittest.TestCase):
     def test_kupyna_or_kalyna_can_be_put_back_alone(self):
         code = b''.join(bytes.fromhex(table) for _, table in PARTS['Kalyna'].tables)
         kupyna = {'Lorg/bouncycastle/crypto/digests/DSTU7564Digest;': ['a:I'], **EMPTY}
-        kalyna = {ENGINE: ['processBlock(II)I']}
+        kalyna = {**EMPTY, ENGINE: ['processBlock(II)I']}
         for back, classes, other in (('Kupyna', kupyna, 'DSTU7624WrapEngine'), ('Kalyna', kalyna, 'DSTU7564Mac')):
             with self.subTest(back):
                 removed = removed_parts(REMOVED.read_text())
