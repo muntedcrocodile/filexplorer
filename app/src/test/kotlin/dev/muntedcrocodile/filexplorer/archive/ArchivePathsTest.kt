@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.archive
 
+import java.nio.file.Files
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -63,8 +64,14 @@ class ArchivePathsTest {
         assertEquals("photos", ArchiveFormat.baseName("photos.tar.gz"))
         assertEquals(ArchiveFormat.TAR_XZ, ArchiveFormat.byName("a.TXZ"))
         assertNull(ArchiveFormat.byName(".zip"))
-        assertEquals("photos" to ".tar.gz", DestinationOps.splitExtension("photos.tar.gz"))
-        assertEquals(".bashrc" to "", DestinationOps.splitExtension(".bashrc"))
-        assertEquals("notes" to ".txt", DestinationOps.splitExtension("notes.txt"))
+    }
+
+    @Test fun aFreeNameKeepsTheExtensionInOnePiece() {
+        val dir = TestEnv.init()
+        listOf("photos.tar.gz", ".bashrc", "notes.txt", "notes (1).txt").forEach { Files.createFile(dir.resolve(it)) }
+        val destination = ArchiveDestination(dir.loc(), FakeJobContext())
+        assertEquals("photos (1).tar.gz", destination.freeName(dir.loc(), "photos.tar.gz"))
+        assertEquals(".bashrc (1)", destination.freeName(dir.loc(), ".bashrc"))
+        assertEquals("notes (2).txt", destination.freeName(dir.loc(), "notes.txt"))
     }
 }
