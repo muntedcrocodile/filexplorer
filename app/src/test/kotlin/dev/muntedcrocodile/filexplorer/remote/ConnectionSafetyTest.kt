@@ -93,6 +93,23 @@ class ConnectionSafetyTest {
         assertEquals(pin, store().get("a")!!.hostKey)
     }
 
+    @Test fun aNewPasswordAloneAlsoPutsANewProfileInPlace() {
+        val s = store()
+        s.save(profile, Secrets("old"))
+        val old = s.get("a")!!
+        var told: Connection? = null
+        s.onChanged = { _, new -> told = new }
+        s.saveEdit(old, old, Secrets("new"))
+        val now = s.get("a")!!
+        assertEquals(old, now)
+        assertNotSame(old, now)
+        assertSame(told, now)
+        assertSame(now, s.connections.value.single())
+        assertEquals("new", s.secrets(now).password)
+        assertFalse(s.trust(old, pin))
+        assertTrue(s.trust(now, pin))
+    }
+
     @Test fun uncheckedPromptDoesNotPersistEvenWithSavedCredentialsAndSubsequentEdits() {
         val s = store()
         s.save(profile, Secrets("old", "key"))
