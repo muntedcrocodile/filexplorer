@@ -323,22 +323,26 @@ class RemotePublicationTest {
         }
     }
 
+    /** [block] gets the address of /folder behind a pool that only has [session]. */
+    private fun throughPool(session: WebDavSession, block: (RemoteFileSystem, Location.Remote) -> Unit) {
+        val profile = Connection("id", Protocol.WEBDAV, "Example", "localhost")
+        val pool = SessionPool({ profile }, NoSignIn(), opener = { session })
+        try {
+            block(RemoteFileSystem(pool), Location.Remote(profile.id, "/folder", profile.address, profile.fingerprint))
+        } finally {
+            pool.shutdown()
+        }
+    }
+
     @Test fun overLimitEnumerationIsVisibleAsPartialAtTheFileSystemBoundary() {
         val xml = resource("/folder/", collection = true).replace("</multistatus>",
             "<x>" + "a".repeat(20_000) + "</x></multistatus>")
         withServer({ Reply(207, xml) }) { session ->
-            val profile = Connection("id", Protocol.WEBDAV, "Example", "localhost")
-            val dir = java.nio.file.Files.createTempDirectory("fx-dav-limit").toFile()
-            val pool = SessionPool({ profile }, InteractiveCredentials(ConnectionStore(dir, dir, null)), opener = { session })
-            try {
-                val location = Location.Remote(profile.id, "/folder", profile.address, profile.fingerprint)
-                val listing = RemoteFileSystem(pool).list(location)
+            throughPool(session) { fs, folder ->
+                val listing = fs.list(folder)
                 assertFalse(listing.complete)
                 assertTrue(listing.note.orEmpty().contains("Partial"))
                 assertThrows(FsException::class.java) { session.stat("/folder") }
-            } finally {
-                pool.shutdown()
-                dir.deleteRecursively()
             }
         }
     }
@@ -358,16 +362,12 @@ class RemotePublicationTest {
                     else -> Reply(207, resource(request.path, collection = true))
                 }
             }) { session ->
-                val profile = Connection("id", Protocol.WEBDAV, "Example", "localhost")
-                val dir = java.nio.file.Files.createTempDirectory("fx-dav-rollback").toFile()
-                val pool = SessionPool({ profile }, InteractiveCredentials(ConnectionStore(dir, dir, null)), opener = { session })
-                try {
-                    val location = Location.Remote(profile.id, "/folder", profile.address, profile.fingerprint)
+                throughPool(session) { fs, location ->
                     val error = runBlocking {
                         val failure = CompletableDeferred<Throwable?>()
                         val job = launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
                             failure.complete(runCatching {
-                                withRemoteCancellation { RemoteFileSystem(pool).delete(location, isolationName, tagged("/folder", EntryType.DIRECTORY).copy(location = location)) }
+                                withRemoteCancellation { fs.delete(location, isolationName, tagged("/folder", EntryType.DIRECTORY).copy(location = location)) }
                             }.exceptionOrNull())
                         }
                         operation.complete(job)
@@ -387,9 +387,6 @@ class RemotePublicationTest {
                         assertEquals(FsError.IO, (error as FsException).error)
                         assertTrue(error.userMessage.contains(hidden))
                     }
-                } finally {
-                    pool.shutdown()
-                    dir.deleteRecursively()
                 }
             }
         }
@@ -732,90 +729,64 @@ class RemotePublicationTest {
         assertTrue(childPresent)
     }
 
-    @Test fun nonEmptyMovedCollectionIsRestoredWithoutDelete() {
-        withServer({ request ->
-            if (request.method == "MOVE") Reply(201) else {
-                val listing = resource(request.path, true)
-                val child = resource(request.path + "new").substringAfter("DAV:\">").substringBefore("</multistatus>")
-                Reply(207, if (request.path.startsWith("/.folder."))
-                    listing.replace("</multistatus>", child + "</multistatus>") else listing)
+    /** How a server answers while /folder is deleted, and what must then be sent. Every folder is moved to a private name first. */
+    private class FolderDelete(
+        val name: String, val sent: List<String>, val restored: Boolean = false, val error: FsError? = FsError.IO, val says: String = "",
+        val move: (Request) -> Int = { 201 }, val delete: Reply = Reply(204), val look: (Request) -> String,
+    )
+
+    private fun withChild(listing: String, child: String) = listing.replace("</multistatus>", "$child</multistatus>")
+    private fun isMovedAway(request: Request) = request.path.startsWith("/.folder.")
+
+    @Test fun folderIsDeletedOnlyWhenItsPrivateCopyIsSeenEmpty() {
+        fun folder(request: Request, etag: String = tag) = resource(request.path, collection = true, etag)
+        fun file(path: String) = resource(path).substringAfter("DAV:\">").substringBefore("</multistatus>")
+        val look = listOf("PROPFIND", "PROPFIND")
+        val cases = listOf(
+            FolderDelete("new child after the move", look + listOf("MOVE", "PROPFIND", "MOVE"), restored = true, FsError.NOT_EMPTY) {
+                if (isMovedAway(it)) withChild(folder(it), file(it.path + "new")) else folder(it)
+            },
+            FolderDelete("weak tag after the move", look + listOf("MOVE", "PROPFIND", "MOVE"), restored = true, FsError.UNSUPPORTED,
+                says = "Can't confirm the folder") { folder(it, if (isMovedAway(it)) "W/$tag" else tag) },
+            FolderDelete("no tag", look + listOf("MOVE", "PROPFIND", "DELETE"), error = null) {
+                folder(it).replace("<getetag>$tag</getetag>", "")
+            },
+            FolderDelete("child", look, error = FsError.NOT_EMPTY) {
+                if (it.headers.getFirst("Depth") == "1") withChild(folder(it), file("/folder/new")) else folder(it)
+            },
+            FolderDelete("unreadable child", look) {
+                val child = "<response><href>/child</href><status>HTTP/1.1 403 Forbidden</status></response>"
+                if (it.headers.getFirst("Depth") == "1") withChild(folder(it), child) else folder(it)
+            },
+            FolderDelete("neither deleted nor restored", look + listOf("MOVE", "PROPFIND", "DELETE", "MOVE"), restored = true,
+                move = { if (it.path == "/folder/") 201 else 412 }, delete = Reply(207, mixed)) { folder(it) },
+        )
+        for (case in cases) {
+            requests.clear()
+            var error: Throwable? = null
+            withServer({
+                when (it.method) {
+                    "MOVE" -> Reply(case.move(it))
+                    "DELETE" -> case.delete
+                    else -> Reply(207, case.look(it))
+                }
+            }) { session ->
+                error = runCatching { session.delete("/folder") }.exceptionOrNull()
             }
-        }) { session ->
-            assertEquals(FsError.NOT_EMPTY, assertThrows(FsException::class.java) { session.delete("/folder") }.error)
+            assertEquals(case.name, case.error, (error as FsException?)?.error)
+            assertTrue(case.name, case.says in error?.message.orEmpty())
+            assertEquals(case.name, case.sent, requests.map { it.method })
+            val left = requests.find { it.method == "DELETE" }?.path?.trimEnd('/')
+            if (case.error != null && left != null) assertTrue(case.name, left in error?.message.orEmpty())
+            val last = requests.last().headers
+            if (case.restored) {
+                assertEquals(case.name, "F", last.getFirst("Overwrite"))
+                assertTrue(case.name, last.getFirst("Destination").endsWith("/folder/"))
+            } else {
+                assertNull(case.name, last.getFirst("If-Match"))
+                assertNull(case.name, last.getFirst("If"))
+            }
         }
-        assertEquals(listOf("PROPFIND", "PROPFIND", "MOVE", "PROPFIND", "MOVE"), requests.map { it.method })
-        assertEquals("F", requests.last().headers.getFirst("Overwrite"))
-        assertTrue(requests.last().headers.getFirst("Destination").endsWith("/folder/"))
-    }
-
-    @Test fun weakEtagOnMovedCollectionIsRestoredWithoutDelete() {
-        withServer({ request ->
-            when (request.method) {
-                "MOVE" -> Reply(201)
-                else -> Reply(207, resource(request.path, collection = true,
-                    etag = if (request.path.startsWith("/.folder.")) "W/$tag" else tag))
-            }
-        }) { session ->
-            val error = assertThrows(FsException::class.java) { session.delete("/folder") }
-            assertEquals(FsError.UNSUPPORTED, error.error)
-            assertTrue(error.message!!.contains("Can't confirm the folder"))
-        }
-        assertEquals(listOf("PROPFIND", "PROPFIND", "MOVE", "PROPFIND", "MOVE"), requests.map { it.method })
-        assertTrue(requests.last().headers.getFirst("Destination").endsWith("/folder/"))
-        assertEquals("F", requests.last().headers.getFirst("Overwrite"))
-    }
-
-    @Test fun collectionWithoutEtagTakesTheExplicitUnconditionalPath() {
-        withServer({ request ->
-            when (request.method) {
-                "MOVE" -> Reply(201)
-                "DELETE" -> Reply(204)
-                else -> Reply(207, resource(request.path, collection = true).replace("<getetag>$tag</getetag>", ""))
-            }
-        }) { it.delete("/folder") }
-        assertEquals(listOf("PROPFIND", "PROPFIND", "MOVE", "PROPFIND", "DELETE"), requests.map { it.method })
-        val delete = requests.last().headers
-        assertNull(delete.getFirst("If-Match"))
-        assertNull(delete.getFirst("If"))
-    }
-
-    @Test fun nonEmptyPublicFolderIsNeverMoved() {
-        withServer({ request ->
-            val listing = resource(request.path, true)
-            Reply(207, if (request.headers.getFirst("Depth") == "1") listing.substringBefore("</multistatus>") +
-                resource("/folder/new").substringAfter("DAV:\">") else listing)
-        }) { session ->
-            assertEquals(FsError.NOT_EMPTY, assertThrows(FsException::class.java) { session.delete("/folder") }.error)
-        }
-        assertEquals(listOf("PROPFIND", "PROPFIND"), requests.map { it.method })
-    }
-
-    @Test fun incompleteListingNeverTriggersDelete() {
-        withServer({ request ->
-            when {
-                request.method == "MOVE" -> Reply(201)
-                request.headers.getFirst("Depth") == "1" -> Reply(207, resource(request.path, true).replace(
-                    "</multistatus>", "<response><href>/child</href><status>HTTP/1.1 403 Forbidden</status></response></multistatus>"))
-                else -> Reply(207, resource(request.path, true))
-            }
-        }) { session -> assertThrows(FsException::class.java) { session.delete("/folder") } }
-        assertEquals(listOf("PROPFIND", "PROPFIND"), requests.map { it.method })
-    }
-
-    @Test fun failedCollectionDeleteAndRestoreReportsPrivateName() {
-        withServer({ request ->
-            when (request.method) {
-                "MOVE" -> Reply(if (request.path == "/folder/") 201 else 412)
-                "DELETE" -> Reply(207, mixed)
-                else -> Reply(207, resource(request.path, collection = true))
-            }
-        }) { session ->
-            val error = assertThrows(FsException::class.java) { session.delete("/folder") }
-            val hidden = requests.single { it.method == "DELETE" }.path.trimEnd('/')
-            assertTrue(error.message!!.contains(hidden))
-        }
-        assertEquals("MOVE", requests.last().method)
-        assertEquals("F", requests.last().headers.getFirst("Overwrite"))
     }
 
     @Test fun conditionalMoveDoesNotAssume412IsACollision() {

@@ -69,16 +69,8 @@ class PublicationAdapterTest {
         override fun close() {}
     }
 
-    private val noCredentials = object : RemoteCredentials {
-        override fun password(c: Connection, retry: Boolean) = error("unexpected reconnect")
-        override fun privateKey(c: Connection, retry: Boolean) = error("unexpected reconnect")
-        override fun passphrase(c: Connection, retry: Boolean) = error("unexpected reconnect")
-        override fun rejected(c: Connection, password: Boolean, privateKey: Boolean, passphrase: Boolean) = error("rejected")
-        override fun trustNewHostKey(c: Connection, key: TrustedHostKey) = error("unexpected reconnect")
-    }
-
     @Test fun creationReceiptUsesThePinnedSessionAndFailsClosedOnAmbiguity() {
-        val pool = SessionPool({ error("must use the pinned session") }, noCredentials)
+        val pool = SessionPool({ error("must use the pinned session") }, NoSignIn())
         try {
             val fs = RemoteFileSystem(pool)
             val stage = Location.Remote("sftp", "/stage")
@@ -111,7 +103,7 @@ class PublicationAdapterTest {
     }
 
     @Test fun sftpAndSmbKeepRecoverableVersionsAcrossEveryPublicationBoundary() {
-        val pool = SessionPool({ error("must use the pinned session") }, noCredentials)
+        val pool = SessionPool({ error("must use the pinned session") }, NoSignIn())
         try {
             val fs = RemoteFileSystem(pool)
             for (protocol in listOf(Protocol.SFTP, Protocol.SMB)) {
@@ -169,7 +161,7 @@ class PublicationAdapterTest {
     }
 
     @Test fun everyCheckBeforePublicationKnowsTheStage() {
-        val pool = SessionPool({ error("must use the pinned session") }, noCredentials)
+        val pool = SessionPool({ error("must use the pinned session") }, NoSignIn())
         try {
             val checked = mutableListOf<String>()
             val files = FakeSession(Protocol.SFTP, "ok")
@@ -186,7 +178,7 @@ class PublicationAdapterTest {
     }
 
     @Test fun anUnreachableServerNeverCountsAsRefusingOccupiedNames() {
-        val pool = SessionPool({ null }, noCredentials)
+        val pool = SessionPool({ null }, NoSignIn())
         try {
             assertTrue(RemoteFileSystem(pool).capabilities(Location.Remote("gone", "/")).mayOverwrite)
         } finally {

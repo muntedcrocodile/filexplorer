@@ -5,6 +5,7 @@ import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.remote.Connection
 import dev.muntedcrocodile.filexplorer.remote.Protocol
+import dev.muntedcrocodile.filexplorer.remote.NoSignIn
 import dev.muntedcrocodile.filexplorer.remote.RemoteCredentials
 import dev.muntedcrocodile.filexplorer.remote.Ssh
 import dev.muntedcrocodile.filexplorer.remote.SshShellTransport
@@ -56,14 +57,12 @@ class SshTerminalTest {
     private fun CountDownLatch.expect() = assertTrue(await(10, TimeUnit.SECONDS))
     private fun exit(code: Int) { exits.add(code); exited.countDown() }
 
-    private val credentials = object : RemoteCredentials {
+    private val credentials = object : NoSignIn() {
         override fun password(c: Connection, retry: Boolean): String {
             entered.countDown()
             resume.expect()
             return ""
         }
-        override fun privateKey(c: Connection, retry: Boolean) = error("Unexpected key")
-        override fun passphrase(c: Connection, retry: Boolean) = error("Unexpected passphrase")
         override fun rejected(c: Connection, password: Boolean, privateKey: Boolean, passphrase: Boolean) = Unit
         override fun trustNewHostKey(c: Connection, key: TrustedHostKey) = false
     }
@@ -134,10 +133,8 @@ class SshTerminalTest {
     }
 
     private val rejections = mutableListOf<Boolean>()
-    private val saved = object : RemoteCredentials {
+    private val saved = object : NoSignIn() {
         override fun password(c: Connection, retry: Boolean) = "saved"
-        override fun privateKey(c: Connection, retry: Boolean) = error("Unexpected key")
-        override fun passphrase(c: Connection, retry: Boolean) = error("Unexpected passphrase")
         override fun rejected(c: Connection, password: Boolean, privateKey: Boolean, passphrase: Boolean) { rejections.add(password) }
         override fun trustNewHostKey(c: Connection, key: TrustedHostKey) = false
     }

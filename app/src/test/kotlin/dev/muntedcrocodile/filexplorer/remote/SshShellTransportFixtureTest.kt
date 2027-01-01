@@ -26,13 +26,11 @@ class SshShellTransportFixtureTest {
     private val conn = Connection("terminal-test", Protocol.SFTP, "fixture", "127.0.0.1",
         System.getenv("FILEXPLORER_SSH_FIXTURE_PORT")?.toInt() ?: 22222,
         username = "fixture", hostKey = TrustedHostKey("ssh-ed25519", RemoteFixtureTest.fingerprintOf("ssh-host.pub")))
-    private val credentials = object : RemoteCredentials {
+    private val credentials = object : NoSignIn() {
         override fun password(c: Connection, retry: Boolean): String {
             check(!retry)
             return RemoteFixtureTest.secret("password")
         }
-        override fun privateKey(c: Connection, retry: Boolean) = error("Unexpected key")
-        override fun passphrase(c: Connection, retry: Boolean) = error("Unexpected passphrase")
         override fun rejected(c: Connection, password: Boolean, privateKey: Boolean, passphrase: Boolean) = Unit
         override fun trustNewHostKey(c: Connection, key: TrustedHostKey) = false
     }

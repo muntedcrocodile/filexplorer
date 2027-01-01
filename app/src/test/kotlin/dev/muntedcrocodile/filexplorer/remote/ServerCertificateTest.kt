@@ -119,12 +119,9 @@ class ServerCertificateTest {
         override fun close() = listener.close()
     }
 
-    private object Login : RemoteCredentials {
+    private object Login : NoSignIn() {
         override fun password(c: Connection, retry: Boolean) = "pw"
-        override fun privateKey(c: Connection, retry: Boolean): String = error("Not used")
-        override fun passphrase(c: Connection, retry: Boolean): String = error("Not used")
         override fun rejected(c: Connection, password: Boolean, privateKey: Boolean, passphrase: Boolean) = Unit
-        override fun trustNewHostKey(c: Connection, key: TrustedHostKey): Boolean = error("Not used")
     }
 
     private fun connection(port: Int, ca: String) = Connection("dav", Protocol.WEBDAV, "NAS", "127.0.0.1", port, username = "me", caCertificatePem = ca)

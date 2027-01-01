@@ -24,12 +24,11 @@ import dev.muntedcrocodile.filexplorer.remote.Protocol
 import dev.muntedcrocodile.filexplorer.remote.ProtocolSession
 import dev.muntedcrocodile.filexplorer.remote.Remote
 import dev.muntedcrocodile.filexplorer.remote.RemoteCancellation
-import dev.muntedcrocodile.filexplorer.remote.RemoteCredentials
+import dev.muntedcrocodile.filexplorer.remote.NoSignIn
 import dev.muntedcrocodile.filexplorer.remote.RemoteFileSystem
 import dev.muntedcrocodile.filexplorer.remote.RemoteStat
 import dev.muntedcrocodile.filexplorer.remote.SessionPool
 import dev.muntedcrocodile.filexplorer.remote.SmbSession
-import dev.muntedcrocodile.filexplorer.remote.TrustedHostKey
 import dev.muntedcrocodile.filexplorer.remote.WebDavCollections
 import dev.muntedcrocodile.filexplorer.remote.sftpCapabilities
 import dev.muntedcrocodile.filexplorer.thumbs.remote.JobPressure
@@ -272,14 +271,7 @@ class JobCancelTest {
         }
 
         init {
-            val credentials = object : RemoteCredentials {
-                override fun password(c: Connection, retry: Boolean) = error("Unexpected prompt")
-                override fun privateKey(c: Connection, retry: Boolean) = error("Unexpected prompt")
-                override fun passphrase(c: Connection, retry: Boolean) = error("Unexpected prompt")
-                override fun rejected(c: Connection, password: Boolean, privateKey: Boolean, passphrase: Boolean) = error("Rejected")
-                override fun trustNewHostKey(c: Connection, key: TrustedHostKey) = error("Unexpected prompt")
-            }
-            val pool = SessionPool({ profile }, credentials, scheduleReaper = false, opener = { connections.incrementAndGet(); Session() }).also { pools.add(it) }
+            val pool = SessionPool({ profile }, NoSignIn(), scheduleReaper = false, opener = { connections.incrementAndGet(); Session() }).also { pools.add(it) }
             FileSystems.register(object : FileSystem by RemoteFileSystem(pool) {
                 override fun handles(location: Location) = location is Location.Remote && location.connectionId == id
             })

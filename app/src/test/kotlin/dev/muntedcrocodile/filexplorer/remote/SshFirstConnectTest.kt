@@ -17,13 +17,11 @@ class SshFirstConnectTest {
     private class Credentials(
         private val server: FakeSshServer,
         private val answer: (TrustedHostKey) -> Boolean,
-    ) : RemoteCredentials {
+    ) : NoSignIn() {
         val asked = mutableListOf<TrustedHostKey>()
         /** Connections open on the server when sign-in started. Null = never got that far. */
         var openAtSignIn: Int? = null
 
-        override fun password(c: Connection, retry: Boolean): String = error("Unexpected password request")
-        override fun passphrase(c: Connection, retry: Boolean): String = error("Unexpected passphrase request")
         override fun rejected(c: Connection, password: Boolean, privateKey: Boolean, passphrase: Boolean) = Unit
         override fun privateKey(c: Connection, retry: Boolean): String {
             openAtSignIn = server.open
