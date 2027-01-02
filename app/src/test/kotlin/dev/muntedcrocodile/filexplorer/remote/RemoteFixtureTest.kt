@@ -82,14 +82,17 @@ class RemoteFixtureTest {
         private val passphrase: String? = null,
         private val expectedFingerprint: String? = null,
     ) : RemoteCredentials {
-        val rejectedPasswords = mutableListOf<Boolean>()
+        val rejected = mutableListOf<SecretKind>()
+        /** Each question, and whether it came again after a wrong answer. */
+        val asked = mutableListOf<Pair<SecretKind, Boolean>>()
         var trusted: TrustedHostKey? = null
         private val secrets = Secrets(password, key, passphrase)
         override fun secret(c: Connection, kind: SecretKind, retry: Boolean): String {
+            asked += kind to retry
             if (retry && kind != SecretKind.PRIVATE_KEY) throw FsException(FsError.AUTH, "test: $kind rejected")
             return secrets[kind] ?: throw FsException(FsError.AUTH, "test: no $kind")
         }
-        override fun rejected(c: Connection, kind: SecretKind) { rejectedPasswords += kind == SecretKind.PASSWORD }
+        override fun rejected(c: Connection, kind: SecretKind) { rejected += kind }
         override fun trustNewHostKey(c: Connection, key: TrustedHostKey): Boolean {
             trusted = key
             return key.fingerprint == expectedFingerprint
@@ -279,9 +282,10 @@ class RemoteFixtureTest {
             assertTrue(c.isAuthenticated)
             SftpSession(conn, c).use { assertTrue(it.list("/data").isNotEmpty()) }
         }
-        try {
-            Ssh.connect(conn, FixedCredentials(null, key, "wrong-passphrase")); fail()
-        } catch (e: FsException) { assertEquals(FsError.AUTH, e.error) }
+        val wrong = FixedCredentials(null, key, "wrong-passphrase")
+        try { Ssh.connect(conn, wrong); fail() } catch (e: FsException) { assertEquals(FsError.AUTH, e.error) }
+        assertEquals("only the passphrase is wrong", listOf(SecretKind.PASSPHRASE), wrong.rejected)
+        assertEquals("the key is kept", listOf(SecretKind.PRIVATE_KEY to false, SecretKind.PASSPHRASE to false, SecretKind.PASSPHRASE to true), wrong.asked)
         // Unencrypted key: no passphrase is requested.
         Ssh.connect(conn, FixedCredentials(null, File(state, "secrets/client_key").readText(), null)).use { assertTrue(it.isAuthenticated) }
     }
@@ -289,7 +293,7 @@ class RemoteFixtureTest {
     @Test fun sftpWrongPasswordIsAuthError() {
         val creds = FixedCredentials("deliberately-wrong")
         try { Ssh.connect(sftpConn(), creds); fail() } catch (e: FsException) { assertEquals(FsError.AUTH, e.error) }
-        assertEquals(listOf(true), creds.rejectedPasswords)
+        assertEquals(listOf(SecretKind.PASSWORD), creds.rejected)
     }
 
     @Test fun hostKeyUnknownChangedAndDeclined() {

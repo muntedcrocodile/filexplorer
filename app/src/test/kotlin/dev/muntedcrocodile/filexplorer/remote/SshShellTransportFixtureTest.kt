@@ -28,6 +28,7 @@ class SshShellTransportFixtureTest {
         username = "fixture", hostKey = TrustedHostKey("ssh-ed25519", RemoteFixtureTest.fingerprintOf("ssh-host.pub")))
     private val credentials = object : NoSignIn() {
         override fun secret(c: Connection, kind: SecretKind, retry: Boolean): String {
+            check(kind == SecretKind.PASSWORD)
             check(!retry)
             return RemoteFixtureTest.secret("password")
         }

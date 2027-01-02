@@ -120,7 +120,10 @@ class ServerCertificateTest {
     }
 
     private object Login : NoSignIn() {
-        override fun secret(c: Connection, kind: SecretKind, retry: Boolean) = "pw"
+        override fun secret(c: Connection, kind: SecretKind, retry: Boolean): String {
+            check(kind == SecretKind.PASSWORD)
+            return "pw"
+        }
         override fun rejected(c: Connection, kind: SecretKind) = Unit
     }
 

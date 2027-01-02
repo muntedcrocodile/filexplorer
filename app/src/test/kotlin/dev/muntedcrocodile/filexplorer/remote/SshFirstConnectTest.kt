@@ -24,6 +24,7 @@ class SshFirstConnectTest {
 
         override fun rejected(c: Connection, kind: SecretKind) = Unit
         override fun secret(c: Connection, kind: SecretKind, retry: Boolean): String {
+            check(kind == SecretKind.PRIVATE_KEY)
             openAtSignIn = server.open
             throw FsException(FsError.AUTH, SIGN_IN)
         }

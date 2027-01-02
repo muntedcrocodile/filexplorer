@@ -60,7 +60,10 @@ class LocalNetworkTest {
 
     private class FixedLogin : NoSignIn() {
         var asked = 0
-        override fun secret(c: Connection, kind: SecretKind, retry: Boolean) = "pw${++asked}"
+        override fun secret(c: Connection, kind: SecretKind, retry: Boolean): String {
+            check(kind == SecretKind.PASSWORD)
+            return "pw${++asked}"
+        }
         override fun rejected(c: Connection, kind: SecretKind) = Unit
         override fun trustNewHostKey(c: Connection, key: TrustedHostKey) = false
     }
@@ -452,5 +455,18 @@ class LocalNetworkTest {
         assertEquals("pw1", login.forAttempt().secret(conn, SecretKind.PASSWORD, retry = false))
         assertEquals("pw1", login.forAttempt().secret(conn, SecretKind.PASSWORD, retry = false))
         assertEquals("pw2", login.secret(conn, SecretKind.PASSWORD, retry = true))
+    }
+
+    @Test fun aTypedPasswordIsOnlyRememberedAsThePassword() {
+        var asked = 0
+        val login = OneAttempt(object : NoSignIn() {
+            override fun secret(c: Connection, kind: SecretKind, retry: Boolean) = "$kind ${++asked}"
+        })
+        fun ask(kind: SecretKind) = login.secret(conn, kind, retry = false)
+        assertEquals("PRIVATE_KEY 1", ask(SecretKind.PRIVATE_KEY))
+        assertEquals("PASSWORD 2", ask(SecretKind.PASSWORD))
+        assertEquals("PRIVATE_KEY 3", ask(SecretKind.PRIVATE_KEY))
+        assertEquals("PASSPHRASE 4", ask(SecretKind.PASSPHRASE))
+        assertEquals("PASSWORD 2", ask(SecretKind.PASSWORD))
     }
 }

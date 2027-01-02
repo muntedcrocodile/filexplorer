@@ -60,6 +60,7 @@ class SshTerminalTest {
 
     private val credentials = object : NoSignIn() {
         override fun secret(c: Connection, kind: SecretKind, retry: Boolean): String {
+            check(kind == SecretKind.PASSWORD)
             entered.countDown()
             resume.expect()
             return ""
@@ -135,7 +136,10 @@ class SshTerminalTest {
 
     private val rejections = mutableListOf<Boolean>()
     private val saved = object : NoSignIn() {
-        override fun secret(c: Connection, kind: SecretKind, retry: Boolean) = "saved"
+        override fun secret(c: Connection, kind: SecretKind, retry: Boolean): String {
+            check(kind == SecretKind.PASSWORD)
+            return "saved"
+        }
         override fun rejected(c: Connection, kind: SecretKind) { rejections.add(kind == SecretKind.PASSWORD) }
         override fun trustNewHostKey(c: Connection, key: TrustedHostKey) = false
     }
