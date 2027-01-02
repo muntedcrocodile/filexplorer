@@ -3,6 +3,8 @@ package dev.muntedcrocodile.filexplorer.archive
 
 import dev.muntedcrocodile.filexplorer.fs.FileSystem
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
+import dev.muntedcrocodile.filexplorer.fs.FsError
+import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
 import dev.muntedcrocodile.filexplorer.jobs.JobContext
@@ -36,7 +38,7 @@ class ArchiveCreatePauseTest {
     private val fake = FakeJobContext()
 
     /** Drops the connection [drops] times, each after the first bytes of a stream, for [pauseMs]. */
-    private fun create(drops: Int, pauseMs: Long, whilePaused: () -> Unit = {}): Throwable? = runBlocking {
+    private fun create(drops: Int, pauseMs: Long, before: List<Location> = emptyList(), whilePaused: () -> Unit = {}): Throwable? = runBlocking {
         val file = Files.write(root.resolve("source"), bytes)
         val source = Location.Remote(UUID.randomUUID().toString(), file.toString())
         FileSystems.register(object : FileSystem by FakeProviderFileSystem {
@@ -68,7 +70,7 @@ class ArchiveCreatePauseTest {
                 if (breaks) connection++
             }
         }
-        runCatching { CreateJob.run(CreateJob.spec(listOf(source), out.loc(), "a.zip", ArchiveFormat.ZIP, null), ctx) }
+        runCatching { CreateJob.run(CreateJob.spec(before + source, out.loc(), "a.zip", ArchiveFormat.ZIP, null), ctx) }
             .exceptionOrNull()
     }
 
@@ -121,6 +123,33 @@ class ArchiveCreatePauseTest {
         assertTrue(out.toFile().list()!!.isEmpty())
         CreateJob.run(spec, fake)
         assertCreated()
+    }
+
+    /** A file stored before the one whose stream breaks. Only its [failing]th opening fails. */
+    private fun other(failing: Int): Location {
+        val file = Location.Remote(UUID.randomUUID().toString(), Files.writeString(root.resolve("other"), "other").toString())
+        var opened = 0
+        FileSystems.register(object : FileSystem by FakeProviderFileSystem {
+            override fun handles(location: Location) = location == file
+            override fun openInput(location: Location, offset: Long): InputStream {
+                if (++opened == failing) throw FsException(FsError.ACCESS_DENIED, "Not allowed")
+                return FakeProviderFileSystem.openInput(location, offset)
+            }
+        })
+        return file
+    }
+
+    @Test fun whatTheFirstAttemptLeftOutStaysOut() {
+        assertNull(create(drops = 1, pauseMs = 1100, before = listOf(other(failing = 1))))
+        assertEquals(listOf("source"), ArchiveFileSystem.list(archiveRootOf(out.resolve("a.zip").loc())).entries.map { it.name })
+        assertEquals(listOf("other" to ItemOutcome.FAILED), fake.results.dropLast(1).map { it.name to it.outcome })
+        assertTrue(fake.results.last().message, fake.results.last().message.orEmpty().startsWith("1 items"))
+    }
+
+    @Test fun aFileThatTheFirstAttemptStoredIsNotLeftOutLater() {
+        assertEquals("Not allowed", create(drops = 1, pauseMs = 1100, before = listOf(other(failing = 2)))?.message)
+        assertTrue(out.toFile().list()!!.isEmpty())
+        assertTrue(fake.results.toString(), fake.results.isEmpty())
     }
 
     @Test fun sourceDroppedDuringAPauseIsReadAgain() {
