@@ -111,6 +111,12 @@ private fun Chip(label: String, selected: Boolean, onClick: () -> Unit) {
     )
 }
 
+/** Reads an archive for a dialog with what the tab [id] may use. */
+private suspend fun <T> inTab(id: String?, block: suspend () -> T): T = withContext(Dispatchers.IO) {
+    if (id != null) ArchivePasswords.withTab(id, block)
+    else withContext(Stopping.with(currentCoroutineContext()[Job])) { block() }
+}
+
 private fun messageOf(e: Throwable): String = (e as? FsException)?.userMessage ?: Ssh.lostText(e) ?: e.message ?: e.javaClass.simpleName
 
 // --- password ------------------------------------------------------------------
@@ -199,10 +205,9 @@ fun StagingConsentDialog(
     request: ArchiveStaging.Request, onReady: () -> Unit, onDismiss: () -> Unit, canSubmit: () -> Boolean = { true },
 ) {
     var current by remember { mutableStateOf(request) }
-    var copying by remember { mutableStateOf(false) }
     var copied by remember { mutableStateOf(0L) }
-    var error by remember { mutableStateOf<String?>(null) }
-    var job by remember { mutableStateOf<Job?>(null) }
+    val submission = rememberSubmission()
+    val copying = submission.busy
     // The names in a ZIP can be listed without its password, so this can be the first read that needs it.
     var locked by remember { mutableStateOf<PasswordNeeded?>(null) }
     val tab = request.owner?.takeIf { it.startsWith("tab:") }?.removePrefix("tab:")
@@ -210,45 +215,28 @@ fun StagingConsentDialog(
     val asked = remember(current, copying) { Any() }
     val answers = remember { PromptGuard<Any>() }
     fun cancel() { answers.answer(asked) {
-        job?.cancel()
-        ArchiveStaging.doneCopying(request.owner?.removePrefix("tab:"), job)
-        onDismiss()
+        submission.cancel { ArchiveStaging.doneCopying(tab, submission.work); onDismiss() }
     } }
-    val scope = rememberCoroutineScope()
     /** Null until it is known. */
     val decrypted by produceState<Boolean?>(null, current) {
         value = null
-        value = withContext(Dispatchers.IO) {
-            suspend fun look() = runCatching { ArchiveStaging.decrypted(current.container) }.getOrNull()
-            val owner = request.owner
-            if (owner != null) ArchivePasswords.withTab(owner.removePrefix("tab:")) { look() } else look()
-        }
+        value = inTab(tab) { runCatching { ArchiveStaging.decrypted(current.container) }.getOrNull() }
     }
 
     fun start() {
-        error = null
-        copying = true
         copied = 0
-        job = scope.launch {
+        submission.launch {
             try {
-                suspend fun copyAndCheck(): ArchiveStaging.Request? {
+                val next = inTab(tab) {
                     ArchiveStaging.stage(current) { c, _ -> copied = c }
                     // An inner archive may need its own copy next.
-                    return ArchiveStaging.needed(Location.Archive(request.container, ""))
-                        ?.takeIf { it.container != current.container }
+                    ArchiveStaging.needed(Location.Archive(request.container, ""))?.takeIf { it.container != current.container }
                 }
-                val next = withContext(Dispatchers.IO) {
-                    if (tab != null) ArchivePasswords.withTab(tab) { copyAndCheck() } else copyAndCheck()
-                }
-                copying = false
+                submission.stop()
                 if (next == null) onReady() else current = next
-            } catch (e: CancellationException) {
-                copying = false
-                throw e
-            } catch (e: Throwable) {
-                copying = false
-                locked = ArchiveErrors.passwordNeeded(e).takeIf { tab != null }
-                if (locked == null) error = messageOf(e)
+            } catch (e: FsException) {
+                locked = ArchiveErrors.passwordNeeded(e)?.takeIf { tab != null } ?: throw e
+                submission.stop()
             }
         }
     }
@@ -263,7 +251,7 @@ fun StagingConsentDialog(
     ArchiveDialog(
         title = "Copy ${visibleName(current.name)} to open it?",
         onDismiss = ::cancel,
-        confirm = { if (!copying) Action(if (error != null) "Try again" else "Copy and open") { answers.answer(asked) { start() } } },
+        confirm = { if (!copying) Action(if (submission.error != null) "Try again" else "Copy and open") { answers.answer(asked) { start() } } },
         dismiss = { Action("Cancel", onClick = ::cancel) },
     ) {
         ReadInFront(answers, asked)
@@ -280,7 +268,7 @@ fun StagingConsentDialog(
             }
             Muted("Copied ${formatBytes(copied)}")
         }
-        error?.let { Error(it) }
+        submission.error?.let { Error(it) }
     }
 }
 
@@ -304,8 +292,32 @@ internal class Submission(private val scope: CoroutineScope) {
         private set
     var committing by mutableStateOf(false)
         private set
+    /** From [launch] on. It ends with a failure, a cancelled work or [stop], but not with success, so that no job is started twice. */
+    var busy by mutableStateOf(false)
+        private set
+    var error by mutableStateOf<String?>(null)
+        private set
 
-    fun launch(block: suspend () -> Unit) { work = scope.launch { block() } }
+    fun launch(block: suspend () -> Unit) {
+        error = null
+        busy = true
+        work = scope.launch {
+            try {
+                block()
+            } catch (e: CancellationException) {
+                stop()                  // also when the work was cancelled below, and the dialog is still open
+                throw e
+            } catch (e: Throwable) {
+                stop(messageOf(e))
+            }
+        }
+    }
+
+    /** Lets the user confirm again, and shows [problem]. */
+    fun stop(problem: String? = null) {
+        error = problem
+        busy = false
+    }
 
     fun cancel(onDismiss: () -> Unit) {
         if (committing) return
@@ -330,6 +342,8 @@ private fun rememberSubmission(): Submission {
     val scope = rememberCoroutineScope()
     return remember { Submission(scope) }
 }
+
+private fun nameProblem(name: String): String? = try { validateName(name); null } catch (e: FsException) { e.userMessage }
 
 /** The same words as the job itself uses, before it starts. */
 internal fun overLimit(total: Long, maxBytes: Long): String? = if (total <= maxBytes) null else
@@ -363,16 +377,10 @@ fun ExtractDialog(
     var password by remember { mutableStateOf("") }
     var maxGiB by remember { mutableStateOf((ExtractJob.DEFAULT_MAX_BYTES shr 30).toString()) }
     var maxItems by remember { mutableStateOf(ExtractJob.DEFAULT_MAX_ENTRIES.toString()) }
-    var error by remember { mutableStateOf<String?>(null) }
-    var busy by remember { mutableStateOf(false) }
     val submission = rememberSubmission()
 
-    suspend fun <T> scoped(block: suspend () -> T): T =
-        withContext(Dispatchers.IO) { if (tabId != null) ArchivePasswords.withTab(tabId, block)
-            else withContext(Stopping.with(currentCoroutineContext()[Job])) { block() } }
-
     suspend fun probe() {
-        val outcome = scoped {
+        val outcome = inTab(tabId) {
             runCatching {
                 val copy = ArchiveStaging.needed(archive)
                 copy to (if (copy == null) ArchiveFileSystem.info(archive) else null)
@@ -393,60 +401,43 @@ fun ExtractDialog(
     val answers = remember { PromptGuard<Any>() }
 
     fun copyOuter(request: ArchiveStaging.Request) {
-        error = null
-        busy = true
         copied = 0
         submission.launch {
             try {
-                scoped { ArchiveStaging.stage(request) { c, _ -> copied = c } }
+                inTab(tabId) { ArchiveStaging.stage(request) { c, _ -> copied = c } }
                 approved = approved + request
                 loading = true
                 probe()
-                if (staging?.container == request.container) error = "Could not prepare " + request.name
-            } catch (e: Throwable) {
-                if (e is CancellationException) throw e
-                error = messageOf(e)
+                submission.stop(if (staging?.container == request.container) "Could not prepare " + request.name else null)
             } finally {
-                busy = false
                 copied = null
             }
         }
     }
 
     fun start() {
-        error = null
         val gib = maxGiB.trim().toLongOrNull()
         val items = maxItems.trim().toIntOrNull()
-        if (gib == null || gib !in 1..(Long.MAX_VALUE shr 30) || items == null || items <= 0) { error = "Limits must be positive whole numbers"; return }
-        if (members == null) info?.let { overLimit(it.totalSize, gib shl 30) }?.let { error = it; return }
-        if (newDir) {
-            try { validateName(dirName.trim()) } catch (e: FsException) { error = e.userMessage; return }
-        }
-        outerCopy?.let { copyOuter(it); return }
-        if ((needsPassword || info?.encrypted == true) && password.isEmpty()) { error = "Enter the archive password"; return }
-        busy = true
+        if (gib == null || gib !in 1..(Long.MAX_VALUE shr 30) || items == null || items <= 0) return submission.stop("Limits must be positive whole numbers")
+        if (members == null) info?.let { overLimit(it.totalSize, gib shl 30) }?.let { return submission.stop(it) }
+        if (newDir) nameProblem(dirName.trim())?.let { return submission.stop(it) }
+        outerCopy?.let { return copyOuter(it) }
+        if ((needsPassword || info?.encrypted == true) && password.isEmpty()) return submission.stop("Enter the archive password")
         submission.launch {
-            try {
-                val ref = password.takeIf { it.isNotEmpty() }?.toCharArray().usePassword { pw ->
-                    if (pw != null && staging == null) {
-                        val ok = scoped { ArchiveFileSystem.checkPassword(archive, pw) }
-                        if (!ok) { error = "That password is wrong"; busy = false; return@launch }
-                    }
-                    pw?.let { ArchivePasswords.remember(it) }
+            val ref = password.takeIf { it.isNotEmpty() }?.toCharArray().usePassword { pw ->
+                if (pw != null && staging == null && !inTab(tabId) { ArchiveFileSystem.checkPassword(archive, pw) }) {
+                    return@launch submission.stop("That password is wrong")
                 }
-                password = ""
-                val spec = ExtractJob.spec(
-                    archive = archive, members = members, destination = defaultDestination,
-                    newDirectory = if (newDir) dirName.trim() else null, passwordRef = ref,
-                    maxBytes = gib shl 30, maxEntries = items, copyRequest = staging, copyRequests = approved,
-                )
-                submission.commit(onStarted) {
-                    ExtractJob.submit(archive, spec, tabId).also { ArchiveStaging.doneCopying(tabId) } // the job has them now
-                }
-            } catch (e: Throwable) {
-                if (e is CancellationException) throw e
-                error = messageOf(e)
-                busy = false
+                pw?.let { ArchivePasswords.remember(it) }
+            }
+            password = ""
+            val spec = ExtractJob.spec(
+                archive = archive, members = members, destination = defaultDestination,
+                newDirectory = if (newDir) dirName.trim() else null, passwordRef = ref,
+                maxBytes = gib shl 30, maxEntries = items, copyRequest = staging, copyRequests = approved,
+            )
+            submission.commit(onStarted) {
+                ExtractJob.submit(archive, spec, tabId).also { ArchiveStaging.doneCopying(tabId) } // the job has them now
             }
         }
     }
@@ -456,7 +447,7 @@ fun ExtractDialog(
         onDismiss = { submission.cancel { ArchiveStaging.doneCopying(tabId, submission.work); onDismiss() } },
         confirm = {
             Action(when { outerCopy != null -> "Copy " + visibleName(outerCopy.name); staging != null -> "Copy and extract"; else -> "Extract" },
-                enabled = !loading && !busy && loadError == null) { answers.answer(asked) { start() } }
+                enabled = !loading && !submission.busy && loadError == null) { answers.answer(asked) { start() } }
         },
         dismiss = { Action("Cancel", enabled = !submission.committing) { submission.cancel(onDismiss) } },
     ) {
@@ -490,7 +481,7 @@ fun ExtractDialog(
             Field(maxGiB, { maxGiB = it }, "GiB", Modifier.width(96.dp), number = true)
             Field(maxItems, { maxItems = it }, "Items", Modifier.width(140.dp), number = true)
         }
-        error?.let { Error(it) }
+        submission.error?.let { Error(it) }
     }
 }
 
@@ -508,9 +499,6 @@ fun CreateArchiveDialog(
     var encrypt by remember { mutableStateOf(false) }
     var password by remember { mutableStateOf("") }
     var confirm by remember { mutableStateOf("") }
-    var error by remember { mutableStateOf<String?>(null) }
-    var busy by remember { mutableStateOf(false) }
-
     val submission = rememberSubmission()
 
     fun choose(f: ArchiveFormat) {
@@ -521,31 +509,23 @@ fun CreateArchiveDialog(
     }
 
     fun start() {
-        error = null
         val finalName = name.trim()
-        try { validateName(finalName) } catch (e: FsException) { error = e.userMessage; return }
-        if (encrypt && password.isEmpty()) { error = "Enter a password"; return }
-        if (encrypt && password != confirm) { error = "The passwords do not match"; return }
-        busy = true
+        nameProblem(finalName)?.let { return submission.stop(it) }
+        if (encrypt && password.isEmpty()) return submission.stop("Enter a password")
+        if (encrypt && password != confirm) return submission.stop("The passwords do not match")
         submission.launch {
-            try {
-                val ref = if (encrypt) password.toCharArray().usePassword { ArchivePasswords.remember(it!!) } else null
-                password = ""
-                confirm = ""
-                val spec = CreateJob.spec(sources, destinationDir, finalName, format, ref)
-                submission.commit(onStarted) { CreateJob.submit(spec, tabId) }
-            } catch (e: Throwable) {
-                if (e is CancellationException) throw e
-                error = messageOf(e)
-                busy = false
-            }
+            val ref = if (encrypt) password.toCharArray().usePassword { ArchivePasswords.remember(it!!) } else null
+            password = ""
+            confirm = ""
+            val spec = CreateJob.spec(sources, destinationDir, finalName, format, ref)
+            submission.commit(onStarted) { CreateJob.submit(spec, tabId) }
         }
     }
 
     ArchiveDialog(
         title = "Create archive",
         onDismiss = { submission.cancel(onDismiss) },
-        confirm = { Action("Create", enabled = !busy) { start() } },
+        confirm = { Action("Create", enabled = !submission.busy) { start() } },
         dismiss = { Action("Cancel", enabled = !submission.committing) { submission.cancel(onDismiss) } },
     ) {
         Line(if (sources.size == 1) visibleName(sources[0].name) else "${sources.size} items")
@@ -563,6 +543,6 @@ fun CreateArchiveDialog(
             }
         }
         Muted("Links are stored as links. Devices, FIFOs and sockets are left out.")
-        error?.let { Error(it) }
+        submission.error?.let { Error(it) }
     }
 }
