@@ -7,6 +7,7 @@ import dev.muntedcrocodile.filexplorer.remote.Connection
 import dev.muntedcrocodile.filexplorer.remote.Protocol
 import dev.muntedcrocodile.filexplorer.remote.NoSignIn
 import dev.muntedcrocodile.filexplorer.remote.RemoteCredentials
+import dev.muntedcrocodile.filexplorer.remote.SecretKind
 import dev.muntedcrocodile.filexplorer.remote.Ssh
 import dev.muntedcrocodile.filexplorer.remote.SshShellTransport
 import dev.muntedcrocodile.filexplorer.remote.TerminalChannel
@@ -58,12 +59,13 @@ class SshTerminalTest {
     private fun exit(code: Int) { exits.add(code); exited.countDown() }
 
     private val credentials = object : NoSignIn() {
-        override fun password(c: Connection, retry: Boolean): String {
+        override fun secret(c: Connection, kind: SecretKind, retry: Boolean): String {
+            check(kind == SecretKind.PASSWORD)
             entered.countDown()
             resume.expect()
             return ""
         }
-        override fun rejected(c: Connection, password: Boolean, privateKey: Boolean, passphrase: Boolean) = Unit
+        override fun rejected(c: Connection, kind: SecretKind) = Unit
         override fun trustNewHostKey(c: Connection, key: TrustedHostKey) = false
     }
 
@@ -134,8 +136,11 @@ class SshTerminalTest {
 
     private val rejections = mutableListOf<Boolean>()
     private val saved = object : NoSignIn() {
-        override fun password(c: Connection, retry: Boolean) = "saved"
-        override fun rejected(c: Connection, password: Boolean, privateKey: Boolean, passphrase: Boolean) { rejections.add(password) }
+        override fun secret(c: Connection, kind: SecretKind, retry: Boolean): String {
+            check(kind == SecretKind.PASSWORD)
+            return "saved"
+        }
+        override fun rejected(c: Connection, kind: SecretKind) { rejections.add(kind == SecretKind.PASSWORD) }
         override fun trustNewHostKey(c: Connection, key: TrustedHostKey) = false
     }
 
@@ -205,7 +210,7 @@ class SshTerminalTest {
     }
 
     @Test fun closeInterruptsCredentialWait() {
-        val t = transport { c, source, _ -> source.password(c, false); error("Authentication continued") }
+        val t = transport { c, source, _ -> source.secret(c, SecretKind.PASSWORD, false); error("Authentication continued") }
         t.start(80, 24, { _, _ -> }, ::exit)
         entered.expect()
         t.close()

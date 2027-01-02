@@ -27,11 +27,12 @@ class SshShellTransportFixtureTest {
         System.getenv("FILEXPLORER_SSH_FIXTURE_PORT")?.toInt() ?: 22222,
         username = "fixture", hostKey = TrustedHostKey("ssh-ed25519", RemoteFixtureTest.fingerprintOf("ssh-host.pub")))
     private val credentials = object : NoSignIn() {
-        override fun password(c: Connection, retry: Boolean): String {
+        override fun secret(c: Connection, kind: SecretKind, retry: Boolean): String {
+            check(kind == SecretKind.PASSWORD)
             check(!retry)
             return RemoteFixtureTest.secret("password")
         }
-        override fun rejected(c: Connection, password: Boolean, privateKey: Boolean, passphrase: Boolean) = Unit
+        override fun rejected(c: Connection, kind: SecretKind) = Unit
         override fun trustNewHostKey(c: Connection, key: TrustedHostKey) = false
     }
     private val error = MutableStateFlow<String?>(null)
@@ -105,9 +106,9 @@ class SshShellTransportFixtureTest {
         val source = object : RemoteCredentials by credentials {
             // One attempt only. Delegating forAttempt would return the base and drop these overrides.
             override fun forAttempt() = this
-            override fun password(c: Connection, retry: Boolean) =
-                credentials.password(c, retry).also { provided.set(true) }
-            override fun rejected(c: Connection, password: Boolean, privateKey: Boolean, passphrase: Boolean) {
+            override fun secret(c: Connection, kind: SecretKind, retry: Boolean) =
+                credentials.secret(c, kind, retry).also { provided.set(true) }
+            override fun rejected(c: Connection, kind: SecretKind) {
                 rejected.incrementAndGet()
             }
         }
@@ -158,10 +159,10 @@ class SshShellTransportFixtureTest {
         val source = object : RemoteCredentials by credentials {
             // One attempt only. Delegating forAttempt would return the base and drop these overrides.
             override fun forAttempt() = this
-            override fun password(c: Connection, retry: Boolean) =
-                if (retry) credentials.password(c, false) else "invalid-fixture-password"
-            override fun rejected(c: Connection, password: Boolean, privateKey: Boolean, passphrase: Boolean) {
-                if (password) rejected.incrementAndGet()
+            override fun secret(c: Connection, kind: SecretKind, retry: Boolean) =
+                if (retry) credentials.secret(c, kind, false) else "invalid-fixture-password"
+            override fun rejected(c: Connection, kind: SecretKind) {
+                if (kind == SecretKind.PASSWORD) rejected.incrementAndGet()
             }
         }
         Ssh.connect(conn, source).use { assertTrue(it.isAuthenticated) }
@@ -174,10 +175,10 @@ class SshShellTransportFixtureTest {
         val tab = start("/data", object : RemoteCredentials by credentials {
             // One attempt only. Delegating forAttempt would return the base and drop these overrides.
             override fun forAttempt() = this
-            override fun password(c: Connection, retry: Boolean): String {
+            override fun secret(c: Connection, kind: SecretKind, retry: Boolean): String {
                 waiting.countDown()
                 release.await(30, TimeUnit.SECONDS)
-                return credentials.password(c, retry)
+                return credentials.secret(c, kind, retry)
             }
         })
         try {

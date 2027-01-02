@@ -26,6 +26,7 @@ import dev.muntedcrocodile.filexplorer.remote.RemoteFileSystem
 import dev.muntedcrocodile.filexplorer.remote.RemotePrompt
 import dev.muntedcrocodile.filexplorer.remote.RemotePrompts
 import dev.muntedcrocodile.filexplorer.remote.RemoteStat
+import dev.muntedcrocodile.filexplorer.remote.SecretKind
 import dev.muntedcrocodile.filexplorer.remote.forgetPassword
 import dev.muntedcrocodile.filexplorer.remote.path
 import dev.muntedcrocodile.filexplorer.remote.Secrets
@@ -98,7 +99,7 @@ class CancelledSignInTest {
         private val sessions = CopyOnWriteArrayList<Session>()
         val pool = SessionPool(store::get, credentials, scheduleReaper = false, opener = { c ->
             credentials.signIn(c) { login ->
-                assertEquals("right", login.password(c, retry = false))
+                assertEquals("right", login.secret(c, SecretKind.PASSWORD, retry = false))
                 login.authenticated(c)
                 Session()
             }

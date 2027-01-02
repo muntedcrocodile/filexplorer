@@ -122,10 +122,10 @@ internal fun <T> RemoteCredentials.withPassword(c: Connection, before: () -> Uni
     repeat(3) { attempt ->
         before()
         try {
-            return login(password(c, retry = attempt > 0))
+            return login(secret(c, SecretKind.PASSWORD, retry = attempt > 0))
         } catch (e: PasswordRejected) {
             RemoteCancellation.current?.check()
-            rejected(c, password = true)
+            rejected(c, SecretKind.PASSWORD)
             refusal = e
         }
     }

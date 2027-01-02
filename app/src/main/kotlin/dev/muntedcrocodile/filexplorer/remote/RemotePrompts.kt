@@ -153,19 +153,13 @@ interface RemoteCredentials {
      * Called on the requesting thread. The other protocols send it as part of their sign-in.
      */
     fun sendingPassword(c: Connection) {}
-    /** Password for [c]; [retry] = the previous one was rejected. Throws AUTH when the user cancels. */
-    fun password(c: Connection, retry: Boolean): String
-    fun privateKey(c: Connection, retry: Boolean): String
-    fun passphrase(c: Connection, retry: Boolean): String
-    /** Forget a credential the server rejected. */
-    fun rejected(c: Connection, password: Boolean = false, privateKey: Boolean = false, passphrase: Boolean = false)
+    /** The secret for [c]; [retry] = the previous one was rejected. Throws AUTH when the user cancels. */
+    fun secret(c: Connection, kind: SecretKind, retry: Boolean): String
+    /** Forget a secret that was wrong. */
+    fun rejected(c: Connection, kind: SecretKind)
     /** Unknown server key: ask the user. True = trusted (and remembered). */
     fun trustNewHostKey(c: Connection, key: TrustedHostKey): Boolean
 }
-
-internal fun secretKinds(password: Boolean, privateKey: Boolean, passphrase: Boolean): Set<SecretKind> =
-    setOfNotNull(SecretKind.PASSWORD.takeIf { password }, SecretKind.PRIVATE_KEY.takeIf { privateKey },
-        SecretKind.PASSPHRASE.takeIf { passphrase })
 
 /** Uses session/saved credentials first, then asks through [RemotePrompts]. */
 class InteractiveCredentials(private val store: ConnectionStore) : RemoteCredentials {
@@ -254,12 +248,8 @@ class InteractiveCredentials(private val store: ConnectionStore) : RemoteCredent
         turn = null
     }
 
-    override fun password(c: Connection, retry: Boolean) = secret(c, SecretKind.PASSWORD, retry)
-    override fun privateKey(c: Connection, retry: Boolean) = secret(c, SecretKind.PRIVATE_KEY, retry)
-    override fun passphrase(c: Connection, retry: Boolean) = secret(c, SecretKind.PASSPHRASE, retry)
-
     /** The stored secret, or the user's answer. Has the turn whenever the stored one is not known to be right. */
-    private fun secret(c: Connection, kind: SecretKind, retry: Boolean): String {
+    override fun secret(c: Connection, kind: SecretKind, retry: Boolean): String {
         if (!proven) takeTurn(c)
         snapshot(c).secrets[kind]?.takeIf { !retry }?.let { return it }
         checkMayAsk(c)
@@ -282,10 +272,10 @@ class InteractiveCredentials(private val store: ConnectionStore) : RemoteCredent
         }
     }
 
-    override fun rejected(c: Connection, password: Boolean, privateKey: Boolean, passphrase: Boolean) {
+    override fun rejected(c: Connection, kind: SecretKind) {
         RemoteCancellation.current?.check()
         val used = original ?: return
-        val kinds = secretKinds(password, privateKey, passphrase)
+        val kinds = setOf(kind)
         // Failed prompt answers never reached the store.
         original = store.forget(c, used.revision, kinds - entered.kinds)?.let(::Mark)
             ?: throw FsException(FsError.AUTH, "Credentials changed. Sign in again.")

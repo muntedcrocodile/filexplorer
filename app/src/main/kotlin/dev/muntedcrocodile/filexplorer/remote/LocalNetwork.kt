@@ -328,6 +328,7 @@ internal class OneAttempt(private val login: RemoteCredentials) : RemoteCredenti
 
     override fun forAttempt(): RemoteCredentials = this
 
-    override fun password(c: Connection, retry: Boolean): String =
-        typed?.takeUnless { retry } ?: login.password(c, retry).also { typed = it }
+    override fun secret(c: Connection, kind: SecretKind, retry: Boolean): String =
+        if (kind != SecretKind.PASSWORD) login.secret(c, kind, retry)
+        else typed?.takeUnless { retry } ?: login.secret(c, kind, retry).also { typed = it }
 }

@@ -120,8 +120,11 @@ class ServerCertificateTest {
     }
 
     private object Login : NoSignIn() {
-        override fun password(c: Connection, retry: Boolean) = "pw"
-        override fun rejected(c: Connection, password: Boolean, privateKey: Boolean, passphrase: Boolean) = Unit
+        override fun secret(c: Connection, kind: SecretKind, retry: Boolean): String {
+            check(kind == SecretKind.PASSWORD)
+            return "pw"
+        }
+        override fun rejected(c: Connection, kind: SecretKind) = Unit
     }
 
     private fun connection(port: Int, ca: String) = Connection("dav", Protocol.WEBDAV, "NAS", "127.0.0.1", port, username = "me", caCertificatePem = ca)

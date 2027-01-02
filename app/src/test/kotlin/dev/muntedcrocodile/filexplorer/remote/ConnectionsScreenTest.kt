@@ -107,7 +107,7 @@ class ConnectionsScreenTest {
                 withContext(Dispatchers.IO) {
                     withRemoteCancellation {
                         try {
-                            login.password(c, false)
+                            login.secret(c, SecretKind.PASSWORD, false)
                             login.authenticated(c)
                         } finally {
                             login.ended(c, null)
@@ -132,11 +132,10 @@ class ConnectionsScreenTest {
     @Test fun cancellingTheSignInQuestionIsNotAnError() {
         store.save(saved)
         val c = store.get(saved.id)!!
-        val ask = listOf<(RemoteCredentials) -> String>({ it.password(c, false) }, { it.privateKey(c, false) }, { it.passphrase(c, false) })
-        for (question in ask) {
+        for (kind in SecretKind.entries) {
             val error = runBlocking {
                 withTimeout(5000) {
-                    val reply = async(Dispatchers.IO) { runCatching { InteractiveCredentials(store).signIn(c, question) }.exceptionOrNull() }
+                    val reply = async(Dispatchers.IO) { runCatching { InteractiveCredentials(store).signIn(c) { it.secret(c, kind, false) } }.exceptionOrNull() }
                     RemotePrompts.answer(RemotePrompts.pending.first { it.isNotEmpty() }.single().id, PromptAnswer.Cancel)
                     reply.await()
                 }
