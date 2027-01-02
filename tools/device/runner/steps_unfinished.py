@@ -11,6 +11,7 @@ import shutil
 
 from app import UNREACHABLE, JobWaits
 from checks import Unclear, leftovers
+from frame import IDENTITY, installed_apk
 from phone import SHOWN_WORK, WORK
 from steps_connections import ensure, server_folder
 from steps_cut_off import ASIDE, CUT, HIDDEN, RESTORED, older_files, phase_of, settled, still_there, told_right
@@ -23,7 +24,7 @@ from world import FilesLost, StepFailed
 STATE = "unfinished.json"
 APP_STATE = "app-state-before.txt"
 TIMES = "unfinished-times.txt"
-UNFINISHED_FILES = (STATE, APP_STATE)
+UNFINISHED_FILES = (STATE, APP_STATE, IDENTITY)
 SAME = ("uid", "firstInstallTime", "dataDir", "signer", "allFilesAccess")
 TRIES = 3                      # the phase can last only milliseconds
 
@@ -121,7 +122,7 @@ def unfinished_before(run):
     with run.step("J-replace", "A Replace on SFTP, cut off by a force-stop while the older file is aside. The app stays closed") as notes:
         state = leave_replace(run, notes)
         notes.append(run.helper("app-state.sh", "snapshot", "before").splitlines()[-1])
-        (run.folder / STATE).write_text(json.dumps({"copy": line, "replace": state, "planned": times, "boot": run.phone.shell(BOOT).strip(), "storage": run.phone.shell(STORAGE).strip()}))
+        (run.folder / STATE).write_text(json.dumps({"copy": line, "kept": settled(run, "sftp", "kept"), "replace": state, "planned": times, "boot": run.phone.shell(BOOT).strip(), "storage": run.phone.shell(STORAGE).strip()}))
         run.report.fact("Unfinished jobs", "Now install the new build over this one with `adb install -r`, don't open the app, restart the phone if the test asks for it, then run unfinished-after with --before and this folder.")
 
 
@@ -151,6 +152,12 @@ def on_server(run, there, folder, old, new):
     return "; ".join(f"{name}, {size(name)} bytes, {which.get(value, 'neither file')}" for name, value in sorted(there.items())) or "nothing"
 
 
+def source_is_whole(run, new, when):
+    source = run.phone.tree().get("cut/new/big.bin", "missing")
+    if source != new:
+        raise FilesLost(f"the source of the Replace on the phone is not complete {when}: {source}")
+
+
 def ends_replace(run, title, notes):
     """The Replace goes on by itself. Only when the app says that the server can't be reached, Resume is tapped, once: the script saw the server before."""
     try:
@@ -170,7 +177,7 @@ def unfinished_after(run):
     state = json.loads((run.before / STATE).read_text())
     left, title = state["replace"], copy_title(run)
     folder, old, new = left["folder"], left["old"], left["new"]
-    with run.step("J-same", "The same installation, with its data", alone=True) as notes:
+    with run.step("J-same", "Another APK than before, in the same installation, with its data", alone=True) as notes:
         shutil.copy(run.before / APP_STATE, run.folder)
         run.helper("app-state.sh", "snapshot", "after")
         before, after = (read_state(run.folder / f"app-state-{label}.txt") for label in ("before", "after"))
@@ -179,11 +186,17 @@ def unfinished_after(run):
             raise Unclear(f"not told by the phone: {', '.join(missing)}")
         if changed := [name for name in SAME if before[name] != after[name]]:
             raise StepFailed(f"not the same installation: {', '.join(changed)}")
+        if installed_apk(run.before) == installed_apk(run.folder):
+            raise Unclear("not tested: the APK is the one from before, so nobody installed the newer version")
     with run.step("J-there", "The files are as the older version left them"):
         run.watch("sftp")
         want, copied = hashes(small_files()), run.world.part("sftp", "kept")
         if run.world.part("phone", "kept") != want or any(want.get(name) != value for name, value in copied.items() if name not in leftovers(copied)):
             raise FilesLost("a file of the paused copy is not as before")
+        if lost := sorted(name for name, value in state["kept"].items() if name not in leftovers(state["kept"]) and copied.get(name) != value):
+            raise FilesLost(f"the server had these files of the paused copy before the update: {', '.join(lost[:20])}")
+        if copied != state["kept"]:
+            raise Unclear("the paused copy has other files on the server than before the update")
         there = settled(run, "sftp", folder)
         still_there(there, old, new)
         if there != left["there"]:
@@ -198,9 +211,9 @@ def unfinished_after(run):
             notes.append(restarted(run, state))
             wait_for_other_times(run, state["planned"], copied, notes)
     with run.step("J-replaced", "The newer version ends the Replace: the original or the new file is complete under its name", alone=True) as notes:
+        source_is_whole(run, new, "before the Replace went on")
         run.replacing = lambda: still_there(settled(run, "sftp", folder), old, new)
-        source = run.phone.tree().get("cut/new/big.bin", "missing")
-        notes += [f"SHA-256 of the old file {old}, of the new file {new}, of the source on the phone {source}", f"on the server before: {on_server(run, there, folder, old, new)}"]
+        notes += [f"SHA-256 of the old file {old}, of the new file {new} and its source on the phone", f"on the server before: {on_server(run, there, folder, old, new)}"]
         try:
             line = ends_replace(run, replace_title(run, folder), notes)
             results = app.results()
@@ -212,6 +225,7 @@ def unfinished_after(run):
         there = settled(run, "sftp", folder)
         told_right(line, results, there, old, new)
         run.replacing = None
+        source_is_whole(run, new, "after the Replace")
         if not (there["big.bin"] == new or any(RESTORED.search(each) for each in results)):
             raise StepFailed("the original is back, but the job does not say so")
         run.world.drop("sftp", folder)
