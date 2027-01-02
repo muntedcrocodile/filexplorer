@@ -99,6 +99,11 @@ data class JobSnapshot(
     val pausedOnLoad: Boolean = false,
     /** Derived once from the immutable spec. Not part of the journal format. */
     val remoteBindings: List<Location.Remote> = emptyList(),
+    /**
+     * The folders a paused job can't confirm, when there are too many to name in [current]. Resume must show
+     * them all first. Derived from the job's state, not a part of the snapshot in the journal.
+     */
+    val foldersToCheck: List<String> = emptyList(),
     /** How many [results] failed or were skipped, so that a screen need not count them. Not part of the journal format. */
     val failedItems: Int = results.count { it.outcome == ItemOutcome.FAILED },
     val skippedItems: Int = results.count { it.outcome == ItemOutcome.SKIPPED },
@@ -190,16 +195,18 @@ internal open class InvalidCheckpoint(
 
 /**
  * An uncertain checkpoint that an explicit Resume may confirm. The pause shows [prompt],
- * which must say what Resume will do and name exactly the [requested] items. With the
- * pause the queue records [RESUME_CONFIRMATION] as {"requested": [...], "given": [...]},
- * keeping the worker's earlier [given] items. Only the user's Resume moves requested
- * items to given. The worker consumes the record when it proceeds and pauses again on
- * any later uncertainty.
+ * which must say what Resume will do and name exactly the [requested] items. If they are
+ * too many for that, [names] has the name of each, and Resume counts only for a user who was
+ * shown that list ([JobSnapshot.foldersToCheck]). With the pause the queue records
+ * [RESUME_CONFIRMATION] as {"requested": [...], "given": [...], "names": [...]}, keeping the
+ * worker's earlier [given] items. Only the user's Resume moves requested items to given.
+ * The worker consumes the record when it proceeds and pauses again on any later uncertainty.
  */
 internal class ConfirmableCheckpoint(
     prompt: String,
     val requested: List<String>,
     val given: List<String> = emptyList(),
+    val names: List<String> = emptyList(),
 ) : InvalidCheckpoint(prompt)
 
 internal const val RESUME_CONFIRMATION = "resumeConfirmation"
@@ -254,13 +261,16 @@ object JobManager {
     suspend fun submit(kind: String, title: String, spec: JSONObject, id: String = UUID.randomUUID().toString()) =
         queue.submit(kind, title, spec, id)
     fun pause(id: String) = queue.pause(id)
-    fun resume(id: String) = queue.resume(id)
+    fun resume(id: String, shown: List<String> = emptyList()) = queue.resume(id, shown)
 
-    /** The user tapped Resume. Asks for access to the local network first if [job] waits for it. */
+    /**
+     * The user tapped Resume, after seeing [JobSnapshot.foldersToCheck] of [job] if it has any.
+     * Asks for access to the local network first if [job] waits for it.
+     */
     fun resumeTapped(job: JobSnapshot) {
         val servers = job.remoteBindings.mapNotNull { Remote.store.get(it.connectionId) }
-        if (servers.isEmpty() || !LocalNetwork.missing()) return resume(job.id)
-        taps.launch { if (LocalNetwork.mayResume(job.current, servers)) resume(job.id) }
+        if (servers.isEmpty() || !LocalNetwork.missing()) return resume(job.id, job.foldersToCheck)
+        taps.launch { if (LocalNetwork.mayResume(job.current, servers)) resume(job.id, job.foldersToCheck) }
     }
     private val taps = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     fun cancel(id: String) = queue.cancel(id)
@@ -341,6 +351,8 @@ internal class JobQueue(
         val bindings = remoteBindings(record.spec)
         val snapshot get() = record.snapshot
         val runnable = MutableStateFlow(false)
+        private var namesRecord: JSONArray? = null
+        private var names = emptyList<String>()
         @Volatile var admission: ForegroundSession? = null
         var resumeFromCheckpoint = restored
         var worker: Job? = null
@@ -369,6 +381,17 @@ internal class JobQueue(
         /** Silent for too long to keep the device awake. Set by the owner, cleared by the next sign. */
         @Volatile var stalled = false
 
+        /** See [JobSnapshot.foldersToCheck]. Publishing asks often, so the list is made once per record. */
+        fun foldersToCheck(): List<String> {
+            if (snapshot.status != JobStatus.PAUSED) return emptyList()
+            val saved = record.state.optJSONObject(RESUME_CONFIRMATION)?.optJSONArray("names")
+            if (saved !== namesRecord) {
+                namesRecord = saved
+                names = saved?.let { array -> List(array.length()) { array.getString(it) } }.orEmpty()
+            }
+            return names
+        }
+
         fun signOfLife() {
             lastSign = System.nanoTime()
             stalled = false
@@ -383,7 +406,9 @@ internal class JobQueue(
 
     private fun publish() {
         snapshots.value = tasks.values.filterNot { it.removed }.map {
-            val snapshot = if (it.bindings.isEmpty()) it.snapshot else it.snapshot.copy(remoteBindings = it.bindings)
+            val folders = it.foldersToCheck()
+            val snapshot = if (it.bindings.isEmpty() && folders.isEmpty()) it.snapshot
+                else it.snapshot.copy(remoteBindings = it.bindings, foldersToCheck = folders)
             // Extract can name an interrupted upload in addition to the member it failed to write.
             // Keep every warning, but use the member count that produced the extraction summary.
             if (snapshot.kind == "archive.extract" &&
@@ -459,7 +484,8 @@ internal class JobQueue(
         commit(task, task.snapshot.copy(status = JobStatus.PAUSED))
     }
 
-    fun resume(id: String) = command {
+    /** [shown] is the list of folders the user saw. Another list, or none, confirms nothing, so the job pauses again. */
+    fun resume(id: String, shown: List<String> = emptyList()) = command {
         val task = tasks[id] ?: return@command
         if (task.snapshot.status != JobStatus.PAUSED) return@command
         if (!task.bindings.all(matches)) {
@@ -470,7 +496,7 @@ internal class JobQueue(
         // Only this command can turn a recorded request into the worker's one-shot confirmation.
         val pending = task.record.state.optJSONObject(RESUME_CONFIRMATION)
         val requested = pending?.optJSONArray("requested")
-        if (task.worker == null && requested != null && requested.length() > 0) {
+        if (task.worker == null && requested != null && requested.length() > 0 && task.foldersToCheck() == shown) {
             val given = JSONArray(pending.optJSONArray("given")?.toString() ?: "[]")
             for (i in 0 until requested.length()) given.put(requested.get(i))
             task.record.confirmation(JSONObject().put("given", given))
@@ -836,6 +862,7 @@ internal class JobQueue(
                     val confirmable = checkpoint as? ConfirmableCheckpoint
                     task.record.confirmation(confirmable?.let {
                         JSONObject().put("requested", JSONArray(it.requested)).put("given", JSONArray(it.given))
+                            .apply { if (it.names.isNotEmpty()) put("names", JSONArray(it.names)) }
                     })
                     commit(task, task.snapshot.copy(status = JobStatus.PAUSED, recovered = false,
                         current = checkpoint.prompt))

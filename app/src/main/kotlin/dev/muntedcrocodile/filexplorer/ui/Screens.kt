@@ -147,7 +147,9 @@ private fun JobRow(j: JobSnapshot, open: Boolean, toggle: () -> Unit) {
                 jobButtons(j, cancelling).forEach { button ->
                     when (button) {
                         JobButton.ANSWER -> BarButton(button.label) { answerConflict(j.id) }
-                        JobButton.RESUME -> BarButton(button.label, enabled = stale.isEmpty()) { JobManager.resumeTapped(j) }
+                        JobButton.RESUME -> BarButton(button.label, enabled = stale.isEmpty()) {
+                            if (j.foldersToCheck.isEmpty()) JobManager.resumeTapped(j) else AppState.dialog = DialogRequest.ResumeFolders(j)
+                        }
                         JobButton.PAUSE -> BarButton(button.label) { JobManager.pause(j.id) }
                         JobButton.CANCEL -> BarButton(button.label, Fx.danger) { AppState.cancelJob(j.id) }
                     }

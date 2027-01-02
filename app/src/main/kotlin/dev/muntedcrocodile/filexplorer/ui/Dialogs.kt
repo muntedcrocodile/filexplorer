@@ -333,6 +333,7 @@ fun DialogHost() {
         is DialogRequest.Extract -> FeatureDialogs.ExtractDialog(req, close)
         is DialogRequest.ArchiveCopy -> FeatureDialogs.ArchiveCopyDialog(req, close)
         is DialogRequest.ArchivePassword -> FeatureDialogs.ArchivePasswordDialog(req, close)
+        is DialogRequest.ResumeFolders -> ResumeFoldersDialog(req, close)
         is DialogRequest.Message -> AppDialog(onDismissRequest = close, confirmButton = { TextButton(close) { Text("OK") } },
             title = { Text(req.title) }, text = { DialogBody { Text(req.text, fontSize = 12.sp) } })
     }
@@ -644,6 +645,29 @@ private fun DeleteDialog(req: DialogRequest.Delete, close: () -> Unit) {
             }) { Text("Delete permanently", color = Fx.danger) }
         },
         dismissButton = { TextButton(close) { Text("Cancel") } })
+}
+
+/** Every folder that Resume confirms. They are too many to name on the Jobs page. */
+@Composable
+private fun ResumeFoldersDialog(req: DialogRequest.ResumeFolders, close: () -> Unit) {
+    val answers = remember { PromptGuard<JobSnapshot>() }
+    val folders = req.job.foldersToCheck
+    val title = rememberTitle("Check ${count(folders.size, "folder")}")
+    AppDialog(onDismissRequest = close,
+        title = { ReadInFront(answers, req.job); TitleText(title) },
+        text = {
+            DialogBody(title) {
+                Text("The job was interrupted, and this server can't confirm that these folders are still the same ones. " +
+                    "Resume uses the folders that are now at these paths.", fontSize = 12.sp)
+                LazyColumn(Modifier.dialogList(240.dp)) {
+                    items(folders) { Text("• " + visibleName(it), fontSize = 11.sp, color = Fx.muted) }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton({ answers.answer(req.job) { close(); JobManager.resumeTapped(req.job) } }) { Text("Resume") }
+        },
+        dismissButton = { TextButton(close) { Text("Not now") } })
 }
 
 private data class ParentLookup(val location: Location?)

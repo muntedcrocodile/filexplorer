@@ -1035,15 +1035,12 @@ private fun Entry.hasFolderIdentity() = inode != null || location is Location.Do
 
 private const val NAMED_FOLDERS = 5
 
-// Name exactly what Resume will accept. Unnamed folders pause again with their own prompt.
-private fun uncertainFolders(names: List<String>): String {
-    val shown = names.take(NAMED_FOLDERS)
-    if (names.size == 1) return "Folder ${shown[0]} can't be confirmed on this server. Resume uses the folder now at this path."
-    val more = names.size - shown.size
-    val list = if (more > 0) shown.joinToString(", ") + " and $more more"
-        else shown.dropLast(1).joinToString(", ") + " and " + shown.last()
-    val scope = if (more > 0) "the ${shown.size} named folders" else "these folders"
-    return "Folders $list can't be confirmed on this server. Resume uses $scope as they are now at these paths."
+// Name exactly what Resume will accept. More folders than fit here are listed when the user taps Resume.
+private fun uncertainFolders(names: List<String>): String = when {
+    names.size == 1 -> "Folder ${names[0]} can't be confirmed on this server. Resume uses the folder now at this path."
+    names.size > NAMED_FOLDERS -> "${names.size} folders can't be confirmed on this server. Resume first shows them all."
+    else -> "Folders ${names.dropLast(1).joinToString(", ")} and ${names.last()} can't be confirmed on this server. " +
+        "Resume uses these folders as they are now at these paths."
 }
 
 /** Destination path of a planned folder relative to the destination root, as the user sees it. */
@@ -1065,7 +1062,7 @@ private fun JSONObject.confirmedFolders(size: Int): Set<String> = decode {
 // The destination root is the path the user chose and publication into it never
 // overwrites. A folder chosen during the job that still anchors work needs a
 // positive identity, or the job pauses as recovery uncertain and names those
-// folders. The user's Resume confirms exactly the named folders ([confirmed]).
+// folders. The user's Resume confirms exactly the folders it was shown ([confirmed]).
 // Only when every such folder is confirmed are they re-bound to their current
 // observation for this run. Publication still refuses occupied names, and source
 // removal still requires verified publication, so a replaced folder can at worst
@@ -1091,11 +1088,12 @@ private suspend fun List<Item>.validateLiveFolders(
         if (item.key in confirmed) accepted.add(item to saved) else unconfirmed.add(item)
     }
     if (unconfirmed.isNotEmpty()) {
-        val prompt = uncertainFolders(unconfirmed.map { it.destinationPath(ctx.state) })
-        // Keep earlier confirmations so prompts capped at NAMED_FOLDERS still make progress.
+        val names = unconfirmed.map { it.destinationPath(ctx.state) }
+        val prompt = uncertainFolders(names)
         throw FsException(FsError.INVALID, prompt, ConfirmableCheckpoint(prompt,
-            requested = unconfirmed.take(NAMED_FOLDERS).map { it.key },
-            given = accepted.map { it.first.key }))
+            requested = unconfirmed.map { it.key },
+            given = accepted.map { it.first.key },
+            names = if (names.size > NAMED_FOLDERS) names else emptyList()))
     }
     val rebound = ArrayList<List<String>>()
     for ((item, saved) in accepted) {
