@@ -109,14 +109,11 @@ object Remote {
     private class FormCredentials(private var secrets: Secrets) : RemoteCredentials {
         var accepted: TrustedHostKey? = null
 
-        private fun secret(c: Connection, kind: SecretKind, retry: Boolean): String = secrets[kind].takeIf { !retry }
+        override fun secret(c: Connection, kind: SecretKind, retry: Boolean): String = secrets[kind].takeIf { !retry }
             ?: RemotePrompts.askSecret(c, kind, retry, canSave = false).typed().value
                 .also { secrets = secrets.merge(Secrets(mapOf(kind to it))) }
-        override fun password(c: Connection, retry: Boolean) = secret(c, SecretKind.PASSWORD, retry)
-        override fun privateKey(c: Connection, retry: Boolean) = secret(c, SecretKind.PRIVATE_KEY, retry)
-        override fun passphrase(c: Connection, retry: Boolean) = secret(c, SecretKind.PASSPHRASE, retry)
-        override fun rejected(c: Connection, password: Boolean, privateKey: Boolean, passphrase: Boolean) {
-            secrets = secrets.without(secretKinds(password, privateKey, passphrase))
+        override fun rejected(c: Connection, kind: SecretKind) {
+            secrets = secrets.without(setOf(kind))
         }
         override fun trustNewHostKey(c: Connection, key: TrustedHostKey): Boolean = RemotePrompts.withTrustLock(c) {
             (RemotePrompts.askTrust(c, key) == PromptAnswer.Accept).also { if (it) accepted = key }

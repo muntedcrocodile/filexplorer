@@ -220,13 +220,11 @@ class SshShellTransport internal constructor(
             checkOpen()
             source.authenticated(c)
         }
-        override fun rejected(c: Connection, password: Boolean, privateKey: Boolean, passphrase: Boolean) {
+        override fun rejected(c: Connection, kind: SecretKind) {
             checkOpen()
-            source.rejected(c, password, privateKey, passphrase)
+            source.rejected(c, kind)
         }
-        override fun password(c: Connection, retry: Boolean) = prompt { source.password(c, retry) }
-        override fun privateKey(c: Connection, retry: Boolean) = prompt { source.privateKey(c, retry) }
-        override fun passphrase(c: Connection, retry: Boolean) = prompt { source.passphrase(c, retry) }
+        override fun secret(c: Connection, kind: SecretKind, retry: Boolean) = prompt { source.secret(c, kind, retry) }
         override fun trustNewHostKey(c: Connection, key: TrustedHostKey) = prompt { source.trustNewHostKey(c, key) }
     }
 

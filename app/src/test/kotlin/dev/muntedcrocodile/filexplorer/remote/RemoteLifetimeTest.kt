@@ -36,7 +36,7 @@ class RemoteLifetimeTest {
             val job = launch(Dispatchers.IO) {
                 withRemoteCancellation {
                     if (hostKey) creds.trustNewHostKey(c, TrustedHostKey("ssh-ed25519", "abc"))
-                    else creds.password(c, false)
+                    else creds.secret(c, SecretKind.PASSWORD, false)
                 }
             }
             withTimeout(5000) {

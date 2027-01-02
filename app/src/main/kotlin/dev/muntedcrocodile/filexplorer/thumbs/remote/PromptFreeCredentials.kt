@@ -7,6 +7,7 @@ import dev.muntedcrocodile.filexplorer.remote.Connection
 import dev.muntedcrocodile.filexplorer.remote.ConnectionStore
 import dev.muntedcrocodile.filexplorer.remote.Protocol
 import dev.muntedcrocodile.filexplorer.remote.RemoteCredentials
+import dev.muntedcrocodile.filexplorer.remote.SecretKind
 import dev.muntedcrocodile.filexplorer.remote.Secrets
 import dev.muntedcrocodile.filexplorer.remote.TrustedHostKey
 import java.util.concurrent.ConcurrentHashMap
@@ -30,14 +31,8 @@ class PromptFreeCredentials(private val secretsOf: (Connection) -> Secrets) : Re
     private val sent = ConcurrentHashMap.newKeySet<String>()
     private val unproven = ConcurrentHashMap.newKeySet<String>()
 
-    override fun password(c: Connection, retry: Boolean): String =
-        if (retry) refuse() else hand(c, secretsOf(c).password)
-
-    override fun privateKey(c: Connection, retry: Boolean): String =
-        if (retry) refuse() else hand(c, secretsOf(c).privateKey)
-
-    override fun passphrase(c: Connection, retry: Boolean): String =
-        if (retry) refuse() else hand(c, secretsOf(c).passphrase)
+    override fun secret(c: Connection, kind: SecretKind, retry: Boolean): String =
+        if (retry) refuse() else hand(c, secretsOf(c)[kind])
 
     override fun authenticated(c: Connection) {
         unproven.remove(c.id)
@@ -66,7 +61,7 @@ class PromptFreeCredentials(private val secretsOf: (Connection) -> Secrets) : Re
     }
 
     /** A thumbnail never changes what the user saved. */
-    override fun rejected(c: Connection, password: Boolean, privateKey: Boolean, passphrase: Boolean) = Unit
+    override fun rejected(c: Connection, kind: SecretKind) = Unit
 
     /** Only a key the user already pinned is accepted (the session checks it); never ask. */
     override fun trustNewHostKey(c: Connection, key: TrustedHostKey): Boolean = false

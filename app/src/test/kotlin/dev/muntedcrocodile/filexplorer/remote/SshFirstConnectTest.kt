@@ -22,8 +22,8 @@ class SshFirstConnectTest {
         /** Connections open on the server when sign-in started. Null = never got that far. */
         var openAtSignIn: Int? = null
 
-        override fun rejected(c: Connection, password: Boolean, privateKey: Boolean, passphrase: Boolean) = Unit
-        override fun privateKey(c: Connection, retry: Boolean): String {
+        override fun rejected(c: Connection, kind: SecretKind) = Unit
+        override fun secret(c: Connection, kind: SecretKind, retry: Boolean): String {
             openAtSignIn = server.open
             throw FsException(FsError.AUTH, SIGN_IN)
         }

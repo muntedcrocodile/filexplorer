@@ -200,7 +200,7 @@ class ConcurrentSignInTest {
                 LocalNetwork.connecting(current) {
                     login(current, object : RemoteCredentials by creds {
                         override fun forAttempt() = object : RemoteCredentials by creds.forAttempt() {
-                            override fun password(c: Connection, retry: Boolean): String {
+                            override fun secret(c: Connection, kind: SecretKind, retry: Boolean): String {
                                 if (LocalNetwork.waited(c, blocked())) throw AssertionError("Waited with the turn")
                                 throw blocked()
                             }
@@ -325,7 +325,7 @@ class ConcurrentSignInTest {
         fun signIn() = CompletableFuture.supplyAsync {
             creds.signIn(current) {
                 waiting.incrementAndGet()
-                val secrets = it.privateKey(current, false) to it.passphrase(current, false)
+                val secrets = it.secret(current, SecretKind.PRIVATE_KEY, false) to it.secret(current, SecretKind.PASSPHRASE, false)
                 it.authenticated(current)
                 secrets
             }

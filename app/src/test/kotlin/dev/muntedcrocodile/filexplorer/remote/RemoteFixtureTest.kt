@@ -84,16 +84,12 @@ class RemoteFixtureTest {
     ) : RemoteCredentials {
         val rejectedPasswords = mutableListOf<Boolean>()
         var trusted: TrustedHostKey? = null
-        override fun password(c: Connection, retry: Boolean): String {
-            if (retry) throw FsException(FsError.AUTH, "test: no retry")
-            return password ?: throw FsException(FsError.AUTH, "test: no password")
+        private val secrets = Secrets(password, key, passphrase)
+        override fun secret(c: Connection, kind: SecretKind, retry: Boolean): String {
+            if (retry && kind != SecretKind.PRIVATE_KEY) throw FsException(FsError.AUTH, "test: $kind rejected")
+            return secrets[kind] ?: throw FsException(FsError.AUTH, "test: no $kind")
         }
-        override fun privateKey(c: Connection, retry: Boolean) = key ?: throw FsException(FsError.AUTH, "test: no key")
-        override fun passphrase(c: Connection, retry: Boolean): String {
-            if (retry) throw FsException(FsError.AUTH, "test: passphrase rejected")
-            return passphrase ?: throw FsException(FsError.AUTH, "test: no passphrase")
-        }
-        override fun rejected(c: Connection, password: Boolean, privateKey: Boolean, passphrase: Boolean) { rejectedPasswords += password }
+        override fun rejected(c: Connection, kind: SecretKind) { rejectedPasswords += kind == SecretKind.PASSWORD }
         override fun trustNewHostKey(c: Connection, key: TrustedHostKey): Boolean {
             trusted = key
             return key.fingerprint == expectedFingerprint

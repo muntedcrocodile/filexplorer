@@ -136,11 +136,11 @@ class ConnectionSafetyTest {
         val c = s.get(profile.id)!!
         val credentials = InteractiveCredentials(s)
         withTimeout(5000) {
-            val password = async(Dispatchers.IO) { credentials.password(c, false) }
+            val password = async(Dispatchers.IO) { credentials.secret(c, SecretKind.PASSWORD, false) }
             RemotePrompts.answer(RemotePrompts.pending.first { it.isNotEmpty() }.single().id,
                 PromptAnswer.Text("memory only", save = false))
             assertEquals("memory only", password.await())
-            val key = async(Dispatchers.IO) { credentials.privateKey(c, false) }
+            val key = async(Dispatchers.IO) { credentials.secret(c, SecretKind.PRIVATE_KEY, false) }
             RemotePrompts.answer(RemotePrompts.pending.first { it.isNotEmpty() }.single().id,
                 PromptAnswer.Text("saved key", save = true))
             assertEquals("saved key", key.await())
@@ -158,19 +158,19 @@ class ConnectionSafetyTest {
         s.save(profile, Secrets("first", "key"))
         s.save(other, Secrets("second"))
         val login = InteractiveCredentials(s).forAttempt()
-        assertEquals("first", login.password(profile, false))
-        assertThrows(FsException::class.java) { login.password(other, false) }
+        assertEquals("first", login.secret(profile, SecretKind.PASSWORD, false))
+        assertThrows(FsException::class.java) { login.secret(other, SecretKind.PASSWORD, false) }
         s.save(profile, Secrets(privateKey = "changed"))
-        assertThrows(FsException::class.java) { login.privateKey(profile, false) }
+        assertThrows(FsException::class.java) { login.secret(profile, SecretKind.PRIVATE_KEY, false) }
     }
 
     @Test fun staleRejectionCannotRemoveAnEditedCredential() {
         val s = store()
         s.save(profile, Secrets("first"))
         val login = InteractiveCredentials(s).forAttempt()
-        assertEquals("first", login.password(profile, false))
+        assertEquals("first", login.secret(profile, SecretKind.PASSWORD, false))
         s.save(profile, Secrets("second"))
-        assertThrows(FsException::class.java) { login.rejected(profile, password = true) }
+        assertThrows(FsException::class.java) { login.rejected(profile, SecretKind.PASSWORD) }
         assertEquals("second", s.secrets("a").password)
         assertEquals("second", store().secrets("a").password)
     }
@@ -180,14 +180,14 @@ class ConnectionSafetyTest {
         s.save(profile, Secrets("independent"))
         val factory = InteractiveCredentials(s)
         suspend fun prompt(login: RemoteCredentials, value: String, save: Boolean) = withTimeout(5000) {
-            val reply = async(Dispatchers.IO) { login.password(profile, true) }
+            val reply = async(Dispatchers.IO) { login.secret(profile, SecretKind.PASSWORD, true) }
             RemotePrompts.answer(RemotePrompts.pending.first { it.isNotEmpty() }.single().id,
                 PromptAnswer.Text(value, save))
             assertEquals(value, reply.await())
         }
         val first = factory.forAttempt()
         prompt(first, "wrong", true)
-        first.rejected(profile, password = true)
+        first.rejected(profile, SecretKind.PASSWORD)
         first.ended(profile, null)
         assertEquals("independent", s.secrets("a").password)
         val second = factory.forAttempt()
@@ -196,8 +196,8 @@ class ConnectionSafetyTest {
         assertEquals("memory", s.secrets("a").password)
         assertEquals("independent", store().secrets("a").password)
         val third = factory.forAttempt()
-        assertEquals("memory", third.password(profile, false))
-        third.rejected(profile, password = true)
+        assertEquals("memory", third.secret(profile, SecretKind.PASSWORD, false))
+        third.rejected(profile, SecretKind.PASSWORD)
         assertEquals("independent", store().secrets("a").password)
     }
 
@@ -206,7 +206,7 @@ class ConnectionSafetyTest {
         s.save(profile)
         val login = InteractiveCredentials(s).forAttempt()
         withTimeout(5000) {
-            val reply = async(Dispatchers.IO) { login.password(profile, false) }
+            val reply = async(Dispatchers.IO) { login.secret(profile, SecretKind.PASSWORD, false) }
             val prompt = RemotePrompts.pending.first { it.isNotEmpty() }.single()
             s.remember("a", Secrets("newer"))
             RemotePrompts.answer(prompt.id, PromptAnswer.Text("late", true))
@@ -230,7 +230,7 @@ class ConnectionSafetyTest {
             s.save(profile.copy(saveSecrets = false))
             val login = InteractiveCredentials(s).forAttempt()
             withTimeout(5000) {
-                val reply = async(Dispatchers.IO) { login.password(s.get("a")!!, false) }
+                val reply = async(Dispatchers.IO) { login.secret(s.get("a")!!, SecretKind.PASSWORD, false) }
                 RemotePrompts.answer(RemotePrompts.pending.first { it.isNotEmpty() }.single().id, PromptAnswer.Text("same", true))
                 reply.await()
             }
@@ -251,10 +251,10 @@ class ConnectionSafetyTest {
         val scope = RemoteCancellation()
         val login = InteractiveCredentials(s).forAttempt()
         scope.run {
-            assertEquals(saved.password, login.password(profile, false))
+            assertEquals(saved.password, login.secret(profile, SecretKind.PASSWORD, false))
             scope.cancel()
-            assertThrows(java.util.concurrent.CancellationException::class.java) {
-                login.rejected(profile, password = true, privateKey = true, passphrase = true)
+            for (kind in SecretKind.entries) {
+                assertThrows(java.util.concurrent.CancellationException::class.java) { login.rejected(profile, kind) }
             }
         }
         assertEquals(saved, s.secrets(profile.id))
@@ -281,9 +281,9 @@ class ConnectionSafetyTest {
             val scope = RemoteCancellation()
             val before = file.readBytes()
             val login = InteractiveCredentials(s).forAttempt()
-            assertEquals("original", login.password(profile, false))
+            assertEquals("original", login.secret(profile, SecretKind.PASSWORD, false))
             if (!reject) withTimeout(5000) {
-                val reply = async(Dispatchers.IO) { login.password(profile, true) }
+                val reply = async(Dispatchers.IO) { login.secret(profile, SecretKind.PASSWORD, true) }
                 RemotePrompts.answer(RemotePrompts.pending.first { it.isNotEmpty() }.single().id,
                     PromptAnswer.Text("replacement", save = true))
                 assertEquals("replacement", reply.await())
@@ -292,7 +292,7 @@ class ConnectionSafetyTest {
             val worker = async(Dispatchers.IO) {
                 runCatching {
                     scope.run {
-                        if (reject) login.rejected(profile, password = true) else login.authenticated(profile)
+                        if (reject) login.rejected(profile, SecretKind.PASSWORD) else login.authenticated(profile)
                     }
                 }.exceptionOrNull()
             }

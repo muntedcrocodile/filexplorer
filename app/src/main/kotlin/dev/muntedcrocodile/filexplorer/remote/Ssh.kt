@@ -279,21 +279,21 @@ object Ssh {
 
     /** Asks at most three times, for a new key or a new passphrase. */
     private fun loadKey(client: SSHClient, conn: Connection, login: RemoteCredentials): KeyProvider {
-        var text = login.privateKey(conn, retry = false)
+        var text = login.secret(conn, SecretKind.PRIVATE_KEY, retry = false)
         var attempt = 0
         while (true) {
             var asked = false
             try {
-                return client.loadKeys(text, null as String?, finder { asked = true; login.passphrase(conn, retry = attempt > 0) })
+                return client.loadKeys(text, null as String?, finder { asked = true; login.secret(conn, SecretKind.PASSPHRASE, retry = attempt > 0) })
                     .also { it.private } // decrypt now so a wrong passphrase is reported here
             } catch (e: FsException) {
                 throw e
             } catch (e: Exception) {
                 RemoteCancellation.current?.check()
-                login.rejected(conn, privateKey = !asked, passphrase = asked)
+                login.rejected(conn, if (asked) SecretKind.PASSPHRASE else SecretKind.PRIVATE_KEY)
                 if (++attempt == 3) throw FsException(FsError.AUTH, if (asked) "The key passphrase was not correct."
                     else "The private key could not be read. Use an OpenSSH or PEM private key.", e)
-                if (!asked) text = login.privateKey(conn, retry = true)
+                if (!asked) text = login.secret(conn, SecretKind.PRIVATE_KEY, retry = true)
             }
         }
     }

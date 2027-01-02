@@ -45,9 +45,9 @@ class AuthenticationFailureTest {
         store.save(conn, Secrets("saved"))
         val attempt = InteractiveCredentials(store).forAttempt()
         val login = object : RemoteCredentials by attempt {
-            override fun password(c: Connection, retry: Boolean): String {
+            override fun secret(c: Connection, kind: SecretKind, retry: Boolean): String {
                 if (retry) throw FsException(FsError.AUTH, "retry")
-                return attempt.password(c, false)
+                return attempt.secret(c, kind, false)
             }
         }
         try { Ssh.passwordLogin(conn, login, auth) } finally { attempt.ended(conn, null) }

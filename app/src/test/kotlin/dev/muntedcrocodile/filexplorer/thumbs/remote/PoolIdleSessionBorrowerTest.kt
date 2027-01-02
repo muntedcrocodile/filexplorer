@@ -16,6 +16,7 @@ import dev.muntedcrocodile.filexplorer.remote.Protocol
 import dev.muntedcrocodile.filexplorer.remote.RemoteCancellation
 import dev.muntedcrocodile.filexplorer.remote.RemotePrompts
 import dev.muntedcrocodile.filexplorer.remote.RemoteStat
+import dev.muntedcrocodile.filexplorer.remote.SecretKind
 import dev.muntedcrocodile.filexplorer.remote.Secrets
 import dev.muntedcrocodile.filexplorer.remote.SessionPool
 import dev.muntedcrocodile.filexplorer.remote.Ssh
@@ -189,7 +190,7 @@ class PoolIdleSessionBorrowerTest {
 
         /** Like `WebDavSession.open`: takes the password first, then looks at the base folder. */
         fun connect(c: Connection): FakeSession {
-            val auth = HttpAuth(c.username, creds.password(c, retry = false), c.host, c.port,
+            val auth = HttpAuth(c.username, creds.secret(c, SecretKind.PASSWORD, retry = false), c.host, c.port,
                 onAuthenticated = { creds.authenticated(c) }, onSending = { creds.sendingPassword(c) })
             ask(auth, c, "/")
             return FakeSession(lookup = { ask(auth, c, it) }, download = { if (protectsDownloads(it)) ask(auth, c, it, download = true) })
@@ -432,17 +433,17 @@ class PoolIdleSessionBorrowerTest {
     @Test fun promptFreeCredentialsNeverAskOrForget() {
         store.save(profile, Secrets(password = "pw"))
         val creds = PromptFreeCredentials(store)
-        assertEquals("pw", creds.password(profile, retry = false))
+        assertEquals("pw", creds.secret(profile, SecretKind.PASSWORD, retry = false))
         for (call in listOf<() -> Unit>(
-            { creds.password(profile, retry = true) },
-            { creds.privateKey(profile, retry = false) },
-            { creds.passphrase(profile, retry = false) },
-            { creds.password(profile.copy(host = "elsewhere"), retry = false) }, // another identity's secret
+            { creds.secret(profile, SecretKind.PASSWORD, retry = true) },
+            { creds.secret(profile, SecretKind.PRIVATE_KEY, retry = false) },
+            { creds.secret(profile, SecretKind.PASSPHRASE, retry = false) },
+            { creds.secret(profile.copy(host = "elsewhere"), SecretKind.PASSWORD, retry = false) }, // another identity's secret
         )) {
             try { call(); fail() } catch (e: FsException) { assertEquals(FsError.AUTH, e.error) }
         }
         assertFalse(creds.trustNewHostKey(profile, TrustedHostKey("ssh-ed25519", "SHA256:new")))
-        creds.rejected(profile, password = true)
+        creds.rejected(profile, SecretKind.PASSWORD)
         assertEquals("pw", store.secrets(profile.id).password)
         assertNoPrompts()
     }
@@ -574,7 +575,7 @@ class PoolIdleSessionBorrowerTest {
     @Test fun aSignInStallingAfterThePasswordIsAbortedAndCountsAsARefusal() = runBlocking {
         val f = signedInWithShortDeadline()
         val aborted = CountDownLatch(1)
-        login = { c -> creds.password(c, retry = false); submissions.incrementAndGet(); stall(aborted) }
+        login = { c -> creds.secret(c, SecretKind.PASSWORD, retry = false); submissions.incrementAndGet(); stall(aborted) }
         f.timesOut("a.pdf")
         assertTrue(aborted.await(5, TimeUnit.SECONDS))
         until("the aborted sign-in to end") { inSignIn.get() == 0 }
@@ -614,7 +615,7 @@ class PoolIdleSessionBorrowerTest {
             val conn = Connection(status, Protocol.SMB, "S", "host", username = "me", share = "data")
             store.save(conn, Secrets(password = "pw"))
             val before = opened.get()
-            login = { c -> creds.password(c, retry = false); throw FsException(error, "The connection failed", IOException(status)) }
+            login = { c -> creds.secret(c, SecretKind.PASSWORD, retry = false); throw FsException(error, "The connection failed", IOException(status)) }
             val f = Tiles(fetcher(borrower()), conn)
             f.fails("s1.pdf", error)
             for (i in 1..10) f.icon("s$i.pdf")
@@ -1042,7 +1043,7 @@ class PoolIdleSessionBorrowerTest {
     @Test fun anInvalidDuringSignInIsNotARefusal() = runBlocking {
         val f = signedIn()
         // The pool's fingerprint check fails after the open: an edit raced matches().
-        login = { c -> creds.password(c, retry = false); throw FsException(FsError.INVALID, "This remote address is unavailable") }
+        login = { c -> creds.secret(c, SecretKind.PASSWORD, retry = false); throw FsException(FsError.INVALID, "This remote address is unavailable") }
         f.icon("a.pdf")
         login = { c -> Ssh.passwordLogin(c, creds, FakeServer()) }
         f.shows("b.pdf")

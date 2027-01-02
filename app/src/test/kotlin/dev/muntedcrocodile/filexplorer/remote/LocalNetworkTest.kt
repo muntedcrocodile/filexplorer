@@ -60,8 +60,8 @@ class LocalNetworkTest {
 
     private class FixedLogin : NoSignIn() {
         var asked = 0
-        override fun password(c: Connection, retry: Boolean) = "pw${++asked}"
-        override fun rejected(c: Connection, password: Boolean, privateKey: Boolean, passphrase: Boolean) = Unit
+        override fun secret(c: Connection, kind: SecretKind, retry: Boolean) = "pw${++asked}"
+        override fun rejected(c: Connection, kind: SecretKind) = Unit
         override fun trustNewHostKey(c: Connection, key: TrustedHostKey) = false
     }
 
@@ -449,8 +449,8 @@ class LocalNetworkTest {
 
     @Test fun aPasswordTypedBeforeTheQuestionIsNotAskedTwice() {
         val login = OneAttempt(FixedLogin())
-        assertEquals("pw1", login.forAttempt().password(conn, retry = false))
-        assertEquals("pw1", login.forAttempt().password(conn, retry = false))
-        assertEquals("pw2", login.password(conn, retry = true))
+        assertEquals("pw1", login.forAttempt().secret(conn, SecretKind.PASSWORD, retry = false))
+        assertEquals("pw1", login.forAttempt().secret(conn, SecretKind.PASSWORD, retry = false))
+        assertEquals("pw2", login.secret(conn, SecretKind.PASSWORD, retry = true))
     }
 }
