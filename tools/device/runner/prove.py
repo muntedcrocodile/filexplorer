@@ -22,6 +22,7 @@ import zipfile
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 import frame
 import pictures
@@ -55,6 +56,8 @@ PACKAGE = "dev.muntedcrocodile.filexplorer"
 LAN = "192.0.2.7"
 ALIEN = f"Copy 7 items → {LOCAL}/Documents"        # a job that is not the runner's
 steps_thumbnails.MANY = 1500      # the stand-in reads the folder again for every look
+# The sections that are played before another one, on the same phone
+BEFORE = {second: (first,) for second, (first, *_) in runner.PAIRS.items()} | {"restart-after": ("restart-before", "restart-last")}
 # What was on the phone before the run, below the work folder. The run must stop, and leave it there.
 THERE = {"an earlier run left its folder": "load/client_key", "an earlier data copy is still on the phone": "appdata/appdata.tar"}
 # Small numbers for the large files. The stand-in reads and compares every byte at each look.
@@ -278,268 +281,289 @@ def bundle(folder, ports):
     return "SHA256:" + base64.b64encode(hashlib.sha256(key).digest()).decode().rstrip("=")
 
 
-def play(sections, fault=None, clean=False, answer="text", short=False):
-    """One whole run against the stand-in. Gives (report, the app, what is left, everything written)."""
-    with tempfile.TemporaryDirectory() as temporary:
-        root, keys = Path(temporary) / "world", Path(temporary) / "bundle"
-        everything = servers(runner.PORTS)
-        fixtures(root, everything)
-        fingerprint = bundle(keys, runner.PORTS)
-        if clean:
-            old = root / "sdcard/FileXplorerFixtures/test-work/auto"
-            old.mkdir(parents=True)
-            (old / "old.txt").write_text("old")
-        failed_before = clean and not set(sections.split(",")) & {*runner.ALONE, *runner.RELEASE}
-        app, before = UpdateApp(root, everything, {fingerprint}), None
-        app.lan, app.lan_answer = Target(LAN, 22), answer
-        if failed_before:
-            leave_behind(app, root)
-        if sections == "restore":
-            app.install(Path(temporary) / "restored.json")
-            app.unasked = False           # the restored app has asked before
-        app.old = sections in ("update-before", "update-after")        # filled in version 0.2.x
-        app.next_fault = fault
-        three = ("restart-before", "restart-last", "restart-after")
-        for chosen in three if sections == three[2] else (runner.PAIRS[sections][0], sections) if sections in runner.PAIRS else (sections,):
-            folder = Path(temporary) / chosen.partition(",")[0]
-            (folder / "pictures").mkdir(parents=True)
-            if chosen == sections:
-                app.fault = fault
-            if fault in THERE and app.bad(fault):
-                earlier = root / "sdcard/FileXplorerFixtures/test-work/auto" / THERE[fault]
-                earlier.parent.mkdir(parents=True)
-                earlier.write_text("earlier")
-            if chosen in runner.PAIRS and chosen != "restart-last":            # what somebody does between the two
-                {"update-after": app.update, "restart-after": app.restart_phone, "unfinished-after": app.newer}[chosen]()
-            report = one_run(app, keys, folder, everything, chosen, clean and not before, before, short=short)
-            if chosen == "restart-last":
-                (folder / "running.json").exists() and shutil.copy(folder / "running.json", before)
-                app.used |= {fault} if fault == "a pause cuts no file off" else set()
-            else:
-                before = folder
-        left = sorted(str(path.relative_to(root)) for path in root.rglob("*") if "auto" in path.parts)
-        files = [path for path in folder.rglob("*") if path.is_file()]
-        written = "\n".join(path.read_text(errors="replace") for path in files)
-        if sections in runner.QUIET and (kept := looks_kept(str(path.relative_to(folder)) for path in files)):
-            report.add("quiet", "No picture and no screen is kept", UNCLEAR, ", ".join(kept))
-        if failed_before and [job["title"] for job in app.jobs if job["status"] == "Paused"] != [ALIEN]:
-            report.add("tidy", "The runner cancels its own old jobs, and no other", FAIL, "")
-        if any(word in (folder / "results.json").read_text() for word in ("Float keyboard", "No suggestion", SUGGESTION)):
-            report.add("quiet", "The words of the keyboard are in no result", FAIL, "")
-        if named := [name for name in OTHERS if name in written]:
-            report.add("quiet", "Nothing of the home screen is kept", UNCLEAR, ", ".join(named))
-        return report, app, left, written
+class Played:
+    """One run that is over: its folder, its report, and what each step gave."""
+    def __init__(self, folder, report):
+        self.folder, self.report, self.facts, self.verdict = folder, report, report.facts, report.verdict
+        self.names = [step["step"] for step in report.steps]
+        self.results = {step["step"]: step["result"] for step in report.steps}
+        self.not_passed = [f"{step['step']}: {step['result']}: {step['note'][:300]}" for step in report.steps if step["result"] != PASS]
+
+    def note(self, name):
+        return next(step["note"] for step in self.report.steps if step["step"] == name)
+
+
+def not_ours(*_, **__):
+    raise ScreenError("another session holds the phone")
+
+
+class Stage:
+    """The stand-in with its servers in a temporary folder. Runs are played against it one after the other."""
+    def __init__(self, folder):
+        self.folder, self.root, self.keys, self.wrong = folder, folder / "world", folder / "bundle", []
+        self.servers = servers(runner.PORTS)
+        fixtures(self.root, self.servers)
+        self.app = UpdateApp(self.root, self.servers, {bundle(self.keys, runner.PORTS)})
+        self.app.lan, self.app.lan_answer = Target(LAN, 22), "text"
+        self.work, self.other = self.root / "sdcard" / WORK.removeprefix("/sdcard/"), self.root / "sdcard/FileXplorerFixtures/other.txt"
+
+    def expect(self, what, right):
+        if not right:
+            self.wrong.append(what)
+
+    def passes(self, what, played):
+        self.expect(f"{what}: {played.not_passed}", played.verdict == PASS)
+
+    def left(self):
+        """The files and folders of the runner that are there."""
+        return sorted(str(path.relative_to(self.root)) for path in self.root.rglob("*") if "auto" in path.parts)
+
+    def run(self, name, sections, fault=None, clean=False, before=None, cut=None, stop=None, gone=None, short=False, goes_on=False, held=False, apk="0", **parsed):
+        folder, app = self.folder / name, self.app
+        (folder / "pictures").mkdir(parents=True)
+        app.fault, app.used, app.count, app.apk = fault, set(), 0, apk
+        clock, app.busy, app.gone, app.leaves = Clock(app), 0.0, lambda: False, False
+        secrets, lan = {"password": "pw-secret", "passphrase": "phrase-secret"}, app.lan if sections == "lan" else None
+        redact = runner.redactor(secrets, lan.private if lan else [])
+        phone = FakePhone(app, clock.pause)
+        device = FakeDevice(app, clock, phone, folder / "pictures", redact)
+        fake = FakeRun(phone=phone, device=device, app=App(device, secrets), servers=self.servers, ports=runner.PORTS,
+                       checker=FakeChecker(self.keys, runner.PORTS["SSH"], app, bool(fault)), report=Report(folder, redact), folder=folder,
+                       helpers=HELPERS, bundle=self.keys, required_tests=runner.REQUIRED, before=before)
+        fake.fault, fake.lan, fake.restored, fake.short, fake.goes_on = fault, lan, self.folder / "restored.json", short, goes_on
+        for prepare, given in ((cut_at, cut and [cut]), (stop_at, stop and [stop]), (gone_at, gone)):
+            if given:
+                prepare(fake, *given)
+        if held:
+            device.run = not_ours
+        with contextlib.suppress(Cut):
+            runner.play(fake, SimpleNamespace(apk=None, clean=clean, keep=False, **parsed), [each for each in sections.split(",") if each])
+        for each in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(each, signal.SIG_DFL)      # the runner's teardown ignores them
+        return Played(folder, fake.report)
+
+
+@contextlib.contextmanager
+def stage():
+    """A new stand-in. What its runs print is in its [said]."""
+    with tempfile.TemporaryDirectory() as temporary, contextlib.redirect_stdout(io.StringIO()) as said, contextlib.redirect_stderr(io.StringIO()):
+        made = Stage(Path(temporary))
+        made.said = said
+        yield made
+
+
+def play(at, sections, fault=None, clean=False, short=False):
+    """One whole run, with the run before it when the section needs one. Gives what was played, and everything that was written."""
+    app, before = at.app, None
+    if clean:
+        at.work.mkdir(parents=True)
+        (at.work / "old.txt").write_text("old")
+    failed_before = clean and not set(sections.split(",")) & {*runner.ALONE, *runner.RELEASE}
+    if failed_before:
+        leave_behind(app, at.root)
+    if sections == "restore":
+        app.install(at.folder / "restored.json")
+        app.unasked = False           # the restored app has asked before
+    app.old = sections in ("update-before", "update-after")        # filled in version 0.2.x
+    app.next_fault = fault
+    if fault in THERE:
+        earlier = at.work / THERE[fault]
+        earlier.parent.mkdir(parents=True)
+        earlier.write_text("earlier")
+    for first in BEFORE.get(sections, ()):
+        played = at.run(first, first, clean=clean and not before, before=before)
+        if first == "restart-last" and (played.folder / "running.json").exists():
+            shutil.copy(played.folder / "running.json", before)
+        before = before or played.folder
+    app.fault = fault
+    if between := {"update-after": app.update, "restart-after": app.restart_phone, "unfinished-after": app.newer}.get(sections):
+        between()                     # what somebody does between the two
+    happened = app.used
+    played = at.run("last", sections, fault, clean and not before, before, short=short, apk=app.apk)
+    app.used |= happened | {fault} & {*THERE, "a pause cuts no file off"}
+    files = [path for path in played.folder.rglob("*") if path.is_file()]
+    written = "\n".join(path.read_text(errors="replace") for path in files) + at.said.getvalue()
+    at.expect("a picture or a screen was kept", sections not in runner.QUIET or not looks_kept(str(path.relative_to(played.folder)) for path in files))
+    at.expect("the runner must cancel its own old jobs, and no other", not failed_before or [job["title"] for job in app.jobs if job["status"] == "Paused"] == [ALIEN])
+    at.expect("the words of the keyboard are in the results", not any(word in (played.folder / "results.json").read_text() for word in ("Float keyboard", "No suggestion", SUGGESTION)))
+    at.expect("something of the home screen was kept", not any(name in written for name in OTHERS))
+    return played, written
 
 
 def no_switch(*_):
     raise ScreenError("the switch is not on the screen")
 
 
+def asked(**given):
+    """What a run with these options plays, or why it doesn't."""
+    try:
+        return runner.what_to_play(SimpleNamespace(**{"sections": None, "steps": None, "failed": None, "resume": None, "prove": False, **given}))
+    except SystemExit as refused:
+        return str(refused)
+
+
 def again_problems():
     """A run that was cut off goes on, and what failed can be played again alone."""
-    wrong = []
-
-    def expect(what, right):
-        if not right:
-            wrong.append(what)
-
-    def asked(**given):
-        try:
-            return runner.what_to_play(SimpleNamespace(**{"sections": None, "steps": None, "failed": None, "resume": None, "prove": False, **given}))
-        except SystemExit as refused:
-            return str(refused)
-
-    with tempfile.TemporaryDirectory() as temporary, contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-        root, keys = Path(temporary) / "world", Path(temporary) / "bundle"
-        everything = servers(runner.PORTS)
-        fixtures(root, everything)
-        app = UpdateApp(root, everything, {bundle(keys, runner.PORTS)})
-        app.lan, app.lan_answer = Target(LAN, 22), "text"
-
-        def run(name, sections, fault=None, cut=None, clean=False, apk_now="0", **parsed):
-            folder, app.apk = Path(temporary) / name, apk_now
-            (folder / "pictures").mkdir(parents=True)
-            app.fault, app.used, app.count = fault, set(), 0
-            report = one_run(app, keys, folder, everything, sections, clean, None, cut, **parsed)
-            return folder, report, [step["step"] for step in report.steps]
+    with stage() as at:
+        app, run, expect, passes = at.app, at.run, at.expect, at.passes
         # Cut off in the middle of the second section
-        first, _, _ = run("first", "answers,paste,servers", cut="K2")
+        first = run("first", "answers,paste,servers", cut="K2").folder
         old = json.loads((first / "results.json").read_text())
         expect("the results of a run that was cut off must be written as they come", any(step["step"] == "K1-cut" for step in old["steps"]))
         expect(f"a run that was cut off is not {old['verdict']}", old["verdict"] == UNCLEAR)
         expect("only the sections that were not finished are played again", list(asked(resume=first)) == ["paste", "servers"])
         # Another app, or a file that was damaged just before the cut
-        _, report, steps = run("other", "paste,servers", resume=first, apk_now="2")
-        expect(f"another APK must be refused, and nothing played with it: {steps}", report.verdict != PASS and "start-same" in steps and "K1-copy" not in steps)
-        beside = root / "sdcard/FileXplorerFixtures/other.txt"
-        beside.write_bytes(b"damaged")
-        _, report, steps = run("damaged", "paste,servers", resume=first)
-        expect(f"damage from before the cut must stop the run: {steps}", report.verdict == FAIL and runner.LOST in report.facts and "K1-copy" not in steps)
-        beside.write_bytes(b"other")
+        played = run("other", "paste,servers", resume=first, apk="2")
+        expect(f"another APK must be refused, and nothing played with it: {played.names}", played.verdict != PASS and "start-same" in played.names and "K1-copy" not in played.names)
+        at.other.write_bytes(b"damaged")
+        played = run("damaged", "paste,servers", resume=first)
+        expect(f"damage from before the cut must stop the run: {played.names}", played.verdict == FAIL and runner.LOST in played.facts and "K1-copy" not in played.names)
+        at.other.write_bytes(b"other")
         (first / "logcat-paste.pid").write_text("1 1\n")
         app.tidied.clear()
-        second, report, steps = run("second", "paste,servers", resume=first)
+        played = run("second", "paste,servers", resume=first)
         expect("the capture of the log must be stopped", ("logcat.sh", "stop", "paste") in app.tidied)
-        expect(f"the run that goes on must pass: {[step for step in report.steps if step['result'] != PASS]}", report.verdict == PASS)
-        expect("it must have the results of the section that was done, once", steps.count("C4-paste") == 1 and steps.count("K1-cut") == 1 and "K2" in steps and "N3" in steps)
-        expect("a run that went on must leave nothing", not [path for path in root.rglob("*") if "auto" in path.parts])
+        passes("the run that goes on must pass", played)
+        expect("it must have the results of the section that was done, once",
+               played.names.count("C4-paste") == 1 and played.names.count("K1-cut") == 1 and "K2" in played.names and "N3" in played.names)
+        expect("a run that went on must leave nothing", not at.left())
         # One step fails, and is played again alone
-        third, report, _ = run("third", "paste", fault="the cut files outlive the app")
-        expect("the fault must be found", report.verdict == FAIL)
-        found = asked(failed=third)
+        played = run("third", "paste", fault="the cut files outlive the app")
+        expect("the fault must be found", played.verdict == FAIL)
+        found = asked(failed=played.folder)
         expect(f"only the failed step is played again, not {found}", found == {"paste": {"K2"}})
-        fourth, report, steps = run("fourth", "paste", clean=True, only=found)
-        expect(f"the failed step must pass alone: {[step for step in report.steps if step['result'] != PASS]}", report.verdict == PASS)
-        expect(f"nothing else is played again: {steps}", "K2" in steps and not [step for step in steps if step.startswith(("K1", "K3", "K4"))])
+        played = run("fourth", "paste", clean=True, only=found)
+        passes("the failed step must pass alone", played)
+        expect(f"nothing else is played again: {played.names}", "K2" in played.names and not [step for step in played.names if step.startswith(("K1", "K3", "K4"))])
         # A step that no part has
-        _, report, steps = run("fifth", "paste", only={"paste": {"K2", "K9"}})
-        expect("a step that does not exist must be told", report.verdict == UNCLEAR and "paste-steps" in steps)
-        _, report, steps = run("sixth", "paste", clean=True, only={"paste": {"K4-nothing"}})
-        expect("a step that only looks like the others must be told", report.verdict == UNCLEAR and "paste-steps" in steps)
+        for number, missing in enumerate(({"K2", "K9"}, {"K4-nothing"})):
+            played = run(f"missing-{number}", "paste", clean=True, only={"paste": missing})
+            expect(f"a step that does not exist must be told: {missing}", played.verdict == UNCLEAR and "paste-steps" in played.names)
         # The steps that were asked for stay the ones that are played
-        chosen, _, _ = run("chosen", "paste", clean=True, cut="K3", only={"paste": {"K2", "K3"}})
+        chosen = run("chosen", "paste", clean=True, cut="K3", only={"paste": {"K2", "K3"}}).folder
         expect("a run that goes on plays the steps that were asked for", asked(resume=chosen) == {"paste": {"K2", "K3"}})
         # Cut off after the last section, before the files were compared
-        ended, _, _ = run("ended", "paste", clean=True, cut="end-files")
+        ended = run("ended", "paste", clean=True, cut="end-files").folder
         verdict = json.loads((ended / "results.json").read_text())["verdict"]
         expect(f"a run without its last comparison is not {verdict}", verdict == UNCLEAR)
         expect("only the end is left to play", asked(resume=ended) == {})
-        beside.write_bytes(b"damaged")
-        _, report, _ = run("ended-damaged", "", resume=ended)
-        expect("damage must be found when only the end is played", report.verdict == FAIL)
-        beside.write_bytes(b"other")
-        _, report, steps = run("ended-well", "", resume=ended)
-        expect(f"the end must pass alone: {[step for step in report.steps if step['result'] != PASS]}", report.verdict == PASS and steps.count("K2") == 1 and "end-files" in steps)
+        at.other.write_bytes(b"damaged")
+        expect("damage must be found when only the end is played", run("ended-damaged", "", resume=ended).verdict == FAIL)
+        at.other.write_bytes(b"other")
+        played = run("ended-well", "", resume=ended)
+        passes("the end must pass alone", played)
+        expect(f"the end has the results from before: {played.names}", played.names.count("K2") == 1 and "end-files" in played.names)
         # A step outside the sections fails
-        route, report, _ = run("route", "servers", fault="the route does not go down")
-        expect("the route must fail", report.verdict != PASS)
-        expect("a failed step outside a section is played again", asked(failed=route) == {})
-        _, report, steps = run("route-again", "", failed=route, clean=True)
-        expect(f"it must pass: {[step for step in report.steps if step['result'] != PASS]}", report.verdict == PASS and "end-route" in steps)
-        spoilt, report, _ = run("spoilt", "transfers", fault="another file on the phone changes", only={"transfers": {"M1-phone"}})
-        expect("the changed file must be found", report.verdict == FAIL)
-        _, report, _ = run("spoilt-again", "", failed=spoilt, clean=True)
-        expect("it must fail until the file is as before", report.verdict == FAIL)
-        beside.write_bytes(b"other")
-        _, report, _ = run("spoilt-well", "", failed=spoilt, clean=True)
-        expect("then it must pass", report.verdict == PASS)
+        route = run("route", "servers", fault="the route does not go down")
+        expect("the route must fail", route.verdict != PASS)
+        expect("a failed step outside a section is played again", asked(failed=route.folder) == {})
+        played = run("route-again", "", failed=route.folder, clean=True)
+        passes("the route must pass then", played)
+        expect(f"the route is played again: {played.names}", "end-route" in played.names)
+        spoilt = run("spoilt", "transfers", fault="another file on the phone changes", only={"transfers": {"M1-phone"}})
+        expect("the changed file must be found", spoilt.verdict == FAIL)
+        expect("it must fail until the file is as before", run("spoilt-again", "", failed=spoilt.folder, clean=True).verdict == FAIL)
+        at.other.write_bytes(b"other")
+        passes("then it must pass", run("spoilt-well", "", failed=spoilt.folder, clean=True))
         # Killed while the app may not read all files
-        killed, _, _ = run("killed", "folders", cut=NO_ACCESS)
+        killed = run("killed", "folders", cut=NO_ACCESS).folder
         expect("the app must be without its access now", "access" not in app.trusted)
         run("killed-again", "folders", resume=killed, cut="start-clean")
         expect("the next run must first give the access back", "access" in app.trusted)
         # A folder that another section left on a server without a program of its own
-        _, report, _ = run("left", "archives,transfers", clean=True, only={"archives": {"B1-smb-in"}, "transfers": {"M-folder-smb"}})
-        expect(f"the app must make the folder itself: {[step for step in report.steps if step['result'] != PASS]}",
-               report.verdict == PASS and any(step["step"] == "M-start" and "deleted with the app" in step["note"] for step in report.steps))
-        _, report, steps = run("route-other-app", "", failed=route, apk_now="2")
-        expect(f"--failed must refuse another APK, and take nothing for passed: {steps}", report.verdict != PASS and "start-same" in steps)
+        played = run("left", "archives,transfers", clean=True, only={"archives": {"B1-smb-in"}, "transfers": {"M-folder-smb"}})
+        passes("the app must make the folder itself", played)
+        expect("the folder must be deleted with the app first", "deleted with the app" in played.note("M-start"))
+        played = run("route-other-app", "", failed=route.folder, apk="2")
+        expect(f"--failed must refuse another APK, and take nothing for passed: {played.names}", played.verdict != PASS and "start-same" in played.names)
         # What cannot be put back keeps nothing else from it, and is told
-        stuck, _, _ = run("stuck", "folders", cut=NO_ACCESS)
+        stuck = run("stuck", "folders", cut=NO_ACCESS).folder
         (stuck / "remote-route").mkdir()
         (stuck / "logcat-folders.pid").write_text("1 1\n")
-        # The app does not give the access back: the rest is still put back
         app.tidied.clear()
         given, runner.give_access = runner.give_access, no_switch
         try:
-            _, report, _ = run("no-switch", "folders", resume=stuck)
+            said = run("no-switch", "folders", resume=stuck).note("start-again")
         finally:
             runner.give_access = given
-        said = next(step["note"] for step in report.steps if step["step"] == "start-again")
         expect(f"a switch that is not found keeps nothing else from being put back: {said}, {app.tidied}", "all-files access: the switch" in said
                and {("logcat.sh", "stop", "folders"), ("remote-route-down.sh",)} <= app.tidied)
         app.cannot_undo = {("remote-route-down.sh",): "some reverse entries may still be on the phone", ("logcat.sh", "stop", "folders"): "STOP: process 1 did not stop"}
-        _, report, _ = run("stuck-again", "folders", resume=stuck)
-        said = next(step["note"] for step in report.steps if step["step"] == "start-again")
+        played = run("stuck-again", "folders", resume=stuck)
+        said = played.note("start-again")
         expect("the access must come back although the route stays", "access" in app.trusted)
-        expect(f"both failures must be told: {said}", report.verdict != PASS and "did not stop" in said and "reverse entries" in said)
+        expect(f"both failures must be told: {said}", played.verdict != PASS and "did not stop" in said and "reverse entries" in said)
         app.cannot_undo = {("logcat.sh", "stop", "folders"): "STOP: the capture had already ended, so the log may have a gap"}
-        _, report, _ = run("stuck-well", "folders", resume=stuck)
-        expect(f"a capture that ended by itself is no failure: {[step for step in report.steps if step['result'] != PASS]}", report.verdict == PASS)
+        passes("a capture that ended by itself is no failure", run("stuck-well", "folders", resume=stuck))
         app.cannot_undo = {}
         # Stopped by a signal in the middle of a copy
-        ours = lambda: [str(path.relative_to(root)) for path in root.rglob("*") if "auto" in path.parts]
-        _, report, steps = run("stopped", "transfers", clean=True, stop="M1-sftp", only={"transfers": {"M1-sftp"}})
-        expect(f"a run that was stopped cleans up, and stays unclear: {ours()[:3]}, {[step for step in report.steps if step['result'] != PASS]}", not ours() and report.verdict == UNCLEAR and "end-clean" in steps)
-        _, report, steps = run("after-stopped", "transfers", only={"transfers": {"M1-phone"}})
-        expect(f"the next run needs no --clean: {[step for step in report.steps if step['result'] != PASS]}", report.verdict == PASS)
-        _, report, steps = run("stopped-lost", "transfers", fault="another file is lost at the stop", stop="M1-sftp", only={"transfers": {"M1-sftp"}})
-        expect(f"when a file was lost, everything stays: {report.verdict}, {report.facts}", ours() and report.verdict == FAIL and runner.LOST in report.facts)
-        _, report, steps = run("stopped-kept", "transfers,paste", clean=True, fault="one byte is wrong", stop="paste-log", only={"transfers": {"M1-sftp"}})
-        expect(f"the files of a failed step stay: {report.verdict}, {steps[-5:]}", ours() and report.verdict == FAIL and "stopped" in steps and "end-clean" not in steps)
-        _, report, _ = run("stopped-end", "transfers", clean=True, only={"transfers": {"M1-phone"}})
-        expect("and the run after it cleans up", report.verdict == PASS and not ours())
+        one = {"transfers": {"M1-sftp"}}
+        played = run("stopped", "transfers", clean=True, stop="M1-sftp", only=one)
+        expect(f"a run that was stopped cleans up, and stays unclear: {at.left()[:3]}, {played.not_passed}", not at.left() and played.verdict == UNCLEAR and "end-clean" in played.names)
+        passes("the next run needs no --clean", run("after-stopped", "transfers", only={"transfers": {"M1-phone"}}))
+        played = run("stopped-lost", "transfers", fault="another file is lost at the stop", stop="M1-sftp", only=one)
+        expect(f"when a file was lost, everything stays: {played.verdict}, {played.facts}", at.left() and played.verdict == FAIL and runner.LOST in played.facts)
+        played = run("stopped-kept", "transfers,paste", clean=True, fault="one byte is wrong", stop="paste-log", only=one)
+        expect(f"the files of a failed step stay: {played.verdict}, {played.names[-5:]}",
+               at.left() and played.verdict == FAIL and "stopped" in played.names and "end-clean" not in played.names)
+        passes("and the run after it passes", run("stopped-end", "transfers", clean=True, only={"transfers": {"M1-phone"}}))
+        expect("and it cleans up", not at.left())
         # Cut off while the results are written
-        wrong.extend(half_written(first))
+        at.wrong += half_written(first)
         # A run that lost a file is not to be continued by itself
         (first / "results.json").write_text(json.dumps(old | {"facts": {runner.LOST: "yes"}}))
         expect("a run that lost a file goes on without a word", "lost a file" in asked(resume=first))
-    return wrong
-
-
-@contextlib.contextmanager
-def one_world():
-    """A function that plays one run after the other against the same stand-in. Gives (that function, the app, what is left of the runner's own)."""
-    with tempfile.TemporaryDirectory() as temporary, contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-        root, keys = Path(temporary) / "world", Path(temporary) / "bundle"
-        everything = servers(runner.PORTS)
-        fixtures(root, everything)
-        app = UpdateApp(root, everything, {bundle(keys, runner.PORTS)})
-        app.lan, app.lan_answer = Target(LAN, 22), "text"
-
-        def run(name, sections, fault=None, clean=False, before=None, **more):
-            folder = Path(temporary) / name
-            (folder / "pictures").mkdir(parents=True)
-            app.fault, app.used, app.count = fault, set(), 0
-            report = one_run(app, keys, folder, everything, sections, clean, before, **more)
-            return folder, report, {step["step"]: step["result"] for step in report.steps}
-        yield run, app, lambda: [str(path.relative_to(root)) for path in sorted(root.rglob("*")) if "auto" in path.parts]
+    with stage() as new:
+        # A run of update-before that was cut off after its section leaves what update-after needs, also when it goes on
+        new.app.old = True                # filled in version 0.2.x
+        first = new.run("first", "update-before", cut="end-files").folder
+        new.passes("the end of update-before must pass alone", new.run("ended", "", resume=first))
+        new.app.update()
+        new.passes("update-after must pass then", new.run("after", "update-after", before=first))
+    return at.wrong + new.wrong
 
 
 def kept_problems():
     """What the runner must not delete: the files of a part that failed, a Replace that lost both files, and what update-after needs."""
-    wrong = []
-
-    def expect(what, right):
-        if not right:
-            wrong.append(what)
-    with one_world() as (run, app, ours):
-        both = {"cut-off": {"M11-sftp-lost", "M11-sftp-stop"}}
-        _, report, steps = run("part", "cut-off", fault="a cut-off Replace does not name the older file", goes_on=True, only=both)
-        expect(f"one part fails, and the next one passes: {steps}", steps.get("M11-sftp-lost") == FAIL and steps.get("M11-sftp-stop") == PASS)
-        expect(f"what the app said about the attempt that failed is looked at too: {steps}", steps.get("M11-sftp-lost-text") == FAIL)
-        expect(f"nothing counts as lost: {report.facts}", runner.LOST not in report.facts)
-        expect(f"the files of the part that failed stay, and only those: {ours()}", any("/cut-sftp-lost/aside/.fx-backup-" in path for path in ours())
-               and not any(path.startswith("check/") and "cut-sftp-stop" in path for path in ours()))
-    with one_world() as (run, app, ours):
-        _, report, steps = run("aside", "cut-off", fault="an old file stays after a restart", goes_on=True, only={"cut-off": {"M11-sftp-stop"}})
-        expect(f"an old file that stays after a restart is fine when the result tells how to see it: {steps}", steps.get("M11-sftp-stop-text") == PASS and report.verdict == PASS)
-    one = {"cut-off": {"M11-sftp-lost"}}
-    with one_world() as (run, app, ours):
-        _, report, steps = run("replace", "cut-off", stop="M11-sftp-lost", only=one)
-        expect(f"a run that is stopped in the middle of a Replace cleans up: {steps}, {ours()[:3]}", report.verdict == UNCLEAR and steps.get("end-clean") == PASS and not ours())
-        expect("the route must not stand still", not app.stalled)
-        _, report, steps = run("replace-lost", "cut-off", fault="both files of a Replace are lost at the stop", stop="M11-sftp-lost", only=one)
-        expect(f"when neither file is there, the run says so and keeps everything: {steps}, {report.facts}",
-               steps.get("end-clean") == FAIL and runner.LOST in report.facts and any("/cut-sftp-lost/" in path for path in ours()))
-    with one_world() as (run, app, ours):
-        app.old = True                # filled in version 0.2.x
-        first, report, _ = run("before", "update-before")
-        expect(f"update-before must pass: {report.verdict}", report.verdict == PASS)
-        app.update()
-        there = [path for path in ours() if "/update/" in path]
-        _, report, steps = run("after", "update-after", before=first, stop="update-after-log")
-        expect(f"update-after was stopped, and all that update-before made stays: {steps}, {len(there)}",
-               "stopped" in steps and "end-clean" not in steps and there and [path for path in ours() if "/update/" in path] == there)
-    with one_world() as (run, app, ours):
-        first, report, _ = run("before", "restart-before")
-        expect(f"restart-before must pass: {report.verdict}", report.verdict == PASS)
-        app.running = True            # somebody else uses the app
-        folder, report, steps = run("held", "restart-last", before=first, held=True)
-        expect(f"when somebody else has the phone, restart-last touches nothing and says so: {steps}", app.running and steps == {"start-session": FAIL} and (folder / "results.json").exists())
-        folder, report, steps = run("halted", "restart-last", before=first, stop="T-running")
-        expect(f"restart-last was stopped: the app is closed, and the results say so: {steps}", not app.running and steps.get("stopped") == UNCLEAR and (folder / "results.json").exists())
-    return wrong
+    with stage() as at:
+        played = at.run("part", "cut-off", fault="a cut-off Replace does not name the older file", goes_on=True, only={"cut-off": {"M11-sftp-lost", "M11-sftp-stop"}})
+        steps, left = played.results, at.left()
+        at.expect(f"one part fails, and the next one passes: {steps}", steps.get("M11-sftp-lost") == FAIL and steps.get("M11-sftp-stop") == PASS)
+        at.expect(f"what the app said about the attempt that failed is looked at too: {steps}", steps.get("M11-sftp-lost-text") == FAIL)
+        at.expect(f"nothing counts as lost: {played.facts}", runner.LOST not in played.facts)
+        at.expect(f"the files of the part that failed stay, and only those: {left}", any("/cut-sftp-lost/aside/.fx-backup-" in path for path in left)
+                  and not any(path.startswith("check/") and "cut-sftp-stop" in path for path in left))
+        played = at.run("aside", "cut-off", fault="an old file stays after a restart", clean=True, goes_on=True, only={"cut-off": {"M11-sftp-stop"}})
+        at.passes("an old file that stays after a restart is fine when the result tells how to see it", played)
+        at.expect("the words about it must be looked at", "M11-sftp-stop-text" in played.names)
+        one = {"cut-off": {"M11-sftp-lost"}}
+        played = at.run("replace", "cut-off", clean=True, stop="M11-sftp-lost", only=one)
+        at.expect(f"a run that is stopped in the middle of a Replace cleans up: {played.results}, {at.left()[:3]}",
+                  played.verdict == UNCLEAR and played.results.get("end-clean") == PASS and not at.left())
+        at.expect("the route must not stand still", not at.app.stalled)
+        played = at.run("replace-lost", "cut-off", fault="both files of a Replace are lost at the stop", stop="M11-sftp-lost", only=one)
+        at.expect(f"when neither file is there, the run says so and keeps everything: {played.results}, {played.facts}",
+                  played.results.get("end-clean") == FAIL and runner.LOST in played.facts and any("/cut-sftp-lost/" in path for path in at.left()))
+    with stage() as new:
+        new.app.old = True                # filled in version 0.2.x
+        first = new.run("before", "update-before")
+        new.passes("update-before must pass", first)
+        new.app.update()
+        there = [path for path in new.left() if "/update/" in path]
+        played = new.run("after", "update-after", before=first.folder, stop="update-after-log")
+        new.expect(f"update-after was stopped, and all that update-before made stays: {played.names}, {len(there)}",
+                   "stopped" in played.names and "end-clean" not in played.names and there and [path for path in new.left() if "/update/" in path] == there)
+    with stage() as last:
+        first = last.run("before", "restart-before")
+        last.passes("restart-before must pass", first)
+        last.app.running = True           # somebody else uses the app
+        played = last.run("held", "restart-last", before=first.folder, held=True)
+        last.expect(f"when somebody else has the phone, restart-last touches nothing and says so: {played.results}",
+                    last.app.running and played.results == {"start-session": FAIL} and (played.folder / "results.json").exists())
+        played = last.run("halted", "restart-last", before=first.folder, stop="T-running")
+        last.expect(f"restart-last was stopped: the app is closed, and the results say so: {played.results}",
+                    not last.app.running and played.results.get("stopped") == UNCLEAR and (played.folder / "results.json").exists())
+    return at.wrong + new.wrong + last.wrong
 
 
 def half_written(folder):
@@ -551,45 +575,18 @@ def half_written(folder):
             super().write(text[:len(text) // 2])
             self.flush()
             raise Cut
-    real = Path.open
-    Path.open = lambda path, mode="r", *_, **__: Half(io.FileIO(path, "w")) if mode == "w" else real(path, mode)
-    try:
-        with contextlib.suppress(Cut):
-            report.write()
-    finally:
-        Path.open = real
+    half = lambda path, mode="r", *_, **__: Half(io.FileIO(path, "w")) if mode == "w" else io.open(path, mode)
+    with mock.patch.object(Path, "open", half), contextlib.suppress(Cut):
+        report.write()
     return [] if (folder / "results.json").read_text() == before else ["half of the results is written over the ones before"]
-
-
-def update_again_problems():
-    """A run of update-before that was cut off after its section leaves what update-after needs, also when it goes on."""
-    with tempfile.TemporaryDirectory() as temporary, contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-        root, keys = Path(temporary) / "world", Path(temporary) / "bundle"
-        everything = servers(runner.PORTS)
-        fixtures(root, everything)
-        app = UpdateApp(root, everything, {bundle(keys, runner.PORTS)})
-        app.old = True
-
-        def run(name, sections, before=None, cut=None, **parsed):
-            folder = Path(temporary) / name
-            (folder / "pictures").mkdir(parents=True)
-            return folder, one_run(app, keys, folder, everything, sections, False, before, cut, **parsed)
-        first, _ = run("first", "update-before", cut="end-files")
-        _, ended = run("ended", "", resume=first)
-        app.update()
-        _, after = run("after", "update-after", before=first)
-        return [f"{what}: {[(step['step'], step['note'][:200]) for step in report.steps if step['result'] != PASS]}"
-                for what, report in (("the end of update-before alone", ended), ("update-after then", after)) if report.verdict != PASS]
 
 
 def bookmark_problems():
     """The tabs list goes by in three looks. The heading of the bookmarks is not on the last one."""
     def look(*rows):
-        nodes = []
-        for number, row in enumerate(rows):
-            for label, x in ((row, 0), (f"New tab in {row.partition(',')[0]}", 900))[:2 if ", /" in row else 1]:
-                nodes.append(Node(len(nodes), -1, "text", label, frozenset((label,)), (x, number * 100, 100, 90), True, None, False, False, f"e{len(nodes)}", False))
-        return Screen(nodes)
+        labels = [(label, x, number) for number, row in enumerate(rows) for label, x in ((row, 0), (f"New tab in {row.partition(',')[0]}", 900))[:2 if ", /" in row else 1]]
+        return Screen([Node(index, -1, "text", label, frozenset((label,)), (x, number * 100, 100, 90), True, None, False, False, f"e{index}", False)
+                       for index, (label, x, number) in enumerate(labels)])
     rows, found = bookmark_rows(), []
     for each in (look("Places", "Phone, /sdcard", "Home, /home"), look("Home, /home", "Bookmarks", "one, /1", "two, /2"), look("two, /2", "last, /3", "Tabs", "+ New tab")):
         found += [name for name, _ in rows(each) if name not in found]
@@ -679,96 +676,50 @@ def gone_at(fake, step, seconds, also=lambda: None):
 
 def gone_problems():
     """Servers that don't answer any more: for good, for a minute, and only at the end."""
-    wrong, one = [], {"transfers": {"M1-sftp", "M1-smb"}}
+    one, two, ever, wrong = {"transfers": {"M1-sftp"}}, {"transfers": {"M1-sftp", "M1-smb"}}, 1e9, []
 
-    def expect(what, right):
-        if not right:
-            wrong.append(what)
+    def check(what, right, step, seconds, also=lambda at: None, sections="transfers", only=one, **more):
+        """One run on a new stand-in, whose servers go at [step]. [also] happens then too. [right] judges what was played, and the files that are left."""
+        with stage() as at:
+            played = at.run("run", sections, gone=(step, seconds, lambda: also(at)), only=only, **more)
+            left = at.left()
+            if not right(played, played.results, left):
+                wrong.append(f"{what}: {played.results}, {played.facts}, {left[:3]}")
 
-    def not_passed(report):
-        return {step["step"]: step["result"] for step in report.steps if step["result"] != PASS}
-    with one_world() as (run, app, ours):
-        _, report, steps = run("good", "transfers,paste", gone=("M1-sftp", 1e9), only=one)
-        expect(f"one step and the end of the run are unclear, and nothing else is played: {not_passed(report)}",
-               not_passed(report) == {"M1-sftp": UNCLEAR, "stopped": UNCLEAR} and "paste-log" not in steps and report.verdict == UNCLEAR)
-        expect(f"the results say what was not compared: {report.facts}", runner.NOT_COMPARED in report.facts and runner.LOST not in report.facts)
-        expect("the other files on the phone are compared", steps.get("end-phone-files") == PASS and "end-files" not in steps)
-        expect(f"everything stays: {ours()[:3]}", any(path.startswith("sdcard/") for path in ours()) and any(path.startswith("check/") for path in ours()))
-    with one_world() as (run, app, ours):
-        beside = app.root / "sdcard/FileXplorerFixtures/other.txt"
-        _, report, steps = run("damaged", "transfers", gone=("M1-sftp", 1e9, lambda: beside.write_bytes(b"damaged")), only=one)
-        expect(f"damage on the phone is seen without the servers too: {steps}", steps.get("end-phone-files") == FAIL and report.verdict == FAIL)
-    with one_world() as (run, app, ours):
-        _, report, steps = run("back", "transfers", gone=("M1-sftp", 100), only=one)
-        expect(f"when they come back, the run goes on, and the files are compared: {not_passed(report)}",
-               steps.get("M1-smb") == PASS and runner.NOT_COMPARED not in report.facts and set(not_passed(report)) == {"M1-sftp"})
-    with one_world() as (run, app, ours):
-        def lose():
-            for path in (app.root / "sdcard/FileXplorerFixtures/test-work/auto").rglob("*"):
-                if path.is_file():
-                    path.unlink()
-        _, report, steps = run("back-lost", "transfers", gone=("M1-sftp", 100, lose), only=one)
-        expect(f"a file that was lost meanwhile is found by the step itself, once they are back: {not_passed(report)}, {report.facts}",
-               steps.get("M1-sftp") == FAIL and runner.LOST in report.facts and "M1-smb" not in steps and not any(step.startswith("restart-") for step in steps))
-    with one_world() as (run, app, ours):
-        _, report, steps = run("end", "transfers", gone=("end-files", 1e9), only={"transfers": {"M1-sftp"}})
-        expect(f"servers that go away at the end: {not_passed(report)}", not_passed(report) == {"end-files": UNCLEAR} and steps.get("end-phone-files") == PASS
-               and "already deleted" in report.facts.get(runner.NOT_COMPARED, ""))
+    def failed(steps):
+        return {name: result for name, result in steps.items() if result != PASS}
+    check("one step and the end of the run are unclear, and nothing else is played", lambda played, steps, left:
+          failed(steps) == {"M1-sftp": UNCLEAR, "stopped": UNCLEAR} and "paste-log" not in steps and played.verdict == UNCLEAR
+          and runner.NOT_COMPARED in played.facts and runner.LOST not in played.facts                   # the results say what was not compared
+          and steps.get("end-phone-files") == PASS and "end-files" not in steps                         # the other files on the phone are
+          and {path.partition("/")[0] for path in left} == {"sdcard", "check"},                         # everything stays
+          "M1-sftp", ever, sections="transfers,paste", only=two)
+    check("damage on the phone is seen without the servers too", lambda played, steps, left:
+          steps.get("end-phone-files") == FAIL and played.verdict == FAIL,
+          "M1-sftp", ever, lambda at: at.other.write_bytes(b"damaged"), only=two)
+    check("when they come back, the run goes on, and the files are compared", lambda played, steps, left:
+          steps.get("M1-smb") == PASS and runner.NOT_COMPARED not in played.facts and failed(steps) == {"M1-sftp": steps["M1-sftp"]},
+          "M1-sftp", 100, only=two)
+    check("a file that was lost meanwhile is found by the step itself, once they are back", lambda played, steps, left:
+          steps.get("M1-sftp") == FAIL and runner.LOST in played.facts and "M1-smb" not in steps and not any(step.startswith("restart-") for step in steps),
+          "M1-sftp", 100, lambda at: [path.unlink() for path in at.work.rglob("*") if path.is_file()], only=two)
+    check("servers that go away at the end", lambda played, steps, left:
+          failed(steps) == {"end-files": UNCLEAR} and steps.get("end-phone-files") == PASS and "already deleted" in played.facts.get(runner.NOT_COMPARED, ""),
+          "end-files", ever)
     # In the teardown, with a step of it that fails, so that the runner looks at the servers there
-    for step, helper in (("end-app", ("app-processes.sh", "end")), ("end-app", ("remote-route-down.sh",))):
-        with one_world() as (run, app, ours):
-            _, report, steps = run("teardown", "transfers", stop="M1-sftp", gone=(step, 1e9, lambda helper=helper: app.no_helper.add(helper)), only={"transfers": {"M1-sftp"}})
-            expect(f"every step of the teardown is played: {steps}, {report.facts}", {"end-app", "end-phone-files", "end-route"} <= steps.keys() and report.over
-                   and runner.NOT_COMPARED in report.facts and steps["end-phone-files"] == PASS and ours())
-    # After a lost file
-    with one_world() as (run, app, ours):
-        _, report, steps = run("lost", "cut-off", fault="a cut-off Replace loses both files", only={"cut-off": {"M11-sftp-lost"}},
-                               gone=("cut-off-crashes", 1e9, lambda: app.no_helper.add(("crash-scan.sh", "cut-off"))))
-        expect(f"a lost file stays the first reason: {steps}, {report.facts}", steps.get("cut-off-crashes") == UNCLEAR and runner.LOST in report.facts and report.verdict == FAIL
-               and "--resume" not in report.facts[runner.NOT_COMPARED])
-    # While the runner deletes its own folders
-    with one_world() as (run, app, ours):
-        _, report, steps = run("partly", "transfers", stop="M1-sftp", gone=("end-clean", 0, lambda: setattr(app, "leaves", True)), only={"transfers": {"M1-sftp"}})
-        told = report.facts.get(runner.NOT_COMPARED, "")
-        expect(f"the results don't say that nothing was deleted: {steps}, {told}", steps.get("end-clean") == UNCLEAR and "was deleting its own folders" in told and "Nothing was deleted" not in told)
+    for helper in (("app-processes.sh", "end"), ("remote-route-down.sh",)):
+        check("every step of the teardown is played", lambda played, steps, left:
+              {"end-app", "end-phone-files", "end-route"} <= steps.keys() and played.report.over and runner.NOT_COMPARED in played.facts
+              and steps["end-phone-files"] == PASS and left,
+              "end-app", ever, lambda at, helper=helper: at.app.no_helper.add(helper), stop="M1-sftp")
+    check("a lost file stays the first reason", lambda played, steps, left:
+          steps.get("cut-off-crashes") == UNCLEAR and runner.LOST in played.facts and played.verdict == FAIL and "--resume" not in played.facts[runner.NOT_COMPARED],
+          "cut-off-crashes", ever, lambda at: at.app.no_helper.add(("crash-scan.sh", "cut-off")),
+          sections="cut-off", only={"cut-off": {"M11-sftp-lost"}}, fault="a cut-off Replace loses both files")
+    check("the results say that the runner was deleting its own folders, and not that nothing was deleted", lambda played, steps, left:
+          steps.get("end-clean") == UNCLEAR and "was deleting its own folders" in (told := played.facts.get(runner.NOT_COMPARED, "")) and "Nothing was deleted" not in told,
+          "end-clean", 0, lambda at: setattr(at.app, "leaves", True), stop="M1-sftp")
     return wrong
-
-
-def not_ours(*_, **__):
-    raise ScreenError("another session holds the phone")
-
-
-def one_run(app, keys, folder, everything, sections, clean, before, cut=None, stop=None, short=False, goes_on=False, gone=None, held=False, **parsed):
-    clock, fault, app.busy, app.gone = Clock(app), app.fault, 0.0, lambda: False
-    app.leaves = False
-    secrets = {"password": "pw-secret", "passphrase": "phrase-secret"}
-    redact = runner.redactor(secrets, app.lan.private if sections == "lan" else [])
-    phone = FakePhone(app, clock.pause)
-    device = FakeDevice(app, clock, phone, folder / "pictures", redact)
-    fake = FakeRun(phone=phone, device=device, app=App(device, secrets), servers=everything, ports=runner.PORTS,
-                   checker=FakeChecker(keys, runner.PORTS["SSH"], app, bool(fault)), report=Report(folder, redact), folder=folder,
-                   helpers=HELPERS, bundle=keys, required_tests=runner.REQUIRED, before=before)
-    fake.fault, fake.lan, fake.restored = fault, app.lan if sections == "lan" else None, keys.parent / "restored.json"
-    fake.short, fake.goes_on = short, goes_on
-    if cut:
-        cut_at(fake, cut)
-    if stop:
-        stop_at(fake, stop)
-    if gone:
-        gone_at(fake, *gone)
-    if held:
-        device.run = not_ours
-    with contextlib.suppress(Cut):
-        runner.play(fake, SimpleNamespace(apk=None, clean=clean, keep=False, **parsed), [each for each in sections.split(",") if each])
-    for each in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-        signal.signal(each, signal.SIG_DFL)      # the runner's teardown ignores them
-    return fake.report
-
-
-def quietly(*args, **more):
-    with contextlib.redirect_stdout(io.StringIO()) as said, contextlib.redirect_stderr(io.StringIO()):
-        result = play(*args, **more)
-    return (*result, said.getvalue())
 
 
 # Steps that only --short leaves out, and their section
@@ -800,72 +751,66 @@ def refused_by_fish():
 def good_run(sections, answer="text", short=False):
     """Nothing is wrong: every step must pass, the runner's folders must be gone, and no secret written."""
     clean = sections not in (["restore"], ["lan"]) and any(runner.SECTIONS[name][2] for name in sections)      # the others clean nothing up
-    report, app, left, written, said = quietly(",".join(sections), clean=clean, answer=answer, short=short)
-    problems = [f"{step['step']}: {step['result']}: {step['note']}" for step in report.steps if step["result"] != PASS]
-    played = {step["step"] for step in report.steps}
-    problems += [f"{step} is {'played with' if short else 'missing without'} --short" for step, section in REPEATED.items() if section in sections and (step in played) == short]
-    if sections[0] not in (*runner.FIRSTS, "restart-last"):         # which leaves its files for the second of the pair
-        problems += [f"left: {path}" for path in left[:5]]
-    if sections == ["datacopy"] and not report.facts["Data copy"].startswith(SAFE):
-        problems.append("the results do not say that the data copy is complete")
-    problems += [f"{secret} was written" for secret in ("pw-secret", "phrase-secret", "key-secret", LAN) if secret in written + said]
-    if shutil.which("fish"):
-        problems += fish_problems(app.lines)
+    with stage() as at:
+        at.app.lan_answer = answer
+        played, written = play(at, ",".join(sections), clean=clean, short=short)
+        problems = played.not_passed + at.wrong
+        problems += [f"{step} is {'played with' if short else 'missing without'} --short" for step, section in REPEATED.items() if section in sections and (step in played.names) == short]
+        if sections[0] not in (*runner.FIRSTS, "restart-last"):         # which leaves its files for the second of the pair
+            problems += [f"left: {path}" for path in at.left()[:5]]
+        if sections == ["datacopy"] and not played.facts["Data copy"].startswith(SAFE):
+            problems.append("the results do not say that the data copy is complete")
+        problems += [f"{secret} was written" for secret in ("pw-secret", "phrase-secret", "key-secret", LAN) if secret in written]
+        if shutil.which("fish"):
+            problems += fish_problems(at.app.lines)
     if sections == ["lan"] and answer == "text":
-        again, steps = good_run(sections, "key")
-        problems += [f"when the server shows its key: {each}" for each in again]
-    return problems, len(report.steps)
+        problems += [f"when the server shows its key: {each}" for each in good_run(sections, "key")[0]]
+    return problems, len(played.names)
 
 
 def with_fine(what):
     """Something that a good app or phone does only sometimes. Every step must pass."""
-    report, app, left, _, _ = quietly(FINE[what], what)
-    return [f"{step['step']}: {step['result']}: {step['note'][:300]}" for step in report.steps if step["result"] != PASS] \
-        + ([] if app.used else ["it never happened"]) + [f"left: {path}" for path in left[:5]]
+    with stage() as at:
+        played, _ = play(at, FINE[what], what)
+        return played.not_passed + at.wrong + ([] if at.app.used else ["it never happened"]) + [f"left: {path}" for path in at.left()[:5]]
 
 
 def with_fault(fault):
-    sections, step, stops, *same = FAULTS[fault]
-
     def hangs(*_):
         raise TimeoutError("the runner hangs")
     signal.signal(signal.SIGALRM, hangs)
     signal.alarm(LIMIT)
     try:
-        report, app, left, _, _ = quietly(sections, same[0] if same else fault)
+        with stage() as at:
+            return fault_problem(at, fault)
     except TimeoutError:
         return f"not finished in {LIMIT} s: the runner hangs, or this machine is very busy"
     finally:
         signal.alarm(0)
-    if app.dark:
-        return "the screen was left off"
-    if report.steps[-1]["step"] == "quiet":
-        return f"a picture or a screen was kept: {report.steps[-1]['note']}"
-    failed = [each["step"] for each in report.steps if each["result"] in (FAIL, UNCLEAR)]
-    if not app.used and "in the log" not in fault:
-        return "the fault never happened"
-    if not failed or failed[0] != step:
-        notes = [each["note"][:300] for each in report.steps if each["step"] in failed[:1]]
-        return f"expected {step} to fail first, but got {failed or 'no failure'} {notes}"
-    if report.verdict != FAIL and not next(each for each in report.steps if each["step"] == step)["result"] == report.verdict == UNCLEAR:
-        return f"the verdict is {report.verdict}"
-    if sections == "datacopy" and report.facts.get("Data copy") != UNSAFE:
-        return "the results do not say that the app must not be uninstalled"
-    if fault in THERE and not any(path.endswith(THERE[fault]) for path in left):
-        return "what was there before the run is gone"
-    if sections == "datacopy" and fault not in THERE and left:
-        return f"the copy of the app's data is still on the phone: {left[:5]}"
-    if fault.startswith(("the paused job is", "the paused job copies")) and not any(" → " in job["title"] and job["status"] == "Paused" for job in app.jobs):
-        return "the runner resumed a job on files that are not its own"
-    if app.copied_elsewhere:
-        return "the terminal listed or copied another folder"
-    if fault == "the route does not go down" and "22224" not in report.facts.get("Forwards that may be left", ""):
-        return "the results do not say which forwards may be left"
-    if ("Files lost or changed" in report.facts) != stops:
-        return "the run " + ("went on after a lost file" if stops else "stopped, although no file was lost")
-    if sections == "dav-folders" and not stops:
-        return rounds_problem(fault, report)
-    return None
+
+
+def fault_problem(at, fault):
+    """Why the run with this fault did not end as it must, or None."""
+    sections, step, stops, *same = FAULTS[fault]
+    played, _ = play(at, sections, same[0] if same else fault)
+    app, left = at.app, at.left()
+    failed = [name for name in played.names if played.results[name] != PASS]
+    wrong = {
+        "the screen was left off": app.dark,
+        "the fault never happened": not app.used and "in the log" not in fault,
+        f"expected {step} to fail first, but got {played.not_passed or 'no failure'}": failed[:1] != [step],
+        f"the verdict is {played.verdict}": played.verdict != FAIL and not played.results.get(step) == played.verdict == UNCLEAR,
+        "the results do not say that the app must not be uninstalled": sections == "datacopy" and played.facts.get("Data copy") != UNSAFE,
+        "what was there before the run is gone": fault in THERE and not any(path.endswith(THERE[fault]) for path in left),
+        f"the copy of the app's data is still on the phone: {left[:5]}": sections == "datacopy" and fault not in THERE and left,
+        "the runner resumed a job on files that are not its own": fault.startswith(("the paused job is", "the paused job copies"))
+            and not any(" → " in job["title"] and job["status"] == "Paused" for job in app.jobs),
+        "the terminal listed or copied another folder": app.copied_elsewhere,
+        "the results do not say which forwards may be left": fault == "the route does not go down" and "22224" not in played.facts.get("Forwards that may be left", ""),
+        "the run " + ("went on after a lost file" if stops else "stopped, although no file was lost"): (runner.LOST in played.facts) != stops,
+    }
+    found = [*at.wrong, *(what for what, is_so in wrong.items() if is_so)]
+    return found[0] if found else rounds_problem(fault, played.report) if sections == "dav-folders" and not stops else None
 
 
 def guard_problems():
@@ -1075,7 +1020,7 @@ def prove(helpers=None, sections=None, names=None, jobs=4):
         alone = (*runner.ALONE, *runner.RELEASE)
         together = [name for name in sections if name not in alone]
         groups = [] if names else [group for group in (together, *([name] for name in sections if name in alone), whole * ["smoke", "servers"]) if group]
-        more = [pool.submit(each) for each in (again_problems, update_again_problems, kept_problems, gone_problems)] if whole and not names else []
+        more = [pool.submit(each) for each in (again_problems, kept_problems, gone_problems)] if whole and not names else []
         good = [(group, pool.submit(good_run, group)) for group in groups]
         repeated = [] if names else [name for name in sections if name in REPEATED.values()]
         fewer = [(group, pool.submit(good_run, group, short=True)) for group in ([name for name in repeated if name != "release"], [name for name in repeated if name == "release"]) if group]
@@ -1088,7 +1033,7 @@ def prove(helpers=None, sections=None, names=None, jobs=4):
             problems, steps = result.result()
             tell(f"a good app passes all {steps} steps of {', '.join(group)} with --short", problems)
         for what, result in zip(("a run that was cut off goes on, and failed steps are played again alone",
-                                 "the end of update-before alone leaves what update-after needs", "the runner keeps what somebody still needs",
+                                 "the runner keeps what somebody still needs",
                                  "a run ends with one reason when the test servers are gone for good"), more):
             tell(what, result.result())
         for what, result in fine:
