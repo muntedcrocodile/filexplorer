@@ -33,6 +33,15 @@ class SectionOver(Exception):
 NOT_STALLED = "nothing was stalled"       # the script's words when the moment did not come
 
 
+IDENTITY = "identity-auto.txt"
+
+
+def installed_apk(folder):
+    """The SHA-256 of the APK that was installed during a run, as identity.sh wrote it into its evidence [folder]."""
+    found = re.search(r"^installed base\.apk sha256: ([0-9a-f]{64})$", (folder / IDENTITY).read_text(), re.M)
+    return found and found[1]
+
+
 READY = 30                    # seconds in which the command on the server must say that it watches
 
 
@@ -61,6 +70,8 @@ class Run:
         self.before = before      # the evidence folder of the run before an update
         self.restored = None      # the file that tells what the restore must bring back
         self.lan = None           # the one address outside the test route: see steps_lan.py
+        self.apart = None         # a folder in the work folder that is not compared, because its files are too large to read each time
+        self.cut_jobs, self.ended = {}, set()     # for the sections about a restart of the phone
         self.world = None
         self.section = None       # the name of the one that runs now, which its log has too
         self.connected = set()
@@ -235,14 +246,14 @@ class Run:
     def watch(self, *names):
         """Start comparing the phone's work folder and these servers after every step."""
         self.phone.make_folder(WORK)       # the cleanup deletes it, and a missing folder can't be listed
-        readers = {"phone": self.phone.tree}
+        readers = {"phone": lambda: self.phone.tree(apart=self.apart)}
         for name in names:
             readers[name] = lambda name=name: self.server_tree(name)
         self.world, self.folders = World(readers), "there"
 
     def outside(self, servers=True):
         """Everything the run must not change: the other fixtures on the phone and, with [servers], on the servers."""
-        found = read_all({"phone": lambda: self.phone.tree(FIXTURES, timeout=900)} | {name: lambda server=server: self.checker.tree(server) for name, server in self.servers.items() if servers})
+        found = read_all({"phone": lambda: self.phone.tree(FIXTURES, timeout=900, apart=f"test-work/auto/{self.apart}" if self.apart else None)} | {name: lambda server=server: self.checker.tree(server) for name, server in self.servers.items() if servers})
         found = {place: without(tree, "auto" if place != "phone" else WORK[len(FIXTURES) + 1:]) for place, tree in found.items()}
         found["phone"].pop("test-work", None)
         return found

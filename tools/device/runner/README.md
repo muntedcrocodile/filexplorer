@@ -61,7 +61,7 @@ steps, such as `M8` or `C3`, are only labels, and have nothing to do with the nu
 | `--resume FOLDER` | Go on with a run that was cut off, see below. |
 | `--short` | Leave out what repeats a check on another server, see "How long a full round takes". Not for a release. |
 | `--apk FILE` | Also compare the installed app with this file. |
-| `--before FOLDER` | For `update-after`: the evidence folder of `update-before`. |
+| `--before FOLDER` | For `update-after`, `restart-after` and `unfinished-after`: the evidence folder of the section before it. |
 | `--restored FILE` | For `restore`: what the backup must bring back. See below. |
 | `--lan-target FILE` | For `lan`: a private file that starts with the address and the port, such as `192.0.2.7 port 22`. |
 | `--clean` | First delete the folders that an earlier run left. |
@@ -123,7 +123,7 @@ the number of looks and taps that the section makes in `--prove`, at 0.87 second
 | `tests` | 5 | Guess |
 | `connections` | 14 | Measured now |
 | `transfers` | 62 | Measured now: 65, before the steps read all places at once |
-| `cut-off` | 57 | Measured now |
+| `cut-off` | 61 | Measured now: 51 without `M11-*-paused` and `M11-sftp-dark`, which are counted |
 | `paste` | 15 | Measured now: 13, without `K4-replaced` |
 | `archives` | 57, or 100 over a slow link | Counted, and measured now with answers after 55 to 145 ms; see below |
 | `servers` | 15 | Counted; measured 12 |
@@ -145,6 +145,9 @@ the number of looks and taps that the section makes in `--prove`, at 0.87 second
 | `smoke` | 51 | Counted; measured 55 |
 | `release` | 55 | Counted |
 | `update-before`, `update-after` | 15, 27 | Counted; without the time to install |
+| `restart-before`, `restart-last`, `restart-after` | 14, 3, 40 | Partly measured; without the restart |
+| `unfinished-before`, `unfinished-after` | 7, 7 | Counted; without the time to install, and without a restart |
+| `large` | 35 | Counted; it depends on the speed of the phone's storage |
 | `datacopy`, `restore`, `lan` | 10 each | Guess; only when they are needed |
 
 `archives` depends on the link more than the others. In the run of 100 minutes, with `FX_ROUTE_MB=3`, the steps on the phone alone took 25, as in a run before. The other 75 went to the servers:
@@ -249,8 +252,62 @@ be named in the result, and the file on the phone must be as before. A job that 
 
 The notes tell which phase was hit, what the job said, and what the server had. The third phase can last only milliseconds. A phase that was missed is tried a
 second time, and if it is missed again the step says "not tested" and names it; the others count all the same. At its end
-the step deletes its folder on the server, together with the files that the jobs named. Each of the nine steps is a part of its own, so a cut
+the step deletes its folder on the server, together with the files that the jobs named. Each step is a part of its own, so a cut
 costs only the one that runs.
+
+`M11-sftp-dark` switches the screen off while the job waits for the server, brings the route back after 20 seconds in the dark, and
+switches the screen on a minute later. The original must be back before that, without a tap: the runner looks at the server while the screen is still off.
+
+## A restart of the phone
+
+At the first start after a file was made, Android's media scan gives the file a new change time once, half a minute or more after the start. At some restarts
+the number of the storage changes too. Nobody changed the files, so a job that was planned before the restart must still come to its end.
+
+1. `--sections restart-before` writes 100 new files for each of four jobs: a copy on the phone, a copy on the phone that replaces older files, a move to SFTP and
+   a copy to SFTP. It pauses each one after some files. It takes the change times and the number of the storage that the jobs noted from the app's own record,
+   through the app's terminal. Then it copies a file of 6 GiB over an older one, and pauses that job while the older file has only its hidden backup name:
+   the app reads the new file back then. This needs 32 GiB of free space; with less, only these steps are "not tested".
+2. `--sections restart-last --before FOLDER` starts the same copy with a file of 8 GiB. When the older file is aside, it prints `RESTART THE PHONE NOW` and ends without
+   touching the phone again. Restart the phone at that moment, with a program that waits for these words. The runner refuses to restart a phone.
+   Then copy `running.json` from its evidence into the folder of step 1. Look whether `big/cut-running-1` in the work folder still has a `.fx-backup-` file. If not, the
+   restart was too late: play step 2 again. Without step 2, `T-cut-running` is "not tested".
+3. Unlock the phone if it has a lock, and don't open the app. The program that drives the phone may need a new session.
+4. `--sections restart-after --before FOLDER`, as soon as the phone answers, with the folder of step 1. It first lists the large files as the restart left them. Then it resumes
+   the copy to SFTP, so that the change times differ while the job runs. When the media scan does not come then, the runner gives the last 20 files, which still wait,
+   another change time with `touch`. Their contents and dates stay. The other jobs go on after the scan: the step `T-times` waits for it, for 3 minutes at most.
+
+All 100 files of each job must arrive, and no job may refuse a file or pause again. The copy that replaces files is different:
+
+- It asks again, because an answer for all files does not outlive the app. The step `T-question` compares the question with the files, and puts it off with Decide later. The plain copy
+  must come to its end meanwhile. One answer for all then has to be enough.
+- It may leave files whose older version has another change time now, when the job says to start them again. Both versions must still be there, and the runner then does what the job says.
+- It may leave the one file that the pause cut off while the older version was aside. The job must name the hidden file that is the older version.
+
+After a large copy that was cut off, the older file, the new one and the source must all be complete, and the job must name the places. `cut-paused.txt`, `cut-running.txt` and
+`restart-not-replaced.txt` have every file and the job's words. An older file that is nowhere is a lost file.
+
+When no file that waits has another time, the step `T-times` or `T-at-once` is "not tested", and the good end of the jobs proves nothing about this. Then do all
+again. `restart-times.txt` names every file that differs.
+
+## Jobs that an older version left unfinished
+
+`--sections unfinished-before` runs on the older version. It leaves a paused copy of 300 files to SFTP, and a Replace on SFTP that a force-stop cut off while
+the older file was aside. The app stays closed. Install the newer version over it with `adb install -r`; the version code may be the same. Then
+`--sections unfinished-after --before FOLDER` opens the app for the first time. The Replace must end by itself with the original or the new file
+under its name. Only when it stands at "The server can't be reached. Choose Resume when it can be reached again.", the runner taps Resume, once; `J-replaced` says which way it went. The paused copy must wait, and then finish.
+
+The phone can also be restarted after the installation. The runner sees it, waits until files that the copy did not take yet have another change time, and only then
+opens the app (`J-times`). When the APK is still the one from before, `J-same` is "not tested".
+
+## Large archives
+
+`--sections large` needs 13 GiB of free space. It asks the phone again before each large extraction. With less, it extracts nothing large, and `H-large-cancel` and `H-large` are "not tested". It opens and extracts a ZIP and a TAR
+with 10,000 files each. Then come a ZIP and a TAR with 9 GiB of contents: the limit has to be raised, and Cancel must work within 5 seconds in the middle of an extraction,
+in the question Extract while the app reads the archive, and with Back while it opens. After Cancel the app must not use the processor any more.
+The archives themselves take about 50 MB, because their contents repeat.
+
+At its start the section opens Android's settings, the camera and the browser, so that the memory is shared as in daily use. It taps nothing there, and takes no picture.
+Every second it reads the memory of the app; `memory-*.csv` has all readings, and the results give the peak.
 
 ## The other screens and the grid
 

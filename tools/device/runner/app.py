@@ -18,6 +18,7 @@ REMOVED = "The saved connection was removed."
 NOT_LISTED = "Could not list this folder"
 WAITS_FOR_SERVER = "Connection lost. Trying to put the old"
 WAITS = 20                # seconds after which a paused job surely waits for somebody
+UNREACHABLE = "The server can't be reached. Choose Resume when it can be reached again."
 DRAWER = r"(Places|Bookmarks)(, .*)?|\+ New tab|\d+\. .+"       # one of these is always there while the tabs list is open
 PASTE = r"Paste(, \d+ waiting)?"        # the button while it can be used
 WAITING = r"(Copied|Cut) (.+) from (.+)"             # the line above the bar, until the first Paste
@@ -37,6 +38,13 @@ class Refusal(ScreenError):
 
 def quoted(names):
     return f'"{names[0].rstrip("/")}"' if len(names) == 1 else f"{len(names)} items"
+
+
+class JobWaits(ScreenError):
+    """A job stands at Paused, and nobody paused it. [words] is what the app says below the status line."""
+    def __init__(self, line, words):
+        super().__init__(f"nobody paused the job, but it waits: {line}; {words or 'without a word'}")
+        self.words = " ".join((words or "").split())
 
 
 class App:
@@ -722,12 +730,17 @@ class App:
         if not screen.has("Clear finished") and (found := screen.matching(r"Jobs( \d+)?")):
             self.device.press_at(*screen.find(found[-1][0], which=-1).middle, leaves=True)      # see page()
 
-    def finish(self, title, answer=None, seconds=300, picture=None):
-        """Follow a job on the Jobs page until it ends. Gives its status line. A job that waits never ends."""
+    def finish(self, title, answer=None, seconds=300, picture=None, later=False):
+        """Follow a job on the Jobs page until it ends. Gives its status line. A job that waits never ends.
+        With [later], the question of another job waits, and stays unanswered."""
         d, offered, paused = self.device, None, None
 
         def ended(screen):
             nonlocal offered, paused
+            if later and screen.matching(r'"(.+)" already exists'):
+                d.pause(1)
+                d.tap("Decide later")
+                return None
             if screen.matching(r'"(.+)" already exists'):
                 if answer is None:
                     raise ScreenError("the job asks about a file that should not exist yet")
@@ -736,7 +749,7 @@ class App:
             if not screen.has("Clear finished"):
                 self.to_jobs(screen)
                 return None
-            if screen.has("Answer…"):
+            if screen.has("Answer…") and not later:
                 # The question mostly opens by itself a moment later, over this button.
                 offered = offered or d.clock()
                 if d.clock() - offered > 3:
@@ -749,7 +762,7 @@ class App:
             if not line or not line.startswith("Paused"):
                 paused = None     # it can say Paused for a moment after a tap on Resume
             elif d.clock() - (paused := paused or d.clock()) > WAITS:
-                raise ScreenError(f"nobody paused the job, but it waits: {line}")
+                raise JobWaits(line, self.current(screen, title))
             return line if line and line.startswith(FINISHED) else None
         return d.until(ended, f"the job {title!r} to end", seconds)
 

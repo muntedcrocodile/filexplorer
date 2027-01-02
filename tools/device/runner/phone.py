@@ -76,8 +76,8 @@ class Phone:
             raise Unclear("cannot tell whether a file exists")
         return answer == "yes"
 
-    def tree(self, path=WORK, timeout=300):
-        return parse_tree(self.shell(tree_command(path), timeout=timeout, check=False))
+    def tree(self, path=WORK, timeout=300, apart=None):
+        return parse_tree(self.shell(tree_command(path, apart), timeout=timeout, check=False))
 
     def make_folder(self, path):
         self.shell(f"mkdir -p {quote(check_write(path))}")

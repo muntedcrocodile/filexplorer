@@ -28,12 +28,13 @@ def parse_tree(text):
     return tree
 
 
-def tree_command(folder):
-    """A shell command that lists everything below [folder]. It works on Android and on Linux."""
+def tree_command(folder, apart=None):
+    """A shell command that lists everything below [folder], without the folder [apart] in it. It works on Android and on Linux."""
+    here = f"find . -path {quote('./' + apart)} -prune -o" if apart else "find ."
     # Every part must succeed, or END 0 is not printed and the list counts as unreadable.
-    return (f"cd {quote(folder)} && find . -type f -exec sha256sum {{}} + && "
-            "find . ! -name . -type d -exec printf 'd %s\\n' {} + && "
-            "find . ! -type f ! -type d -exec printf 'o %s\\n' {} + ; code=$?; echo; echo \"END $code\"")
+    return (f"cd {quote(folder)} && {here} -type f -exec sha256sum {{}} + && "
+            f"{here} ! -name . -type d -exec printf 'd %s\\n' {{}} + && "
+            f"{here} ! -type f ! -type d -exec printf 'o %s\\n' {{}} + ; code=$?; echo; echo \"END $code\"")
 
 
 def quote(text):

@@ -26,6 +26,9 @@ from types import SimpleNamespace
 import frame
 import pictures
 import run as runner
+import steps_large
+import steps_restart
+import steps_restart_cut
 import steps_thumbnails
 from app import App
 from checks import Unclear
@@ -33,10 +36,10 @@ from datacopy import SAFE, UNSAFE
 from fake_app import LOCAL, SUGGESTION, Clock, quick_tree
 from fake_archives import lock
 from fake_restore import looks_kept
+from fake_update import UpdateApp
 from fake_dav_folders import rounds_problem
 from fake_look import OTHERS
-from fake_linux import LinuxApp
-from faults import FAULTS
+from faults import FAULTS, FINE
 from frame import Run
 from painted import crop
 from phone import WORK, Phone, Refused, check_command, check_write
@@ -54,6 +57,10 @@ ALIEN = f"Copy 7 items → {LOCAL}/Documents"        # a job that is not the run
 steps_thumbnails.MANY = 1500      # the stand-in reads the folder again for every look
 # What was on the phone before the run, below the work folder. The run must stop, and leave it there.
 THERE = {"an earlier run left its folder": "load/client_key", "an earlier data copy is still on the phone": "appdata/appdata.tar"}
+# Small numbers for the large files. The stand-in reads and compares every byte at each look.
+steps_restart.LARGE = {"copy": 900_000, "replace": 900_000, "move": 30_000, "upload": 900_000}
+steps_restart_cut.SIZES = {"paused": 200, "running": 200}
+steps_large.FILES, steps_large.FOLDERS, steps_large.GIB = 600, 20, 1 << 20
 LIMIT = 900                       # seconds of real time for one fault; far more than it needs, because the machine may be busy
 
 
@@ -283,7 +290,7 @@ def play(sections, fault=None, clean=False, answer="text", short=False):
             old.mkdir(parents=True)
             (old / "old.txt").write_text("old")
         failed_before = clean and not set(sections.split(",")) & {*runner.ALONE, *runner.RELEASE}
-        app, before = LinuxApp(root, everything, {fingerprint}), None
+        app, before = UpdateApp(root, everything, {fingerprint}), None
         app.lan, app.lan_answer = Target(LAN, 22), answer
         if failed_before:
             leave_behind(app, root)
@@ -291,7 +298,9 @@ def play(sections, fault=None, clean=False, answer="text", short=False):
             app.install(Path(temporary) / "restored.json")
             app.unasked = False           # the restored app has asked before
         app.old = sections in ("update-before", "update-after")        # filled in version 0.2.x
-        for chosen in ("update-before", "update-after") if sections == "update-after" else (sections,):
+        app.next_fault = fault
+        three = ("restart-before", "restart-last", "restart-after")
+        for chosen in three if sections == three[2] else (runner.PAIRS[sections][0], sections) if sections in runner.PAIRS else (sections,):
             folder = Path(temporary) / chosen.partition(",")[0]
             (folder / "pictures").mkdir(parents=True)
             if chosen == sections:
@@ -300,10 +309,14 @@ def play(sections, fault=None, clean=False, answer="text", short=False):
                 earlier = root / "sdcard/FileXplorerFixtures/test-work/auto" / THERE[fault]
                 earlier.parent.mkdir(parents=True)
                 earlier.write_text("earlier")
-            if chosen == "update-after":
-                app.update()
+            if chosen in runner.PAIRS and chosen != "restart-last":            # what somebody does between the two
+                {"update-after": app.update, "restart-after": app.restart_phone, "unfinished-after": app.newer}[chosen]()
             report = one_run(app, keys, folder, everything, chosen, clean and not before, before, short=short)
-            before = folder
+            if chosen == "restart-last":
+                (folder / "running.json").exists() and shutil.copy(folder / "running.json", before)
+                app.used |= {fault} if fault == "a pause cuts no file off" else set()
+            else:
+                before = folder
         left = sorted(str(path.relative_to(root)) for path in root.rglob("*") if "auto" in path.parts)
         files = [path for path in folder.rglob("*") if path.is_file()]
         written = "\n".join(path.read_text(errors="replace") for path in files)
@@ -340,7 +353,7 @@ def again_problems():
         root, keys = Path(temporary) / "world", Path(temporary) / "bundle"
         everything = servers(runner.PORTS)
         fixtures(root, everything)
-        app = LinuxApp(root, everything, {bundle(keys, runner.PORTS)})
+        app = UpdateApp(root, everything, {bundle(keys, runner.PORTS)})
         app.lan, app.lan_answer = Target(LAN, 22), "text"
 
         def run(name, sections, fault=None, cut=None, clean=False, apk_now="0", **parsed):
@@ -471,7 +484,7 @@ def one_world():
         root, keys = Path(temporary) / "world", Path(temporary) / "bundle"
         everything = servers(runner.PORTS)
         fixtures(root, everything)
-        app = LinuxApp(root, everything, {bundle(keys, runner.PORTS)})
+        app = UpdateApp(root, everything, {bundle(keys, runner.PORTS)})
         app.lan, app.lan_answer = Target(LAN, 22), "text"
 
         def run(name, sections, fault=None, clean=False, before=None, **more):
@@ -518,6 +531,14 @@ def kept_problems():
         _, report, steps = run("after", "update-after", before=first, stop="update-after-log")
         expect(f"update-after was stopped, and all that update-before made stays: {steps}, {len(there)}",
                "stopped" in steps and "end-clean" not in steps and there and [path for path in ours() if "/update/" in path] == there)
+    with one_world() as (run, app, ours):
+        first, report, _ = run("before", "restart-before")
+        expect(f"restart-before must pass: {report.verdict}", report.verdict == PASS)
+        app.running = True            # somebody else uses the app
+        folder, report, steps = run("held", "restart-last", before=first, held=True)
+        expect(f"when somebody else has the phone, restart-last touches nothing and says so: {steps}", app.running and steps == {"start-session": FAIL} and (folder / "results.json").exists())
+        folder, report, steps = run("halted", "restart-last", before=first, stop="T-running")
+        expect(f"restart-last was stopped: the app is closed, and the results say so: {steps}", not app.running and steps.get("stopped") == UNCLEAR and (folder / "results.json").exists())
     return wrong
 
 
@@ -546,7 +567,7 @@ def update_again_problems():
         root, keys = Path(temporary) / "world", Path(temporary) / "bundle"
         everything = servers(runner.PORTS)
         fixtures(root, everything)
-        app = LinuxApp(root, everything, {bundle(keys, runner.PORTS)})
+        app = UpdateApp(root, everything, {bundle(keys, runner.PORTS)})
         app.old = True
 
         def run(name, sections, before=None, cut=None, **parsed):
@@ -633,8 +654,8 @@ def stop_at(fake, step):
         raise runner.Stopped("the runner was asked to stop")
 
     def watched(name, *args, **more):
-        if name == step and name.endswith("-log"):
-            raise runner.Stopped("the runner was asked to stop")       # between two sections
+        if name == step and name.endswith(("-log", "T-running")):
+            raise runner.Stopped("the runner was asked to stop")       # between two sections, or with the app open
         if name == step and name.startswith("M11"):
             fake.stall_at = stop_stalled
         elif name == step:
@@ -713,7 +734,11 @@ def gone_problems():
     return wrong
 
 
-def one_run(app, keys, folder, everything, sections, clean, before, cut=None, stop=None, short=False, goes_on=False, gone=None, **parsed):
+def not_ours(*_, **__):
+    raise ScreenError("another session holds the phone")
+
+
+def one_run(app, keys, folder, everything, sections, clean, before, cut=None, stop=None, short=False, goes_on=False, gone=None, held=False, **parsed):
     clock, fault, app.busy, app.gone = Clock(app), app.fault, 0.0, lambda: False
     app.leaves = False
     secrets = {"password": "pw-secret", "passphrase": "phrase-secret"}
@@ -731,6 +756,8 @@ def one_run(app, keys, folder, everything, sections, clean, before, cut=None, st
         stop_at(fake, stop)
     if gone:
         gone_at(fake, *gone)
+    if held:
+        device.run = not_ours
     with contextlib.suppress(Cut):
         runner.play(fake, SimpleNamespace(apk=None, clean=clean, keep=False, **parsed), [each for each in sections.split(",") if each])
     for each in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
@@ -777,7 +804,7 @@ def good_run(sections, answer="text", short=False):
     problems = [f"{step['step']}: {step['result']}: {step['note']}" for step in report.steps if step["result"] != PASS]
     played = {step["step"] for step in report.steps}
     problems += [f"{step} is {'played with' if short else 'missing without'} --short" for step, section in REPEATED.items() if section in sections and (step in played) == short]
-    if sections != ["update-before"]:            # which leaves its files for update-after
+    if sections[0] not in (*runner.FIRSTS, "restart-last"):         # which leaves its files for the second of the pair
         problems += [f"left: {path}" for path in left[:5]]
     if sections == ["datacopy"] and not report.facts["Data copy"].startswith(SAFE):
         problems.append("the results do not say that the data copy is complete")
@@ -788,6 +815,13 @@ def good_run(sections, answer="text", short=False):
         again, steps = good_run(sections, "key")
         problems += [f"when the server shows its key: {each}" for each in again]
     return problems, len(report.steps)
+
+
+def with_fine(what):
+    """Something that a good app or phone does only sometimes. Every step must pass."""
+    report, app, left, _, _ = quietly(FINE[what], what)
+    return [f"{step['step']}: {step['result']}: {step['note'][:300]}" for step in report.steps if step["result"] != PASS] \
+        + ([] if app.used else ["it never happened"]) + [f"left: {path}" for path in left[:5]]
 
 
 def with_fault(fault):
@@ -1045,6 +1079,7 @@ def prove(helpers=None, sections=None, names=None, jobs=4):
         good = [(group, pool.submit(good_run, group)) for group in groups]
         repeated = [] if names else [name for name in sections if name in REPEATED.values()]
         fewer = [(group, pool.submit(good_run, group, short=True)) for group in ([name for name in repeated if name != "release"], [name for name in repeated if name == "release"]) if group]
+        fine = [] if names else [(what, pool.submit(with_fine, what)) for what, section in FINE.items() if section in sections]
         waiting = [(fault, pool.submit(with_fault, fault)) for fault in faults]
         for group, result in good:
             problems, steps = result.result()
@@ -1056,6 +1091,8 @@ def prove(helpers=None, sections=None, names=None, jobs=4):
                                  "the end of update-before alone leaves what update-after needs", "the runner keeps what somebody still needs",
                                  "a run ends with one reason when the test servers are gone for good"), more):
             tell(what, result.result())
+        for what, result in fine:
+            tell(f"a good app passes when {what}", result.result())
         for fault, result in waiting:
             tell(f"{fault} -> {FAULTS[fault][1]}", [problem] if (problem := result.result()) else [])
     finally:
