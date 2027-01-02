@@ -12,11 +12,13 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -660,8 +662,9 @@ private fun ResumeFoldersDialog(req: DialogRequest.ResumeFolders, close: () -> U
                 Text("The job was interrupted, and this server can't confirm that " +
                     (if (folders.size == 1) "this folder is still the same one. Resume uses the folder that is now at this path."
                     else "these folders are still the same ones. Resume uses the folders that are now at these paths."), fontSize = 12.sp)
-                LazyColumn(Modifier.dialogList(240.dp)) {
-                    items(folders) { Text("• " + visibleName(it), fontSize = 11.sp, color = Fx.muted) }
+                // The full width takes swipes beside the names too. The numbers show whether more folders follow.
+                LazyColumn(Modifier.fillMaxWidth().dialogList(240.dp)) {
+                    itemsIndexed(folders) { i, name -> Text("${i + 1}. " + visibleName(name), fontSize = 11.sp, color = Fx.muted) }
                 }
             }
         },
