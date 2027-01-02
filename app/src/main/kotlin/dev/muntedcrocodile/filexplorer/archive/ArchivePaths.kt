@@ -83,36 +83,28 @@ object ArchivePaths {
      * The check is lexical; extraction additionally never writes through a link, so a link cannot be
      * used as a path component to reach outside.
      */
-    fun linkEscape(linkPath: String, target: String): String? {
-        if (target.isEmpty()) return "empty link target"
-        if (target.contains('\u0000')) return "link target contains a NUL character"
-        if (target.startsWith("/")) return "link points to an absolute path"
-        val stack = ArrayList(parentOf(linkPath)?.split('/') ?: emptyList())
-        for (segment in target.split('/')) {
-            when (segment) {
-                "", "." -> Unit
-                ".." -> {
-                    if (stack.isEmpty()) return "link points outside the destination"
-                    stack.removeAt(stack.size - 1)
-                }
-                else -> stack.add(segment)
-            }
-        }
-        return null
-    }
+    fun linkEscape(linkPath: String, target: String): String? = (followed(linkPath, target) as? MemberPath.Unsafe)?.reason
 
     /** Resolves a link target inside the archive (for opening linked members). Null when it leaves the archive. */
-    fun resolveInside(linkPath: String, target: String): String? {
-        if (linkEscape(linkPath, target) != null) return null
-        val stack = ArrayList(parentOf(linkPath)?.split('/') ?: emptyList())
+    fun resolveInside(linkPath: String, target: String): String? = when (val end = followed(linkPath, target)) {
+        is MemberPath.Safe -> end.path
+        MemberPath.Root -> ""
+        is MemberPath.Unsafe -> null
+    }
+
+    private fun followed(linkPath: String, target: String): MemberPath {
+        if (target.isEmpty()) return MemberPath.Unsafe("empty link target")
+        if (target.contains('\u0000')) return MemberPath.Unsafe("link target contains a NUL character")
+        if (target.startsWith("/")) return MemberPath.Unsafe("link points to an absolute path")
+        val parts = ArrayList(parentOf(linkPath)?.split('/') ?: emptyList())
         for (segment in target.split('/')) {
             when (segment) {
                 "", "." -> Unit
-                ".." -> stack.removeAt(stack.size - 1)
-                else -> stack.add(segment)
+                ".." -> if (parts.removeLastOrNull() == null) return MemberPath.Unsafe("link points outside the destination")
+                else -> parts.add(segment)
             }
         }
-        return stack.joinToString("/")
+        return if (parts.isEmpty()) MemberPath.Root else MemberPath.Safe(parts.joinToString("/"))
     }
 
     fun parentOf(path: String): String? = path.lastIndexOf('/').let { if (it < 0) null else path.substring(0, it) }

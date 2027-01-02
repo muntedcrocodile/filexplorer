@@ -243,7 +243,7 @@ object ArchiveStaging {
 
     /** Claims the shared copies a submitted job will read, which may be long before it first runs. */
     @Synchronized internal fun claim(container: Location, job: String) {
-        for (at in generateSequence(container) { (it as? Location.Archive)?.container }) {
+        for (at in nesting(container)) {
             val key = Key(at, null)
             staged[key]?.let { claim(key, it, job) }
         }
@@ -312,7 +312,7 @@ object ArchiveStaging {
 
     private fun openInTab(key: Key) = tabs.any { (id, location) ->
         (key.owner == null || key.owner == TAB + id) &&
-            generateSequence(location) { (it as? Location.Archive)?.container }.any { it == key.container }
+            nesting(location).any { it == key.container }
     }
 
     /** Whether [container] is a member of an archive with encrypted content, at any depth. */
@@ -366,7 +366,7 @@ object ArchiveStaging {
 
     /** New navigation or extraction requests never reuse a weak source's earlier consent. */
     fun needed(location: Location): Request? {
-        val container = if (location is Location.Archive) location.container else location
+        val container = containerOf(location)
         if (localFile(container) != null) return null
         if (container is Location.Archive) {
             try { resolve(container.container).close() } catch (e: FsException) {

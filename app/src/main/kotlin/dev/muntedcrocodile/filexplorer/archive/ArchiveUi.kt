@@ -350,7 +350,7 @@ fun ExtractDialog(
     archive: Location, members: List<String>?, defaultDestination: Location,
     onDismiss: () -> Unit, tabId: String? = null, onStarted: (jobId: String) -> Unit,
 ) {
-    val container = ExtractJob.containerOf(archive)
+    val container = containerOf(archive)
     var info by remember { mutableStateOf<ArchiveInfo?>(null) }
     var staging by remember { mutableStateOf<ArchiveStaging.Request?>(null) }
     var approved by remember { mutableStateOf(emptyList<ArchiveStaging.Request>()) }

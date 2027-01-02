@@ -340,4 +340,30 @@ class ArchiveLimitsTest {
         assertEquals(FsError.INVALID, (failure as FsException).error)
         assertEquals(8, reads)
     }
+
+    @Test fun aTarWithAVeryDeepPathOrLinkTargetIsRefused() {
+        val deep = "a/".repeat(65) + "b"
+        for (build in listOf<(TarFixtures.Builder) -> Unit>({ it.file(deep, byteArrayOf(1)) }, { it.symlink("link", deep) })) {
+            val path = TestEnv.init().resolve("deep.tar").also { TarFixtures.write(it, build) }
+            val failure = runCatching { ArchiveFileSystem.list(archiveRootOf(path.loc())) }.exceptionOrNull()
+            assertTrue("$failure", "path length or depth" in failure?.message.orEmpty())
+        }
+    }
+
+    @Test fun aSpecialFileInAnArchiveHasNoContent() {
+        val path = TestEnv.init().resolve("pipe.tar").also { tar -> TarFixtures.write(tar) { it.fifo("pipe"); it.symlink("link", "pipe") } }
+        for (name in listOf("pipe", "link")) {
+            val failure = runCatching { ArchiveFileSystem.openInput(Location.Archive(path.loc(), name)).close() }.exceptionOrNull()
+            assertEquals("pipe is a special file and has no content", failure?.message)
+        }
+    }
+
+    @Test fun anArchiveThatChangesWhileAMemberIsReadIsNoticedAtTheEnd() {
+        val path = TestEnv.init().resolve("file.tar").also { tar -> TarFixtures.write(tar) { it.file("file", "text".toByteArray()) } }
+        val input = ArchiveFileSystem.openInput(Location.Archive(path.loc(), "file"))
+        assertEquals("text", input.readBytes().decodeToString())
+        Files.write(path, byteArrayOf(0), java.nio.file.StandardOpenOption.APPEND)
+        val failure = runCatching { input.close() }.exceptionOrNull()
+        assertEquals("$failure", FsError.INVALID, (failure as? FsException)?.error)
+    }
 }

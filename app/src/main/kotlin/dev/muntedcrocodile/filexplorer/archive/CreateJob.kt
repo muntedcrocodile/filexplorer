@@ -130,7 +130,6 @@ object CreateJob : JobKind {
         var name = spec.getString("name")
         validateName(name)
         val destDir = dest.directory("")
-        val fs = dest.fs
 
         val sources = sources(spec)
         ArchiveAccess.unlock(ctx, sources)
@@ -157,7 +156,7 @@ object CreateJob : JobKind {
             val decision = ctx.resolveConflict(existing, name, null)
             when (decision.choice) {
                 ConflictChoice.SKIP -> { report(name, ItemOutcome.SKIPPED, CHOSEN_SKIP); return }
-                ConflictChoice.KEEP_BOTH -> name = DestinationOps.freeName(fs, destDir, name)
+                ConflictChoice.KEEP_BOTH -> name = dest.freeName(destDir, name)
                 ConflictChoice.REPLACE -> {
                     if (existing.isDirectory) throw FsException(FsError.IS_DIRECTORY, "A directory named $name exists")
                     replace = existing

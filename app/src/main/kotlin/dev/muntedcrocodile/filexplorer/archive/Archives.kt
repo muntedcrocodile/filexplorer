@@ -16,18 +16,6 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import java.io.File
 
-/**
- * Archive feature entry points.
- *
- * Explorer integration:
- * - A file is offered as browsable when [isArchive] is true; open it by navigating to [archiveRootOf].
- * - Before navigating into an archive location, call [ArchiveStaging.needed] on an IO dispatcher.
- *   A non-null result must be shown with [StagingConsentDialog]; navigate from its onReady.
- * - When listing/opening an archive location throws, check [ArchiveErrors.passwordNeeded] (show
- *   [ArchivePasswordDialog], then retry) and [ArchiveErrors.stagingNeeded] (show [StagingConsentDialog]).
- * - Nested archives are just members for which [isArchive] is true; they open only when the user
- *   opens them, and always need a staging consent first.
- */
 object Archives {
     fun register(context: Context) {
         ArchiveStaging.init(File(context.cacheDir, "archive-staging"))
@@ -65,6 +53,12 @@ object Archives {
 fun isArchive(entry: Entry): Boolean =
     (entry.type == EntryType.FILE || (entry.type == EntryType.SYMLINK && entry.targetType == EntryType.FILE)) &&
         ArchiveFormat.byName(entry.name) != null
+
+/** The archive file that [location] is in, or [location] itself. */
+internal fun containerOf(location: Location) = if (location is Location.Archive) location.container else location
+
+/** [container] and each archive around it, outwards. */
+internal fun nesting(container: Location) = generateSequence(container) { (it as? Location.Archive)?.container }
 
 /**
  * The browsable root of an archive container: [location] is the archive file (local, document,
