@@ -156,7 +156,7 @@ def cut_off_replace(run, name, how, far, folder, aim, notes, advice):
             if line.startswith("Paused") and OFFER not in words:
                 raise StepFailed(f"the job paused without telling what Resume does: {words}")
             if how == DARK:
-                back_in_the_dark(run, line, notes)
+                back_in_the_dark(run, name, folder, line, old, new, notes)
             else:
                 run.helper("remote-route-up.sh")
             down = False
@@ -195,8 +195,8 @@ def cut_off_replace(run, name, how, far, folder, aim, notes, advice):
     return hit
 
 
-def back_in_the_dark(run, line, notes):
-    """Bring the route back while the screen is off. The job must go on without anybody looking."""
+def back_in_the_dark(run, name, folder, line, old, new, notes):
+    """Bring the route back while the screen is off. The job must go on without anybody looking, so the server is read before the screen comes on."""
     if line.startswith("Paused"):
         raise Unclear("not tested: the job had paused before the screen went off")
     try:
@@ -208,12 +208,15 @@ def back_in_the_dark(run, line, notes):
         run.device.pause(DARK_FIRST)
         run.helper("remote-route-up.sh")
         run.device.pause(DARK_LATER)
+        there = settled(run, name, folder)
         last, end, woke_later, _ = clocks(run)
     finally:
         wake(run)
     notes.append(f"the screen was off for {end - start:.0f} s, and the server came back after about {DARK_FIRST} s of it")
     if last not in ("Asleep", "Dozing") or woke != woke_later:
         raise Unclear("not tested: the screen came on by itself in between")
+    if there.get("big.bin") not in (old, new):
+        raise StepFailed(f"the job did not go on while the screen was off. {DARK_LATER} s after the server came back it had {', '.join(sorted(there)) or 'nothing'}")
 
 
 def older_files(run, name, top, phases):

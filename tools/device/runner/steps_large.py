@@ -15,6 +15,7 @@ import time
 import zipfile
 import zlib
 
+from app import LISTED
 from archives import Archives, with_folders
 from checks import DIR, Unclear, below, leftovers
 from phone import SHOWN_WORK, WORK
@@ -207,6 +208,20 @@ def free_gib(run):
 
 # The steps
 
+def room_for_all(run):
+    """Ask the phone right before each large extraction. One that Cancel does not stop could write everything."""
+    room = free_gib(run)
+    if room < PARTS + RESERVE:
+        raise Unclear(f"not tested: only {room:.0f} GiB are free, and {PARTS + RESERVE} are needed")
+
+
+def all_listed(run, arc, name, count, seconds):
+    """The app goes to the archive's address at once, and lists it when it has read it."""
+    screen = run.device.until(lambda screen: arc.located(screen, f"{name}!/") and screen.matching(LISTED) and screen, f"the list of {name}", seconds)
+    if not screen.matching(rf"{count} shown · .*"):
+        raise StepFailed(f"{name} has {count} entries at its top, and the app says: {', '.join(node.label for node in screen.nodes if re.fullmatch(LISTED, node.label))}")
+
+
 def open_others(run, notes):
     for command in OTHERS:
         run.phone.shell(command, check=False)
@@ -227,6 +242,7 @@ def many(run, arc, near, kind, make):
         with watched(run, name, notes):
             began = run.device.clock()
             arc.open(f"{SHOWN_WORK}/large/{name}", seconds=180)
+            all_listed(run, arc, name, FOLDERS, 180)
             notes.append(f"opened after {run.device.clock() - began:.0f} s")
             near.show("large")
             began = run.device.clock()
@@ -271,6 +287,7 @@ def partly(run, title, share):
 def cancelled_extraction(run, arc, near, tree):
     app, d = run.app, run.device
     with run.step("H-large-cancel", f"Extract a ZIP with {PARTS} GiB of contents after the limit was raised, and Cancel it in the middle: it stops at once") as notes:
+        room_for_all(run)
         app.clear_jobs()
         near.show("large")
         with watched(run, "large.zip, cancelled", notes):
@@ -291,11 +308,10 @@ def cancelled_extraction(run, arc, near, tree):
             raise StepFailed(f"incomplete under its own name after Cancel: {', '.join(wrong)}")
 
 
-def whole_extraction(run, arc, near, tree, room):
+def whole_extraction(run, arc, near, tree):
     app = run.app
     with run.step("H-large", f"Extract all {PARTS} GiB, and compare them") as notes:
-        if room < PARTS + RESERVE:
-            raise Unclear(f"not tested: only {room:.0f} GiB are free, and {PARTS + RESERVE} are needed. The step before extracted a part of it")
+        room_for_all(run)
         app.clear_jobs()
         near.show("large")
         with watched(run, "large.zip", notes):
@@ -337,8 +353,11 @@ def cancelled_opening(run, arc, near):
             d.seek("large.tar.gz")
             d.tap("large.tar.gz", which=0)
             d.pause(5)
-            if app.shows(d.look(), f"{near.address('large')}/large.tar.gz!/"):
+            screen = d.look()
+            if app.shows(screen, f"{near.address('large')}/large.tar.gz!/"):
                 raise Unclear("not tested: the archive was open before Back")
+            if not arc.located(screen, "large.tar.gz!/") or not screen.has("Listing…"):
+                raise StepFailed("a tap on the archive did not begin to open it")
             began = d.clock()
             d.back()
             d.until(lambda screen: app.shows(screen, near.address("large")), "the folder after Back", 60)
@@ -352,8 +371,10 @@ def whole_opening(run, arc, near):
         with watched(run, "large.tar.gz", notes):
             began = run.device.clock()
             arc.open(f"{near.address('large')}/large.tar.gz", seconds=1500)
+            all_listed(run, arc, "large.tar.gz", PARTS, 1500)
             notes.append(f"opened after {run.device.clock() - began:.0f} s")
-            run.device.wait("part1.bin")
+            for number in range(1, PARTS + 1):
+                run.device.seek(f"part{number}.bin")
         near.show("large")
 
 
@@ -380,6 +401,6 @@ def large(run):
                 run.world.check("fixtures")
         return made["tree"]
     run.part(lambda: cancelled_extraction(run, arc, near, prepare()), "H-large-cancel", "H-made")
-    run.part(lambda: whole_extraction(run, arc, near, prepare(), room), "H-large", "H-made")
+    run.part(lambda: whole_extraction(run, arc, near, prepare()), "H-large", "H-made")
     run.part(lambda: (prepare(), cancelled_opening(run, arc, near)), "H-open-cancel", "H-made")
     run.part(lambda: (prepare(), whole_opening(run, arc, near)), "H-open", "H-made")
