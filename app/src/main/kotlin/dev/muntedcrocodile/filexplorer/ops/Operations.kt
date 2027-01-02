@@ -1035,7 +1035,7 @@ private fun Entry.hasFolderIdentity() = inode != null || location is Location.Do
 
 private const val NAMED_FOLDERS = 5
 
-// Name exactly what Resume will accept. More folders than fit here are listed when the user taps Resume.
+// What the Jobs page says. Resume lists every folder before it confirms them.
 private fun uncertainFolders(names: List<String>): String = when {
     names.size == 1 -> "Folder ${names[0]} can't be confirmed on this server. Resume uses the folder now at this path."
     names.size > NAMED_FOLDERS -> "${names.size} folders can't be confirmed on this server. Resume first shows them all."
@@ -1093,7 +1093,7 @@ private suspend fun List<Item>.validateLiveFolders(
         throw FsException(FsError.INVALID, prompt, ConfirmableCheckpoint(prompt,
             requested = unconfirmed.map { it.key },
             given = accepted.map { it.first.key },
-            names = if (names.size > NAMED_FOLDERS) names else emptyList()))
+            names = names))
     }
     val rebound = ArrayList<List<String>>()
     for ((item, saved) in accepted) {

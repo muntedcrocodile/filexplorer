@@ -151,7 +151,7 @@ class JobQueueTest {
                 seen.add(confirmed.joinToString(",").ifEmpty { "none" })
                 val missing = listOf("a", "b").firstOrNull { it !in confirmed }
                 if (missing != null) throw FsException(FsError.INVALID, prompt(missing),
-                    ConfirmableCheckpoint(prompt(missing), requested = listOf(missing), given = confirmed))
+                    ConfirmableCheckpoint(prompt(missing), requested = listOf(missing), given = confirmed, names = listOf(missing)))
                 ctx.state.remove(RESUME_CONFIRMATION)
                 ctx.saveState(listOf(RESUME_CONFIRMATION))
             }
@@ -167,14 +167,14 @@ class JobQueueTest {
             val restarted = queue(runJob = worker)
             assertEquals(prompt("a"), restarted.await(id, JobStatus.PAUSED).current)
             assertEquals(listOf("none"), seen.toList())
-            restarted.resume(id)
+            restarted.resume(id, listOf("a"))
             starts.receive().promoted()
             assertEquals(prompt("b"), restarted.jobs.first { list ->
                 list.any { it.id == id && it.status == JobStatus.PAUSED && it.current == prompt("b") }
             }.single { it.id == id }.current)
             stops.receive()
             assertEquals(listOf("none", "a"), seen.toList())
-            restarted.resume(id)
+            restarted.resume(id, listOf("b"))
             starts.receive().promoted()
             restarted.await(id, JobStatus.COMPLETED)
             assertEquals(listOf("none", "a", "a,b"), seen.toList())

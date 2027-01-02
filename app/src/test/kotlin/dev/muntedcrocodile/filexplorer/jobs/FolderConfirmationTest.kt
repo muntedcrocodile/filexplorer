@@ -60,16 +60,7 @@ class FolderConfirmationTest {
             val keys = List(8) { "$it" }
             val names = keys.map { "folder $it" }
             val seen = Channel<List<String>>(Channel.UNLIMITED)
-            var runs = 0
-            val work: suspend (JobContext) -> Unit = { ctx ->
-                runs++
-                val confirmed = given(ctx.state)
-                seen.send(confirmed)
-                if (confirmed != keys) throw FsException(FsError.INVALID, "run $runs",
-                    ConfirmableCheckpoint("run $runs", requested = keys, given = confirmed, names = names))
-                ctx.state.remove(RESUME_CONFIRMATION)
-                ctx.saveState(listOf(RESUME_CONFIRMATION))
-            }
+            val work = needing(keys, seen)
             val first = queue(work)
             val id = first.submit("test", "Job", JSONObject())
             assertEquals(emptyList<String>(), seen.receive())
@@ -86,6 +77,71 @@ class FolderConfirmationTest {
             q.resume(id, names)
             assertEquals(keys, seen.receive())
             assertEquals(emptyList<String>(), q.await(id, JobStatus.COMPLETED).foldersToCheck)
+        }
+    }
+
+    private var runs = 0
+
+    /** Pauses until every folder in [keys] is confirmed. Sends what each run was given to [seen]. */
+    private fun needing(keys: List<String>, seen: Channel<List<String>>): suspend (JobContext) -> Unit = { ctx ->
+        val confirmed = given(ctx.state)
+        runs++
+        seen.send(confirmed)
+        if (confirmed != keys) throw FsException(FsError.INVALID, "run $runs",
+            ConfirmableCheckpoint("run $runs", requested = keys, given = confirmed, names = keys.map { "folder $it" }))
+        ctx.state.remove(RESUME_CONFIRMATION)
+        ctx.saveState(listOf(RESUME_CONFIRMATION))
+    }
+
+    private fun paused(edit: (JSONObject) -> Unit = {}): String {
+        val request = JSONObject().put("requested", JSONArray(listOf("0"))).put("given", JSONArray())
+            .put("names", JSONArray(listOf("folder 0"))).also(edit)
+        val record = JobRecord(JobSnapshot("paused", "test", "Job", JobStatus.PAUSED, current = "check"), JSONObject(),
+            JSONObject().put(RESUME_CONFIRMATION, request))
+        JobJournal(root.resolve("jobs").toFile()).write(record)
+        return record.snapshot.id
+    }
+
+    @Test fun aSingleFolderIsNotConfirmedWithoutTheListEither() = runBlocking {
+        withTimeout(30_000) {
+            val seen = Channel<List<String>>(Channel.UNLIMITED)
+            val id = paused()
+            val q = queue(needing(listOf("0"), seen))
+            q.resume(id)
+            assertEquals(emptyList<String>(), seen.receive())
+            assertEquals(listOf("folder 0"), q.await(id, JobStatus.PAUSED, "run 1").foldersToCheck)
+            q.resume(id, listOf("folder 0"))
+            assertEquals(listOf("0"), seen.receive())
+            q.await(id, JobStatus.COMPLETED)
+            Unit
+        }
+    }
+
+    @Test fun aRequestWithoutNamesPausesOnceMoreAndThenHasTheList() = runBlocking {
+        withTimeout(30_000) {
+            val seen = Channel<List<String>>(Channel.UNLIMITED)
+            val id = paused { it.remove("names") }
+            val q = queue(needing(listOf("0"), seen))
+            assertEquals(emptyList<String>(), q.await(id, JobStatus.PAUSED, "check").foldersToCheck)
+            q.resume(id)
+            assertEquals(emptyList<String>(), seen.receive())
+            assertEquals(listOf("folder 0"), q.await(id, JobStatus.PAUSED, "run 1").foldersToCheck)
+            Unit
+        }
+    }
+
+    @Test fun theListIsThereWhenTheJobSaysSomethingElseAfterARestart() = runBlocking {
+        withTimeout(30_000) {
+            val seen = Channel<List<String>>(Channel.UNLIMITED)
+            val id = paused()
+            root.resolve("jobs/$id.json").toFile().appendText("torn")
+            val q = queue(needing(listOf("0"), seen))
+            val job = q.jobs.first { it.isNotEmpty() }.single()
+            assertTrue(job.current, job.current!!.startsWith("Recovery uncertain."))
+            assertEquals(listOf("folder 0"), job.foldersToCheck)
+            q.resume(id)
+            assertEquals(emptyList<String>(), seen.receive())
+            assertEquals(listOf("folder 0"), q.await(id, JobStatus.PAUSED, "run 1").foldersToCheck)
         }
     }
 

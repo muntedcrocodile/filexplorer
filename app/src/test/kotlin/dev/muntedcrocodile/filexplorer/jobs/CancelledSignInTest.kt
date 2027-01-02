@@ -287,7 +287,8 @@ class CancelledSignInTest {
             await({ "the job hangs: ${now()}" }) {
                 question()?.let { questions++; answer(it, PromptAnswer.Text("right", false)) }
                 // As after a restart, a folder that the server cannot identify needs one more Resume.
-                if (now().status == JobStatus.PAUSED && "can't be confirmed on this server" in now().current.orEmpty()) queue.resume(id)
+                if (now().status == JobStatus.PAUSED && "can't be confirmed on this server" in now().current.orEmpty())
+                    queue.resume(id, now().foldersToCheck)
                 now().status.finished
             }
             assertEquals("$cut: ${now()}", 1, questions)

@@ -100,8 +100,9 @@ data class JobSnapshot(
     /** Derived once from the immutable spec. Not part of the journal format. */
     val remoteBindings: List<Location.Remote> = emptyList(),
     /**
-     * The folders a paused job can't confirm, when there are too many to name in [current]. Resume must show
-     * them all first. Derived from the job's state, not a part of the snapshot in the journal.
+     * The folders a paused job can't confirm. Resume must show them all first, because [current] can be cut
+     * off, name only their number or say something else. Derived from the job's state, not a part of the
+     * snapshot in the journal.
      */
     val foldersToCheck: List<String> = emptyList(),
     /** How many [results] failed or were skipped, so that a screen need not count them. Not part of the journal format. */
@@ -195,11 +196,10 @@ internal open class InvalidCheckpoint(
 
 /**
  * An uncertain checkpoint that an explicit Resume may confirm. The pause shows [prompt],
- * which must say what Resume will do and name exactly the [requested] items. If they are
- * too many for that, [names] has the name of each, and Resume counts only for a user who was
- * shown that list ([JobSnapshot.foldersToCheck]). With the pause the queue records
- * [RESUME_CONFIRMATION] as {"requested": [...], "given": [...], "names": [...]}, keeping the
- * worker's earlier [given] items. Only the user's Resume moves requested items to given.
+ * which must say what Resume will do. [names] has the name of each of the [requested] items,
+ * and Resume counts only for a user who was shown that list ([JobSnapshot.foldersToCheck]).
+ * With the pause the queue records [RESUME_CONFIRMATION] as
+ * {"requested": [...], "given": [...], "names": [...]}, keeping the worker's earlier [given] items. Only the user's Resume moves requested items to given.
  * The worker consumes the record when it proceeds and pauses again on any later uncertainty.
  */
 internal class ConfirmableCheckpoint(
@@ -207,7 +207,9 @@ internal class ConfirmableCheckpoint(
     val requested: List<String>,
     val given: List<String> = emptyList(),
     val names: List<String> = emptyList(),
-) : InvalidCheckpoint(prompt)
+) : InvalidCheckpoint(prompt) {
+    init { require(names.size == requested.size) { "Each requested item needs a name" } }
+}
 
 internal const val RESUME_CONFIRMATION = "resumeConfirmation"
 
@@ -484,7 +486,10 @@ internal class JobQueue(
         commit(task, task.snapshot.copy(status = JobStatus.PAUSED))
     }
 
-    /** [shown] is the list of folders the user saw. Another list, or none, confirms nothing, so the job pauses again. */
+    /**
+     * [shown] is the list of folders the user saw. Another list, or none, confirms nothing, so the job pauses
+     * again. So does a request without names, as 1.1.1 saved it. The new pause then has the list.
+     */
     fun resume(id: String, shown: List<String> = emptyList()) = command {
         val task = tasks[id] ?: return@command
         if (task.snapshot.status != JobStatus.PAUSED) return@command
@@ -496,7 +501,7 @@ internal class JobQueue(
         // Only this command can turn a recorded request into the worker's one-shot confirmation.
         val pending = task.record.state.optJSONObject(RESUME_CONFIRMATION)
         val requested = pending?.optJSONArray("requested")
-        if (task.worker == null && requested != null && requested.length() > 0 && task.foldersToCheck() == shown) {
+        if (task.worker == null && requested != null && shown.isNotEmpty() && task.foldersToCheck() == shown) {
             val given = JSONArray(pending.optJSONArray("given")?.toString() ?: "[]")
             for (i in 0 until requested.length()) given.put(requested.get(i))
             task.record.confirmation(JSONObject().put("given", given))
@@ -862,7 +867,7 @@ internal class JobQueue(
                     val confirmable = checkpoint as? ConfirmableCheckpoint
                     task.record.confirmation(confirmable?.let {
                         JSONObject().put("requested", JSONArray(it.requested)).put("given", JSONArray(it.given))
-                            .apply { if (it.names.isNotEmpty()) put("names", JSONArray(it.names)) }
+                            .put("names", JSONArray(it.names))
                     })
                     commit(task, task.snapshot.copy(status = JobStatus.PAUSED, recovered = false,
                         current = checkpoint.prompt))

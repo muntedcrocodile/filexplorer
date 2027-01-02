@@ -647,7 +647,7 @@ private fun DeleteDialog(req: DialogRequest.Delete, close: () -> Unit) {
         dismissButton = { TextButton(close) { Text("Cancel") } })
 }
 
-/** Every folder that Resume confirms. They are too many to name on the Jobs page. */
+/** Every folder that Resume confirms. The Jobs page may not have room to name them. */
 @Composable
 private fun ResumeFoldersDialog(req: DialogRequest.ResumeFolders, close: () -> Unit) {
     val answers = remember { PromptGuard<JobSnapshot>() }
@@ -657,8 +657,9 @@ private fun ResumeFoldersDialog(req: DialogRequest.ResumeFolders, close: () -> U
         title = { ReadInFront(answers, req.job); TitleText(title) },
         text = {
             DialogBody(title) {
-                Text("The job was interrupted, and this server can't confirm that these folders are still the same ones. " +
-                    "Resume uses the folders that are now at these paths.", fontSize = 12.sp)
+                Text("The job was interrupted, and this server can't confirm that " +
+                    (if (folders.size == 1) "this folder is still the same one. Resume uses the folder that is now at this path."
+                    else "these folders are still the same ones. Resume uses the folders that are now at these paths."), fontSize = 12.sp)
                 LazyColumn(Modifier.dialogList(240.dp)) {
                     items(folders) { Text("• " + visibleName(it), fontSize = 11.sp, color = Fx.muted) }
                 }
