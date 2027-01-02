@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.archive
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.yield
 import org.junit.Assert.*
 import org.junit.Test
@@ -73,6 +75,23 @@ class ArchiveSubmissionTest {
         yield()
         assertEquals(1, dismissed)
         assertNull("a cancelled one is no problem to tell", submission.error)
+    }
+
+    /** Such as a copy from a server whose sign-in is no longer valid. Both dialogs that copy an archive take their progress and their button from [Submission.busy]. */
+    @Test fun workThatIsCancelledBelowAnOpenDialogCanBeConfirmedAgain() = runBlocking {
+        val dialog = CoroutineScope(coroutineContext + Job())
+        val submission = Submission(dialog)
+        var copied = false
+        submission.launch { withContext(Job()) { throw CancellationException("signed out") } }
+        val first = submission.work!!
+        first.join()
+        assertTrue("the exception is passed on", first.isCancelled)
+        assertFalse(submission.busy)
+        assertNull(submission.error)
+        submission.launch { copied = true; submission.stop() }
+        submission.work!!.join()
+        assertTrue("the dialog can try again", copied)
+        dialog.cancel()
     }
 
     @Test fun aStartedJobCannotBeConfirmedAgain() = runBlocking {

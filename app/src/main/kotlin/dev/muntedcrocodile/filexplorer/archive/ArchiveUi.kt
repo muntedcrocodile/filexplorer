@@ -292,7 +292,7 @@ internal class Submission(private val scope: CoroutineScope) {
         private set
     var committing by mutableStateOf(false)
         private set
-    /** From [launch] on. It ends with a failure or [stop], but not with success, so that no job is started twice. */
+    /** From [launch] on. It ends with a failure, a cancelled work or [stop], but not with success, so that no job is started twice. */
     var busy by mutableStateOf(false)
         private set
     var error by mutableStateOf<String?>(null)
@@ -302,7 +302,14 @@ internal class Submission(private val scope: CoroutineScope) {
         error = null
         busy = true
         work = scope.launch {
-            try { block() } catch (e: CancellationException) { throw e } catch (e: Throwable) { stop(messageOf(e)) }
+            try {
+                block()
+            } catch (e: CancellationException) {
+                stop()                  // also when the work was cancelled below, and the dialog is still open
+                throw e
+            } catch (e: Throwable) {
+                stop(messageOf(e))
+            }
         }
     }
 
