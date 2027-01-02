@@ -396,4 +396,5 @@ never be published. Look at the others too before you publish one. What no run c
 Put it in a `steps_*.py` file, inside `with run.step(...)`. Find things by their exact label, wait for
 the next screen instead of sleeping, tell `run.world` what the files must be, and call `check`. Then
 add a fault to `faults.py` for which the step must fail, and let the stand-in app make that mistake.
-`fake_app.py` and the other `fake_*.py` files are the stand-in.
+The stand-in is in `stand_in/`, with one file for each part of the app. The comment above the faults tells how
+to describe a wrong text, a dead button or a wrong file there, without a change to the stand-in.

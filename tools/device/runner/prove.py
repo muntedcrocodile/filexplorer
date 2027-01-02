@@ -11,6 +11,7 @@ import io
 import json
 import os
 import random
+import re
 import shutil
 import signal
 import subprocess
@@ -34,12 +35,10 @@ import steps_thumbnails
 from app import App
 from checks import Unclear
 from datacopy import SAFE, UNSAFE
-from fake_app import LOCAL, SUGGESTION, Clock, quick_tree
-from fake_archives import lock
-from fake_restore import looks_kept
-from fake_update import UpdateApp
-from fake_dav_folders import rounds_problem
-from fake_look import OTHERS
+from stand_in.app import SUGGESTION, Clock, FakeApp
+from stand_in.archives import lock
+from stand_in.phone import OTHERS, quick_tree
+from stand_in.places import LOCAL
 from faults import FAULTS, FINE
 from frame import Run
 from painted import crop
@@ -303,7 +302,7 @@ class Stage:
         self.folder, self.root, self.keys, self.wrong = folder, folder / "world", folder / "bundle", []
         self.servers = servers(runner.PORTS)
         fixtures(self.root, self.servers)
-        self.app = UpdateApp(self.root, self.servers, {bundle(self.keys, runner.PORTS)})
+        self.app = FakeApp(self.root, self.servers, {bundle(self.keys, runner.PORTS)})
         self.app.lan, self.app.lan_answer = Target(LAN, 22), "text"
         self.work, self.other = self.root / "sdcard" / WORK.removeprefix("/sdcard/"), self.root / "sdcard/FileXplorerFixtures/other.txt"
 
@@ -526,7 +525,7 @@ def again_problems():
 def kept_problems():
     """What the runner must not delete: the files of a part that failed, a Replace that lost both files, and what update-after needs."""
     with stage() as at:
-        played = at.run("part", "cut-off", fault="a cut-off Replace does not name the older file", goes_on=True, only={"cut-off": {"M11-sftp-lost", "M11-sftp-stop"}})
+        played = at.run("part", "cut-off", fault="the old and the new file have each other's hidden name", goes_on=True, only={"cut-off": {"M11-sftp-lost", "M11-sftp-stop"}})
         steps, left = played.results, at.left()
         at.expect(f"one part fails, and the next one passes: {steps}", steps.get("M11-sftp-lost") == FAIL and steps.get("M11-sftp-stop") == PASS)
         at.expect(f"what the app said about the attempt that failed is looked at too: {steps}", steps.get("M11-sftp-lost-text") == FAIL)
@@ -597,11 +596,10 @@ def leave_behind(app, root):
     """What a failed run leaves: a tab on a server that nobody trusted, two jobs, and unsaved text."""
     work, sftp, sftpgo = "FileXplorerFixtures/test-work/auto", app.servers["sftp"], app.servers["sftpgo"]
     app.tabs, app.connections, app.came = [sftp.address], {"auto-old": ("sftp", True)}, {0: "auto-old"}
-    blank = {"verb": "Copy", "plan": [None], "done": 0, "bytes": 0, "skipped": 0, "results": [], "question": None, "rest": None, "open": False,
-             "folders": [], "total": 0, "part": None, "working": None, "items": 3, "remote": False}
     where = f"{LOCAL}/{work}/old"
-    app.jobs = [blank | {"title": f'Copy "x.txt" → {where}', "status": "Waiting for your choice", "question": ("x.txt", f"{where}/x.txt", False)},
-                blank | {"title": f"Copy 3 items → {sftp.address}/auto/old", "status": "Paused"}, blank | {"title": ALIEN, "status": "Paused", "results": [("Done", "a.txt", None)]}]
+    app.new_job("Copy", ALIEN, status="Paused", results=[("Done", "a.txt", None)])
+    app.new_job("Copy", f"Copy 3 items → {sftp.address}/auto/old", status="Paused")
+    app.new_job("Copy", f'Copy "x.txt" → {where}', status="Waiting for your choice", question=("x.txt", f"{where}/x.txt", False))
     app.unsaved = {str(root / "check" / sftpgo.key / "phone-test/auto/in/tree/note.txt"): "old text",
                    str(root / "sdcard" / work / "answers/list/row05.txt"): "old text"}
 
@@ -742,6 +740,23 @@ def fish_problems(lines):
     return wrong
 
 
+def stand_in_problems():
+    """What the stand-in itself must do right, and no run of the runner would notice."""
+    with stage() as at:
+        app = at.app
+        Clock(app)
+        app.move_to(f"{app.servers['sftp'].address}/arch/small.zip!/")
+        app.draw()
+        at.expect("an archive on a server is unpacked before anybody allowed the copy", not (at.root / "opened").exists())
+        job = {"container": "", "failed": 1, "skipped": 0, "members": 3, "place": "out", "results": [("Failed", "a.txt", "broken")]}
+        app.end_extraction(job)
+        at.expect(f"a file that failed in an extraction is not counted: {job}", job["failed"] == 1 and job["results"][-1][2].startswith("2 extracted, 1 failed"))
+        app.shells = {name: SimpleNamespace(far=name == "far", ended=None) for name in ("near", "far")}
+        app.end_shells()
+        at.expect("End local shells must end the local shell, and not the one on a server", [app.shells[name].ended for name in ("near", "far")] == ["closed", None])
+    return at.wrong
+
+
 def refused_by_fish():
     """The check of the lines finds what fish does not take."""
     bad = ["(ls) > /tmp/x", "MARK=x", "cd / && B=x && ls $B", "echo $?", "for i in 1 2; do echo $i; done", "if true; then ls; fi", "sh -c 'echo \\\\'"]
@@ -768,6 +783,26 @@ def good_run(sections, answer="text", short=False):
     return problems, len(played.names)
 
 
+def looks_kept(names):
+    """Files that a section without pictures and screens must not leave."""
+    return [name for name in names if re.search(r"(^|/)at-|\.png$", name)]
+
+
+def rounds_problem(fault, report):
+    """After a failure the other rounds go on, and the results count them and name what failed."""
+    results = {step["step"]: step for step in report.steps if step["step"].startswith("DF-delete-")}
+    if len(results) != 5:
+        return f"only {len(results)} of 5 rounds have a result"
+    wanted = {"folders inside folders stay": "0 of 5; failed: 5;", "only the third round leaves folders": "4 of 5; failed: 1;",
+              "a copied tree misses a file": "4 of 5; failed: 0;"}.get(fault)
+    said = report.facts.get("WebDAV folders deleted at the first try", "")
+    if wanted and not said.startswith(wanted):
+        return f"the results say {said!r}"
+    if wanted and "failed: 0" not in wanted and "Failed round-3/level2/level3/level4 Folder changed before deletion: " not in results["DF-delete-3"]["note"]:
+        return f"the words of a failed item are missing: {results['DF-delete-3']['note'][:600]}"
+    return None
+
+
 def with_fine(what):
     """Something that a good app or phone does only sometimes. Every step must pass."""
     with stage() as at:
@@ -791,8 +826,8 @@ def with_fault(fault):
 
 def fault_problem(at, fault):
     """Why the run with this fault did not end as it must, or None."""
-    sections, step, stops, *same = FAULTS[fault]
-    played, _ = play(at, sections, same[0] if same else fault)
+    sections, step, stops, *what = FAULTS[fault]
+    played, _ = play(at, sections, what[0] if what and isinstance(what[0], str) else fault)
     app, left = at.app, at.left()
     failed = [name for name in played.names if played.results[name] != PASS]
     wrong = {
@@ -1010,6 +1045,7 @@ def prove(helpers=None, sections=None, names=None, jobs=4):
         tell("the restore section finds a bookmark whose heading has gone by", bookmark_problems())
         tell("the phone rules refuse what they must", guards)
         tell("the route stands still when a Replace comes to the phase that was asked for, and only then", stall_problems())
+        tell("the stand-in itself: archives that wait, files that failed, and shells on a server", stand_in_problems())
         tell("the lines typed in the terminal are looked at with fish", refused_by_fish() if shutil.which("fish") else None)
         tell("pictures: only real changes count, and the list names them all", pictures_wrong)
     faults = names or chosen_faults(sections)
