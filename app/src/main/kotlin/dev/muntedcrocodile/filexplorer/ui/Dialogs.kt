@@ -12,11 +12,13 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -333,6 +335,7 @@ fun DialogHost() {
         is DialogRequest.Extract -> FeatureDialogs.ExtractDialog(req, close)
         is DialogRequest.ArchiveCopy -> FeatureDialogs.ArchiveCopyDialog(req, close)
         is DialogRequest.ArchivePassword -> FeatureDialogs.ArchivePasswordDialog(req, close)
+        is DialogRequest.ResumeFolders -> ResumeFoldersDialog(req, close)
         is DialogRequest.Message -> AppDialog(onDismissRequest = close, confirmButton = { TextButton(close) { Text("OK") } },
             title = { Text(req.title) }, text = { DialogBody { Text(req.text, fontSize = 12.sp) } })
     }
@@ -644,6 +647,31 @@ private fun DeleteDialog(req: DialogRequest.Delete, close: () -> Unit) {
             }) { Text("Delete permanently", color = Fx.danger) }
         },
         dismissButton = { TextButton(close) { Text("Cancel") } })
+}
+
+/** Every folder that Resume confirms. The Jobs page may not have room to name them. */
+@Composable
+private fun ResumeFoldersDialog(req: DialogRequest.ResumeFolders, close: () -> Unit) {
+    val answers = remember { PromptGuard<JobSnapshot>() }
+    val folders = req.job.foldersToCheck
+    val title = rememberTitle("Check ${count(folders.size, "folder")}")
+    AppDialog(onDismissRequest = close,
+        title = { ReadInFront(answers, req.job); TitleText(title) },
+        text = {
+            DialogBody(title) {
+                Text("The job was interrupted, and this server can't confirm that " +
+                    (if (folders.size == 1) "this folder is still the same one. Resume uses the folder that is now at this path."
+                    else "these folders are still the same ones. Resume uses the folders that are now at these paths."), fontSize = 12.sp)
+                // The full width takes swipes beside the names too. The numbers show whether more folders follow.
+                LazyColumn(Modifier.fillMaxWidth().dialogList(240.dp)) {
+                    itemsIndexed(folders) { i, name -> Text("${i + 1}. " + visibleName(name), fontSize = 11.sp, color = Fx.muted) }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton({ answers.answer(req.job) { close(); JobManager.resumeTapped(req.job) } }) { Text("Resume") }
+        },
+        dismissButton = { TextButton(close) { Text("Not now") } })
 }
 
 private data class ParentLookup(val location: Location?)

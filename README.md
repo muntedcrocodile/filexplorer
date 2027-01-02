@@ -216,9 +216,8 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
   or `photo (renaming)`, beside your item. Look which of the two is empty, delete it, then rename again.
 - On some servers, such as SFTP servers, FileXplorer can't confirm after the app was
   stopped that a folder the job created or added to is still the same one. The job then
-  pauses and names up to five folders. Check that they are the right ones, then choose
-  **Resume**: the job uses the folders that are now at these paths. A job with many
-  subfolders can need many presses.
+  pauses. **Resume** first lists these folders. Check that they are the right ones, then
+  choose **Resume** there: the job uses the folders that are now at these paths.
 - Android limits how long background transfers may run. A long job can pause until you
   open the app and resume it.
 - Without root, the app cannot see other apps' private data or change a local file's owner.

@@ -12,6 +12,7 @@ import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.jobs.CancelStatus
 import dev.muntedcrocodile.filexplorer.jobs.JobManager
+import dev.muntedcrocodile.filexplorer.jobs.JobSnapshot
 import dev.muntedcrocodile.filexplorer.ops.PasteCheck
 import dev.muntedcrocodile.filexplorer.remote.ConnectionForm
 import dev.muntedcrocodile.filexplorer.remote.Remote
@@ -68,6 +69,8 @@ sealed interface DialogRequest {
         val container: Location, val wrong: Boolean, val tabId: String,
         val ticket: dev.muntedcrocodile.filexplorer.workspace.WorkspaceStore.Ticket? = null, val retry: (() -> Unit)? = null,
     ) : DialogRequest
+    /** Resume for a paused [job] that has folders to check. */
+    data class ResumeFolders(val job: JobSnapshot) : DialogRequest
     data class Message(val title: String, val text: String) : DialogRequest
 }
 

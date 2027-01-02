@@ -8,6 +8,12 @@ from another storage app.
 
 ## [Unreleased]
 
+### Fixed
+
+- A job that was interrupted on a server that can't confirm its folders, such as an SFTP server, always lists all
+  of them when you choose **Resume**, and continues after one confirmation. Before, each **Resume** confirmed at most
+  five.
+
 ## [1.1.1] - 2027-01-02
 
 Updating from an earlier version keeps your settings, connections, drafts and home folder. Linux in the
