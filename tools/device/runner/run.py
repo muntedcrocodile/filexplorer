@@ -20,7 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from app import App                                      # noqa: E402
 from checks import Unclear                               # noqa: E402
-from frame import Run, SectionOver, ServersGone          # noqa: E402
+from frame import Run, SectionOver, ServersGone, installed_apk  # noqa: E402
 from phone import SETTINGS, WORK, Phone, Refused         # noqa: E402
 from report import FAIL, PASS, SKIPPED, UNCLEAR, Report, write_whole  # noqa: E402
 from screen import Device, ScreenError                   # noqa: E402
@@ -352,7 +352,7 @@ def play(run, parsed, chosen):
             if chosen != ["restore"] and not early:            # whose written steps say when the app is closed
                 run.phone.force_stop()
                 run.helper("app-processes.sh", "start", "none")
-        apk = installed_apk(run)
+        apk = installed_apk(run.folder)
         if old:
             with run.step("start-again", "What the run before could not put back is as it was"):
                 put_back(run, old)
@@ -414,31 +414,38 @@ def play(run, parsed, chosen):
 
 
 def last_before_restart(run):
-    """No teardown: the job has to run while the phone restarts, and the phone is gone after that. Only when the moment does not come, the app is stopped."""
-    run.report.mark("restart-last", "started")
+    """No teardown: the job has to run while the phone restarts, and the phone is gone after that. Only when the moment does not come, or
+    somebody stops the runner, the app is stopped."""
+    report = run.report
+    report.mark("restart-last", "started")
     try:
         with run.step("start-session", "agent-device drives the phone"):
             run.app.start(relaunch=True)
+    except SectionOver:
+        report.over = True
+        report.write()
+        return                    # not our phone, so the app there is not stopped either
+    try:
         restart_last(run)
-    except (SectionOver, FilesLost, Refused):
+    except BaseException as reason:
+        for each in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(each, signal.SIG_IGN)      # the app must be stopped, and the results written
         with contextlib.suppress(Unclear, OSError, subprocess.SubprocessError):
             run.phone.force_stop()
-    except Unclear as reason:
-        run.report.add("T-running", "A large Replace that still runs at the restart", UNCLEAR, reason)
-    run.report.mark("restart-last", "done")
-    run.report.over = True
-    run.report.write()
+        if isinstance(reason, Unclear):
+            report.add("T-running", "A large Replace that still runs at the restart", UNCLEAR, reason)
+        elif isinstance(reason, (Stopped, KeyboardInterrupt)):
+            report.add("stopped", "The run ended early", UNCLEAR, reason if isinstance(reason, Stopped) else "")
+        elif not isinstance(reason, (SectionOver, FilesLost, Refused)):
+            report.add("runner", "The runner itself failed", UNCLEAR, repr(reason))
+    report.mark("restart-last", "done")
+    report.over = True
+    report.write()
 
 
 def write_state(run, apk, asked):
     state = {"apk": apk, "only": {name: sorted(steps) for name, steps in asked.items()}, "short": run.short}
     write_whole(run.folder / STATE, json.dumps(state, indent=1) + "\n")
-
-
-def installed_apk(run):
-    """The SHA-256 of the installed APK, as identity.sh wrote it down."""
-    found = re.search(r"^installed base\.apk sha256: ([0-9a-f]{64})$", (run.folder / "identity-auto.txt").read_text(), re.M)
-    return found and found[1]
 
 
 def put_back(run, old):

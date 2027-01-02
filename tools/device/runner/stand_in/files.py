@@ -188,7 +188,7 @@ class Files:
             self.draw_tile(path, *box) if grid else self.draw_row(path, box[1] + jump)
         if self.only_shown and self.only_shown.parent == self.real(here):
             self.node(f"{self.only_shown.name}/")
-        if not self.items() and not words:
+        if not words and not self.items():          # an archive that waits for an answer is not unpacked
             self.draw_empty()
         if self.fresh and "access" not in self.trusted:
             self.node("All-files access is off: shared storage listings may be incomplete.", x=0, y=2550, width=1000)
