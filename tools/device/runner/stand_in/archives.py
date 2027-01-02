@@ -149,9 +149,10 @@ class Archives:
 
     def end_extraction(self, job):
         softs = self.softs.get(job["container"], [])
-        job["failed"] = len(softs)
+        extracted = job["members"] - job["skipped"] - job["failed"]
+        job["failed"] += len(softs)
         job["results"] = [("Failed", name, "Links not extracted on this storage") for name in softs] + job["results"]
-        job["results"].append(("Done", job["place"], f"{job['members'] - job['skipped']} extracted" + (f", {job['skipped']} skipped" if job["skipped"] else "") + (f", {len(softs)} failed" if softs else "") + " (1 MB)"))
+        job["results"].append(("Done", job["place"], f"{extracted} extracted" + (f", {job['skipped']} skipped" if job["skipped"] else "") + (f", {job['failed']} failed" if job["failed"] else "") + " (1 MB)"))
 
     def at_once(self, job):
         """A new archive, or a checksum."""

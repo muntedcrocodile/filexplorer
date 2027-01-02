@@ -292,6 +292,10 @@ class Played:
         return next(step["note"] for step in self.report.steps if step["step"] == name)
 
 
+def not_ours(*_, **__):
+    raise ScreenError("another session holds the phone")
+
+
 class Stage:
     """The stand-in with its servers in a temporary folder. Runs are played against it one after the other."""
     def __init__(self, folder):
@@ -313,7 +317,7 @@ class Stage:
         """The files and folders of the runner that are there."""
         return sorted(str(path.relative_to(self.root)) for path in self.root.rglob("*") if "auto" in path.parts)
 
-    def run(self, name, sections, fault=None, clean=False, before=None, cut=None, stop=None, gone=None, short=False, goes_on=False, apk="0", **parsed):
+    def run(self, name, sections, fault=None, clean=False, before=None, cut=None, stop=None, gone=None, short=False, goes_on=False, held=False, apk="0", **parsed):
         folder, app = self.folder / name, self.app
         (folder / "pictures").mkdir(parents=True)
         app.fault, app.used, app.count, app.apk = fault, set(), 0, apk
@@ -329,6 +333,8 @@ class Stage:
         for prepare, given in ((cut_at, cut and [cut]), (stop_at, stop and [stop]), (gone_at, gone)):
             if given:
                 prepare(fake, *given)
+        if held:
+            device.run = not_ours
         with contextlib.suppress(Cut):
             runner.play(fake, SimpleNamespace(apk=None, clean=clean, keep=False, **parsed), [each for each in sections.split(",") if each])
         for each in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
@@ -372,7 +378,7 @@ def play(at, sections, fault=None, clean=False, short=False):
     if between := {"update-after": app.update, "restart-after": app.restart_phone, "unfinished-after": app.newer}.get(sections):
         between()                     # what somebody does between the two
     happened = app.used
-    played = at.run("last", sections, fault, clean and not before, before, short=short)
+    played = at.run("last", sections, fault, clean and not before, before, short=short, apk=app.apk)
     app.used |= happened | {fault} & {*THERE, "a pause cuts no file off"}
     files = [path for path in played.folder.rglob("*") if path.is_file()]
     written = "\n".join(path.read_text(errors="replace") for path in files) + at.said.getvalue()
@@ -546,7 +552,17 @@ def kept_problems():
         played = new.run("after", "update-after", before=first.folder, stop="update-after-log")
         new.expect(f"update-after was stopped, and all that update-before made stays: {played.names}, {len(there)}",
                    "stopped" in played.names and "end-clean" not in played.names and there and [path for path in new.left() if "/update/" in path] == there)
-    return at.wrong + new.wrong
+    with stage() as last:
+        first = last.run("before", "restart-before")
+        last.passes("restart-before must pass", first)
+        last.app.running = True           # somebody else uses the app
+        played = last.run("held", "restart-last", before=first.folder, held=True)
+        last.expect(f"when somebody else has the phone, restart-last touches nothing and says so: {played.results}",
+                    last.app.running and played.results == {"start-session": FAIL} and (played.folder / "results.json").exists())
+        played = last.run("halted", "restart-last", before=first.folder, stop="T-running")
+        last.expect(f"restart-last was stopped: the app is closed, and the results say so: {played.results}",
+                    not last.app.running and played.results.get("stopped") == UNCLEAR and (played.folder / "results.json").exists())
+    return at.wrong + new.wrong + last.wrong
 
 
 def half_written(folder):
@@ -633,8 +649,8 @@ def stop_at(fake, step):
         raise runner.Stopped("the runner was asked to stop")
 
     def watched(name, *args, **more):
-        if name == step and name.endswith("-log"):
-            raise runner.Stopped("the runner was asked to stop")       # between two sections
+        if name == step and name.endswith(("-log", "T-running")):
+            raise runner.Stopped("the runner was asked to stop")       # between two sections, or with the app open
         if name == step and name.startswith("M11"):
             fake.stall_at = stop_stalled
         elif name == step:
@@ -722,6 +738,23 @@ def fish_problems(lines):
             if shown[0] != shown[1]:
                 wrong.append(f"fish and sh read this differently: {line!r}")
     return wrong
+
+
+def stand_in_problems():
+    """What the stand-in itself must do right, and no run of the runner would notice."""
+    with stage() as at:
+        app = at.app
+        Clock(app)
+        app.move_to(f"{app.servers['sftp'].address}/arch/small.zip!/")
+        app.draw()
+        at.expect("an archive on a server is unpacked before anybody allowed the copy", not (at.root / "opened").exists())
+        job = {"container": "", "failed": 1, "skipped": 0, "members": 3, "place": "out", "results": [("Failed", "a.txt", "broken")]}
+        app.end_extraction(job)
+        at.expect(f"a file that failed in an extraction is not counted: {job}", job["failed"] == 1 and job["results"][-1][2].startswith("2 extracted, 1 failed"))
+        app.shells = {name: SimpleNamespace(far=name == "far", ended=None) for name in ("near", "far")}
+        app.end_shells()
+        at.expect("End local shells must end the local shell, and not the one on a server", [app.shells[name].ended for name in ("near", "far")] == ["closed", None])
+    return at.wrong
 
 
 def refused_by_fish():
@@ -1012,6 +1045,7 @@ def prove(helpers=None, sections=None, names=None, jobs=4):
         tell("the restore section finds a bookmark whose heading has gone by", bookmark_problems())
         tell("the phone rules refuse what they must", guards)
         tell("the route stands still when a Replace comes to the phase that was asked for, and only then", stall_problems())
+        tell("the stand-in itself: archives that wait, files that failed, and shells on a server", stand_in_problems())
         tell("the lines typed in the terminal are looked at with fish", refused_by_fish() if shutil.which("fish") else None)
         tell("pictures: only real changes count, and the list names them all", pictures_wrong)
     faults = names or chosen_faults(sections)

@@ -305,7 +305,7 @@ def resume_at_once(run):
 
 def touch(run, kind, old, notes):
     names, folder = sorted(old)[-TOUCHED:], f"restart/{kind}"
-    run.phone.shell(f"cd {quote(f'{WORK}/{folder}')} && for f in {' '.join(names)}; do touch -r $f $f || exit 1; done")
+    run.phone.shell(f"cd {quote(f'{WORK}/{folder}')} && for f in {' '.join(map(quote, names))}; do touch -r \"$f\" \"$f\" || exit 1; done")
     changed, line = differing(old, change_times(run, folder)), run_line(run, kind)
     notes.append(f"the media scan did not come while it ran, so the runner changed the times of {len(changed)} files that waited; then the job was at {line}")
     if not set(names) <= set(changed) or not line.startswith("Running") or done_of(line)[0] > FILES - TOUCHED:

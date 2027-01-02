@@ -158,6 +158,8 @@ def judge_cut(run, kind, job, words, notes):
         raise FilesLost(f"{'the older file' if not by['old'] else 'the source'} is not complete anywhere: {'; '.join(rows)}")
     if not by["new"]:
         raise StepFailed("the new file is not complete at the destination")
+    if len(files) != 2:
+        raise StepFailed(f"only the older file and the new one may be at the destination: {'; '.join(rows)}")
     if not words or not INTERRUPTED.search(words):
         raise StepFailed(f"the job does not say that the file was interrupted: {words}")
     if missing := [names[0] for names in by.values() if not any(name in words for name in names)]:

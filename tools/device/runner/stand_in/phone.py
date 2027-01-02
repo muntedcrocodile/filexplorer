@@ -150,7 +150,8 @@ class AndroidPages:
             return
         number, self.sleeping = self.sleeping, None
         for shell in self.shells.values():
-            shell.ended = "closed"
+            if not shell.far:
+                shell.ended = "closed"
         if self.bad("the app asks about a shell that has ended"):
             self.exited.add(number)
 
@@ -283,6 +284,11 @@ class AndroidPages:
                 return "".join(f"{path.stat().st_size}|./{path.name}\n" for path in folder.iterdir())
         return "over\n" if folder else None
 
+    def adb_room(self, _):
+        self.looks_at_room += 1
+        self.happens(f"look {self.looks_at_room} at the room")
+        return f"Filesystem 1K-blocks Used Available Use% Mounted on\n/dev/fuse 999999999 1 {self.room * 1024 * 1024} 1% /storage/emulated\n"
+
     def adb_times(self, command):
         return f"{self.pid} (d.e filexplorer) S {' '.join(['1'] * 10)} {int(self.clock() * (90 if self.spent else 2))} 0 0 0\n" if command.endswith("/stat") else None
 
@@ -309,7 +315,7 @@ class AndroidPages:
         ("input keyevent 3", lambda app, command: app.adb_home(command) if command == "input keyevent 3" else None), ("input keyevent", adb_key), ("input keycombination", adb_shortcut), ("input swipe", adb_swipe), ("input", ""),
         ("ip -4", "30: wlan0    inet 192.0.2.20/24 brd 192.0.2.255 scope global wlan0\n"), ("appops get", lambda app, _: f"MANAGE_EXTERNAL_STORAGE: {'allow' if 'access' in app.trusted else 'default'}\n"),
         ("cat /proc/net/dev", lambda app, _: f"Inter-| Receive\n face |bytes\n    lo: {app.received} 1 0 0\n wlan0: 5 1 0\n"), ("cat /proc/sys/kernel/random/boot_id", lambda app, _: f"boot-{app.boot}\n"), ("cat /proc/", adb_times),
-        ("stat -c %d /storage/emulated/0", lambda app, _: "113\n" if app.boot == 1 or app.bad("the number of the storage stays") else "108\n"), ("df -k", f"Filesystem 1K-blocks Used Available Use% Mounted on\n/dev/fuse 999999999 1 {200 * 1024 * 1024} 1% /storage/emulated\n"),
+        ("stat -c %d /storage/emulated/0", lambda app, _: "113\n" if app.boot == 1 or app.bad("the number of the storage stays") else "108\n"), ("df -k", adb_room),
         ("grep -E 'MemTotal", "MemTotal: 8000000 kB\nMemAvailable: 3000000 kB\n90\n"), ('cp "$(pm path', adb_apk), ("", adb_backup_seen))
 
     def with_later_times(self, command, said):
@@ -359,6 +365,7 @@ class AndroidPages:
         """The newer version is installed over an older one that left jobs."""
         self.stop()
         self.installed = "again" if self.bad("the update removes the app's data") else self.installed
+        self.apk = "0" if self.bad("nobody installs the newer version") else "1"
         for job in self.jobs:
             self.over_update(job)
         if not self.bad("the phone is not restarted after the update"):

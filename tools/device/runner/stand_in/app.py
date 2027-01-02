@@ -42,6 +42,7 @@ class Clock:
 
 class FakeApp(Files, Jobs, Archives, Editor, Settings, Connections, Shells, AndroidPages, OldLook):
     apk = "0"                 # stands for the SHA-256 of the installed APK
+    room, looks_at_room = 200, 0      # GiB that the phone has free
 
     def __init__(self, root, servers, fingerprints, fault=None):
         self.root, self.servers, self.fingerprints, self.fault = Path(root), servers, fingerprints, fault

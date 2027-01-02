@@ -256,7 +256,7 @@ the step deletes its folder on the server, together with the files that the jobs
 costs only the one that runs.
 
 `M11-sftp-dark` switches the screen off while the job waits for the server, brings the route back after 20 seconds in the dark, and
-switches the screen on a minute later. The original must be back then, without a tap.
+switches the screen on a minute later. The original must be back before that, without a tap: the runner looks at the server while the screen is still off.
 
 ## A restart of the phone
 
@@ -297,11 +297,11 @@ the older file was aside. The app stays closed. Install the newer version over i
 under its name. Only when it stands at "The server can't be reached. Choose Resume when it can be reached again.", the runner taps Resume, once; `J-replaced` says which way it went. The paused copy must wait, and then finish.
 
 The phone can also be restarted after the installation. The runner sees it, waits until files that the copy did not take yet have another change time, and only then
-opens the app (`J-times`).
+opens the app (`J-times`). When the APK is still the one from before, `J-same` is "not tested".
 
 ## Large archives
 
-`--sections large` needs 13 GiB of free space. With less, it only extracts a part and cancels, and `H-large` is "not tested". It opens and extracts a ZIP and a TAR
+`--sections large` needs 13 GiB of free space. It asks the phone again before each large extraction. With less, it extracts nothing large, and `H-large-cancel` and `H-large` are "not tested". It opens and extracts a ZIP and a TAR
 with 10,000 files each. Then come a ZIP and a TAR with 9 GiB of contents: the limit has to be raised, and Cancel must work within 5 seconds in the middle of an extraction,
 in the question Extract while the app reads the archive, and with Back while it opens. After Cancel the app must not use the processor any more.
 The archives themselves take about 50 MB, because their contents repeat.

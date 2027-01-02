@@ -10,6 +10,11 @@ def cut_short(path):
     path.write_bytes(path.read_bytes()[:-1])
 
 
+def leave_out(app, job, files):
+    """The archive has this file, and it never comes."""
+    job["plan"].remove(files[-1])
+
+
 def flip(app, goal):
     """One byte is another one."""
     data = goal.read_bytes()
@@ -21,6 +26,10 @@ def swap(app, goal, stage, backup):
     stage.rename(spare)
     backup.rename(stage)
     spare.rename(backup)
+
+
+def fill(app):
+    app.room = 6
 
 
 def die(app, *_):
@@ -151,6 +160,7 @@ FAULTS = {
     "a job takes a wrong password": ("archives", "A4", False),
     "half an archive's file under its name": ("archives", "A4", False, "half a file under its name"),
     "the archive is downloaded again": ("archives", "A2-smb", False),
+    "an extraction leaves a file out": ("archives", "B4", False, ("when", "extract five", leave_out)),
     "the result has a wrong count": ("archives", "B4", False, ("shows", r"(Done  .*\n    )\d+ extracted", r"\g<1>1 extracted")),
     "a folder does not show what is new": ("archives", "B1-webdav-extract", False),
     "a new archive misses a file": ("archives", "B1-webdav-create", False),
@@ -294,6 +304,7 @@ FAULTS = {
     "another APK is installed": ("smoke", "SM-apk", False),
     "no APK is given": ("smoke", "SM-apk", False),
     "Replace changes nothing on the phone": ("smoke", "SM-replace-phone", False),
+    "Replace leaves the source on the phone": ("smoke", "SM-replace-phone", False),
     "Replace loses both on the phone": ("smoke", "SM-replace-phone", True),
     "Replace from the server leaves the old contents": ("smoke", "SM-replace-sftp", False),
     "smoke: the source goes after Replace": ("smoke", "SM-replace-sftp", True, "the source goes after Replace"),
@@ -301,6 +312,7 @@ FAULTS = {
     "smoke: replaces without asking": ("smoke", "SM-replace-phone", True, "replaces without asking"),
     "smoke: a moved file stays": ("smoke", "SM-move-phone", False, "a moved file stays"),
     "smoke: delete takes a neighbour": ("smoke", "SM-delete-phone", True, "delete takes a neighbour"),
+    "smoke: an empty folder is lost": ("smoke", "SM-copy-phone", False, "an empty folder is lost"),
     "smoke: one byte is wrong": ("smoke", "SM-copy-phone", False, "one byte is wrong"),
     "smoke: a new archive misses a file": ("smoke", "SM-zip", False, "a new archive misses a file"),
     "smoke: the editor does not save": ("smoke", "SM-edit", False, "the editor does not save"),
@@ -400,7 +412,8 @@ FAULTS = {
     "a command after a space is kept": ("linux", "L3-history", False),
     "the app does not say that a ZIP has too many files": ("linux", "L4-unzip", False, ("shows", "Stopped: archive exceeds.*", None)),
     "Linux has no unzip": ("linux", "L4-unzip", False),
-    "unzip cuts a file short": ("linux", "L4-unzip", False, ("unzipped", "printf 7 > 'box 07/nöte 0007.txt'")),
+    "unzip cuts a file short": ("linux", "L4-unzip", False, ("unzipped", r"printf 7 > box\ 07/nöte\ 0007.txt")),
+    "unzip leaves a file out": ("linux", "L4-unzip", False, ("unzipped", r"rm box\ 07/nöte\ 0007.txt")),
     "unzip reports a problem": ("linux", "L4-unzip", False, ("unzipped", "false")),
     "recommended-install does not ask": ("linux", "L4-scripts", False, ("typed", "sh ~/recommended-install", "echo Installing")),
     "apk installs nothing": ("linux", "L4-apk", False, ("typed", "apk add pv", "echo OK")),
@@ -456,6 +469,7 @@ FAULTS = {
     "the title of Share has the hidden character": ("look", "N4-share", False),
     "the app has no icon": ("look", "Q7-icon", False, ("shows", "^FileXplorer$", None)),
     "a cut-off Replace stays aside in the dark": ("cut-off", "M11-sftp-dark", False),
+    "a cut-off Replace goes on only when the screen is on": ("cut-off", "M11-sftp-dark", False),
     "the record of a job misses files": ("restart-before", "T-record", False),
     "nobody restarts the phone": ("restart-after", "T-at-once", False),
     "a file is lost at the restart": ("restart-after", "T-restarted", True, ("when", "restart", lambda app: sorted((app.root / "sdcard/FileXplorerFixtures/test-work/auto/restart/move").glob("*"))[-1].unlink())),
@@ -472,6 +486,7 @@ FAULTS = {
     "the phone restarts too late for the running Replace": ("restart-after", "T-cut-running", False, ("when", "restart while aside", lambda app, job: "/cut-running-" in job["title"] and (app.parts(job)[3].unlink(), app.done_without_a_word(job)))),
     "the app deletes the older large file when it goes on": ("restart-after", "T-cut-running", True, ("when", "large goes on", lambda app, goal, backup: backup.unlink())),
     "the app cuts the new large file short": ("restart-after", "T-cut-running", False, ("when", "large goes on", lambda app, goal, backup: cut_short(goal))),
+    "a large Replace makes another file": ("restart-after", "T-cut-running", False, ("when", "large goes on", lambda app, goal, backup: goal.with_name("big (1).bin").write_bytes(b"part"))),
     "a large Replace is silent about the older file": ("restart-after", "T-cut-running", False),
     "the job does not name the older version of a cut-off file": ("restart-after", "T-cut-running", False, ("shows", r", \.fx-backup-[\w-]+\. The old file may still be[^\"]*?(Source kept\.)", r". \1")),
     "the question tells a wrong size": ("restart-after", "T-question", False, ("shows", r"Incoming: \d+", "Incoming: 0")),
@@ -489,6 +504,10 @@ FAULTS = {
     "the newer version refuses files with a later change time": ("unfinished-after", "J-resumed", False),
     "the paused copy pauses again after the update": ("unfinished-after", "J-resumed", False),
     "the update removes the app's data": ("unfinished-after", "J-same", False),
+    "nobody installs the newer version": ("unfinished-after", "J-same", False),
+    "the update takes a file that was already copied": ("unfinished-after", "J-there", True, ("when", "update while aside", lambda app, job: next((app.root / "check/ssh/phone-test/auto/kept").glob("[!.]*")).unlink())),
+    "the update takes the source of the cut-off Replace": ("unfinished-after", "J-replaced", True, ("when", "update while aside", lambda app, job: app.parts(job)[0].unlink())),
+    "the newer version takes the source when it ends the Replace": ("unfinished-after", "J-replaced", True, ("when", "a Replace ends", lambda app, source: source.unlink())),
     "the newer version deletes both files of the Replace": ("unfinished-after", "J-there", True, ("when", "update while aside", lambda app, job: [path.unlink(missing_ok=True) for path in app.parts(job)[1:4]])),
     "the newer version forgets the cut-off Replace": ("unfinished-after", "J-replaced", False, ("when", "update while aside", lambda app, job: app.done_without_a_word(job))),
     "the cut-off Replace pauses with other words": ("unfinished-after", "J-replaced", False),
@@ -496,6 +515,8 @@ FAULTS = {
     "the cut-off Replace loses both files after Resume": ("unfinished-after", "J-replaced", True),
     "the newer version starts the paused copy by itself": ("unfinished-after", "J-waited", False),
     "the newer version forgets a file of the paused copy": ("unfinished-after", "J-waited", False),
+    "one of many files is missing": ("large", "H-zip", False, ("when", "extract many", leave_out)),
+    "an archive with many files shows fewer": ("large", "H-zip", False, ("shows", "^20 shown", "3 shown")),
     "one of many files is wrong": ("large", "H-zip", False, ("when", "extract many", lambda app, job, files: files[-1][0].write_bytes(b"wrong"))),
     "the app is killed by its memory": ("large", "H-zip", False, ("when", "extract many", die)),
     "the phone does not tell the memory": ("large", "H-zip", False, ("told", "dumpsys meminfo", ".*", "")),
@@ -505,7 +526,11 @@ FAULTS = {
     "Cancel leaves a hidden part": ("large", "H-large-cancel", False, ("when", "cancel", lambda app, part: part.with_name(".fx-stage-left").write_bytes(b"part"))),
     "Cancel leaves half a file under its name": ("large", "H-large-cancel", False, ("when", "cancel", lambda app, part: part.write_bytes(b"part"))),
     "a large file is cut short": ("large", "H-large", False, ("when", "extract large", lambda app, job, files: "/whole" in job["place"] and cut_short(files[-1][0]))),
-    "the phone has little room": ("large", "H-large", False, ("told", "df -k", str(200 * 1024 * 1024), str(6 * 1024 * 1024))),
+    "the phone has little room": ("large", "H-large-cancel", False, ("told", "df -k", str(200 * 1024 * 1024), str(6 * 1024 * 1024))),
+    "the archives take the last room": ("large", "H-large-cancel", False, ("when", "look 2 at the room", fill)),
+    "a cancelled extraction takes the last room": ("large", "H-large", False, ("when", "look 3 at the room", fill)),
+    "a tap on a large archive does nothing": ("large", "H-open-cancel", False, ("dead", r"^large\.tar\.gz$")),
+    "a large archive does not show one of its files": ("large", "H-open", False, ("shows", r"^part5\.bin$", None)),
     "Cancel waits until the archive is read": ("large", "H-open-cancel", False),
     "the app reads on after Cancel": ("large", "H-open-cancel", False),
     "Back does nothing while an archive opens": ("large", "H-open-cancel", False),
