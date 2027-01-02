@@ -169,7 +169,7 @@ workflow builds the same way and signs in a separate job.
 ## Versions
 
 The version code and name are literals in [`app/build.gradle.kts`](../../app/build.gradle.kts), and
-the current release is 1.1.0 with code `1100000`. A release starts with a manual run on `main`.
+the current release is 1.1.1 with code `1101000`. A release starts with a manual run on `main`.
 Publishing the result creates the tag `vX.Y.Z` on the commit that was built. The recipe follows those tags, and F-Droid is expected to read
 the version from the tagged source without help. Both numbers go up with every release.
 [ADR 0024](../adr/0024-commit-the-release-version.md) gives the reasons.
