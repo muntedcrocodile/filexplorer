@@ -369,8 +369,9 @@ class App:
         self.at(address)
 
     def enter(self, address, name):
-        self.device.seek(f"{name}/")
-        self.device.tap(f"{name}/")
+        row = f"{name}, folder" if self.device.look().has("Switch to list view") else f"{name}/"       # the grid of a tab stays from folder to folder
+        self.device.seek(row)
+        self.device.tap(row)
         self.at(f"{address}/{name}")
 
     def refresh(self):
