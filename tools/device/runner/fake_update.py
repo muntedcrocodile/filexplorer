@@ -20,7 +20,7 @@ class UpdateApp(LinuxApp):
         super().__init__(*args)
         self.boot, self.late_paths = "boot-1", set()
         self.next_fault = None        # the fault that begins only with the second of a pair
-        self.reading, self.listing, self.spent, self.limit_told = 0, None, 0, False
+        self.reading, self.listing, self.spent, self.limit_told, self.asked_room = 0, None, 0, False, 0
 
     # A restart of the phone, and an update
 
@@ -124,6 +124,8 @@ class UpdateApp(LinuxApp):
             backup.unlink()
         if self.bad("the app cuts the new large file short"):
             goal.write_bytes(goal.read_bytes()[:-1])
+        if self.bad("a large Replace makes another file"):
+            goal.with_name("big (1).bin").write_bytes(b"part")
         if self.bad("a large Replace is silent about the older file"):
             return self.next(job, name)
         return self.interrupted(job, name, stage.name, backup.name)
@@ -204,6 +206,10 @@ class UpdateApp(LinuxApp):
     def newer(self):
         """The newer version is installed over an older one that left jobs."""
         self.stop()
+        self.apk = "0" if self.bad("nobody installs the newer version") else "1"
+        for fault, files in (("the update takes a file that was already copied", "check/ssh/phone-test/auto/kept/[!.]*"), ("the update takes the source of the cut-off Replace", "sdcard/FileXplorerFixtures/test-work/auto/cut/new/big.bin")):
+            if self.bad(fault):
+                next(path for path in self.root.glob(files) if path.is_file()).unlink()
         if self.bad("the update removes the app's data"):
             self.installed = "again"
         for job in self.jobs:
@@ -251,9 +257,16 @@ class UpdateApp(LinuxApp):
                 (folder / f"noted-{number}.json").write_text("\n".join(lines) + "\n")
         return super().run_typed()
 
+    def over(self, job, name, failure=None):
+        if "/cut-left-" in job["title"] and self.bad("the newer version takes the source when it ends the Replace"):
+            self.files(job)[0].unlink()
+        super().over(job, name, failure)
+
     # The dark
 
     def wait_for_server(self, job):
+        if not self.away and self.dark and self.bad("a cut-off Replace goes on only when the screen is on"):
+            return None
         if not self.away and self.dark and self.bad("a cut-off Replace stays aside in the dark"):
             job.pop("late", None), job.pop("waits", None)
             return self.lost(job)
@@ -265,6 +278,8 @@ class UpdateApp(LinuxApp):
         return address.rpartition("/")[2].startswith("large.") or address.endswith("large.tar.gz!/")
 
     def open(self, path, folder):
+        if path.name == "large.tar.gz" and not self.selected and self.bad("a tap on a large archive does nothing"):
+            return None
         if not self.selected and not folder and path.name.endswith(".tar.gz"):
             before = self.here
             self.move_to(self.under(path.name) + "!/")
@@ -278,7 +293,12 @@ class UpdateApp(LinuxApp):
             self.node("Refresh", lambda: None, x=700, y=100, width=90)
             self.node(f"Location {self.here}", x=0, y=200, width=1400)
             return self.node("Listing…")
-        return super().draw_explore()
+        super().draw_explore()
+        if self.here.endswith("large.tar.gz!/") and self.bad("a large archive does not show one of its files"):
+            self.nodes = [node for node in self.nodes if "part5.bin" not in node["label"]]
+        if self.here.endswith("many.zip!/") and self.bad("an archive with many files shows fewer"):
+            self.nodes = [node | {"label": re.sub(r"^\d+ shown", "3 shown", node["label"])} for node in self.nodes]
+        return None
 
     def draw_extract(self, name):
         if self.reading:
@@ -374,7 +394,8 @@ class UpdateApp(LinuxApp):
         if command == "stat -c %d /storage/emulated/0":
             return 0, "113\n" if self.boot == "boot-1" or self.bad("the number of the storage stays") else "108\n"
         if command.startswith("df -k"):
-            free = 6 if self.bad("the phone has little room") else 200
+            self.asked_room += 1
+            free = 6 if self.bad("the phone has little room") or self.asked_room == 2 and self.bad("the archives take the last room") or self.asked_room == 3 and self.bad("a cancelled extraction takes the last room") else 200
             return 0, f"Filesystem 1K-blocks Used Available Use% Mounted on\n/dev/fuse 999999999 1 {free * 1024 * 1024} 1% /storage/emulated\n"
         if command.startswith("cat /proc/") and command.endswith("/stat"):
             ticks = int(self.clock() * (90 if self.spent else 2))

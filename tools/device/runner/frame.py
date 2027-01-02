@@ -33,6 +33,15 @@ class SectionOver(Exception):
 NOT_STALLED = "nothing was stalled"       # the script's words when the moment did not come
 
 
+IDENTITY = "identity-auto.txt"
+
+
+def installed_apk(folder):
+    """The SHA-256 of the APK that was installed during a run, as identity.sh wrote it into its evidence [folder]."""
+    found = re.search(r"^installed base\.apk sha256: ([0-9a-f]{64})$", (folder / IDENTITY).read_text(), re.M)
+    return found and found[1]
+
+
 READY = 30                    # seconds in which the command on the server must say that it watches
 
 
