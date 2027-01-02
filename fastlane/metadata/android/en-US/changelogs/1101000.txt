@@ -1,0 +1,9 @@
+Repairs problems of 1.1.0.
+
+• The form for a connection keeps your password while you fill in the rest
+• An interrupted move checks the copy before it says that the file was moved
+• Plain words when a server is lost while an archive is copied
+• Complete licence texts of the programs in the terminal
+• A small security fix for previews of APK files: see the release notes
+
+An update keeps your data. Keep backups: there is no trash, and deleting is permanent.
