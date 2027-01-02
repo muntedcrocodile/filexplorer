@@ -214,9 +214,10 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
   storage and SD cards. If the app is stopped in between, the item keeps the name `photo (renaming)`.
   Rename it again to the name you want. The stop can also leave an empty file or folder under `photo`
   or `photo (renaming)`, beside your item. Look which of the two is empty, delete it, then rename again.
-- On some servers, such as SFTP servers, FileXplorer can't confirm that a folder it
-  created is still the same one after the app was stopped. The job then pauses and names
-  the folders, and **Resume** accepts up to five of them at a time. A job with many
+- On some servers, such as SFTP servers, FileXplorer can't confirm after the app was
+  stopped that a folder the job created or added to is still the same one. The job then
+  pauses and names up to five folders. Check that they are the right ones, then choose
+  **Resume**: the job uses the folders that are now at these paths. A job with many
   subfolders can need many presses.
 - Android limits how long background transfers may run. A long job can pause until you
   open the app and resume it.
