@@ -23,6 +23,7 @@ import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.file.Files
+import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
@@ -96,7 +97,7 @@ class FolderConfirmationTest {
     private fun paused(edit: (JSONObject) -> Unit = {}): String {
         val request = JSONObject().put("requested", JSONArray(listOf("0"))).put("given", JSONArray())
             .put("names", JSONArray(listOf("folder 0"))).also(edit)
-        val record = JobRecord(JobSnapshot("paused", "test", "Job", JobStatus.PAUSED, current = "check"), JSONObject(),
+        val record = JobRecord(JobSnapshot(UUID.randomUUID().toString(), "test", "Job", JobStatus.PAUSED, current = "check"), JSONObject(),
             JSONObject().put(RESUME_CONFIRMATION, request))
         JobJournal(root.resolve("jobs").toFile()).write(record)
         return record.snapshot.id
