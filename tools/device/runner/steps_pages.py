@@ -51,16 +51,11 @@ def job_results(run):
                 raise StepFailed(f"the results are wrong, or in the wrong order: {'; '.join(results)}")
             run.words("a file on a server that may not be read, in a job", results[0], "pages-results")
             d.tap("Clear finished")
-            d.wait("Clear finished jobs?")
-            d.pause(1)
-            d.tap("Cancel")
-            d.gone("Clear finished jobs?")
+            d.answer("Clear finished jobs?", "Cancel")
             if not d.look().has(title):
                 raise StepFailed("Cancel did not keep the job")
             d.tap("Clear finished")
-            d.wait("Clear finished jobs?")
-            d.pause(1)
-            d.tap("Clear")
+            d.answer("Clear finished jobs?", "Clear")
             d.gone(title)
             run.world.check("clearing the jobs")
         finally:
@@ -84,8 +79,7 @@ def list_with_large_text(run):
         return found
     for size in ("1.0", "1.3", "2.0"):
         with run.step(f"D2-{size.replace('.', '-')}", f"With text at {size} times its size, every button of the file list and of the bar below it can be used") as notes:
-            app.tab(1)
-            app.go_phone(f"{SHOWN_WORK}/pages/list")
+            app.on_phone(f"{SHOWN_WORK}/pages/list")
             app.select(["one.txt"])
             with changed(run, font_scale=size):
                 d.pause(2)
@@ -111,8 +105,7 @@ def one_name(run):
         run.phone.make_folder(f"{WORK}/pages/zip")
         run.phone.make_big(f"{WORK}/pages/zip/big.bin", 60)
         app.clear_jobs()
-        app.tab(1)
-        app.go_phone(f"{SHOWN_WORK}/pages/zip")
+        app.on_phone(f"{SHOWN_WORK}/pages/zip")
         app.select(["big.bin"])
         d.tap("More", which=-1)
         d.tap("Create archive…")
@@ -172,8 +165,7 @@ def view_page(run):
         d.fill("New preset name", PRESET)
         d.tap("Save current")
     with run.step("D4-sort", "The sort button turns the order round, and says which way it goes"):
-        app.tab(1)
-        app.go_phone(f"{SHOWN_WORK}/pages/list")
+        app.on_phone(f"{SHOWN_WORK}/pages/list")
         to_settings(run, "View", SORT_UP)
         if not shown("one.txt", "three.txt", "two.txt"):
             raise StepFailed("the files are not in the order of their names")
@@ -195,10 +187,7 @@ def view_page(run):
             d.tap("Cancel")
             d.seek("New preset name")
             save_preset()
-            d.wait(f'Replace preset "{PRESET}"?')
-            d.pause(1)
-            d.tap("Replace")
-            d.gone(f'Replace preset "{PRESET}"?')
+            d.answer(f'Replace preset "{PRESET}"?', "Replace")
         finally:
             sort(SORT_UP)
         d.seek(PRESET)
@@ -208,10 +197,7 @@ def view_page(run):
             return min(d.look().all(label), key=lambda node: abs(node.middle[1] - row)).middle
         for answer in ("Cancel", "Delete"):
             d.press_at(*beside("Delete"))
-            d.wait(f'Delete preset "{PRESET}"?')
-            d.pause(1)
-            d.tap(answer, which=-1)
-            d.gone(f'Delete preset "{PRESET}"?')
+            d.answer(f'Delete preset "{PRESET}"?', answer, which=-1)
             if d.look().has(PRESET) != (answer == "Cancel"):
                 raise StepFailed(f"after {answer} the preset is {'gone' if answer == 'Cancel' else 'still there'}")
     with run.step("D4-limit", "The edit limit refuses a number that is too large, and keeps a good one"):
@@ -260,11 +246,8 @@ def close_tab(run):
         count = app.tab_count(d.look())
         app.new_tab()
         app.go_phone(f"{SHOWN_WORK}/pages/close-me")
-        app.page("Terminal")
-        d.pause(5)
-        app.allow_notifications()
-        d.run("type", f"sleep {mark}")
-        d.run("keyboard", "enter")
+        app.terminal()
+        d.type_line(f"sleep {mark}")
         d.pause(2)
         if not running(run, mark):
             raise Unclear("the command in the terminal does not run")
@@ -274,10 +257,7 @@ def close_tab(run):
             close = r"Close tab \d+, close-me"
             d.seek(re.compile(close))
             d.tap(d.last.matching(close)[0][0])
-            d.wait("Close tab and end its shell?")
-            d.pause(1)
-            d.tap(answer, which=-1)
-            d.gone("Close tab and end its shell?")
+            d.answer("Close tab and end its shell?", answer, which=-1)
             d.pause(2)
             if d.look().matching(DRAWER):
                 d.back()
@@ -305,8 +285,7 @@ def typed_format(run):
 def waiting_job(run, number):
     """A copy that needs a choice, with its question on the screen."""
     app, d = run.app, run.device
-    app.tab(1)
-    app.go_phone(f"{SHOWN_WORK}/pages/ask{number}")
+    app.on_phone(f"{SHOWN_WORK}/pages/ask{number}")
     app.select([f"ask{number}.txt"])
     title = app.transfer([f"ask{number}.txt"], f"{SHOWN_WORK}/pages/asked")
     d.wait(f'"ask{number}.txt" already exists')
@@ -397,8 +376,7 @@ def shortcuts(run):
             d.back()
             app.closed_drawer()
     with run.step("Q4", "Ctrl+Shift+1 to 5 open the pages, also from the terminal, and write nothing there"):
-        app.tab(1)
-        app.go_phone(f"{SHOWN_WORK}/pages/list")
+        app.on_phone(f"{SHOWN_WORK}/pages/list")
         for number in (3, 1, 4, 2, 0):
             press(number)
         app.page("Terminal")
@@ -429,8 +407,7 @@ def licences(run):
                 d.seek(name)
                 continue
             raise StepFailed(f"About does not list {name}")
-        d.seek("FileXplorer")
-        d.tap("FileXplorer")
+        d.seek_tap("FileXplorer")
         d.until(lambda screen: screen.containing("GNU AFFERO GENERAL PUBLIC LICENSE"), "the start of the AGPL")
         end = d.clock() + 300
         while not d.look().containing("how to apply and follow the GNU AGPL"):

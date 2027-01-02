@@ -106,9 +106,7 @@ def changed_before(run, cut):
         right(d.last)
         run.picture(f"paste-{verb.lower()}-changed", f"The question at Paste after noted files changed ({verb})",
                     look="Paste, changed files: is it clear which file is which, and what will happen to it?" if not cut else None)
-        d.pause(1)
-        d.tap("Cancel")
-        d.gone(f"Some items are different since {verb}")
+        d.answer(f"Some items are different since {verb}", "Cancel")
         world.check("Cancel at the question")
         if not waits(d.look()):
             raise StepFailed("after Cancel the files no longer wait to be pasted")
@@ -146,9 +144,7 @@ def all_gone(run):
         if not d.last.has("The items no longer exist"):
             raise StepFailed("the app does not say that the file is gone")
         run.picture("paste-gone", "The message at Paste when no noted file is left")
-        d.pause(1)
-        d.tap("Close")
-        d.gone("The items no longer exist")
+        d.answer("The items no longer exist", "Close")
         if waits(d.look()):
             raise StepFailed("the deleted file still waits to be pasted")
         app.page("Jobs")
@@ -208,8 +204,7 @@ def one_option(run):
                 was.append(bool(d.last.control(d.last.find(KEEP_TIMES)).checked))
                 if change:
                     d.set_check(KEEP_TIMES, not was[0])
-                d.seek("Close")
-                d.tap("Close")
+                d.seek_tap("Close")
                 d.gone("For these items only. Settings has the defaults.")
             line = app.finish(app.transfer(["time.txt"], near.address(into), go=look))
             run.world.put("phone", into, run.world.part("phone", "paste/times"))

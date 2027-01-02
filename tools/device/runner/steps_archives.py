@@ -12,7 +12,7 @@ from app import DRAWER, FINISHED, JOB_ASKS
 from archives import Archives, make_zip, not_whole, part_of, summary_problems, tar_tree, with_folders, zip_names, zip_tree
 from checks import DIR, Unclear, job_problems, quote
 from phone import SHOWN_WORK, WORK
-from steps_connections import connection, ensure, server_folder
+from steps_connections import ensure, open_server, server_folder
 from steps_transfers import (Side, answers_of, goes_on, hashes, in_turn, judge, moving, only_new, put, remove_left, transfer, whole_or_named,
                              world_check_first)
 from world import StepFailed, after_transfer
@@ -206,8 +206,7 @@ def from_a_server(run, bench, name):
         app.clear_jobs()
         put(run, into, {})
         bench.near.show(into)
-        app.tab(2)
-        app.open_connection(connection(name), server)
+        open_server(run, name)
         if not large:
             app.enter(server.address, "arch")
         started, before = time.monotonic(), received(run)
@@ -417,8 +416,7 @@ def clear_while_paused(run, bench):
         bench.begin()
         put(run, "out/clear", {})
         bench.near.show("out/clear")
-        app.tab(2)
-        app.open_connection(connection("sftp"), server)
+        open_server(run, "sftp")
         arc.open(f"{server.address}/{MANY}", seconds=1800)
         title = bench.copy_out(["many/"], "out/clear")
         notes.append(f"paused after {pause_after(run, title, 'phone', 'out/clear', 3, bench.total)} files")
@@ -470,16 +468,13 @@ def inside(run, bench):
     server = run.servers["sftp"]
     with run.step("A7", "In a ZIP with a password on SFTP: Details, SHA-256 of a file, and what More offers") as notes:
         app.clear_jobs()
-        app.tab(2)
-        app.open_connection(connection("sftp"), server)
-        app.enter(server.address, "arch")
+        open_server(run, "sftp", "arch")
         arc.open(f"{server.address}/arch/locked.zip", seconds=300)
         arc.details("f16.bin")
         if not d.last.containing("locked.zip!/f16.bin"):
             raise StepFailed("Details does not show the file's address in the archive")
         run.picture("archives-details", "Details of a file inside a ZIP archive")
-        d.seek("SHA-256 checksum")
-        d.tap("SHA-256 checksum")
+        d.seek_tap("SHA-256 checksum")
         arc.job_password("locked.zip", PASSWORD)
         line = app.finish('SHA-256 of "f16.bin"')
         results = app.results()

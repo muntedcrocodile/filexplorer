@@ -122,11 +122,8 @@ def open_first(run):
 def restore(run):
     """Step 4: the one line in the terminal, then Force stop in Android's settings."""
     app, d = run.app, run.device
-    app.page("Terminal")
-    d.pause(5)
-    app.allow_notifications()
-    d.run("type", RESTORE)
-    d.run("keyboard", "enter")
+    app.terminal()
+    d.type_line(RESTORE)
     d.pause(30)                   # what the terminal prints is drawn, not text, so the comparison tells whether it worked
     # The app's own page in Android's settings. In their list another app could have the same name.
     run.phone.shell(f"{APP_PAGE} -d package:{run.phone.package}")
@@ -149,12 +146,9 @@ def own_terminal(run):
     app, d = run.app, run.device
     app.new_tab()
     app.go_phone("/storage/emulated/0")
-    app.page("Terminal")
-    d.pause(5)
-    app.allow_notifications()
+    app.terminal()
     yield
-    d.run("type", "exit")
-    d.run("keyboard", "enter")
+    d.type_line("exit")
     d.pause(3)
     app.page("Explore")
     close_last_tab(run)
@@ -290,8 +284,7 @@ def connection_state(run):
     found = scroll_through(d, lambda screen: [match[1] for match in screen.matching(r"Edit (.+)")])
     known = []
     for name in found:
-        d.seek(f"Edit {name}")
-        d.tap(f"Edit {name}")
+        d.seek_tap(f"Edit {name}")
         d.wait("Server address")
         try:
             d.seek("Server identity")

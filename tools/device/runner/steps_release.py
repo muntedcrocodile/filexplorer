@@ -15,7 +15,7 @@ from gestures import Grid
 from phone import SHOWN_WORK, WORK
 from screen import ScreenError
 from steps_archives import Bench, add_folder, on_a_server, prepare, status
-from steps_connections import HELLO, close_file, connection, ensure, read_file, server_folder
+from steps_connections import HELLO, close_file, connection, ensure, open_server, read_file, server_folder
 from steps_transfers import Side, full_round, hashes, make_tree, put, world_check_first
 from world import StepFailed
 
@@ -42,16 +42,14 @@ def places(run):
 
 def terminal_line(run, command, wait=3):
     d = run.device
-    d.run("type", command)
-    d.run("keyboard", "enter")
+    d.type_line(command)
     d.pause(wait)
 
 
 def to_drafts(run):
     d = run.device
     run.app.settings("Editor")
-    d.seek("Recovery drafts…")
-    d.tap("Recovery drafts…")
+    d.seek_tap("Recovery drafts…")
     d.wait("Unsaved changes")
 
 
@@ -80,16 +78,14 @@ def update_before(run):
         app.clear_jobs()
         app.tab(2)
         app.go_phone(f"{SHOWN_WORK}/update/copied")
-        app.tab(1)
-        app.go_phone(f"{SHOWN_WORK}/update/one")
+        app.on_phone(f"{SHOWN_WORK}/update/one")
         app.select(["done.bin"])
         line = app.finish(app.transfer(["done.bin"], f"{SHOWN_WORK}/update/copied"))
         run.world.put("phone", "update/copied", {"done.bin": run.world.part("phone", "update/one")["done.bin"]})
         world_check_first(run, line, notes, 0, "a small copy")
         app.page("Explore")
     with run.step("U2-tabs", "A bookmark, a document folder, and three tabs, one of them on SFTP"):
-        app.tab(1)
-        app.go_phone(f"{SHOWN_WORK}/update/one")
+        app.on_phone(f"{SHOWN_WORK}/update/one")
         d.tap("Bookmark")
         d.fill("Name", BOOKMARK)
         d.tap("Save")
@@ -99,23 +95,18 @@ def update_before(run):
             raise Unclear(f"there are {app.tab_count(d.last)} tabs, not {TABS}")
         add_folder(run, "update/picked")
         app.go_phone(f"{SHOWN_WORK}/update/many")
-        app.tab(2)
-        app.open_connection(connection("sftp"), sftp)
-        app.enter(sftp.address, "auto")
+        open_server(run, "sftp", "auto")
         app.enter(f"{sftp.address}/auto", "kept")
     with run.step("U2-view", "A changed default of the view, and a saved preset"):
         app.settings("View")
         d.set_check(HIDDEN, True)
         d.fill("New preset name", PRESET)
-        d.seek("Save current")
-        d.tap("Save current")
+        d.seek_tap("Save current")
         d.seek(PRESET)
         app.page("Explore")
     with run.step("U2-home", "A file in the terminal's home"):
         app.tab(1)
-        app.page("Terminal")
-        d.pause(5)
-        app.allow_notifications()
+        app.terminal()
         check_home(run, f"echo '{HOME_TEXT}' > ~/{HOME_FILE}; ")
         terminal_line(run, "exit")
     with run.step("U2-draft", "A change in the editor that is not saved"):
@@ -263,9 +254,7 @@ def update_after(run):
     with run.step("U3-home", "The file in the terminal's home is there", alone=True):
         app.restart()
         app.tab(1)
-        app.page("Terminal")
-        d.pause(5)
-        app.allow_notifications()
+        app.terminal()
         check_home(run)
         terminal_line(run, "exit")
         app.page("Explore")
@@ -310,27 +299,22 @@ def release(run):
             raise Unclear("the phone does not tell the signer")
     with run.step("V1-about", "About shows the version, the copyright and the licences", alone=True):
         app.settings("About")
-        d.seek("About & licences")
-        d.tap("About & licences")
+        d.seek_tap("About & licences")
         d.wait(f"FileXplorer {version[1]} ({code[1]})")
         for part in ("GNU Affero General Public License v3.0 or later", "Copyright ©"):
             if not d.look().containing(part):
                 raise StepFailed(f"About does not show {part!r}")
         run.picture("release-about", "The About page")
         for name, part in (("FileXplorer", "GNU AFFERO GENERAL PUBLIC LICENSE"), ("Bouncy Castle", "Legion of the Bouncy Castle")):
-            d.seek(name)
-            d.tap(name)
+            d.seek_tap(name)
             d.until(lambda screen: screen.containing(part), f"the licence text of {name}")
             d.back()
             d.seek(LICENCES)
         app.to_files()
     with run.step("V2-terminal", "The terminal runs echo and ls, and ends with exit", alone=True) as notes:
         app.restart()
-        app.tab(1)
-        app.go_phone("/storage/emulated/0")
-        app.page("Terminal")
-        d.pause(5)
-        app.allow_notifications()
+        app.on_phone("/storage/emulated/0")
+        app.terminal()
         mark, path = hashlib.sha256(str(time.time()).encode()).hexdigest()[:12], f"{WORK}/terminal.txt"
         run.phone.make_folder(WORK)
         terminal_line(run, f"echo {mark} > {path}; ls /sdcard >> {path}")
@@ -372,8 +356,7 @@ def release(run):
         prepare(run, bench)
         run.world.check("fixtures")
     with run.step("V2-smb", "A text file on SMB opens", alone=True):
-        app.tab(2)
-        app.open_connection(connection("smb"), run.servers["smb"])
+        open_server(run, "smb")
         read_file(run, run.servers["smb"])
         close_file(run)
     for name in names:
@@ -391,9 +374,7 @@ def from_a_locked_archive(run, bench):
         app.clear_jobs()
         put(run, "out/locked", {})
         bench.near.show("out/locked")
-        app.tab(2)
-        app.open_connection(connection("sftp"), server)
-        app.enter(server.address, "arch")
+        open_server(run, "sftp", "arch")
         arc.open(f"{server.address}/arch/locked.zip", seconds=300)
         title = bench.copy_out(["f12.bin", "f16.bin"], "out/locked")
         arc.job_password("locked.zip", "test1234")
@@ -429,10 +410,8 @@ def many_tiles(run):
     app, d = run.app, run.device
     with run.step("V5", "Scroll through 2,000 files in the grid; after a force-stop the tabs are there") as notes:
         put(run, "tiles", {f"tile{number:04}.txt": f"{number}\n".encode() for number in range(2000)})
-        app.tab(2)
-        app.open_connection(connection("sftp"), run.servers["sftp"])
-        app.tab(1)
-        app.go_phone(f"{SHOWN_WORK}/tiles")
+        open_server(run, "sftp")
+        app.on_phone(f"{SHOWN_WORK}/tiles")
         d.wait("Details and actions for tile0000.txt", 60)
         grid = Grid(run)
         grid.show()                           # it may be on already: the app keeps the view

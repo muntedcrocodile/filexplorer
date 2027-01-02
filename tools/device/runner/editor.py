@@ -25,14 +25,11 @@ def save_question(name):
 def open_text(run, name):
     """Open a text file. A draft that an earlier run left of it is thrown away, and the results say so."""
     d = run.device
-    d.seek(name)
-    d.tap(name)
+    d.seek_tap(name)
     d.until(lambda screen: screen.has(DRAFT) or screen.has("Undo"), "the editor")
     d.pause(1)                    # the question comes after the text, and ignores taps at first
     if d.look().has(DRAFT):
-        d.pause(1)
-        d.tap("Discard")
-        d.gone(DRAFT)
+        d.answer(DRAFT, "Discard")
         run.app.tidy(f"discarded old unsaved changes to {name}")
     d.wait("Undo")
 

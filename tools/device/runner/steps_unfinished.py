@@ -16,7 +16,7 @@ from phone import SHOWN_WORK, WORK
 from steps_connections import ensure, server_folder
 from steps_cut_off import ASIDE, CUT, HIDDEN, RESTORED, older_files, phase_of, settled, still_there, told_right
 from steps_release import SMALL_FILES, done_of, small_files
-from steps_restart import BOOT, RECORDS, SCAN, STORAGE, change_times, differing, planned, restarted, resume, run_line_of, uptime
+from steps_restart import BOOT, RECORDS, SCAN, STORAGE, change_times, differing, planned, restarted, run_line_of, uptime
 from steps_restore import terminal_text
 from steps_transfers import Side, goes_on, hashes, only_new, put, world_check_first
 from world import FilesLost, StepFailed
@@ -168,7 +168,7 @@ def ends_replace(run, title, notes):
         if waits.words != UNREACHABLE:
             raise
         notes.append(f'it stood at "{waits.words}", and Resume was tapped once')
-    resume(run, title)
+    run.app.resume(title)
     return run.app.finish(title, seconds=900)
 
 
@@ -239,7 +239,7 @@ def unfinished_after(run):
         app.asked, app.destination, app.deleting = [], title.partition(" → ")[2], []
         app.start_of(title)
         run_line_of(run, title)
-        resume(run, title)
+        run.app.resume(title)
         line = app.finish(title, seconds=1800)
         run.world.put("sftp", "kept", want)
         world_check_first(run, line, notes, 0, "the resumed copy")

@@ -13,7 +13,7 @@ from gestures import Grid
 from painted import numbered
 from phone import SHOWN_WORK, WORK
 from steps_archives import Bench
-from steps_connections import PASSWORD_SERVERS, close_file, connection, ensure, prepare_app, server_folder
+from steps_connections import PASSWORD_SERVERS, close_file, ensure, prepare_app, server_folder
 from steps_dav_folders import ROUNDS, dav_folders
 from steps_grid import kept_files
 from steps_idle import idle
@@ -21,7 +21,7 @@ from steps_release import terminal_line, there_and_back
 from steps_servers import edit
 from steps_terminal import on_phone
 from steps_thumbnails import loaded
-from steps_transfers import KEPT, Side, answers_of, hashes, judge, put, transfer, world_check_first
+from steps_transfers import KEPT, Side, answers_of, hashes, put, transfer, world_check_first
 from world import StepFailed
 
 PICTURES = ("Harbour lights.jpg", "Coral waves.webp", "Soft confetti.gif", "Mountain portrait.jpg")   # in phone-test/thumbs on the server
@@ -57,8 +57,7 @@ def start(run):
         put(run, "smoke/edit", {"note.txt": b"Before the change.\n"})
         run.phone.force_stop()
         app.start()
-        app.tab(1)
-        app.go_phone(f"{SHOWN_WORK}/smoke/edit")
+        app.on_phone(f"{SHOWN_WORK}/smoke/edit")
         run.device.wait("note.txt")
 
 
@@ -161,8 +160,7 @@ def move_with_replace(run, ends):
 def editor(run):
     with run.step("SM-edit", "Open a text file, change it and save it") as notes:
         text = "Changed by the smoke test."
-        run.app.tab(1)
-        run.app.go_phone(f"{SHOWN_WORK}/smoke/edit")
+        run.app.on_phone(f"{SHOWN_WORK}/smoke/edit")
         notes.append(edit(run, "note.txt", text) or "no message")
         now = run.phone.tree(f"{WORK}/smoke/edit").get("note.txt")
         right = [hashes({"": f"{text}{end}".encode()})[""] for end in ("", "\n")]      # the app may end the text with a line break
@@ -174,8 +172,7 @@ def editor(run):
 def terminal(run):
     with run.step("SM-terminal", "The terminal on the phone runs commands, and ends with exit") as notes:
         mark, shell = hashlib.sha256(str(time.time()).encode()).hexdigest()[:12], on_phone(run)
-        run.app.tab(1)
-        run.app.go_phone(f"{SHOWN_WORK}/smoke/edit")
+        run.app.on_phone(f"{SHOWN_WORK}/smoke/edit")
         shell.open()
         told = shell.ask(f"echo {mark}; ls {WORK}/smoke/edit").split()
         if told != [mark, "note.txt"]:
@@ -199,8 +196,7 @@ def thumbnails(run):
         for name in PICTURES:
             files[name] = base64.b64decode(run.checker.ssh(f"base64 {quote(f'/check/ssh/phone-test/thumbs/{name}')}", again=True))
         put(run, "grid-smoke", files)
-        app.tab(1)
-        app.go_phone(f"{SHOWN_WORK}/grid-smoke")
+        app.on_phone(f"{SHOWN_WORK}/grid-smoke")
         tiles.show()
         if missing := set(files) - set(tiles.tiles()):
             raise StepFailed(f"no tile for {', '.join(sorted(missing))}")

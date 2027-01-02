@@ -246,21 +246,13 @@ def run_line(run, kind):
     return run_line_of(run, title_of(run, kind))
 
 
-def resume(run, title):
-    """Tap Resume of this job. Another one can be paused too."""
-    d = run.device
-    screen = d.look()
-    top = min(node.box[1] for node in screen.all(title))
-    d.press_at(*screen.find("Resume", which=0, below=top).middle)
-
-
 def resume_kind(run, kind, state):
     """Resume a job that must still be as it was before the restart, with the answers that it got then."""
     line, before = run_line(run, kind), state["jobs"][kind]["line"]
     if not line.startswith("Paused") or done_of(line) != done_of(before):
         raise StepFailed(f"the paused job did not wait: {before}, then {line}")
     allow(run, kind)
-    resume(run, title_of(run, kind))
+    run.app.resume(title_of(run, kind))
 
 
 def allow(run, kind):
@@ -551,7 +543,7 @@ def restart_after(run):
     with run.step(f"T-{AT_ONCE}-ended", f"All {FILES} files of the {WHAT[AT_ONCE]} are there, and none was refused", alone=True) as notes:
         app.start()
         if run_line(run, AT_ONCE).startswith("Paused"):
-            resume(run, title_of(run, AT_ONCE))
+            run.app.resume(title_of(run, AT_ONCE))
         ends(run, AT_ONCE, state, notes)
         run.ended.add(AT_ONCE)
     for kind, what in (("running", "still ran when the phone restarted"), ("paused", "was paused before the restart")):
@@ -563,7 +555,7 @@ def restart_after(run):
             if line.startswith("Paused"):
                 if kind == "running":
                     raise StepFailed(f"the job that ran does not go on: {line}")
-                resume(run, job["title"])
+                run.app.resume(job["title"])
             notes.append(app.finish(job["title"], seconds=900))
             judge_cut(run, kind, job, failures(run, job["title"]).get(NAME), notes)
     with run.step("T-times", "After the media scan: files of each job that waits have another change time than before, or the test proves nothing", alone=True) as notes:

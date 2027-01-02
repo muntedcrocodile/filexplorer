@@ -4,7 +4,7 @@ import re
 
 from checks import Unclear, leftovers, quote
 from phone import SHOWN_WORK, WORK
-from steps_connections import add, connection, ensure, server_folder
+from steps_connections import add_anew, connection, ensure, key_question, open_server, server_folder
 from steps_transfers import Side, hashes, judge, put
 from world import FilesLost, StepFailed
 
@@ -23,10 +23,7 @@ def dead_server(run):
         d.seek(f"Edit {row}")
         d.tap(row, which=0)
     with run.step("Q2-dead", "A server that does not answer: Cancel frees its row at once, Retry tries again, and another connection opens meanwhile") as notes:
-        app.connections()
-        if d.look().has(f"Delete {name}"):
-            app.delete_connection(name)
-        add(run, "dead", run.servers["sftp"], host=NOBODY, start=False)     # with a start folder the app opens the tab before it connects
+        add_anew(run, "dead", run.servers["sftp"], host=NOBODY, start=False)     # with a start folder the app opens the tab before it connects
         tap(name)
         d.wait("Connecting…", 5)
         start = d.clock()
@@ -42,17 +39,14 @@ def dead_server(run):
         d.wait("Connecting…", 5)
         tap(other)
         app.at(run.servers["sftp"].address, 30)
-        app.connections()
-        app.delete_connection(name)
-        app.to_files()
+        app.remove_connection(name)
 
 
 def form(run):
     app, d, name = run.app, run.device, connection("sftp")
 
     def edit():
-        d.seek(f"Edit {name}")
-        d.tap(f"Edit {name}")
+        d.seek_tap(f"Edit {name}")
         d.wait("Server address")
 
     def discard():
@@ -71,10 +65,7 @@ def form(run):
         edit()
         d.fill("Name", "auto-other-name")
         d.back()
-        d.wait("Discard changes?")
-        d.pause(1)
-        d.tap("Keep editing")
-        d.gone("Discard changes?")
+        d.answer("Discard changes?", "Keep editing")
         if not d.look().containing("auto-other-name"):
             raise StepFailed("Keep editing lost the change")
         discard()
@@ -82,8 +73,7 @@ def form(run):
             raise StepFailed("the change that was thrown away is in the list")
     with run.step("Q2-test", "The result of a test goes away when the password is changed after it"):
         edit()
-        d.seek("Test connection")
-        d.tap("Test connection")
+        d.seek_tap("Test connection")
         d.wait("Connection works", 60)
         d.fill("Password", "another-password", secret=True)
         d.seek("Test connection")
@@ -96,20 +86,12 @@ def form(run):
 def slow_answer(run):
     app, d, name, server = run.app, run.device, connection("slow"), run.servers["sftp"]
     with run.step("Q2-key", "The question about a server's key can be answered after 90 seconds"):
-        app.connections()
-        if d.look().has(f"Delete {name}"):
-            app.delete_connection(name)
-        add(run, "slow", server)
-        app.fingerprints = run.checker.fingerprints(server.port)
-        d.seek(f"Edit {name}")
-        d.tap(name)
-        d.wait("Trust and connect", 30)
+        add_anew(run, "slow", server)
+        key_question(run, "slow", server)
         d.pause(90)
         app.answer_host_key(server, 10)
         d.until(lambda screen: app.shows(screen, server.address) and not app.on_connections(screen), "the server's folder", 60)
-        app.connections()
-        app.delete_connection(name)
-        app.to_files()
+        app.remove_connection(name)
 
 
 # A server that stalls: the forwarder of this run stands still, and no data moves
@@ -158,9 +140,7 @@ def stalled(run):
         put(run, "stall/down", old)
         app.clear_jobs()
         Side(run, 1, "phone", SHOWN_WORK).show("stall/down")
-        app.tab(2)
-        app.open_connection(connection("sftp"), sftp)
-        app.enter(sftp.address, "stall-src")
+        open_server(run, "sftp", "stall-src")
         app.select(["big.bin"])
         title = app.transfer(["big.bin"], f"{SHOWN_WORK}/stall/down")
         start()

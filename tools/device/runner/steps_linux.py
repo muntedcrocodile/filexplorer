@@ -83,8 +83,7 @@ def alpine(shell, seconds=20):
 def both(run, shell, folder):
     app, d = run.app, run.device
     with run.step("L1-fish", "The shell on the phone is fish") as notes, outputs(run):
-        app.tab(1)
-        app.go_phone(folder)
+        app.on_phone(folder)
         shell.open()
         choose(run, "Android")
         terminal_line(run, f'echo "$version" > {OUT}')
@@ -193,8 +192,7 @@ def unzip(run, shell):
     with run.step("L4-unzip", f"The app says that it can't open a ZIP with {MANY:,} files, and unzip in Linux extracts all of them") as notes:
         files, packed = many_files()
         put(run, "linux/many", {"many.zip": packed})
-        app.tab(1)
-        app.go_phone(f"{SHOWN_WORK}/linux/many")
+        app.on_phone(f"{SHOWN_WORK}/linux/many")
         d.seek("many.zip")
         d.tap("many.zip", which=0)
         d.until(lambda screen: screen.containing(TOO_MANY), f"the message {TOO_MANY!r}", 60)
@@ -241,8 +239,7 @@ def programs(run, shell):
 def button(run):
     """Settings, Cache, "Remove" for Linux."""
     run.app.settings("Cache")
-    run.device.seek("Remove")
-    run.device.tap("Remove")
+    run.device.seek_tap("Remove")
 
 
 def removed(run, shell):

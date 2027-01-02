@@ -6,8 +6,8 @@ from app import Refusal
 from checks import Unclear, differences, without
 from editor import NEW_NAME, open_text, save, settled_words, words, write
 from phone import SHOWN_WORK, WORK
-from steps_connections import HELLO, connection, ensure, server_folder
-from steps_transfers import Side, answers_of, delete_auto, hashes, in_turn, judge, make_tree, put, transfer, world_check_first
+from steps_connections import HELLO, ensure, open_server, server_folder
+from steps_transfers import Side, answers_of, delete_auto, hashes, in_turn, make_tree, put, transfer, world_check_first
 from world import StepFailed, after_transfer
 
 NOTE = {"note.txt": b"A note for the test.\n"}
@@ -93,8 +93,7 @@ def rclone(run):
             raise StepFailed(f"{what} changed the server: " + "; ".join(wrong))
 
     def show(folder=None):
-        app.tab(2)
-        app.open_connection(connection("rclone"), server)
+        open_server(run, "rclone")
         if folder:
             app.enter(server.address, folder)
 
@@ -103,8 +102,7 @@ def rclone(run):
         run.world.check("fixtures")
         app.clear_jobs()
         show("in")
-        app.tab(1)
-        app.go_phone(f"{SHOWN_WORK}/rc")
+        app.on_phone(f"{SHOWN_WORK}/rc")
         app.select(["note.txt"])
         try:
             line = app.finish(app.transfer(["note.txt"], f"{server.address}/in"))
@@ -138,8 +136,7 @@ def rclone(run):
         run.report.by_hand("Is this message clear? " + message, [])
     with run.step("N2-out", "rclone: copying from it to the phone works", alone=True) as notes:
         app.clear_jobs()
-        app.tab(1)
-        app.go_phone(f"{SHOWN_WORK}/rc")
+        app.on_phone(f"{SHOWN_WORK}/rc")
         show()
         app.select([HELLO])
         line = app.finish(app.transfer([HELLO], f"{SHOWN_WORK}/rc"))
@@ -156,9 +153,7 @@ def links(run):
     server, app, d = run.servers["sftp"], run.app, run.device
 
     def show():
-        app.tab(2)
-        app.open_connection(connection("sftp"), server)
-        app.enter(server.address, "linktest")
+        open_server(run, "sftp", "linktest")
 
     with run.step("N3", "SFTP: changing the permissions of a link is refused, and its target stays as it is", alone=True) as notes:
         before = link_state(run)

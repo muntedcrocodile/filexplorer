@@ -263,6 +263,22 @@ class Device:
         if not there(screen):
             raise ScreenError(f"{label!r} is not on this screen, not even after scrolling")
 
+    def seek_tap(self, label, **more):
+        """Bring [label] onto the screen and tap it."""
+        self.seek(label, **more)
+        self.tap(label)
+
+    def answer(self, question, button, which=None, leaves=False):
+        """Tap [button] of a [question], which then goes away. A question ignores taps at first."""
+        self.wait(question)
+        self.pause(1)
+        self.tap(button, which, leaves=leaves)
+        self.gone(question)
+
+    def type_line(self, text):
+        self.run("type", text)
+        self.run("keyboard", "enter")
+
     def hide_keyboard(self):
         # Back closes the keyboard first, but only while it is there. Otherwise it would leave the screen.
         if self.phone.keyboard_shown():
