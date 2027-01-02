@@ -312,9 +312,10 @@ internal fun copyNote(request: ArchiveStaging.Request, decrypted: Boolean?): Str
 /**
  * The work behind a dialog's confirm button. Cancel stops it until the job goes to the queue,
  * which may accept a job even when its submitter is cancelled. From then on the dialog stays
- * until the job is saved or refused, so nothing starts after a Cancel. Main thread only.
+ * until the job is saved or refused, so nothing starts after a Cancel. Every way out of the dialog
+ * goes through [cancel], which hands the stopped work to [onCancelled]. Main thread only.
  */
-internal class Submission(private val scope: CoroutineScope) {
+internal class Submission(private val scope: CoroutineScope, private val onCancelled: (work: Job?) -> Unit = {}) {
     var work: Job? = null
         private set
     var committing by mutableStateOf(false)
@@ -325,25 +326,35 @@ internal class Submission(private val scope: CoroutineScope) {
     fun cancel(onDismiss: () -> Unit) {
         if (committing) return
         work?.cancel()
+        onCancelled(work)
         onDismiss()
     }
 
-    /** Reports the job through [onStarted] even if the dialog goes away meanwhile. */
-    suspend fun commit(onStarted: (jobId: String) -> Unit, submit: suspend () -> String) {
-        currentCoroutineContext().ensureActive()
-        committing = true
+    /**
+     * Reports the job through [onStarted] even if the dialog goes away meanwhile. Without a job,
+     * the password kept as [passwordRef] is forgotten.
+     */
+    suspend fun commit(onStarted: (jobId: String) -> Unit, passwordRef: String? = null, submit: suspend () -> String) {
+        var submitted = false
         try {
-            withContext(NonCancellable) { onStarted(submit()) }
+            currentCoroutineContext().ensureActive()
+            committing = true
+            withContext(NonCancellable) {
+                val id = submit()
+                submitted = true
+                onStarted(id)
+            }
         } finally {
             committing = false
+            if (!submitted) passwordRef?.let(ArchivePasswords::forgetRef)
         }
     }
 }
 
 @Composable
-private fun rememberSubmission(): Submission {
+private fun rememberSubmission(onCancelled: (work: Job?) -> Unit = {}): Submission {
     val scope = rememberCoroutineScope()
-    return remember { Submission(scope) }
+    return remember { Submission(scope, onCancelled) }
 }
 
 /** The same words as the job itself uses, before it starts. */
@@ -380,7 +391,7 @@ fun ExtractDialog(
     var maxItems by remember { mutableStateOf(ExtractJob.DEFAULT_MAX_ENTRIES.toString()) }
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
-    val submission = rememberSubmission()
+    val submission = rememberSubmission { work -> ArchiveStaging.doneCopying(tabId, work) }
 
     suspend fun <T> scoped(block: suspend () -> T): T =
         withContext(Dispatchers.IO) { if (tabId != null) ArchivePasswords.withTab(tabId, block)
@@ -450,12 +461,12 @@ fun ExtractDialog(
                     pw?.let { ArchivePasswords.remember(it) }
                 }
                 password = ""
-                val spec = ExtractJob.spec(
-                    archive = archive, members = members, destination = defaultDestination,
-                    newDirectory = if (newDir) dirName.trim() else null, passwordRef = ref,
-                    maxBytes = gib shl 30, maxEntries = items, copyRequest = staging, copyRequests = approved,
-                )
-                submission.commit(onStarted) {
+                submission.commit(onStarted, ref) {
+                    val spec = ExtractJob.spec(
+                        archive = archive, members = members, destination = defaultDestination,
+                        newDirectory = if (newDir) dirName.trim() else null, passwordRef = ref,
+                        maxBytes = gib shl 30, maxEntries = items, copyRequest = staging, copyRequests = approved,
+                    )
                     ExtractJob.submit(archive, spec, tabId).also { ArchiveStaging.doneCopying(tabId) } // the job has them now
                 }
             } catch (e: Throwable) {
@@ -468,7 +479,7 @@ fun ExtractDialog(
 
     FxDialog(
         title = "Extract ${visibleName(container.name)}",
-        onDismiss = { submission.cancel { ArchiveStaging.doneCopying(tabId, submission.work); onDismiss() } },
+        onDismiss = { submission.cancel(onDismiss) },
         confirm = {
             Action(when { outerCopy != null -> "Copy " + visibleName(outerCopy.name); staging != null -> "Copy and extract"; else -> "Extract" },
                 enabled = !loading && !busy && loadError == null) { answers.answer(asked) { start() } }
@@ -547,8 +558,9 @@ fun CreateArchiveDialog(
                 val ref = if (encrypt) password.toCharArray().usePassword { ArchivePasswords.remember(it!!) } else null
                 password = ""
                 confirm = ""
-                val spec = CreateJob.spec(sources, destinationDir, finalName, format, ref)
-                submission.commit(onStarted) { CreateJob.submit(spec, tabId) }
+                submission.commit(onStarted, ref) {
+                    CreateJob.submit(CreateJob.spec(sources, destinationDir, finalName, format, ref), tabId)
+                }
             } catch (e: Throwable) {
                 if (e is CancellationException) throw e
                 error = messageOf(e)
