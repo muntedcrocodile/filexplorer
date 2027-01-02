@@ -243,6 +243,8 @@ class Jobs:
         """The end of a move. Gives what the job says about the source."""
         if replaced and job["remote"] and not self.bad("the source goes after Replace"):
             return KEPT
+        if replaced and not job["remote"] and self.bad("Replace leaves the source on the phone"):
+            return None
         if not self.bad("a moved file stays") and not ("from-document" in job["title"] and source.name == "single.txt" and self.bad("a move out of a document folder leaves a file")):
             source.unlink()
             if self.count > 20 and self.bad("a moved file is lost"):
@@ -447,11 +449,14 @@ class Jobs:
     def finish(self, job, name, failure=None):
         """The file is done, or it failed with these words."""
         job["bytes"] = job["total"]
+        self.happens("a Replace ends", self.parts(job)[0])
         return self.fail(job, name, failure) if failure else self.next(job, name)
 
     def wait_for_server(self, job):
         """The job tries again and again, and then pauses. When the server is back, it puts the older file back."""
         _, goal, stage, backup, name = self.parts(job)
+        if not self.away and self.dark and self.bad("a cut-off Replace goes on only when the screen is on"):
+            return None
         if self.away:
             job["waits"] += 1
             if job["waits"] > PATIENCE and not self.bad("a cut-off Replace never pauses"):
