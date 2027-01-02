@@ -340,4 +340,13 @@ class ArchiveLimitsTest {
         assertEquals(FsError.INVALID, (failure as FsException).error)
         assertEquals(8, reads)
     }
+
+    @Test fun aTarWithAVeryDeepPathOrLinkTargetIsRefused() {
+        val deep = "a/".repeat(65) + "b"
+        for (build in listOf<(TarFixtures.Builder) -> Unit>({ it.file(deep, byteArrayOf(1)) }, { it.symlink("link", deep) })) {
+            val path = TestEnv.init().resolve("deep.tar").also { TarFixtures.write(it, build) }
+            val failure = runCatching { ArchiveFileSystem.list(archiveRootOf(path.loc())) }.exceptionOrNull()
+            assertTrue("$failure", "path length or depth" in failure?.message.orEmpty())
+        }
+    }
 }

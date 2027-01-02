@@ -45,6 +45,7 @@ class ArchivePathsTest {
         assertNotNull(ArchivePaths.linkEscape("a/link", "b/../../../x"))
         assertNotNull(ArchivePaths.linkEscape("link", "/etc/passwd"))
         assertNotNull(ArchivePaths.linkEscape("link", ""))
+        assertNotNull(ArchivePaths.linkEscape("link", "a\u0000b"))
     }
 
     @Test fun resolvesInsideTargets() {
