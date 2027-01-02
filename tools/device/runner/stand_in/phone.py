@@ -150,7 +150,8 @@ class AndroidPages:
             return
         number, self.sleeping = self.sleeping, None
         for shell in self.shells.values():
-            shell.ended = "closed"
+            if not shell.far:
+                shell.ended = "closed"
         if self.bad("the app asks about a shell that has ended"):
             self.exited.add(number)
 
