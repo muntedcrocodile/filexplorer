@@ -531,6 +531,14 @@ def kept_problems():
         _, report, steps = run("after", "update-after", before=first, stop="update-after-log")
         expect(f"update-after was stopped, and all that update-before made stays: {steps}, {len(there)}",
                "stopped" in steps and "end-clean" not in steps and there and [path for path in ours() if "/update/" in path] == there)
+    with one_world() as (run, app, ours):
+        first, report, _ = run("before", "restart-before")
+        expect(f"restart-before must pass: {report.verdict}", report.verdict == PASS)
+        app.running = True            # somebody else uses the app
+        folder, report, steps = run("held", "restart-last", before=first, held=True)
+        expect(f"when somebody else has the phone, restart-last touches nothing and says so: {steps}", app.running and steps == {"start-session": FAIL} and (folder / "results.json").exists())
+        folder, report, steps = run("halted", "restart-last", before=first, stop="T-running")
+        expect(f"restart-last was stopped: the app is closed, and the results say so: {steps}", not app.running and steps.get("stopped") == UNCLEAR and (folder / "results.json").exists())
     return wrong
 
 
@@ -646,8 +654,8 @@ def stop_at(fake, step):
         raise runner.Stopped("the runner was asked to stop")
 
     def watched(name, *args, **more):
-        if name == step and name.endswith("-log"):
-            raise runner.Stopped("the runner was asked to stop")       # between two sections
+        if name == step and name.endswith(("-log", "T-running")):
+            raise runner.Stopped("the runner was asked to stop")       # between two sections, or with the app open
         if name == step and name.startswith("M11"):
             fake.stall_at = stop_stalled
         elif name == step:
@@ -726,7 +734,11 @@ def gone_problems():
     return wrong
 
 
-def one_run(app, keys, folder, everything, sections, clean, before, cut=None, stop=None, short=False, goes_on=False, gone=None, **parsed):
+def not_ours(*_, **__):
+    raise ScreenError("another session holds the phone")
+
+
+def one_run(app, keys, folder, everything, sections, clean, before, cut=None, stop=None, short=False, goes_on=False, gone=None, held=False, **parsed):
     clock, fault, app.busy, app.gone = Clock(app), app.fault, 0.0, lambda: False
     app.leaves = False
     secrets = {"password": "pw-secret", "passphrase": "phrase-secret"}
@@ -744,6 +756,8 @@ def one_run(app, keys, folder, everything, sections, clean, before, cut=None, st
         stop_at(fake, stop)
     if gone:
         gone_at(fake, *gone)
+    if held:
+        device.run = not_ours
     with contextlib.suppress(Cut):
         runner.play(fake, SimpleNamespace(apk=None, clean=clean, keep=False, **parsed), [each for each in sections.split(",") if each])
     for each in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
